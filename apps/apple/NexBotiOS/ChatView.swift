@@ -13,21 +13,21 @@ struct ChatView: View {
     @State private var modelChooserOpen = false
     @State private var modelForm = ModelForm(config: nil)
     @State private var composerMenu: ComposerMenu?
+    @FocusState private var composerFocused: Bool
+    @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var showMemory = false
     @State private var switchingAssistant = false
-    @State private var atBottom = true
-    @State private var unseenCount = 0
-    @State private var lastObservedSeq = 0
+    @State private var follow = TranscriptFollow()
     @State private var knownMemories: [String: String]?
     @State private var memoryNotice: String?
     @State private var jobSheet: JobSheetItem?
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
-    @State private var actionMessageID: String?
     @State private var imagePreview: ImagePreview?
     @State private var dismissedPromptIDs: Set<String> = []
     @State private var sheetError: String?
-    private let bottomID = "bottom"
+    @State private var promptPresented = false
+    @State private var focusAfterPrompt = false
 
     private enum PendingPrompt: Identifiable, Equatable {
         case plan(String)
@@ -52,7 +52,7 @@ struct ChatView: View {
 
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
-    private var isMainChatActive: Bool { scenePhase == .active && openTopicID == nil }
+    private var isMainChatActive: Bool { scenePhase == .active && nav.rootTab == .bot && openTopicID == nil }
     private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
     private var livePlans: [NexBotPlan] {
@@ -71,7 +71,7 @@ struct ChatView: View {
     }
     private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
     private var activeSheetPrompt: PendingPrompt? {
-        guard isPhone, openTopicID == nil, messageSelection == nil,
+        guard isPhone, nav.rootTab == .bot, openTopicID == nil, messageSelection == nil,
               !showMemory, jobSheet == nil, imagePreview == nil, !switchingAssistant else { return nil }
         return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
     }
@@ -90,7 +90,7 @@ struct ChatView: View {
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
     }
     private var processing: Bool {
-        workspace.connection == .connected && conversation.streaming.isEmpty && approvals.isEmpty && livePlans.isEmpty
+        workspace.connection == .connected && !conversation.hasStreamingReplies && approvals.isEmpty && livePlans.isEmpty
             && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
     }
     private var modelBanner: ModelBanner? {
@@ -121,7 +121,7 @@ struct ChatView: View {
             .onDisappear {
                 conv.isActive = false
                 // Only clear selection when actually popping out of this chat on compact width, not in iPad split mode or when pushing AgentDetailView.
-                if sizeClass != .regular && workspace.selectedBotID == botID && !nav.path.contains(.chat(botID)) && !nav.path.contains(.agentDetail(botID)) {
+                if nav.rootTab == .bot && sizeClass != .regular && workspace.selectedBotID == botID && !nav.path.contains(.chat(botID)) && !nav.path.contains(.agentDetail(botID)) {
                     workspace.select(nil)
                 }
             }
@@ -160,10 +160,32 @@ struct ChatView: View {
                 )
                 .id(topicID)
             } else {
-                transcriptReader(conv)
-                    .safeAreaInset(edge: .top, spacing: 0) { topInsetBar }
-                    .safeAreaInset(edge: .bottom, spacing: 0) { bottomInsetBar(conv) }
-                    .chatFileLinks { nav.push(.file(bot: botID, target: $0)) }
+                VStack(spacing: 0) {
+                    topInsetBar
+                    // The empty page has no bottom anchor. Keep the composer mounted
+                    // while the first message replaces it with a live transcript.
+                    if conv.isLoaded && conv.timelineItems.isEmpty && conv.optimisticMessages.isEmpty
+                        && !conv.hasStreamingReplies && livePlans.isEmpty && !processing {
+                        GeometryReader { area in
+                            ScrollView {
+                                welcome
+                                    .padding(.horizontal, 18)
+                                    .frame(minHeight: area.size.height)
+                            }
+                            .scrollBounceBehavior(.basedOnSize)
+                            .scrollDismissesKeyboard(.interactively)
+                            .overlay {
+                                if composerMenu != nil {
+                                    Color.black.opacity(0.001).onTapGesture { composerMenu = nil }
+                                }
+                            }
+                        }
+                    } else {
+                        transcriptReader(conv)
+                    }
+                    bottomInsetBar(conv)
+                }
+                .chatFileLinks { nav.push(.file(bot: botID, target: $0)) }
             }
         }
         .background(Theme.canvas.ignoresSafeArea())
@@ -171,8 +193,14 @@ struct ChatView: View {
         .toolbarRole(.editor)
         .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .sheet(item: activeSheetPromptBinding) { prompt in
-            pendingPromptSheet(prompt)
+        .sheet(item: activeSheetPromptBinding, onDismiss: {
+            promptPresented = false
+            if focusAfterPrompt {
+                focusAfterPrompt = false
+                nav.composerFocusBotID = botID
+            }
+        }) { prompt in
+            pendingPromptSheet(prompt).onAppear { promptPresented = true }
         }
         .onChange(of: pendingPromptIDs) { _, ids in
             dismissedPromptIDs.formIntersection(ids)
@@ -202,10 +230,25 @@ struct ChatView: View {
                         }
                         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                 }
-                .iosTonePress(.icon)
+                .chatPress(.icon)
                 .accessibilityLabel("助手详情")
             }
-            ToolbarItem(placement: .principal) { titleView }
+            ToolbarItem(placement: .principal) {
+                if isPhone {
+                    PhoneWorkspaceSwitch(
+                        active: .bot, agentWaiting: workspace.state?.cliAgents?.needsYou ?? 0,
+                        assistant: bot, selectAssistant: { switchingAssistant = true }
+                    ) { nav.selectTab($0) }
+                    .frame(maxWidth: 230)
+                    .sheet(isPresented: $switchingAssistant) {
+                        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
+                            switchingAssistant = false
+                            if id != botID { nav.openChat(id) }
+                        }
+                        .modifier(PhoneWorkspaceSheet())
+                    }
+                } else { titleView }
+            }
         }
     }
 
@@ -231,8 +274,8 @@ struct ChatView: View {
             if let approval = approvals.first(where: { $0.id == id }) {
                 let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
                 IOSTonePromptSheet(title: "待你批准", subtitle: bot?.name, errorText: sheetError) {
-                    ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle, embeddedInSheet: true) { allow, remember in
-                        await decide(approval, allow: allow, remember: remember, inSheet: true)
+                    ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle, embeddedInSheet: true) { decision in
+                        await decide(approval, decision: decision, inSheet: true)
                     }
                 }
             }
@@ -257,8 +300,8 @@ struct ChatView: View {
                     } else if !isPhone {
                         ForEach(approvals) { approval in
                             let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
-                            ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle) { allow, remember in
-                                await decide(approval, allow: allow, remember: remember, inSheet: false)
+                            ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle) { decision in
+                                await decide(approval, decision: decision, inSheet: false)
                             }
                         }
                     }
@@ -269,12 +312,12 @@ struct ChatView: View {
             if messageSelection != nil {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
             } else {
-                ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent", quote: $quote, menu: $composerMenu)
+                ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent",
+                             quote: $quote, menu: $composerMenu, composerFocused: $composerFocused)
             }
         }
-        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil; dismissedPromptIDs = []; sheetError = nil }
-        .onChange(of: openTopicID) { messageSelection = nil; actionMessageID = nil }
-        .onChange(of: messageSelection != nil) { actionMessageID = nil }
+        .onChange(of: botID) { messageSelection = nil; dismissedPromptIDs = []; sheetError = nil }
+        .onChange(of: openTopicID) { messageSelection = nil }
     }
 
     private func collapsedPromptBar(_ prompt: PendingPrompt, total: Int) -> some View {
@@ -330,29 +373,27 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             transcriptScroll(conv, proxy: proxy)
                 .onChange(of: conv.messages.last?.seq) { _, nextSeq in
-                    if let nextSeq {
-                        if lastObservedSeq > 0 && nextSeq > lastObservedSeq && !atBottom && focusedID == nil {
-                            let added = conv.messages.filter { $0.seq > lastObservedSeq && !$0.isFromUser }.count
-                            if added > 0 { unseenCount += added }
-                        }
-                        lastObservedSeq = max(lastObservedSeq, nextSeq)
+                    guard let nextSeq, focusedID == nil else { return }
+                    follow.received(through: nextSeq) { previous in
+                        conv.messages.reversed().prefix { $0.seq > previous }.filter { !$0.isFromUser }.count
                     }
-                    if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) }
                 }
-                .onChange(of: conv.optimisticMessages.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: conv.streaming) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: approvals.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: livePlansKey) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: processing) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: conv.sendRevision) {
-                    actionMessageID = nil
-                    atBottom = true; unseenCount = 0; proxy.scrollTo(bottomID, anchor: .bottom)
-                }
-                .task(id: unreadKey) { await applyUnreadScroll(conv, proxy: proxy) }
+                .modifier(ChatFollowChanges(conversation: conv, approvals: approvals.count, plans: livePlansKey,
+                                            processing: processing) {
+                    follow.refresh(proxy)
+                })
+                .chatFeedback(.send, trigger: conv.sendRevision)
+                .onChange(of: conv.sendRevision) { follow.latest(proxy) }
+                .task(id: unreadKey) { applyUnreadScroll(conv, proxy: proxy) }
                 .task(id: focusKey) { await scrollToFocused(proxy) }
                 .debugCommand { command, arg in
                     switch command {
-                    case "scroll": if arg == "top", let first = conv.messages.first { proxy.scrollTo(conv.hasOlder ? "older" : "msg:\(first.id)", anchor: .top) } else { scrollToBottom(proxy) }
+                    case "scroll":
+                        if arg == "top", let first = conv.messages.first {
+                            follow.jump(proxy, to: conv.hasOlder ? "older" : "msg:\(first.id)", anchor: .top)
+                        } else {
+                            scrollToBottom(proxy)
+                        }
                     case "loadolder": Task { await loadOlder(conv, proxy) }
                     case "latest": workspace.showLatest(botID: botID)
                     default: break
@@ -367,8 +408,7 @@ struct ChatView: View {
                 transcriptHeader(conv, proxy: proxy)
                 transcriptRows(conv)
                 optimisticRows(conv)
-                if conv.isLoaded && conv.timelineItems.isEmpty && conv.optimisticMessages.isEmpty && conv.streaming.isEmpty && livePlans.isEmpty && !processing { welcome }
-                ForEach(conv.streaming, id: \.taskId) { part in
+                ChatStreamingRows(conversation: conv) { part in
                     StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
                 }
                 ForEach(livePlans) { plan in
@@ -396,18 +436,16 @@ struct ChatView: View {
                 if processing {
                     ThinkingIndicator(name: bot?.name ?? "Agent", phrase: tasks.first?.phrase ?? "正在发送…", workspace: workspace, bot: bot).padding(.top, 14)
                 }
-                Color.clear.frame(height: 1).id(bottomID)
-                    .onAppear { atBottom = true; unseenCount = 0 }
-                    .onDisappear { atBottom = false }
+                Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
             }
             .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 16)
+            .transcriptContent(follow, proxy: proxy)
         }
         .scrollDismissesKeyboard(.interactively)
-        .defaultScrollAnchor(.bottom)
-        .onTapGesture { actionMessageID = nil }
-        .onChange(of: actionMessageID) {
-            if actionMessageID != nil && atBottom && focusedID == nil { proxy.scrollTo(bottomID, anchor: .bottom) }
-        }
+        .transcriptScroll(
+            follow, proxy: proxy,
+            paused: focusedID != nil || messageSelection != nil
+        )
         .overlay {
             if composerMenu != nil { Color.black.opacity(0.001).onTapGesture { composerMenu = nil } }
         }
@@ -490,7 +528,7 @@ struct ChatView: View {
                 Text("返回最新消息").font(.footnote.weight(.medium)).foregroundStyle(Theme.brand)
                     .frame(maxWidth: .infinity).padding(.vertical, 6)
             }
-            .buttonStyle(.plain)
+            .chatPress()
         } else if conv.hasOlder {
             Button { Task { await loadOlder(conv, proxy) } } label: {
                 HStack(spacing: 6) {
@@ -499,7 +537,7 @@ struct ChatView: View {
                 }
                 .foregroundStyle(Theme.muted).frame(maxWidth: .infinity).padding(.vertical, 6)
             }
-            .buttonStyle(.plain).disabled(conv.isLoadingOlder).id("older")
+            .chatPress().disabled(conv.isLoadingOlder).id("older")
         }
     }
 
@@ -511,6 +549,7 @@ struct ChatView: View {
             uniquingKeysWith: { _, latest in latest }
         )
         let planBeforeMessageID: [String: NexBotPlan] = {
+            guard !endedByTaskID.isEmpty else { return [:] }
             var result: [String: NexBotPlan] = [:]
             var placed: Set<String> = []
             for item in items {
@@ -523,17 +562,22 @@ struct ChatView: View {
             return result
         }()
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-            let previous = index > 0 ? items[index - 1] : nil
-            let next = index + 1 < items.count ? items[index + 1] : nil
-            if let date = item.createdAt,
-               index == 0 || !Calendar.current.isDate(date, inSameDayAs: previous?.createdAt ?? .distantPast) {
-                DateDivider(date: date)
+            // One stable child per timeline item lets LazyVStack defer the offscreen
+            // rows, including rows that sometimes have a date divider.
+            VStack(alignment: .leading, spacing: 0) {
+                let previous = index > 0 ? items[index - 1] : nil
+                let next = index + 1 < items.count ? items[index + 1] : nil
+                if let date = item.createdAt,
+                   index == 0 || !Calendar.current.isDate(date, inSameDayAs: previous?.createdAt ?? .distantPast) {
+                    DateDivider(date: date)
+                }
+                let endedPlan: NexBotPlan? = {
+                    if case .message(let m) = item { return planBeforeMessageID[m.id] }
+                    return nil
+                }()
+                timelineRow(item, previous: previous, next: next, conv: conv, endedPlan: endedPlan)
             }
-            let endedPlan: NexBotPlan? = {
-                if case .message(let m) = item { return planBeforeMessageID[m.id] }
-                return nil
-            }()
-            timelineRow(item, previous: previous, next: next, conv: conv, endedPlan: endedPlan)
+            .id(item.id)
         }
     }
 
@@ -562,7 +606,7 @@ struct ChatView: View {
                     NexBotPlanCard(plan: endedPlan)
                         .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
                 }
-                MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", actionMessageID: $actionMessageID, bot: bot,
+                let row = MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", bot: bot,
                            groupEnd: MessageGrouping.ends(message, next: nextMsg),
                            hasJobReply: hasJobReply,
                            askAnswer: askAnswer,
@@ -582,6 +626,10 @@ struct ChatView: View {
                            onOpenLibrary: { nav.openLibrary(itemID: $0) },
                            onOpenAttachment: { id, name in nav.push(.file(bot: botID, target: .attachment(AttachmentLink(id: id, name: name)))) },
                            onAnswerAsk: { text in await conv.send(text: text, plain: true) },
+                           onAskReply: { reply in
+                               let sent = await conv.send(ask: reply)
+                               if sent && reply.action == .discuss { nav.composerFocusBotID = botID }
+                           },
                            onConnectAsk: { nav.openSettings(for: $0) },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onOpenStep: { step in Task { await openStep(step) } },
@@ -589,16 +637,16 @@ struct ChatView: View {
                            onOpenPeer: { nav.openChat($0) },
                            onOpenJob: { jobSheet = JobSheetItem(id: $0) },
                            onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) })
+                row
                     .overlay {
                         if message.id == focusedID {
                             RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous).strokeBorder(Theme.brand, lineWidth: 2)
                                 .padding(-6).allowsHitTesting(false)
                         }
                     }
-                    .chatSelectable(message.id, selection: $messageSelection)
+                    .chatSelectable(message.id, selection: $messageSelection) { row.messageActions }
                     .padding(.top, MessageGrouping.joins(previousMsg, message) ? 4 : 14)
             }
-            .id(item.id)
         case .topic(let topic):
             VStack(alignment: .leading, spacing: 0) {
                 if focusedID == nil && topic.id == conv.unreadTopicAnchorID {
@@ -613,7 +661,6 @@ struct ChatView: View {
                 }
                 .padding(.top, 14)
             }
-            .id(item.id)
         }
     }
 
@@ -640,8 +687,8 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (!atBottom && !conv.timelineItems.isEmpty) || focusedID != nil {
-            let showBadge = focusedID == nil && unseenCount > 0
+        if (follow.reading && !conv.timelineItems.isEmpty) || focusedID != nil {
+            let showBadge = focusedID == nil && follow.unseen > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }
                 else { scrollToBottom(proxy) }
@@ -649,49 +696,43 @@ struct ChatView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
-                    Text(focusedID != nil ? "返回最新消息" : (showBadge ? "\(unseenCount) 条新消息" : "回到底部"))
+                    Text(focusedID != nil ? "返回最新消息" : (showBadge ? "\(follow.unseen) 条新消息" : "回到底部"))
                         .font(Theme.font(12.5, weight: showBadge ? .semibold : .medium).monospacedDigit())
                         .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
                 }
                 .padding(.horizontal, 12).frame(height: 34)
                 .modifier(OptionalFloatingCapsule(floating: !showBadge))
             }
-            .iosTonePress(.button)
-            .accessibilityLabel(focusedID != nil ? "返回最新消息" : (showBadge ? "\(unseenCount) 条新消息" : "回到底部"))
+            .chatPress(.button)
+            .accessibilityLabel(focusedID != nil ? "返回最新消息" : (showBadge ? "\(follow.unseen) 条新消息" : "回到底部"))
             .padding(.trailing, 14).padding(.bottom, 10)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))
         }
     }
 
-    private func applyUnreadScroll(_ conv: ConversationStore, proxy: ScrollViewProxy) async {
-        guard conv.isLoaded, focusedID == nil else { return }
-        lastObservedSeq = conv.messages.last?.seq ?? 0
-        unseenCount = 0
-        if let unreadID = conv.unreadAnchorID, conv.messages.contains(where: { $0.id == unreadID }) {
-            atBottom = false
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            proxy.scrollTo("msg:\(unreadID)", anchor: .top)
-        } else if let unreadTopicID = conv.unreadTopicAnchorID, conv.topics.contains(where: { $0.id == unreadTopicID }) {
-            atBottom = false
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            proxy.scrollTo("topic:\(unreadTopicID)", anchor: .top)
+    private func applyUnreadScroll(_ conv: ConversationStore, proxy: ScrollViewProxy) {
+        guard !Task.isCancelled, conv.isLoaded, focusedID == nil else { return }
+        follow.beginHistory(through: conv.messages.last?.seq ?? 0)
+        if let id = conv.unreadAnchorID, conv.messages.contains(where: { $0.id == id }) {
+            follow.jump(proxy, to: "msg:\(id)", anchor: .top, unread: true)
+        } else if let id = conv.unreadTopicAnchorID, conv.topics.contains(where: { $0.id == id }) {
+            follow.jump(proxy, to: "topic:\(id)", anchor: .top, unread: true)
         } else {
-            atBottom = true
-            await Task.yield()
-            guard !Task.isCancelled, atBottom else { return }
-            proxy.scrollTo(bottomID, anchor: .bottom)
+            follow.latest(proxy)
         }
     }
 
-    /// Centers the searched message. Row heights are estimated until laid out, so the jump is repeated once they are known.
+    /// Recenter after lazy row heights settle, unless the reader has taken over.
     private func scrollToFocused(_ proxy: ScrollViewProxy) async {
         guard let id = focusedID, conversation.isLoaded else { return }
+        var generation = follow.generation
         for delay in [50, 300] {
             try? await Task.sleep(for: .milliseconds(delay))
-            guard !Task.isCancelled, conversation.messages.contains(where: { $0.id == id }) else { return }
-            proxy.scrollTo("msg:\(id)", anchor: .center)
+            guard !Task.isCancelled, generation == follow.generation, focusedID == id,
+                conversation.messages.contains(where: { $0.id == id })
+            else { return }
+            follow.jump(proxy, to: "msg:\(id)", anchor: .center)
+            generation = follow.generation
         }
     }
 
@@ -710,13 +751,14 @@ struct ChatView: View {
             .padding(.horizontal, 8).padding(.vertical, 5)
             .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
         }
-        .iosTonePress(.button)
+        .chatPress(.button)
         .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
         .popover(isPresented: $switchingAssistant, arrowEdge: .top) {
             AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                 switchingAssistant = false
                 if id != botID { nav.openChat(id) }
             }
+            .frame(minWidth: 260, minHeight: 220)
             .presentationCompactAdaptation(.popover)
         }
     }
@@ -754,7 +796,7 @@ struct ChatView: View {
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .iosToneFloatingSurface(Capsule())
         }
-        .iosTonePress(.button).foregroundStyle(Theme.brandInk)
+        .chatPress(.button).foregroundStyle(Theme.brandInk)
         .accessibilityHint("点按关闭")
         .frame(maxWidth: .infinity).padding(.vertical, 6)
     }
@@ -762,23 +804,39 @@ struct ChatView: View {
     // MARK: Transcript parts
 
     private var welcome: some View {
-        VStack(spacing: 10) {
-            if let bot { workspace.avatar(of: bot, size: 88, animated: true) }
-            Text("长期陪伴，随时开始").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
-                .padding(.horizontal, 10).padding(.vertical, 3).background(Theme.secondary, in: Capsule())
-            Text(bot?.name ?? "").font(.title3.weight(.semibold))
-            Text(bot?.instructions.nonEmpty ?? "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。")
-                .font(.subheadline).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
-            Text("直接发消息，让我帮你安排任务。").font(.footnote).foregroundStyle(Theme.muted)
-            FlowLayout(spacing: 8) {
-                Chip(title: "添加长期记忆", icon: "sparkles") { showMemory = true }
-                if let peer = firstPeer {
-                    Chip(title: "让 \(peer.name) 协作", icon: "person.2") { conversation.draft = "@\(peer.name) " }
-                }
+        let steps = onboardingHidden ? [] : (workspace.state?.pendingOnboardingSteps(forBotID: botID) ?? [])
+        let compact = isPhone && !steps.isEmpty
+        return VStack(spacing: 10) {
+            if let bot {
+                let size: CGFloat = compact ? 68 : 86
+                workspace.avatar(of: bot, size: size, animated: true)
+                    .padding(14).background(Theme.secondary, in: Circle())
+                    .padding(8).overlay(Circle().stroke(Theme.border, lineWidth: 1))
+                    .padding(.bottom, 8)
             }
-            .frame(maxWidth: .infinity)
+            Text(bot?.name ?? "").font(Theme.font(23, weight: .semibold))
+            if let summary = bot?.instructions.nonEmpty {
+                Text(summary).font(Theme.font(14)).foregroundStyle(Theme.muted)
+                    .lineSpacing(4).multilineTextAlignment(.center).lineLimit(compact ? 2 : 4)
+            }
+            if steps.isEmpty {
+                FlowLayout(spacing: 8) {
+                    Chip(title: "添加长期记忆", icon: "sparkles") { showMemory = true }
+                    if let peer = firstPeer {
+                        Chip(title: "让 \(peer.name) 协作", icon: "person.2") {
+                            conversation.draft = "@\(peer.name) " + conversation.draft
+                            composerFocused = true
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity).padding(.top, 12)
+            } else {
+                OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }, write: { composerFocused = true })
+                    .padding(.top, 16)
+            }
         }
-        .frame(maxWidth: .infinity).padding(.vertical, 28).padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 18)
     }
 
     /// Peers whose work reachable from this agent's tasks waits for approval.
@@ -803,24 +861,27 @@ struct ChatView: View {
     // MARK: Actions
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        atBottom = true
-        unseenCount = 0
-        if reduceMotion {
-            proxy.scrollTo(bottomID, anchor: .bottom)
-        } else {
-            withAnimation(IOSToneMotion.standard) { proxy.scrollTo(bottomID, anchor: .bottom) }
-        }
+        follow.latest(proxy, animation: reduceMotion ? nil : IOSToneMotion.standard)
     }
 
     private func loadOlder(_ conv: ConversationStore, _ proxy: ScrollViewProxy) async {
-        let anchor = conv.messages.first.map { "msg:\($0.id)" }
+        guard let first = conv.messages.first else { return }
+        let generation = follow.generation
         await conv.loadOlder()
-        if let anchor { proxy.scrollTo(anchor, anchor: .top) }
+        guard !Task.isCancelled, follow.generation == generation, focusedID == nil,
+            conv.messages.first?.id != first.id, conv.messages.contains(where: { $0.id == first.id })
+        else { return }
+        follow.jump(proxy, to: "msg:\(first.id)", anchor: .top)
     }
 
-    private func decide(_ approval: Approval, allow: Bool, remember: Bool = false, inSheet: Bool) async {
+    private func decide(_ approval: Approval, decision: ToolApprovalDecision, inSheet: Bool) async {
         do {
-            try await workspace.decide(approval, allow: allow, remember: remember)
+            try await workspace.decide(approval, decision: decision)
+            if decision == .discuss {
+                dismissedPromptIDs.formUnion(pendingPromptIDs)
+                if promptPresented { focusAfterPrompt = true }
+                else { nav.composerFocusBotID = botID }
+            }
             if inSheet { sheetError = nil }
         } catch {
             let text = message(of: error)
@@ -841,6 +902,117 @@ struct ChatView: View {
     private func show(_ item: PreviewItem) {
         PreviewCenter.shared.items[botID] = item
         nav.openAgentDetail(botID, tab: .work)
+    }
+}
+
+private struct OnboardingChecklist: View {
+    let steps: [OnboardingStep]
+    let dismiss: () -> Void
+    let write: () -> Void
+    @Environment(Navigation.self) private var nav
+    @Environment(\.pixelLength) private var pixel
+
+    var body: some View {
+        let total = OnboardingStep.allCases.count
+        let completed = total - steps.count
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("开始使用").font(Theme.font(15, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("\(completed)/\(total)").font(Theme.font(12).monospacedDigit()).foregroundStyle(Theme.muted)
+                    .accessibilityLabel("已完成 \(completed) 项，共 \(total) 项")
+                Spacer()
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .foregroundStyle(Theme.muted).buttonStyle(.plain).accessibilityLabel("不再显示入门清单")
+            }
+            .padding(.leading, 16).padding(.trailing, 2)
+            HStack(spacing: 4) {
+                ForEach(0..<total, id: \.self) { index in
+                    Capsule().fill(index < completed ? Theme.ink : Theme.borderStrong).frame(height: 3)
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 6).accessibilityHidden(true)
+            ForEach(steps, id: \.self) { step in
+                row(for: step)
+                if step != steps.last { Rectangle().fill(Theme.border).frame(height: pixel).padding(.leading, 50) }
+            }
+        }
+        .padding(.vertical, 4).foregroundStyle(Theme.ink)
+        .frame(maxWidth: 430)
+        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    @ViewBuilder private func row(for step: OnboardingStep) -> some View {
+        switch step {
+        case .model:
+            row("连接模型", icon: "sparkles", detail: "选好模型服务，填入密钥。", action: "去连接") { nav.openSettings(.model) }
+        case .firstMessage:
+            row("和它说第一句话", icon: "bubble.left", detail: "问个问题，或告诉它你的偏好。", action: "写一句", run: write)
+        case .computer:
+            row("接入电脑", icon: "desktopcomputer", detail: "在 Agent 页查看电脑上的会话。", optional: true, action: "去接入") { nav.openDevices() }
+        case .feishu:
+            row("连接飞书", icon: "paperplane", detail: "在飞书里也能找到你的助手。", optional: true, action: "去连接") { nav.openConnectors() }
+        }
+    }
+
+    private func row(_ title: String, icon: String, detail: String, optional: Bool = false, action: String, run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.system(size: 16, weight: .medium))
+                    .frame(width: 22).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(title).font(Theme.font(14.5, weight: .medium))
+                        if optional { Text("可选").font(Theme.font(11.5)).foregroundStyle(Theme.muted) }
+                    }
+                    Text(detail).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 9).frame(minHeight: 59)
+            .contentShape(Rectangle())
+        }
+        .chatPress(.row)
+        .accessibilityHint(action)
+    }
+}
+
+/// Keep partial-text reads out of the history builder. The observer stays mounted on the
+/// scroll view even when no streaming row is visible.
+private struct ChatStreamingRows<Row: View>: View {
+    let conversation: ConversationStore
+    let row: (StreamingText) -> Row
+
+    var body: some View {
+        ForEach(conversation.streaming, id: \.taskId, content: row)
+    }
+}
+
+private struct ChatFollowChanges: ViewModifier {
+    let conversation: ConversationStore
+    let approvals: Int
+    let plans: String
+    let processing: Bool
+    let follow: () -> Void
+
+    private struct Trigger: Equatable {
+        let lastSeq: Int?
+        let optimisticCount: Int
+        let approvals: Int
+        let plans: String
+        let processing: Bool
+        let streaming: [StreamingText]
+    }
+
+    func body(content: Content) -> some View {
+        let change = Trigger(lastSeq: conversation.messages.last?.seq,
+                             optimisticCount: conversation.optimisticMessages.count,
+                             approvals: approvals, plans: plans, processing: processing,
+                             streaming: conversation.streaming)
+        content.onChange(of: change) { follow() }
     }
 }
 

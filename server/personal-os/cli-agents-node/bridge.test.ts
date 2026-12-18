@@ -345,7 +345,7 @@ describe("read and watch", () => {
     await until(() => pushes().some(m => m.reset && m.epoch === 8 && !m.items.length));
   });
 
-  it("routes compact and mixed watches independently, retracts a provisional answer and finalizes on idle alone", async () => {
+  it("routes compact and mixed watches independently, keeping live segments until idle finalizes the answer", async () => {
     const id = CID(1), ref = `claude:${id}` as const;
     const file = claudeTranscript(id, "first question");
     claudeLive(4242, id, "busy");
@@ -359,8 +359,8 @@ describe("read and watch", () => {
     assistant("draft", { type: "text", text: "tentative" });
     await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.provisionalId === "draft:0")));
     assistant("tool", { type: "tool_use", id: "tool-id", name: "Read", input: { file_path: "private.txt" } });
-    await until(() => pushes().some(frame => frame.removeIds?.includes("draft:0")));
-    expect(pushes().at(-1)).toMatchObject({ items: [{ id: "u-0001", turnInfo: { hasDetails: true } }], removeIds: ["draft:0"] });
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.hasDetails && !item.turnInfo.provisionalId)));
+    expect(pushes().some(frame => frame.removeIds?.includes("draft:0"))).toBe(false);
     expect(pushes().every(frame => frame.view === "conversation" && frame.epoch === 6 && frame.items.every(item => item.kind !== "tool"))).toBe(true);
     expect(await t.call("read", { ref, view: "detail", turnId: "u-0001", epochFloor: 6 })).toMatchObject({
       ok: true, result: { view: "detail", epoch: 6, more: false, items: [{ id: "draft:0" }, { id: "tool:0" }] },
@@ -370,6 +370,7 @@ describe("read and watch", () => {
     claudeLive(4242, id, "idle");
     await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.state === "ended")));
     expect(pushes().at(-1)?.items).toMatchObject([{ id: "u-0001" }, { id: "answer:0", replyPhase: "final" }]);
+    expect(pushes().at(-1)?.removeIds).toContain("draft:0");
     t.messages.length = 0;
     await t.call("watch", { ref, view: "both" });
     expect(pushes().map(frame => [frame.view, frame.reset, frame.epoch])).toEqual([[undefined, true, 6], ["conversation", true, 6]]);
@@ -1630,7 +1631,7 @@ describe("launch options, search and attachments", () => {
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=high", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false"]);
   });
 
-  it("turns an approval dialog no hook reported into a card and answers it with the dialog's key", async () => {
+  it.each(["allow", "discuss"])("uses keys for a screen-only approval and reports when it could not forward a reason (%s)", async action => {
     claudeWritesTranscript();
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0 });
     await t.start();
@@ -1655,8 +1656,13 @@ describe("launch options, search and attachments", () => {
     await until(() => t.messages.some((m) => m.type === "cli.request"));
     const card = t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request")!;
     expect(card).toMatchObject({ ref, kind: "permission", tool: "Read", summary: "C:\\Temp\\shot.png", always: true });
-    expect(await t.call("answer", { id: card.id, decision: "allow", always: true })).toMatchObject({ ok: true, result: { outcome: "ok" } });
-    expect(fake.pressed).toEqual(["2"]);
+    if (action === "discuss") {
+      expect(await t.call("answer", { id: card.id, decision: "deny", message: "先聊两句" })).toMatchObject({ ok: true, result: { outcome: "denied_without_reason" } });
+      expect(fake.pressed).toEqual(["3"]);
+    } else {
+      expect(await t.call("answer", { id: card.id, decision: "allow", always: true })).toMatchObject({ ok: true, result: { outcome: "ok" } });
+      expect(fake.pressed).toEqual(["2"]);
+    }
     // answered: a second answer finds nothing and no new card comes for the cleared screen
     expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: false, error: { code: "not_found" } });
     await new Promise((resolve) => setTimeout(resolve, 100));

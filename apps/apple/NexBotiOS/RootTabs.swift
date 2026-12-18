@@ -1,104 +1,81 @@
 import SwiftUI
 import NexClientKit
 
-/// Bottom tab bar for iPhone / compact width: Bot, Agent, and 我的.
-struct RootBottomTabBar: View {
+/// The phone's workspace control lives in the header, leaving the keyboard
+/// and composer side by side with their content. Swipe only inside the switch:
+/// the screen edge, text selection, terminal and row actions own their gestures.
+struct PhoneWorkspaceSwitch: View {
     let active: Navigation.RootTab
-    let botUnread: Int
-    let agentWaiting: Int
-    let initial: String
-    let connected: Bool
+    var botUnread = 0
+    var agentWaiting = 0
+    var assistant: Bot?
+    var selectAssistant: (() -> Void)?
     let onSelect: (Navigation.RootTab) -> Void
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    private var isAgentSurface: Bool { active == .agent }
-    private var barTint: Color { isAgentSurface ? Theme.nexAgentNav : Theme.canvas }
+    @Environment(WorkspaceStore.self) private var workspace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var selection
 
     var body: some View {
-        HStack(spacing: 4) {
-            tabButton(.bot, badge: active != .bot ? botUnread : 0) {
-                PlushTabIcon(agent: false, size: 26, active: active == .bot)
-            }
-            tabButton(.agent, badge: active != .agent ? agentWaiting : 0) {
-                PlushTabIcon(agent: true, size: 26, active: active == .agent)
-            }
-            tabButton(.me, badge: 0) {
-                AccountAvatar(size: 22, initial: initial, agentMode: false, connected: connected)
-                    .opacity(active == .me ? 1 : 0.85)
-            }
+        HStack(spacing: 1) {
+            segment(.bot, count: botUnread)
+            segment(.agent, count: agentWaiting)
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
-        .background {
-            Group {
-                if reduceTransparency {
-                    barTint
-                } else {
-                    ZStack {
-                        Rectangle().fill(.ultraThinMaterial)
-                        barTint.opacity(0.78)
-                    }
-                }
-            }
-            .ignoresSafeArea(edges: .bottom)
-        }
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(isAgentSurface ? Theme.nexAgentBorder : Theme.hairline)
-                .frame(height: 0.5)
-        }
+        .padding(.horizontal, 3)
+        .background { Capsule().fill(Theme.secondary).padding(.vertical, 2) }
+        .fixedSize(horizontal: false, vertical: true)
+        .simultaneousGesture(DragGesture(minimumDistance: 22).onEnded { drag in
+            let x = drag.translation.width
+            guard abs(x) > 30, abs(x) > 2 * abs(drag.translation.height) else { return }
+            let target: Navigation.RootTab = x < 0 ? .agent : .bot
+            if target != active { onSelect(target) }
+        })
+        .chatFeedback(.selection, trigger: active)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: active)
     }
 
-    private func tabButton<Icon: View>(
-        _ tab: Navigation.RootTab,
-        badge: Int,
-        @ViewBuilder icon: () -> Icon
-    ) -> some View {
-        let selected = active == tab
-        let activeForeground = tab == .agent ? Theme.nexAgentInk : Theme.foreground
-        let activeFill = tab == .agent ? Theme.nexAgentSurface : Theme.card
-        let mutedColor = isAgentSurface ? Theme.nexAgentMuted : Theme.muted
-        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+    private func segment(_ tab: Navigation.RootTab, count: Int) -> some View {
+        let selected = tab == active
+        let current = tab == .bot ? assistant : nil
         return Button {
-            onSelect(tab)
+            if current != nil, let selectAssistant { selectAssistant() }
+            else { onSelect(tab) }
         } label: {
-            VStack(spacing: 3) {
-                ZStack(alignment: .bottomTrailing) {
-                    icon()
-                        .frame(width: 28, height: 26)
-                    if badge > 0 {
-                        tabBadge(badge, agent: tab == .agent)
-                            .offset(x: 8, y: 3)
+            HStack(spacing: 5) {
+                Group {
+                    if let current {
+                        workspace.avatar(of: current, size: 22, animated: false)
+                    } else {
+                        PlushTabIcon(agent: tab == .agent, size: 22, active: selected)
                     }
                 }
-                Text(tab.rawValue)
-                    .font(Theme.font(12, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? activeForeground : mutedColor)
-                    .lineLimit(1)
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 && !selected {
+                        Circle().fill(Theme.danger).frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(Theme.canvas, lineWidth: 1))
+                    }
+                }
+                Text(current?.name ?? tab.rawValue)
+                    .font(Theme.font(14, weight: selected ? .semibold : .medium))
+                    .lineLimit(1).truncationMode(.tail).minimumScaleFactor(0.86)
+                if current != nil {
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }
             }
-            .frame(maxWidth: .infinity, minHeight: 46)
-            .padding(.vertical, 3)
+            .foregroundStyle(selected ? Theme.ink : Theme.muted)
+            .padding(.horizontal, assistant == nil ? 13 : 9)
+            .frame(minWidth: 64, minHeight: 34)
             .background {
                 if selected {
-                    Color.clear.iosToneRaised(shape, fill: activeFill)
+                    Capsule().fill(Theme.card)
+                        .shadow(color: .black.opacity(0.09), radius: 2, y: 1)
+                        .matchedGeometryEffect(id: "tab", in: selection)
                 }
             }
-            .contentShape(Rectangle())
+            .frame(height: 44).contentShape(Rectangle())
         }
-        .iosTonePress(.row)
-        .accessibilityLabel(rootTabAccessibilityLabel(tab, badge: badge))
+        .buttonStyle(.plain)
+        .accessibilityLabel(current.map { "\($0.name)，切换助手" } ?? rootTabAccessibilityLabel(tab, badge: count))
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func tabBadge(_ count: Int, agent: Bool) -> some View {
-        Text(count > 99 ? "99+" : "\(count)")
-            .font(Theme.font(10, weight: .semibold).monospacedDigit())
-            .foregroundStyle(Theme.onInk)
-            .frame(minWidth: 16, minHeight: 16)
-            .padding(.horizontal, count > 9 ? 4 : 3)
-            .background(agent ? Theme.nexAgentSolid : Theme.brand, in: Capsule())
-            .overlay(Capsule().stroke(barTint, lineWidth: 1.5))
     }
 }
 
@@ -141,10 +118,11 @@ struct RootSideRail: View {
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
-            .iosTonePress(.icon)
+            .chatPress(.icon)
             .accessibilityLabel("收起主导航")
             .padding(.bottom, 12)
         }
+        .chatFeedback(.selection, trigger: active)
         .padding(.horizontal, 6)
         .frame(width: 68)
         .frame(maxHeight: .infinity)
@@ -245,6 +223,7 @@ struct RootSideRailExpandHandle: View {
             }
             .frame(width: 20, height: 50)
             .iosToneFloatingSurface(shape)
+            .frame(minWidth: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
         .iosTonePress(.icon)

@@ -1,7 +1,7 @@
 // The request cards' state: pushes from the stream, the pending list of the
 // first HTTP read, and what this page answered.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
+import type { CliAnswerDecision, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
 import { dropOpen, EMPTY_STORE, markAnswered, mergePending, nextExpiry, resolveRequest, setPending, type RequestStore } from "./requests";
 import type { CliStream } from "./stream";
 
@@ -27,6 +27,6 @@ export function useCliRequests(stream: CliStream) {
   }, [expiry]);
 
   const merge = useCallback((views: readonly CliRequestView[]) => setStore((current) => mergePending(current, views)), []);
-  const answered = useCallback((key: CliSessionKey, id: string, decision: "allow" | "deny", always?: boolean) => setStore((current) => markAnswered(current, key, id, decision, always)), []);
+  const answered = useCallback((key: CliSessionKey, id: string, decision: CliAnswerDecision, always?: boolean) => setStore((current) => markAnswered(current, key, id, decision, always)), []);
   return { store, now, merge, answered };
 }

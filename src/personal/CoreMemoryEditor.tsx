@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import { api, str, type RecordRow } from "./api";
@@ -64,7 +65,8 @@ export function CoreMemoryEditor({ bots, active }: { bots: RecordRow[]; active: 
       <h3>核心记忆</h3>
       {view && <span className="preferences-status">{view.tokens} / {view.limit} Token</span>}
     </div>
-    <label className="field">助手<select name="coreMemoryBot" value={selected} onChange={(event) => setBotId(event.target.value)}>{bots.map((bot) => <option key={str(bot.id)} value={str(bot.id)}>{str(bot.name)}</option>)}</select></label>
+    <label className="field">助手<Select name="coreMemoryBot" value={selected} onChange={setBotId}
+      options={bots.map(bot => ({ value: str(bot.id), label: str(bot.name) }))}/></label>
     {error && <p role="alert" className="model-error">{error}</p>}
     {view && <>
       <ScopeForm botId={selected} scope="bot" title={str(bots.find((bot) => str(bot.id) === selected)?.name)} entry={view.bot} onSaved={setView}/>

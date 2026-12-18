@@ -58,60 +58,9 @@
   }
 }
 
-/* Mobile idle press-to-talk bar overlaid cleanly over the empty unfocused textarea */
-[data-dictation-field-bar="1"] {
-  position: relative;
-}
-
-[data-dictation-field-bar="1"] > textarea:not(:focus) {
+/* Keep touch press-to-talk armed on the empty unfocused textarea without hiding its placeholder */
+textarea[data-dictation-field-hold="1"]:not(:focus) {
   touch-action: none;
-}
-
-[data-dictation-field-bar="1"] > textarea:not(:focus)::placeholder {
-  opacity: 0;
-}
-
-[data-dictation-field-bar="1"]:has(> textarea:focus) > .dictation-field-bar {
-  visibility: hidden;
-}
-
-.dictation-field-bar {
-  position: absolute;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 6px;
-  margin: 0;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--na-muted, var(--muted-foreground, #6b7280));
-  font: inherit;
-  font-size: 15px;
-  text-align: left;
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-.dictation-field-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  flex: none;
-  border-radius: 50%;
-  border: 1.5px solid currentColor;
-  opacity: 0.72;
-}
-
-.dictation-field-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  opacity: 0.82;
 }
 
 /* Soft confirmation ring after text drops into draft (Edit zone) */
@@ -293,8 +242,7 @@
   resize: none;
   background: transparent;
   color: inherit;
-  caret-color: #18181b;
-  color-scheme: light;
+  caret-color: var(--dic-edit-ink);
   font: inherit;
   font-size: 18px;
   font-weight: 500;

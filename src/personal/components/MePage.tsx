@@ -69,7 +69,7 @@ export function MePage({
             <span className="me-menu-icon" aria-hidden="true">
               <LogOut size={18} />
             </span>
-            <span className="me-menu-label">退出当前账号</span>
+            <span className="me-menu-label">退出登录</span>
           </button>
         </section>
       </div>

@@ -10,18 +10,20 @@
 import {
   parseTeamDeviceConfig,
   parseTeamRun,
-  parseTeamRuns,
   parseTeamStartMeta,
+  parseTeamRuns,
   type CliTeamDeviceConfig,
   type CliTeamRunView,
   type CliTeamStartMeta,
+  type CliTeamWorkerView,
+  type CliDispatchLink,
 } from "./cli-team.ts";
 import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem, type DispatchCheck } from "./cli-dispatch.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 import { parseToolEdits, type CliToolEdit } from "./cli-tool-edits.ts";
 
-export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
+export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamWorkerView, CliTeamStartMeta, CliDispatchLink, SecretCardView };
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -670,7 +672,9 @@ export function cliQuestionToSteer(requests: readonly CliRequestView[]): string 
   return requests.length === 1 && request?.kind === "question" && request.tool === "AskUserQuestion" ? request.id : undefined;
 }
 
-export type CliAnswerDecision = "allow" | "deny";
+/** Only allow/deny cross the device boundary. Core translates the human's card action. */
+type CliDeviceDecision = "allow" | "deny";
+export type CliAnswerDecision = CliDeviceDecision | "discuss" | "skip";
 
 // ---------------------------------------------------------------------------
 // Session attention (Agent area phase 2)
@@ -714,6 +718,8 @@ export interface CliAttentionView {
   counted: boolean;
   /** Core epoch ms when the session entered this phase */
   since: number;
+  /** Silent read receipt opportunity for a focused pane before a result surfaces. */
+  pendingResult?: boolean;
   owner?: CliAttentionOwner;
   dispatch?: CliAttentionDispatch;
   /** the last turn's error text, only with phase "error" */
@@ -1166,7 +1172,7 @@ export interface CliOpArgs {
   interrupt: { ref: CliSessionRef };
   /** answers the pending request `id`; `answers` maps a question to its chosen label(s);
    * `always` (with allow, only for a request that offered it) also allows such calls for the rest of the session */
-  answer: { id: string; decision: CliAnswerDecision; answers?: Record<string, string>; message?: string; always?: boolean };
+  answer: { id: string; decision: CliDeviceDecision; answers?: Record<string, string>; message?: string; always?: boolean };
   /** a Git query or worktree creation for the session's repository on the device */
   dispatch_checks: { ref: CliSessionRef; items: string[] };
   git: { ref: CliSessionRef; action: "info" } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
@@ -2030,7 +2036,7 @@ export function parseCliQueueView(value: unknown): CliQueueView | null {
 // ---------------------------------------------------------------------------
 // Parsers: operations
 
-const CLI_ANSWER_DECISIONS: readonly CliAnswerDecision[] = ["allow", "deny"];
+const CLI_ANSWER_DECISIONS: readonly CliDeviceDecision[] = ["allow", "deny"];
 
 function answersMap(value: unknown): Record<string, string> {
   const o = rec(value);
@@ -2145,6 +2151,7 @@ function attentionView(value: unknown): CliAttentionView {
     rank: int(o.rank, 0, 1000),
     counted: bool(o.counted),
     since: int(o.since, 0, COUNTER_MAX),
+    pendingResult: optBool(o, "pendingResult"),
     owner: present(o, "owner") ? attentionOwner(o.owner) : undefined,
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,

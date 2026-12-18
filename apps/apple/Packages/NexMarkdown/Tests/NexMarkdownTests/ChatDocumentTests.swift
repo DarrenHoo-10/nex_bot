@@ -74,6 +74,49 @@ final class ChatDocumentTests: XCTestCase {
         XCTAssertFalse(invalid.blocks.contains { if case .table = $0 { return true }; return false })
     }
 
+    func testStreamMatchesEveryPrefixOfOpenContainersAndAmbiguousLines() {
+        let samples = [
+            "序言\n\n````swift\nlet x = 1\n\n```\n\n仍在围栏内\n````\n\n结尾",
+            "开头\n\n~~~text\n\n- 不是列表\n~~~\n接着写\n\n下一段",
+            "段落\n\n1. 第一步\n\n   补充\n\n2. 第二步\n   - [x] 子项\n\n尾段",
+            "段落\n\n- 第一项\n\n- 第二项\n\n    续写\n\n结束",
+            "说明\n\nA | B\n--- | ---\na\\|b | 值\n只有一格\n\n结束",
+            "前言\n\n> 引用\n>\n> - [x] 完成\n>   - 内层\n\n标题\n===\n\n新段",
+            "标题\r\n\r\n中文👩🏽‍💻\r\n\r\n正文\r\n\r\n末尾",
+            "a\n\nb\n~~~x\n~~~\n\n    缩进\n\n    代码\n\n结束",
+            "先看[说明][ref]\n\n正文\n\n[ref]: https://example.test",
+            "开头\n\n正文\n\n<div>结尾</div>",
+            "开头\n\n正文\n\n```chart\n{}\n```",
+        ]
+        for sample in samples {
+            var stream = ChatDocumentStream()
+            var prefix = ""
+            for scalar in sample.unicodeScalars {
+                prefix.unicodeScalars.append(scalar)
+                XCTAssertEqual(stream.update(prefix), ChatDocument(prefix), String(reflecting: prefix))
+            }
+            XCTAssertEqual(stream.update(sample), ChatDocument.cached(sample))
+        }
+    }
+
+    func testStreamReusesClosedBlocksAndResetsOnReplacement() {
+        var stream = ChatDocumentStream()
+        _ = stream.update("一\n\n")
+        XCTAssertEqual(stream.update("一\n\n二"), ChatDocument("一\n\n二"))
+        XCTAssertEqual(stream.reusedBlockCount, 1)
+        let text = "一\n\n二\n\n```swift\nlet a"
+        XCTAssertEqual(stream.update(text), ChatDocument(text))
+        let next = text + " = 1\n\n"
+        XCTAssertEqual(stream.update(next), ChatDocument(next))
+        XCTAssertEqual(stream.reusedBlockCount, 2)
+        XCTAssertEqual(stream.update(next), ChatDocument(next))
+        XCTAssertEqual(stream.reusedBlockCount, 3)
+        for replacement in ["改\n\n二\n\n末段", "改", "", "新流"] {
+            XCTAssertEqual(stream.update(replacement), ChatDocument(replacement))
+            XCTAssertEqual(stream.reusedBlockCount, 0)
+        }
+    }
+
     func testAutolinksReferenceLinksAndStrikethrough() throws {
         let document = ChatDocument("~~旧~~ https://example.test [引用][ref]\n\n[ref]: https://example.test/ref")
         guard case .paragraph(let nodes) = try XCTUnwrap(document.blocks.first) else { return XCTFail("Expected paragraph") }

@@ -1,4 +1,5 @@
 // Collaboration ("协作") preferences inside SettingsPage (design section 9.6).
+import { Select } from "../ui";
 import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import type { CliEngine } from "../../../shared/cli-agents";
@@ -92,15 +93,12 @@ export function TeamSettings({ active }: { active: boolean }) {
 
         <label className="field">
           单个主会话工人上限
-          <select
+          <Select
             value={String(settings.maxWorkers)}
             disabled={saving}
-            onChange={(event) => void update({ maxWorkers: Number(event.target.value) })}
-          >
-            {[1, 2, 3, 4, 5, 6, 8, 10].map((count) => (
-              <option key={count} value={count}>{count} 个工人</option>
-            ))}
-          </select>
+            onChange={value => void update({ maxWorkers: Number(value) })}
+            options={[1, 2, 3, 4, 5, 6, 8, 10].map(count => ({ value: String(count), label: `${count} 个工人` }))}
+          />
         </label>
 
         <label className="preferences-toggle">
@@ -119,15 +117,12 @@ export function TeamSettings({ active }: { active: boolean }) {
 
         <label className="field">
           网络
-          <select
+          <Select
             value={settings.networkProxy}
             disabled={saving}
-            onChange={(event) => void update({ networkProxy: event.target.value as CliNetworkProxyMode })}
-          >
-            {CLI_NETWORK_PROXY_MODES.map((mode) => (
-              <option key={mode} value={mode}>{CLI_NETWORK_PROXY_LABEL[mode]}</option>
-            ))}
-          </select>
+            onChange={value => void update({ networkProxy: value as CliNetworkProxyMode })}
+            options={CLI_NETWORK_PROXY_MODES.map(mode => ({ value: mode, label: CLI_NETWORK_PROXY_LABEL[mode] }))}
+          />
         </label>
       </section>
 

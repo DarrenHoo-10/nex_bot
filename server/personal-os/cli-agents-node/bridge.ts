@@ -3673,7 +3673,10 @@ export class CliAgentBridge {
     if (this.codexQuestions.owns(args.id)) return this.answerCodexQuestion(args, Date.now() + budget);
     if (this.screens.owns(args.id)) {
       try {
-        return { outcome: await this.screens.answer(args, Date.now() + budget) };
+        const outcome = await this.screens.answer(args, Date.now() + budget);
+        // A terminal permission can have the same tool name as a Claude hook. Only the bridge knows
+        // that this dialog accepted keys alone, so Core must deliver any card guidance separately.
+        return { outcome: args.decision === "deny" && args.message ? "denied_without_reason" : outcome };
       } catch (error) {
         if (error instanceof ScreenPromptError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
         throw error;

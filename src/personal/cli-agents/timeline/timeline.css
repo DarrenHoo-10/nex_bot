@@ -5,7 +5,7 @@
 .na-stage .cli-app .na-timeline-entry:hover { background: var(--na-hover); }
 .na-stage .cli-app .na-timeline-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
 .na-stage .cli-app .na-timeline-entry[aria-pressed="true"] svg { color: var(--na-accent); }
-.na-timeline-entry .timeline-count { margin-inline-start: auto; min-width: 18px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; background: color-mix(in srgb, var(--na-warn, #d97706) 16%, var(--na-paper, #fff)); color: color-mix(in srgb, var(--na-warn, #d97706) 72%, var(--na-ink, #11201b)); }
+.na-timeline-entry .timeline-count { margin-inline-start: auto; min-width: 18px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; color: var(--na-warn, #a96a00); }
 .session-summary-text { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 
 .session-timeline {
@@ -64,7 +64,7 @@
 .tl-presets { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--tl-hair); }
 .tl-presets button { height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--tl-inset); font-size: 12px; font-weight: 500; }
 .tl-presets button:hover { background: var(--tl-soft); color: var(--tl-accent); }
-.tl-presets button.is-on { background: var(--tl-solid); color: #fff; }
+.tl-presets button.is-on { background: var(--tl-solid); color: var(--on-solid); }
 .tl-cal-head { display: flex; align-items: center; justify-content: space-between; }
 .tl-cal-head strong { font-size: 13px; font-weight: 600; }
 .tl-cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); row-gap: 2px; }
@@ -74,12 +74,12 @@
 .tl-cal-d.is-out { color: var(--tl-muted); }
 .tl-cal-d.is-today { font-weight: 700; color: var(--tl-accent); }
 .tl-cal-d.is-in { border-radius: 0; background: var(--tl-soft); }
-.tl-cal-d.is-edge { border-radius: 9px; background: var(--tl-solid); color: #fff; }
+.tl-cal-d.is-edge { border-radius: 9px; background: var(--tl-solid); color: var(--on-solid); }
 .tl-cal-d:disabled { opacity: .28; }
 .tl-range-foot { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--tl-hair); font-size: 12px; }
 .tl-range-foot span { min-width: 0; color: var(--tl-ink-2); }
 .tl-range-foot small { margin-right: auto; color: var(--tl-muted); white-space: nowrap; }
-.tl-apply { height: 28px; padding: 0 14px; border: 0; border-radius: 8px; background: var(--tl-solid); color: #fff; font-size: 12px; font-weight: 600; }
+.tl-apply { height: 28px; padding: 0 14px; border: 0; border-radius: 8px; background: var(--tl-solid); color: var(--on-solid); font-size: 12px; font-weight: 600; }
 
 /* States */
 .tl-banner { display: flex; align-items: center; gap: 10px; margin: 8px 16px 0; padding: 8px 12px; border-radius: 10px; background: var(--tl-warn-bg); color: var(--tl-warn-ink); font-size: 12.5px; }
@@ -100,7 +100,7 @@
 .tl-tick.is-first { transform: translate(0, -50%); }
 .tl-tick.is-last { transform: translate(-100%, -50%); }
 .tl-tick.is-major { font-family: inherit; font-size: 11px; font-weight: 600; color: var(--tl-ink-2); }
-.tl-now-tag { position: absolute; top: 50%; z-index: 1; transform: translate(-50%, -50%); padding: 1px 6px; border-radius: 6px; background: var(--tl-solid); color: #fff; font-family: var(--tl-mono); font-size: 10px; font-weight: 600; line-height: 16px; pointer-events: none; }
+.tl-now-tag { position: absolute; top: 50%; z-index: 1; transform: translate(-50%, -50%); padding: 1px 6px; border-radius: 6px; background: var(--tl-solid); color: var(--on-solid); font-family: var(--tl-mono); font-size: 10px; font-weight: 600; line-height: 16px; pointer-events: none; }
 .tl-break-label { position: absolute; top: 50%; transform: translateY(-50%); display: grid; place-items: center; height: 20px; font-size: 10px; font-weight: 500; color: var(--tl-muted); white-space: nowrap; cursor: default; }
 
 .tl-body { position: relative; }
@@ -136,7 +136,7 @@
 .tl-base { position: absolute; top: 50%; height: 1px; background: var(--tl-border); pointer-events: none; }
 .tl-bar { position: absolute; top: 10px; bottom: 10px; min-width: 4px; box-sizing: border-box; display: flex; align-items: center; justify-content: flex-start; padding: 0 8px; overflow: clip; border: 0; border-radius: 6px; background: var(--tl-bar); color: var(--tl-bar-ink); font-size: 12px; font-weight: 500; text-align: left; }
 .tl-bar:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tl-accent) 45%, transparent); }
-.tl-bar.k-live { background: var(--tl-solid); color: #fff; }
+.tl-bar.k-live { background: var(--tl-solid); color: var(--on-solid); }
 .tl-bar.k-live:hover { box-shadow: none; filter: brightness(1.08); }
 /* Waiting for you is striped as well as warm, so it reads apart from the accent in every skin (amber included). */
 .tl-bar.k-wait { background: repeating-linear-gradient(135deg, var(--tl-warn-bg) 0 7px, color-mix(in srgb, var(--tl-warn) 17%, var(--tl-card)) 7px 9px); color: var(--tl-warn-ink); box-shadow: inset 0 0 0 1px var(--tl-warn-line); }

@@ -5,8 +5,8 @@
   color: var(--na-ink, var(--foreground)); background: var(--na-paper, var(--card));
 }
 .document-nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; padding: 5px; font-size: 12px; font-variant-numeric: tabular-nums; border-bottom: 1px solid var(--doc-rule); }
-.document-nav select { max-width: 50%; padding: 4px; background: var(--doc-inset); border: 1px solid var(--doc-rule); color: inherit; border-radius: 5px; }
-.document-preview .document-nav button { display: grid; place-items: center; background: transparent; border: 0; border-radius: 6px; padding: 6px; color: inherit; cursor: pointer; }
+.document-nav select, .document-nav .nb-select-trigger { max-width: 50%; padding: 4px; background: var(--doc-inset); border: 1px solid var(--doc-rule); color: inherit; border-radius: 5px; }
+.document-preview .document-nav button:not(.nb-select-trigger) { display: grid; place-items: center; background: transparent; border: 0; border-radius: 6px; padding: 6px; color: inherit; cursor: pointer; }
 .document-nav button:disabled { opacity: .35; cursor: default; }
 .document-nav button:hover:not(:disabled) { background: var(--doc-inset); }
 .document-page { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; user-select: text; padding: 18px; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }

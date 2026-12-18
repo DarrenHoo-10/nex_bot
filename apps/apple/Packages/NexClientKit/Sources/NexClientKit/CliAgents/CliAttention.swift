@@ -113,6 +113,8 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var counted: Bool
     /// Core epoch milliseconds when the session entered `phase`.
     public var since: Int
+    /// A focused pane can mark this result read before its badge is shown.
+    public var pendingResult: Bool
     public var owner: CliAttentionOwner?
     public var dispatch: CliAttentionDispatch?
     /// Last turn's error text, only kept when `phase == .error`.
@@ -124,6 +126,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         rank: Int,
         counted: Bool,
         since: Int,
+        pendingResult: Bool = false,
         owner: CliAttentionOwner? = nil,
         dispatch: CliAttentionDispatch? = nil,
         error: String? = nil
@@ -133,12 +136,13 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.rank = rank
         self.counted = counted
         self.since = since
+        self.pendingResult = pendingResult
         self.owner = owner
         self.dispatch = dispatch
         self.error = phase == .error ? error : nil
     }
 
-    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, owner, dispatch, error }
+    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, pendingResult, owner, dispatch, error }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -158,6 +162,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.rank = rank
         self.counted = counted
         self.since = since
+        self.pendingResult = (try? c.decode(Bool.self, forKey: .pendingResult)) ?? false
         self.owner = try? c.decodeIfPresent(CliAttentionOwner.self, forKey: .owner)
         self.dispatch = try? c.decodeIfPresent(CliAttentionDispatch.self, forKey: .dispatch)
         let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
@@ -248,7 +253,7 @@ public struct CliAttentionSeenTracker: Sendable, Equatable {
     public init() {}
 
     public mutating func begin(_ view: CliAttentionView) -> CliAttentionSeenKey? {
-        guard view.phase.isUnreadResult || view.phase == .error else { return nil }
+        guard view.pendingResult || view.phase.isUnreadResult || view.phase == .error else { return nil }
         let token = CliAttentionSeenKey(key: view.key, since: view.since)
         guard recorded.insert(token).inserted else { return nil }
         return token

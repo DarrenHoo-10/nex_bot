@@ -149,10 +149,10 @@ function readThemeVars(anchor: HTMLElement | null): { vars: CSSProperties; dark:
       if (value) vars[name] = value;
     }
   }
-  const dark = Boolean(
-    host?.getAttribute("data-dark") === "1" ||
-    (typeof document !== "undefined" && document.documentElement.getAttribute("data-dark") === "1"),
-  );
+  const dark = (
+    (typeof document !== "undefined" ? document.documentElement.dataset.dark : undefined) ??
+    host?.getAttribute("data-dark")
+  ) === "1";
   return { vars: vars as CSSProperties, dark };
 }
 

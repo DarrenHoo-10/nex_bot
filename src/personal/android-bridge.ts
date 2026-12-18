@@ -169,6 +169,7 @@ export function installAndroidBridge() {
     installUpdate: () => action("installUpdate"),
     copySensitive: (text: string) => action("copySensitive", text),
     setContentProtection: (on: boolean) => action("contentProtection", on ? "1" : "0"),
+    setTheme: (theme: "light" | "dark") => action("theme", theme),
     onUpdateState: (callback: (state: unknown) => void) => {
       const listener = (event: Event) => callback((event as CustomEvent).detail);
       window.addEventListener("nex-android-update", listener);

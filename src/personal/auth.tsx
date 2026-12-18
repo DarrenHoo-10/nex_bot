@@ -20,7 +20,7 @@ export function useAccount() { return useContext(Account); }
 
 type AccountExit = "logout" | "delete";
 const EXIT_COPY: Record<AccountExit, { title: string; detail: string; action: string; pending: string; failed: string }> = {
-  logout: { title: "退出当前账号？", detail: "退出后需要重新登录。你的聊天和助手会保留。", action: "退出登录", pending: "正在退出…", failed: "退出未完成，请重试" },
+  logout: { title: "退出登录？", detail: "退出后需要重新登录。你的聊天和助手会保留。", action: "退出登录", pending: "正在退出…", failed: "退出未完成，请重试" },
   delete: { title: "注销账号？", detail: "注销后账号立即失效，所有数据将被删除且无法恢复。", action: "注销", pending: "正在注销…", failed: "注销未完成，请重试" },
 };
 
@@ -28,7 +28,7 @@ function AccountExitConfirmation({ kind, close, confirm }: { kind: AccountExit; 
   const modal = useRef<HTMLDialogElement>(null), title = useId(), detail = useId();
   const [pending, setPending] = useState(false), [error, setError] = useState("");
   const copy = EXIT_COPY[kind], deleting = kind === "delete";
-  useEffect(() => { const dialog = modal.current!; dialog.dataset.dark = document.querySelector('.rk-workspace')?.getAttribute('data-dark') ?? "0"; dialog.showModal(); return () => dialog.close(); }, []);
+  useEffect(() => { const dialog = modal.current!; dialog.dataset.dark = document.documentElement.dataset.dark ?? document.querySelector('.rk-workspace')?.getAttribute('data-dark') ?? "0"; dialog.showModal(); return () => dialog.close(); }, []);
   return <dialog ref={modal} className="account-logout-modal" aria-labelledby={title} aria-describedby={detail} onCancel={(event) => { event.preventDefault(); if (!pending) close(); }}>
     <span className={deleting ? "logout-symbol is-danger" : "logout-symbol"}>{deleting ? <UserX size={23}/> : <LogOut size={23}/>}</span><h2 id={title}>{copy.title}</h2><p id={detail}>{copy.detail}</p>
     {error && <p className="login-error" role="alert">{error}</p>}

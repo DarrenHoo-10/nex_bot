@@ -608,4 +608,4 @@
 .na-stage .cli-app .na-tasks-entry:hover { background: var(--na-hover); }
 .na-stage .cli-app .na-tasks-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
 .na-stage .cli-app .na-tasks-entry[aria-pressed="true"] svg { color: var(--na-accent); }
-.na-stage .cli-app .na-tasks-entry .na-tasks-count { margin-inline-start: auto; min-width: 18px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: center; background: var(--na-inset, #ecf2ef); color: var(--na-muted, #5a7067); }
+.na-stage .cli-app .na-tasks-entry .na-tasks-count { margin-inline-start: auto; min-width: 18px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; color: var(--na-muted, #6b6b67); }

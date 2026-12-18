@@ -148,6 +148,29 @@ public enum TaskAskConnectDestination: String, Sendable, Hashable {
     }
 }
 
+public enum ToolApprovalDecision: Sendable, Equatable {
+    case allowOnce, allowAlways, deny, discuss
+}
+
+/// A choice card can be settled without picking an option. Core supplies the same text to the model.
+public struct TaskAskReply: Sendable, Equatable {
+    public enum Action: String, Sendable, Codable { case discuss, skip }
+    public let id: String
+    public let action: Action
+
+    public init(id: String, action: Action) {
+        self.id = id
+        self.action = action
+    }
+
+    public var text: String {
+        switch action {
+        case .discuss: "用户想先讨论，暂不执行，请等待用户的下一条消息。"
+        case .skip: "用户跳过了本次提问，请按你的最佳判断继续。"
+        }
+    }
+}
+
 /// A card under a NexBot reply asking the owner for a choice or a missing connection.
 public struct TaskAsk: Sendable, Hashable, Identifiable {
     public enum Payload: Sendable, Hashable {

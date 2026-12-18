@@ -11,6 +11,7 @@ struct AskCardsView: View {
     let busy: Bool
     /// Sends the answer as the owner's next message; false when it was not sent.
     let onAnswer: (String) async -> Bool
+    var onAskReply: ((TaskAskReply) async -> Void)? = nil
     let onConnect: (TaskAskConnectDestination) -> Void
 
     private var choices: [(id: String, title: String, options: [AskOption], note: String?)] {
@@ -36,7 +37,8 @@ struct AskCardsView: View {
                     note: item.note,
                     answer: answer,
                     busy: busy,
-                    onAnswer: onAnswer
+                    onAnswer: onAnswer,
+                    onExit: { action in await onAskReply?(TaskAskReply(id: item.id, action: action)) }
                 )
             }
             if !connects.isEmpty {
@@ -86,6 +88,7 @@ private struct ChoiceAskCard: View {
     let busy: Bool
     /// Sends the answer as the owner's next message; false when it was not sent.
     let onAnswer: (String) async -> Bool
+    let onExit: (TaskAskReply.Action) async -> Void
     @State private var picked: String?
 
     private var chosen: String? {
@@ -130,6 +133,20 @@ private struct ChoiceAskCard: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("其他方案")
             }
+            #if os(iOS)
+            if !settled {
+                HStack(spacing: 16) {
+                    Button("先聊两句") { Task { await onExit(.discuss) } }
+                    Button("跳过") { Task { await onExit(.skip) } }
+                        .accessibilityHint("按你的判断继续")
+                }
+                .buttonStyle(.plain)
+                .font(Theme.font(12.5, weight: .medium))
+                .foregroundStyle(Theme.muted)
+                .frame(minHeight: 44)
+                .disabled(busy)
+            }
+            #endif
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

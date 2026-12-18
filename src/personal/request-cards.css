@@ -462,17 +462,31 @@
   --action-pressed: var(--wash);
   --action-ink: var(--foreground);
 }
-/* The markup lists 允许一次 · 始终允许 · 拒绝; read it as 拒绝 · 始终允许 · 允许一次 with the ink one last. */
-.rk-workspace .composer-area > .approval .actions button.conversation-action[data-tone="dark"] { order: -1; --action-ink: var(--muted-foreground); }
+.rk-workspace .composer-area > .approval .actions button.conversation-action[data-tone="dark"] { --action-ink: var(--muted-foreground); }
 .rk-workspace .composer-area > .approval .actions button.conversation-action[data-tone="dark"]:hover:enabled { color: var(--foreground); }
-.rk-workspace .composer-area > .approval .actions button.conversation-action:first-child {
-  order: 1;
+.rk-workspace .composer-area > .approval .actions button.conversation-action:last-child {
   padding: 0 14px;
   font-weight: 550;
   --action-surface: var(--primary);
   --action-hover: color-mix(in srgb, var(--primary) 88%, var(--background));
   --action-pressed: var(--primary);
   --action-ink: var(--primary-foreground);
+}
+
+.rk-workspace .composer-area > .approval .actions,
+.na-stage .cli-app .na-ask .cli-request-actions.na-island-pill {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+@media (max-width: 520px) {
+  .na-stage .cli-app .na-ask .cli-request-actions.na-island-pill button.conversation-action,
+  .rk-workspace .composer-area > .approval .actions button.conversation-action { padding-inline: 7px; }
+}
+@media (max-width: 420px) {
+  .na-stage .cli-app .na-ask .na-request-modal-foot,
+  .na-stage .cli-app .na-ask .cli-request-actions.na-island-pill,
+  .rk-workspace .composer-area > .approval .actions { flex-wrap: wrap; }
+  .na-stage .cli-app .na-ask .cli-request-actions.na-island-pill { max-width: 100%; justify-content: flex-end; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -543,10 +557,11 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.rk-workspace .ask-connect footer { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
-.rk-workspace .ask-connect footer button { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; }
-.rk-workspace .ask-connect footer .ask-quiet { border: 0; background: transparent; color: var(--muted-foreground); }
-.rk-workspace .ask-connect footer .ask-quiet:not(:disabled):hover { background: var(--wash); color: var(--foreground); }
+.rk-workspace .ask-card footer { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
+.rk-workspace .ask-card footer button { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; }
+.rk-workspace .ask-card footer .ask-quiet { border: 0; background: transparent; color: var(--muted-foreground); }
+.rk-workspace .ask-card footer .ask-quiet:not(:disabled):hover { background: var(--wash); color: var(--foreground); }
+.rk-workspace .ask-choice footer { justify-content: flex-start; }
 .rk-workspace .ask-connect[data-settled] { opacity: 0.7; }
 
 /* Pending connection requests stack: the first in front, the edges of the rest behind it. */

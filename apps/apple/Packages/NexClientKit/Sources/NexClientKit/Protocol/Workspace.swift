@@ -147,6 +147,10 @@ public struct CliAgentsSummary: Codable, Sendable, Hashable {
     public var badge: Int { needsYou ?? waiting }
 }
 
+public enum OnboardingStep: CaseIterable, Hashable, Sendable {
+    case model, firstMessage, computer, feishu
+}
+
 /// `GET /api/state`. Unknown fields are ignored; collections are typed wrappers over open rows (`row` keeps every column).
 public struct WorkspaceState: Codable, Sendable {
     public var sync: SyncIdentity
@@ -294,6 +298,19 @@ public struct WorkspaceState: Codable, Sendable {
         connectors.filter(\.enabled)
     }
     public func isHost(_ device: Device) -> Bool { device.id == hostDeviceID }
+
+    /// Only model readiness is scoped to the open assistant. The other steps span the workspace.
+    public func pendingOnboardingSteps(forBotID botID: String) -> [OnboardingStep] {
+        OnboardingStep.allCases.filter { step in
+            switch step {
+            case .model: !isModelReady(forBotID: botID)
+            case .firstMessage:
+                !bots.contains { ($0.lastMessageAt?.timeIntervalSince1970 ?? 0) > 0 || $0.lastMessage?.isEmpty == false }
+            case .computer: !devices.contains { $0.row.string("kind") == "computer" }
+            case .feishu: feishu?.apps.isEmpty ?? true
+            }
+        }
+    }
 }
 
 /// One step of `tool_steps` on an assistant message.

@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Image } from 'lucide-react';
 import { listConnectionModels, type Connection, type State } from './api';
@@ -17,7 +18,10 @@ export function ImageModelSettings({ state, refresh, active }: { state: State; r
   return <section className="preferences-section" aria-label="生图模型">
     <div className="preferences-section-heading"><h3><Image size={17} aria-hidden="true"/>生图模型</h3><span className="preferences-status">{providers.length ? `已选 ${total} 个` : state.connections?.length ? '需要 OpenAI 兼容的供应商' : '请先连接模型'}</span></div>
     {provider ? <fieldset>
-      {providers.length > 1 ? <label className="field">供应商<select value={provider.id} onChange={(event) => setChosen(event.target.value)}>{providers.map((connection) => <option key={connection.id} value={connection.id}>{connection.name}{connection.imageModels?.models.length ? `（已选 ${connection.imageModels.models.length}）` : ''}</option>)}</select></label> : null}
+      {providers.length > 1 ? <label className="field">供应商<Select value={provider.id} onChange={setChosen}
+        options={providers.map(connection => ({
+          value: connection.id, label: connection.name + (connection.imageModels?.models.length ? `（已选 ${connection.imageModels.models.length}）` : ''),
+        }))}/></label> : null}
       <ProviderImageModels key={provider.id} connection={provider} refresh={refresh} active={active}/>
     </fieldset> : null}
   </section>;

@@ -1922,28 +1922,37 @@ export class FeishuModule {
     const mapping = this.replyMappingFor(taskId);
     if (!mapping) return;
     const appId = String(mapping.app_id), chatId = String(mapping.chat_id);
-    const placeholder = this.store.get("SELECT * FROM feishu_delivery_parts WHERE source_key=? AND state='sent' AND message_id IS NOT NULL", `placeholder:${appId}:${chatId}:${mapping.message_id}`);
+    const placeholder = this.store.get("SELECT * FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND source_key=? AND state='sent' AND message_id IS NOT NULL", appId, chatId, `placeholder:${appId}:${chatId}:${mapping.message_id}`);
     if (!placeholder?.message_id) return;
     const targetId = String(placeholder.message_id);
-    if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE target_id=? AND operation='patch'", targetId)) return;
+    const key = JSON.stringify([appId, chatId, targetId]);
+    const finalQueued = () => this.store.get(
+      "SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND target_id=? AND operation='patch'",
+      appId, chatId, targetId,
+    );
+    if (finalQueued()) return;
     const maskedProgress = this.redactOutboundText(appId, bodyText);
     const content = `${maskedProgress.length > 3200 ? `${maskedProgress.slice(0, 3200).trimEnd()}…` : maskedProgress}\n\n*正在继续处理…*`;
-    if (this.lastProgressText.get(targetId) === content) return;
-    this.lastProgressText.set(targetId, content);
-    const prev = this.progressPatches.get(targetId) ?? Promise.resolve();
+    if (this.lastProgressText.get(key) === content) return;
+    this.lastProgressText.set(key, content);
+    const prev = this.progressPatches.get(key) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(async () => {
-      if (this.closed || this.quiesced.has(appId)) return;
-      if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE target_id=? AND operation='patch'", targetId)) return;
+      // Superseded progress can be dropped, but the final reply always waits for an in-flight edit.
+      if (this.lastProgressText.get(key) !== content || this.closed || this.quiesced.has(appId)) return;
+      if (finalQueued()) return;
       if (!this.deliveryAllowed(placeholder)) return;
       if (this.options.authorizeActor && !await this.options.authorizeActor(appId, String(placeholder.actor_open_id), chatId, placeholder.audience === "private" ? "p2p" : "group").catch(() => false)) return;
       await this.requestForApp(appId, "PATCH", `/open-apis/im/v1/messages/${encodeURIComponent(targetId)}`, { content: markdownCard(content) }, () => {
         if (!this.deliveryAllowed(placeholder)) throw new DeliveryCancelled("delivery_rules_changed");
-        if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE target_id=? AND operation='patch'", targetId)) throw new DeliveryCancelled("final_reply_queued");
+        if (finalQueued()) throw new DeliveryCancelled("final_reply_queued");
       });
-    }).catch(() => {}).finally(() => {
-      if (this.progressPatches.get(targetId) === next) this.progressPatches.delete(targetId);
+    }).catch(() => {
+      // A failed PATCH must not permanently suppress the next identical update.
+      if (this.progressPatches.get(key) === next) this.lastProgressText.delete(key);
+    }).finally(() => {
+      if (this.progressPatches.get(key) === next) this.progressPatches.delete(key);
     });
-    this.progressPatches.set(targetId, next);
+    this.progressPatches.set(key, next);
   }
 
   /** A message the agent just published, by id so simultaneous topic completions cannot race. */
@@ -2032,7 +2041,7 @@ export class FeishuModule {
     const source = `reply:${message.source_key}`, appId = String(mapping.app_id), chatId = String(mapping.chat_id);
     if (this.store.get("SELECT id FROM feishu_delivery_parts WHERE source_key=? AND app_id=? AND chat_id=?", source, appId, chatId)) return;
     const conversationId = String(mapping.conversation_id ?? this.store.get("SELECT conversation_id FROM tasks WHERE id=?", message.task_id)?.conversation_id ?? "");
-    const pendingPlaceholder = !report ? this.store.get("SELECT state FROM feishu_delivery_parts WHERE source_key=?", `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
+    const pendingPlaceholder = !report ? this.store.get("SELECT state FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND source_key=?", appId, chatId, `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
     if (pendingPlaceholder && pendingPlaceholder.state !== "sent" && pendingPlaceholder.state !== "cancelled") return "wait";
     const jobId = report ? this.store.get("SELECT job_id FROM agent_job_reports WHERE id=?", String(message.source_key).slice(11))?.job_id : null;
     const rawText = report ? String(message.content) : message.role === "system" ? `出错了：${message.content}` : String(message.content);
@@ -2040,7 +2049,7 @@ export class FeishuModule {
     const chunks = report ? [reportBody(safeText)] : splitChunks(safeText);
     this.store.transaction(() => {
       this.store.run("INSERT OR IGNORE INTO personal_feishu_outbound(source_key,app_id,chat_id,created_at,job_id) VALUES(?,?,?,?,?)", source, appId, chatId, now(), jobId ?? null);
-      const placeholder = !report ? this.store.get("SELECT message_id FROM feishu_delivery_parts WHERE source_key=? AND state='sent'", `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
+      const placeholder = !report ? this.store.get("SELECT message_id FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND source_key=? AND state='sent'", appId, chatId, `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
       const context = safeJson(this.store.get("SELECT source_context FROM agent_topics WHERE conversation_id=?",conversationId)?.source_context) as Record<string,unknown>;
       chunks.forEach((chunk, part) => {
         const useCard = report || (part === 0 && !!placeholder?.message_id);
@@ -2166,8 +2175,9 @@ export class FeishuModule {
         }
         if (Number(this.store.run("UPDATE feishu_delivery_parts SET state='sending',root_id=?,attempts=attempts+1 WHERE id=? AND state='pending'", part.root_id??null, part.id).changes) !== 1) continue;
         if (part.operation === "patch" && part.target_id) {
-          this.lastProgressText.delete(String(part.target_id));
-          await this.progressPatches.get(String(part.target_id))?.catch(() => {});
+          const key = JSON.stringify([part.app_id, part.chat_id, part.target_id]);
+          this.lastProgressText.delete(key);
+          await this.progressPatches.get(key)?.catch(() => {});
           if (this.closed) break;
         }
         try {

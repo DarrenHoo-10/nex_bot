@@ -100,7 +100,9 @@ describe("attention status filters", () => {
     await mount([done, asked, decide], { attention });
     expect(activeTitles()).toEqual(["架构方案", "确认输入", "测试完成"]);
     for (const scope of [".na-active", ".cli-device"]) {
-      expect(container.querySelector(`${scope} [title="确认输入"] .cli-waiting-tag[data-tone="done"]`)?.textContent).toBe("在问你");
+      const btn = container.querySelector(`${scope} [title="确认输入"]`)!;
+      expect(btn.querySelector('.cli-waiting-tag[data-tone="done"]')?.textContent).toBe("在问你");
+      if (scope === ".na-active") expect(btn.getAttribute("aria-label")).toBe("确认输入 · alpha");
     }
     const results = filterButtons().find(btn => btn.dataset.filter === "done")!;
     expect(results.textContent).toBe("新结果2");

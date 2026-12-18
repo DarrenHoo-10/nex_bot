@@ -216,6 +216,7 @@ type Bridge = {
   copySensitive?(text: string): Promise<void>;
   showLinkContextMenu?(target: string): Promise<void>;
   setContentProtection?(on: boolean): Promise<void>;
+  setTheme?(theme: "light" | "dark"): Promise<void>;
   /** NexAgent, on the computer that runs the session: open a file with its default app, or show it in its folder. */
   openPath?(path: string): Promise<{ ok: boolean; error?: string }>;
   revealPath?(path: string): Promise<{ ok: boolean; error?: string }>;

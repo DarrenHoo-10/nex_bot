@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from './api';
 import { FinanceChannelSettings } from './FinanceChannelSettings';
@@ -25,7 +26,8 @@ export function FeishuDeliverySettings({revision,onSharedAvailable}:{revision:un
     {error&&<p role="alert" className="connector-feedback is-error">{error}</p>}
     {apps.find(app=>app.appId===selected)?.canManageChannel&&<FinanceChannelSettings key={selected} appId={selected}/>}
     {apps.length>0&&<>
-      <label className="field">应用<select value={selected} onChange={e=>{setAppId(e.target.value);setCode('');setEditing(null);}}>{apps.map(a=><option key={a.appId} value={a.appId}>{a.appId} · {a.bound?'已绑定':'未绑定'}</option>)}</select></label>
+      <label className="field">应用<Select value={selected} onChange={value => { setAppId(value); setCode(''); setEditing(null); }}
+        options={apps.map(a => ({ value: a.appId, label: `${a.appId} · ${a.bound ? '已绑定' : '未绑定'}` }))}/></label>
       <p className="muted">{apps.find(a=>a.appId===selected)?.status==='connected'?'通道已连接':'通道未连接'}</p>
       <div className="actions"><button disabled={busy} onClick={()=>void act(async()=>{const result=await api<{code:string}>('feishu/accounts/bind',{appId:selected});setCode(result.code);})}>{apps.find(a=>a.appId===selected)?.bound?'重新绑定':'生成账号绑定码'}</button>{apps.find(a=>a.appId===selected)?.bound&&<button disabled={busy} onClick={()=>void act(()=>api('feishu/accounts/unbind',{appId:selected}))}>解除账号绑定</button>}</div>
       {code&&<p className="connector-feedback">在飞书私聊发送：<code>{code}</code></p>}
@@ -34,10 +36,14 @@ export function FeishuDeliverySettings({revision,onSharedAvailable}:{revision:un
     <h3>订阅</h3>
     {subscriptions.map(s=><div className="connection-meta" key={s.id}><span>{s.chat_id} · {s.kinds.join('、')} · {s.enabled?'已启用':'已暂停'}</span><div className="actions"><button disabled={busy} onClick={()=>{setAppId(s.app_id);setEditing(s);}}>修改</button><button disabled={busy} onClick={()=>void act(()=>api('feishu/subscriptions',{appId:s.app_id,chatId:s.chat_id,instanceId:s.instance_id,kinds:s.kinds,scenarios:s.scenarios,audience:s.audience,version:s.version,enabled:!s.enabled}))}>{s.enabled?'暂停':'恢复'}</button></div></div>)}
     {destinations.some(d=>d.app_id===selected&&d.enabled)&&<form key={editing?.id??selected} onSubmit={save}>
-      <label className="field">目的地<select name="chatId" defaultValue={editing?.chat_id} disabled={!!editing}>{destinations.filter(d=>d.app_id===selected&&d.enabled).map(d=><option key={d.chat_id} value={d.chat_id}>{d.chat_type==='group'?'群':'私人'} · {d.chat_id}</option>)}</select></label>
+      <label className="field">目的地<Select name="chatId" defaultValue={editing?.chat_id} disabled={!!editing}
+        options={destinations.filter(d => d.app_id === selected && d.enabled).map(d => ({
+          value: d.chat_id, label: `${d.chat_type === 'group' ? '群' : '私人'} · ${d.chat_id}`,
+        }))}/></label>
       <label className="field">金融实例<input name="instanceId" defaultValue={editing?.instance_id} readOnly={!!editing} required /></label>
       <label className="field">内容类型<input name="kinds" defaultValue={editing?.kinds.join(',')} required placeholder="多个类型用逗号分隔" /></label>
-      <label className="field">适用场景<select name="scenario" defaultValue={editing?.scenarios.includes('all')?'all':'proactive'}><option value="proactive">主动推送</option><option value="all">主动推送与话题回复</option></select></label>
+      <label className="field">适用场景<Select name="scenario" defaultValue={editing?.scenarios.includes('all') ? 'all' : 'proactive'}
+        options={[{ value: "proactive", label: "主动推送" }, { value: "all", label: "主动推送与话题回复" }]}/></label>
       <div className="actions"><button disabled={busy}>{editing?'保存修改':'新增订阅'}</button>{editing&&<button type="button" onClick={()=>setEditing(null)}>取消</button>}</div>
     </form>}
   </section><FeishuOutboxSettings revision={revision}/></>;

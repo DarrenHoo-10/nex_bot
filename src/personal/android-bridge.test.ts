@@ -231,3 +231,19 @@ it("exposes native microphone permission check through the workspace action chan
   host.__nexReply(id, { value: "granted" });
   expect(await pending).toBe("granted");
 });
+
+it("forwards theme updates through the existing workspace action channel and queues before handshake", async () => {
+  const first = host.nex.setTheme("dark");
+  expect(native.action).not.toHaveBeenCalled();
+  connectNative();
+  const [firstId, firstAction, firstValue] = native.action.mock.calls[0];
+  expect([firstAction, firstValue]).toEqual(["theme", "dark"]);
+  host.__nexReply(firstId, { value: true });
+  await first;
+
+  const second = host.nex.setTheme("light");
+  const [secondId, secondAction, secondValue] = native.action.mock.calls[1];
+  expect([secondAction, secondValue]).toEqual(["theme", "light"]);
+  host.__nexReply(secondId, { value: true });
+  await second;
+});

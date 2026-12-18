@@ -633,12 +633,15 @@ extension CoreClient {
         try await post(Self.cliBase + "/notes/delete", body: Req(id: id, expectedVersion: expectedVersion))
     }
 
-    /// Allow or deny a pending request. A question answer maps the question text to the chosen labels joined by ", ".
+    /// Discuss and skip decline without sending any partial answers. Core may also have to send a message.
+    /// A question answer maps the question text to the chosen labels joined by ", ".
     /// A request that was answered elsewhere or expired fails with code `not_found`.
     /// `always` (with allow) also allows such calls for the rest of the session, for a request that offers it.
     public func cliAnswer(id: String, decision: CliDecision, answers: [String: String]? = nil, always: Bool = false) async throws {
-        let r: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: CliAnswerBody(id: id, decision: decision, answers: answers, always: always && decision == .allow ? true : nil))
-        _ = r
+        let body = CliAnswerBody(id: id, decision: decision, answers: decision == .allow ? answers : nil,
+                                 always: always && decision == .allow ? true : nil)
+        let timeout: TimeInterval = decision == .discuss || decision == .skip ? 90 : 15
+        let _: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: body, timeout: timeout)
     }
 
     /// Hands the session's record over to an assistant. Returns where it landed.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CliRequestView, CliSessionView } from "../../../shared/cli-agents";
+import type { CliAttentionView, CliRequestView, CliSessionView } from "../../../shared/cli-agents";
 import { assistantItem, permissionRequest, questionRequest, session, toolItem, userItem } from "./fixtures";
 import { FloatTracker, floatRows, replyPreview, requestPreview } from "./float-sessions";
 import { EMPTY_STORE, mergePending } from "./requests";
@@ -36,6 +36,26 @@ describe("floating session directory", () => {
     expect(tracker.observe(rows({ lastActivityAt: 1300 }))).toMatchObject([{ kind: "ended", since: 1000 }]);
     expect(tracker.observe(rows({ lastActivityAt: 1300 }))).toEqual([]);
     expect(tracker.observe(rows({ lastActivityAt: 1500 }))).toMatchObject([{ kind: "check", since: 1300 }]);
+  });
+
+  it("uses Core attention for results instead of announcing idle, handled or already seen turns", () => {
+    const tracker = new FloatTracker(1000);
+    const observe = (at: number, phase?: CliAttentionView["phase"]) => {
+      const s = session({ state: phase === "working" ? "running" : "idle", lastActivityAt: at });
+      const view = phase && { key: s.key, phase, since: 1200, rank: 20, counted: phase === "error" };
+      return tracker.observe(floatRows([s], [], EMPTY_STORE, 2000, () => undefined, {
+        byKey: view ? new Map([[s.key, view]]) : new Map(), needsYou: view?.counted ? 1 : 0, unread: phase === "done" ? 1 : 0,
+      }));
+    };
+    expect(observe(1000, "working")).toEqual([]);
+    expect(observe(1200)).toEqual([]);
+    expect(observe(1300, "reviewing")).toEqual([]);
+    expect(observe(1400, "idle")).toEqual([]);
+    expect(observe(1400, "done")).toMatchObject([{ kind: "ended" }]);
+    expect(observe(1500, "done")).toEqual([]);
+    expect(observe(1500)).toEqual([]);
+    expect(observe(1600, "error")).toMatchObject([{ kind: "waiting", text: "出错" }]);
+    expect(observe(1700, "error")).toEqual([]);
   });
 
   it("omits sensitive values, commands, commentary and previous turns from passive previews", () => {

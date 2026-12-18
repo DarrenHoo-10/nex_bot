@@ -1,14 +1,36 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
-import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
+import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, markSeen, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
 import { dropMissingTranscripts, forgetTranscript } from "./transcript-cache";
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
-import type { AttentionSnapshot } from "./attention";
+import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
 
 const BACKGROUND_GRACE_MS = 120_000;
+
+/** Main and floating windows acknowledge the same turn only while it is visible and focused. */
+export function useSeen(view: CliAttentionView | undefined) {
+  const seen = useRef(new Set<string>());
+  const key = view?.key, since = view?.since, phase = view?.phase, pendingResult = view?.pendingResult;
+  useEffect(() => {
+    if (!key || since === undefined || (!pendingResult && !isUnreadResult(phase) && phase !== "error")) return;
+    const result = JSON.stringify([key, since]);
+    const read = () => {
+      if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
+      seen.current.add(result);
+      void markSeen({ key }).catch(() => { seen.current.delete(result); });
+    };
+    read();
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [key, since, phase, pendingResult]);
+}
 
 /** One directory per authenticated workspace. Only the visible pane watches a device transcript. */
 export function useWorkbench(stream: CliStream, active: boolean) {

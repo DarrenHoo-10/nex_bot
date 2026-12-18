@@ -5,7 +5,17 @@ import NexClientKit
 struct ConnectedView: View {
     let model: AppModel
     let workspace: WorkspaceStore
-    @State private var nav = Navigation()
+
+    var body: some View {
+        ConnectedWorkspace(model: model, workspace: workspace)
+            .id(ObjectIdentifier(workspace))
+    }
+}
+
+private struct ConnectedWorkspace: View {
+    let model: AppModel
+    let workspace: WorkspaceStore
+    @State private var nav: Navigation
     @State private var preferences = ContactPreferences()
     @State private var updater = IOSAppUpdater()
     @State private var update: ClientUpdateOffer?
@@ -19,7 +29,9 @@ struct ConnectedView: View {
     init(model: AppModel, workspace: WorkspaceStore) {
         self.model = model
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope })
+        _agents = State(initialValue: agents)
+        _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))
     }
 
     private var chatVisible: Bool {
@@ -76,8 +88,10 @@ struct ConnectedView: View {
 
     private var agentStreamBoundContacts: some View {
         workspaceBoundContacts
-            .onChange(of: nav.rootTab, initial: false, handleNavTabChange)
-            .onChange(of: nav.path, initial: false, handleNavPathChange)
+            .onChange(of: inAgentUI) { _, _ in syncAgentStream() }
+            .onChange(of: nav.path) { _, next in
+                if !next.contains(.library) { nav.libraryItemID = nil }
+            }
     }
 
     private var workspaceBoundContacts: some View {
@@ -105,20 +119,21 @@ struct ConnectedView: View {
         }
     }
 
-    private func handleNavTabChange(_: Navigation.RootTab, _: Navigation.RootTab) {
-        syncAgentStream()
-    }
-
-    private func handleNavPathChange(_: [Navigation.Route], _ next: [Navigation.Route]) {
-        if !next.contains(.library) { nav.libraryItemID = nil }
-        syncAgentStream()
-    }
+    private var inAgentUI: Bool { nav.agentMode || nav.path.contains(.agentSessions) }
 
     private func handleChatVisibleChange(_: Bool, _ visible: Bool) {
         workspace.setChatVisible(visible)
     }
 
     private func handleCacheScopeChange(_ old: String?, _ new: String?) {
+        if old != nil {
+            nav.resetConversations()
+            preferences.selectedAgentID = nil
+            workspace.select(nil)
+            // Do not carry subscriptions for the old workspace into the new stream.
+            agents.stop()
+            agents.select(nil)
+        }
         if old != nil || new != nil {
             agents.invalidateCachedTranscripts(waitForScope: new == nil)
             if new != nil { syncAgentStream() }
@@ -139,25 +154,26 @@ struct ConnectedView: View {
         }
         AgentNotifier.shared.activeBotID = { nav.rootTab != .bot || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
         AgentNotifier.shared.onOpenBot = { botID in
+            guard model.workspace === workspace else { return }
             mainBotOpened = true
-            nav.rootTab = .bot
-            preferences.selectedAgentID = botID
-            workspace.showLatest(botID: botID)
-            workspace.select(botID)
-            nav.openChat(botID)
+            nav.selectTab(.bot, target: botID)
+            if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
+            guard model.workspace === workspace else { return }
             mainBotOpened = true
-            nav.rootTab = .agent
-            nav.path = []
-            agents.start()
-            agents.select(key)
-            agents.pendingNavigationKey = key
+            nav.selectTab(.agent, target: key)
         }
         workspace.onNotify = { title, body, botID, kind in
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_AUTOLOGIN_ACCOUNT"] == nil {
+            Task { _ = await AgentNotifier.requestAuthorization() }
+        }
+        #else
         Task { _ = await AgentNotifier.requestAuthorization() }
+        #endif
         syncAgentStream()
         openMainBotIfNeeded()
     }
@@ -189,7 +205,6 @@ struct ConnectedView: View {
 
     /// Pushing a session hides the list, so only the persistent root owns the phone's stream.
     private func syncAgentStream(reconnect: Bool = false, forceReplace: Bool = false) {
-        let inAgentUI = nav.agentMode || nav.path.contains(.agentSessions)
         if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
             agents.suspend(background: scenePhase == .background)
         } else if workspace.contentCacheScope != nil {

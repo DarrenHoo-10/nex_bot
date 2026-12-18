@@ -3,9 +3,10 @@ import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from './shared/html-preview-shell.mjs';
+import { themeBootPlugin } from './shared/theme-boot.ts';
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), {
+  plugins: [react(), tailwindcss(), themeBootPlugin(), {
     name: 'html-preview-shell',
     configureServer(server) {
       server.middlewares.use((request, response, next) => {

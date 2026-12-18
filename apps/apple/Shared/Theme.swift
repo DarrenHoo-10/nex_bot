@@ -1,43 +1,72 @@
 import SwiftUI
 
-/// Design tokens aligned with the Tone redesign (`docs/plans/2026-12-16-tone-ui-redesign.md` and
-/// `src/personal/theme.css`), shared by the Mac and iOS apps. Warm-sand canvas, ink primary actions,
-/// and NexBot blue reserved as the 1% accent. Every color tracks light/dark appearance.
+/// Mobile uses the Web plush palette. Keep desktop Tone colors independent.
 enum Theme {
     // MARK: - Tone Core Tokens
+    #if os(iOS)
+    static let canvas = dynamic(light: 0xFFFFFF, dark: 0x161616)
+    static let inset = dynamic(light: 0xF3F3F1, dark: 0x222222)
+    static let ink = dynamic(light: 0x0D0D0D, dark: 0xF2F2EF)
+    static let onInk = dynamic(light: 0xFFFFFF, dark: 0x0D0D0D)
+    #else
     static let canvas = dynamic(light: 0xF7F7F5, dark: 0x111110)
     static let inset = dynamic(light: 0xF2F2EF, dark: 0x141413)
     static let ink = dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
     static let onInk = dynamic(light: 0xFDFDFC, dark: 0x111110)
+    #endif
     static let hairline = dynamic(light: 0x1A1A17, dark: 0xFFFFFF, lightAlpha: 0.14, darkAlpha: 0.12)
+    #if os(iOS)
+    static let done = dynamic(light: 0x0D0D0D, dark: 0x3DD68C)
+    static let onDone = onInk
+    static let userBubble = ink
+    static let onUserBubble = onInk
+    static let assistantBubble = inset
+    #else
     static let done = dynamic(light: 0x1A1A17, dark: 0x3DD68C)
     static let onDone = dynamic(light: 0xFDFDFC, dark: 0x111110)
     static let userBubble = dynamic(light: 0x1A1A17, dark: 0xE9E8E3)
     static let onUserBubble = dynamic(light: 0xFDFDFC, dark: 0x111110)
     static let assistantBubble = dynamic(light: 0xF2F2EF, dark: 0x232321)
-
+    #endif
     // MARK: - NexBot Semantic Tokens (`src/personal/theme.css:77-262`)
+    #if os(iOS)
+    static let background = canvas
+    static let foreground = ink
+    static let card = dynamic(light: 0xFFFFFF, dark: 0x1C1C1C)
+    static let secondary = inset
+    static let muted = dynamic(light: 0x6B6B67, dark: 0x9B9B96)
+    #else
     static let background = dynamic(light: 0xF7F7F5, dark: 0x111110)
     static let foreground = dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
     static let card = dynamic(light: 0xFFFFFF, dark: 0x191918)
     /// Fills: secondary buttons, subtle pills.
     static let secondary = dynamic(light: 0xF2F2EF, dark: 0x222220)
     static let muted = dynamic(light: 0x6B6A63, dark: 0xA19F97)
+    #endif
     static let border = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.08, darkAlpha: 0.08)
     static let borderStrong = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.14, darkAlpha: 0.14)
-    /// Opaque warm-sand / charcoal sidebar.
+    #if os(iOS)
+    static let sidebar = dynamic(light: 0xF7F7F6, dark: 0x0F0F0F)
+    #else
     static let sidebar = dynamic(light: 0xF7F7F5, dark: 0x111110)
+    #endif
     /// Neutral selection tint (raised selection rows sit on top with `selectedRow`).
     static let sidebarAccent = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.06, darkAlpha: 0.08)
-    /// Primary actions: ink (`#1a1a17` light / `#f0f0ec` dark).
     static let primary = ink
     static let primaryForeground = onInk
-    /// Accent: NexBot blue, reserved for logo, links, focus rings, unread badges and attention.
+    #if os(iOS)
+    static let identityAccent = ink
+    static let brand = ink
+    static let brandInk = ink
+    static let brandSoft = dynamic(light: 0xF0F0EE, dark: 0x262626)
+    static let brandRing = dynamic(light: 0x0D0D0D, dark: 0xF2F2EF, lightAlpha: 0.25, darkAlpha: 0.4)
+    #else
     static let identityAccent = dynamic(light: 0x3569E8, dark: 0x5586FF)
     static let brand = dynamic(light: 0x3569E8, dark: 0x5586FF)
     static let brandInk = dynamic(light: 0x2859DC, dark: 0x8FB6FF)
     static let brandSoft = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.06, darkAlpha: 0.08)
     static let brandRing = dynamic(light: 0x3569E8, dark: 0x6E9CFF, lightAlpha: 0.40, darkAlpha: 0.50)
+    #endif
     static let chatUser = userBubble
     static let userBubbleTop = userBubble
     static let userBubbleBottom = userBubble
@@ -47,6 +76,26 @@ enum Theme {
     static let atmosphereLight = canvas
 
     // MARK: - NexAgent Fixed Tone Tokens (`--na-*` in `src/personal/theme.css:2650-2768`)
+    #if os(iOS)
+    static let nexAgentNav = sidebar
+    static let nexAgentCanvas = canvas
+    static let nexAgentSurface = card
+    static let nexAgentInset = inset
+    static let nexAgentSelected = dynamic(light: 0xECECEA, dark: 0x262626)
+    static let nexAgentInk = ink
+    static let nexAgentMuted = muted
+    static let nexAgentBorder = border
+    static let nexAgentBorderStrong = borderStrong
+    static let nexAgentAccent = ink
+    static let nexAgentAccent2 = dynamic(light: 0x5586FF, dark: 0x8FB6FF)
+    static let nexAgentSolid = ink
+    static let nexAgentSoft = brandSoft
+    static let nexAgentRing = brandRing
+    static let nexAgentUserBubble = brandSoft
+    static let nexAgentUserBubbleBorder = Color.clear
+    static let nexAgentBubbleTop = brandSoft
+    static let nexAgentBubbleBottom = brandSoft
+    #else
     static let nexAgentNav = dynamic(light: 0xF7F7F5, dark: 0x111110)
     static let nexAgentCanvas = dynamic(light: 0xFFFFFF, dark: 0x191918)
     static let nexAgentSurface = dynamic(light: 0xFFFFFF, dark: 0x1E1E1C)
@@ -65,6 +114,7 @@ enum Theme {
     static let nexAgentUserBubbleBorder = Color.clear
     static let nexAgentBubbleTop = dynamic(light: 0x1A1A17, dark: 0x2A2A27)
     static let nexAgentBubbleBottom = dynamic(light: 0x1A1A17, dark: 0x2A2A27)
+    #endif
     static let nexAgentTPS = dynamic(light: 0x17785E, dark: 0x4CC38A)
     static let nexAgentCache = dynamic(light: 0x2859DC, dark: 0x8FB6FF)
     static let nexAgentWarn = dynamic(light: 0x9A6A0A, dark: 0xFFC53D)
@@ -78,7 +128,11 @@ enum Theme {
     static let danger = dynamic(light: 0xCE2D32, dark: 0xE5484D)
     static let offline = dynamic(light: 0x929088, dark: 0x6B6A63)
     /// Unread result indicator dot in Agent area (`--brand`).
+    #if os(iOS)
+    static let attentionDone = ink
+    #else
     static let attentionDone = dynamic(light: 0x3569E8, dark: 0x5586FF)
+    #endif
 
     // MARK: - Flat Stage & Overlay Glass Surfaces
     static let skyBase = canvas

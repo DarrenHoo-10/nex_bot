@@ -540,9 +540,9 @@ export const hideSessions = async (keys: readonly CliSessionKey[], hidden: boole
   return call<{ ok: boolean; count: number }>("/hide", { keys: unique, hidden });
 };
 
-/** An answer: allow or deny, with the chosen labels for a question; `always` allows such calls for the rest of the session. */
+/** Discussion and skip discard draft answers and never grant session permission. */
 export const answerRequest = (id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) =>
-  call<{ outcome: string }>("/answer", { id, decision, ...(answers ? { answers } : {}), ...(always ? { always: true } : {}) });
+  call<{ outcome: string }>("/answer", { id, decision, ...(decision === "allow" && answers ? { answers } : {}), ...(decision === "allow" && always ? { always: true } : {}) });
 
 export const forkSession = (key: CliSessionKey, botId: string, itemId?: string) =>
   call<{ botId: string; conversationId: string }>(itemId === undefined ? "/fork" : "/fork-message", { key, botId, itemId });

@@ -15,7 +15,7 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const OWNER = "synthetic-cli-requests-owner";
-const CAP = { version: 1, engines: ["claude", "codex"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+const CAP = { version: 1, engines: ["claude", "codex", "agy", "zcode"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(read: () => T | undefined | null | false, what = "condition", ms = 4000): Promise<T> {
@@ -207,6 +207,118 @@ describe("answering", () => {
     // answered once: a second answer finds nothing to answer
     expect((await f.call("cli-agents/answer", { id: "q1", decision: "allow", answers: { "Which color?": "red" } })).status).toBe(404);
     expect(device.ops("answer")).toHaveLength(1);
+  });
+
+  it.each(["claude", "zcode"])("uses %s rejection feedback for discuss and skip without submitting choices", async engine => {
+    const { f, device, heard } = await ready();
+    const ref = engine + ":feedback";
+    device.sessions([wire("feedback", { engine })]);
+    device.send({ ...permission("p"), ref, always: true });
+    device.send({ ...question("q"), ref });
+    await until(() => f.app.cliHub.requests().length === 2);
+    for (const [id, decision, message] of [
+      ["p", "discuss", "用户想先讨论，暂不执行，请等待用户的下一条消息。"],
+      ["q", "skip", "用户跳过了本次提问，请按你的最佳判断继续。"],
+    ] as const) {
+      expect((await f.call("cli-agents/answer", { id, decision })).status).toBe(200);
+      expect(device.ops("answer").at(-1)?.args).toEqual({ id, decision: "deny", message });
+      expect(heard.some(m => m.type === "request.resolved" && m.id === id && m.by === "nexbot")).toBe(true);
+      const row = f.app.store.get("SELECT status,decision_json FROM cli_agent_requests WHERE id=?", id)!;
+      expect(row.status).toBe("answered");
+      expect(JSON.parse(f.app.store.decrypt(String(row.decision_json)))).toEqual({ decision });
+      expect((await f.call("cli-agents/answer", { id, decision })).status).toBe(404);
+      const audit = f.app.store.all("SELECT details_json FROM audit_records WHERE action='cli.answer' AND entity_id=?", id);
+      expect(audit).toHaveLength(1);
+      expect(JSON.parse(String(audit[0].details_json))).toEqual({ decision, sessionId: expect.any(String) });
+    }
+    expect(f.app.cliHub.requests()).toHaveLength(0);
+    expect(device.ops().filter(m => m.op === "send" || m.op === "steer")).toHaveLength(0);
+  });
+
+  it.each(["codex", "agy"])("declines before steering %s, falling back to a new message only after the turn ends", async engine => {
+    const { f, device } = await ready();
+    const ref = engine + ":followup";
+    device.sessions([wire("followup", { engine, state: "waiting" })]);
+    device.send({ ...question("q"), ref });
+    await until(() => f.app.cliHub.requests().length === 1);
+    device.onOp = ({ op }) => {
+      if (op === "steer") return { ok: false, error: { code: "turn_changed" } };
+      if (op === "send") return { ok: true, result: { started: true, turn: 2 } };
+      return { ok: true, result: {} };
+    };
+    expect((await f.call("cli-agents/answer", { id: "q", decision: "skip" })).status).toBe(200);
+    const ops = device.ops().filter(m => ["answer", "steer", "send"].includes(m.op));
+    expect(ops.map(m => m.op)).toEqual(["answer", "steer", "send"]);
+    expect(ops[0].args.decision).toBe("deny");
+    expect(ops[0].args.answers).toBeUndefined();
+    expect(ops[1].args).toEqual({ ref, text: "用户跳过了本次提问，请按你的最佳判断继续。" });
+    expect(ops[2].args).toEqual(ops[1].args);
+  });
+
+  it("uses the terminal fallback even for a Claude permission with a hook-like tool name", async () => {
+    const { f, device } = await ready();
+    device.send(permission("screen"));
+    await until(() => f.app.cliHub.requests().length === 1);
+    device.onOp = ({ op }) => ({ ok: true, result: op === "answer" ? { outcome: "denied_without_reason" } : { started: true, turn: 1 } });
+    expect((await f.call("cli-agents/answer", { id: "screen", decision: "discuss" })).status).toBe(200);
+    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:s1", text: "用户想先讨论，暂不执行，请等待用户的下一条消息。" }]);
+  });
+
+  it.each(["unknown", "unconfirmed"])("keeps a declined card closed and never resends an uncertain steer (%s)", async outcome => {
+    const { f, device } = await ready();
+    device.sessions([wire("active", { engine: "codex", state: "running" })]);
+    device.send({ ...permission("p"), ref: "codex:active" });
+    await until(() => f.app.cliHub.requests().length === 1);
+    device.onOp = ({ op }) => {
+      if (op === "answer") return { ok: true, result: {} };
+      return outcome === "unknown"
+        ? { ok: false, error: { code: "unknown" } }
+        : { ok: true, result: { accepted: true, delivery: "unconfirmed" } };
+    };
+    expect((await f.call("cli-agents/answer", { id: "p", decision: "discuss" })).status).toBe(409);
+    expect(device.ops("steer")).toHaveLength(1);
+    expect(device.ops("send")).toHaveLength(0);
+    expect(f.app.cliHub.requests()).toHaveLength(0);
+    expect((await f.call("cli-agents/answer", { id: "p", decision: "allow" })).status).toBe(404);
+    expect(f.app.store.get("SELECT entity_id FROM audit_records WHERE action='cli.answer.guidance_failed'")?.entity_id).toBe("p");
+  });
+
+  it("refuses automatic actors, skipping permissions, answers and standing grants on card exits", async () => {
+    const { f, device } = await ready();
+    device.send(permission("p", "s1", { always: true }));
+    device.send(question("q"));
+    await until(() => f.app.cliHub.requests().length === 2);
+    await expect(f.app.cliHub.answer("bot:b1", "p", "discuss")).rejects.toMatchObject({ code: "invalid" });
+    await expect(f.app.cliHub.answer("supervisor", "q", "skip")).rejects.toMatchObject({ code: "invalid" });
+    for (const body of [
+      { id: "p", decision: "skip" }, { id: "p", decision: "discuss", always: true },
+      { id: "q", decision: "skip", answers: { "Which color?": "red" } }, { id: "q", decision: "discuss", message: "override" },
+    ]) expect((await f.call("cli-agents/answer", body)).status).toBe(400);
+    expect(device.ops("answer")).toHaveLength(0);
+    expect(f.app.cliHub.requests()).toHaveLength(2);
+  });
+
+  it("waits for the Codex input unblocked by a startup menu before sending the discussion note", async () => {
+    const { f, device, heard } = await ready();
+    const hub = f.app.cliHub, ref = "codex:boot", key = `${device.id}:${ref}`;
+    device.sessions([wire("boot", { engine: "codex", liveIn: "nexbot", terminal: "t2" })]);
+    await until(() => hub.session(key));
+    device.onOp = () => undefined;
+    const first = hub.send("owner", key, "initial input");
+    const sending = await until(() => device.ops("send")[0]);
+    device.send({ ...question("menu"), ref, tool: "TerminalPrompt" });
+    await until(() => hub.requests(key).length === 1);
+    const discussion = f.call("cli-agents/answer", { id: "menu", decision: "discuss" });
+    const answering = await until(() => device.ops("answer")[0]);
+    expect(answering.args.decision).toBe("deny");
+    device.send({ type: "cli.reply", opId: answering.opId, ok: true, result: { outcome: "denied_without_reason" } });
+    await until(() => heard.some(m => m.type === "request.resolved" && m.id === "menu"));
+    expect(device.ops("send")).toHaveLength(1);
+    device.onOp = () => ({ ok: true, result: { started: true, turn: 2 } });
+    device.send({ type: "cli.reply", opId: sending.opId, ok: true, result: { started: true, turn: 1 } });
+    await first;
+    expect((await discussion).status).toBe(200);
+    expect(device.ops("send").map(m => m.args.text)).toEqual(["initial input", "用户想先讨论，暂不执行，请等待用户的下一条消息。"]);
   });
 
   it.each(["send", "answer"])("lets a terminal choice unblock Codex while keeping both operations exclusive until settled (%s first)", async first => {

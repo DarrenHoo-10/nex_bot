@@ -2,6 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { openSelect } from "../ui/select-test-utils";
 import { isAbsoluteCwd } from "../../../shared/cli-agents";
 import type { BotLinkedSession, BotLinks } from "./BotWorkLinks";
 
@@ -207,8 +208,9 @@ describe("BotWorkLinks", () => {
   it("requires an absolute folder before adding a project", async () => {
     await render();
     await click(button("添加"));
-    const select = container.querySelector<HTMLSelectElement>('select[aria-label="设备"]')!;
-    expect([...select.options].map((option) => option.value)).toEqual(["mac"]);
+    const list = await openSelect(container);
+    expect([...list.querySelectorAll<HTMLElement>('[role="option"]')].map(option => option.dataset.value)).toEqual(["mac"]);
+    await click(button("设备"));
     expect([...container.querySelectorAll("datalist option")].map((option) => option.getAttribute("value"))).toEqual(["/Users/me/app", "/Users/me/app/web", "/Users/me/other"]);
     const folder = container.querySelector<HTMLInputElement>('input[aria-label="目录"]')!;
     await type(folder, "work/app");
@@ -247,13 +249,13 @@ describe("BotWorkLinks", () => {
     current = { projects: [], sessions: [], candidates: [], devices: initial === "empty" ? [] : current.devices };
     await render();
     await click(button("添加"));
-    const select = container.querySelector<HTMLSelectElement>('select[aria-label="设备"]')!;
+    const select = container.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="设备"]')!;
     const add = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
     expect(add.disabled).toBe(initial === "empty");
     await type(container.querySelector<HTMLInputElement>('input[aria-label="目录"]')!, "/srv/app");
     current = { ...current, devices: [{ id: "linux", name: "Linux", online: true }] };
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(select.value).toBe("linux");
+    expect(select.textContent).toBe("Linux");
     expect(add.disabled).toBe(false);
     await submit();
     expect(apiMock).toHaveBeenCalledWith("bots/projects/add", { botId: "bot-1", deviceId: "linux", cwd: "/srv/app" });
@@ -263,7 +265,9 @@ describe("BotWorkLinks", () => {
     current = { ...links(), devices: undefined };
     await render();
     await click(button("添加"));
-    expect([...container.querySelectorAll<HTMLOptionElement>('select[aria-label="设备"] option')].map((option) => option.value)).toEqual(["mac", "win"]);
+    const list = await openSelect(container);
+    expect([...list.querySelectorAll<HTMLElement>('[role="option"]')].map(option => option.dataset.value)).toEqual(["mac", "win"]);
+    await click(button("设备"));
     apiMock.mockImplementation(async (route: string) => {
       if (route === "bots/projects/add") throw new Error("该目录已归属其他 Agent");
       return route.startsWith("bots/links?") ? current : {};

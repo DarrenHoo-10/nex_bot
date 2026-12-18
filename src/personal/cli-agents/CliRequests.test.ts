@@ -130,7 +130,7 @@ describe("request cards in the workspace", () => {
     expect(card.textContent).toContain("rm -rf build");
     expect(card.getAttribute("data-state")).toBe("pending");
     expect([...card.querySelectorAll(".conversation-action")].map((button) => [button.textContent, button.getAttribute("data-tone")]))
-      .toEqual([["拒绝", "dark"], ["允许", "light"]]);
+      .toEqual([["先聊两句", "dark"], ["拒绝", "dark"], ["允许", "light"]]);
     expect(container.querySelector(".na-workspace-status")).toBeNull();
     expect(container.querySelector('.cli-pane-head [data-tone="waiting"]')).toBeNull();
     expect(container.querySelector('.cli-list [aria-current="true"] .cli-waiting-tag')?.textContent).toBe("等你处理");
@@ -161,7 +161,7 @@ describe("request cards in the workspace", () => {
     expect(cards[0].textContent).toContain("Edit");
     expect(cards[0].textContent).toContain("a.ts");
     expect(cards[0].querySelector(".na-island-queue-badge")).toBeNull();
-    expect([...cards[0].querySelectorAll(".conversation-action")].map((b) => b.textContent)).toEqual(["拒绝", "允许"]);
+    expect([...cards[0].querySelectorAll(".conversation-action")].map((b) => b.textContent)).toEqual(["先聊两句", "拒绝", "允许"]);
   });
 
   it("replaces the pending list of a session without touching the others", async () => {
@@ -228,6 +228,44 @@ describe("request cards in the workspace", () => {
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
     expect(button("本会话总是允许")).toBeNull();
     expect(container.querySelector(".cli-request-detail")).toBeNull();
+  });
+
+  it("discusses a permission without offering skip or a shortcut, then focuses the composer", async () => {
+    await open();
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "p", always: true })] });
+    expect(button("跳过")).toBeNull();
+    expect(button("先聊两句")?.hasAttribute("data-key")).toBe(false);
+    expect(button("本会话总是允许")?.hasAttribute("data-key")).toBe(false);
+    expect(button("允许")?.getAttribute("data-key")).toBe("↩");
+    await click(button("先聊两句"));
+    await flush();
+    expect(fixture.answerRequest).toHaveBeenCalledWith("p", "discuss", undefined, undefined);
+    expect(document.activeElement).toBe(container.querySelector(".cli-composer textarea"));
+  });
+
+  it.each(["discuss", "skip"])("discards partial choices on %s without confirming a question", async decision => {
+    await open();
+    await push({ type: "requests", key: KEY, requests: [questionRequest({ id: "q" })] });
+    await click(container.querySelector(".cli-request input"));
+    expect(button("先聊两句")).not.toBeNull();
+    expect(button("跳过")?.hasAttribute("data-key")).toBe(false);
+    await click(button(decision === "skip" ? "跳过" : "先聊两句"));
+    await flush();
+    expect(fixture.answerRequest).toHaveBeenCalledWith("q", decision, undefined, undefined);
+    expect(container.querySelector(".cli-request")?.getAttribute("data-state")).toBe("answered");
+    expect(button("跳过")).toBeNull();
+    if (decision === "discuss") expect(document.activeElement).toBe(container.querySelector(".cli-composer textarea"));
+  });
+
+  it("keeps Escape for minimizing and Enter for allowing once", async () => {
+    await open();
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "p", always: true })] });
+    const key = (name: string) => act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true })); });
+    await key("Escape");
+    expect(fixture.answerRequest).not.toHaveBeenCalled();
+    await click(container.querySelector(".na-request-minimized-pill"));
+    await key("Enter");
+    expect(fixture.answerRequest).toHaveBeenCalledWith("p", "allow", undefined, undefined);
   });
 
   it("answers deny", async () => {
@@ -310,11 +348,12 @@ describe("request cards in the workspace", () => {
     expect(container.querySelector(".na-island-other-input")).toBeNull();
     await click(container.querySelectorAll<HTMLInputElement>(".cli-request input")[0]);
     await advance();
-    // Step 2: optional 0-option question shows direct text input and "跳过"
+    // The primary action skips just this optional step. "跳过" dismisses the entire request.
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 3");
     expect(container.querySelector<HTMLInputElement>(".na-island-other-input")).not.toBeNull();
-    expect(button("跳过")!.hasAttribute("disabled")).toBe(false);
-    await click(button("跳过"));
+    expect(button("跳过本题")!.hasAttribute("disabled")).toBe(false);
+    await click(button("跳过本题"));
+    expect(fixture.answerRequest).not.toHaveBeenCalled();
     // Step 3: required 0-option question
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("3 / 3");
     expect(button("提交")!.hasAttribute("disabled")).toBe(true);
@@ -410,6 +449,19 @@ describe("request cards in the workspace", () => {
     await click(pill);
     expect(container.querySelector(".na-request-modal-overlay")).not.toBeNull();
     expect(container.querySelector<HTMLInputElement>(".cli-request input")!.checked).toBe(true);
+  });
+
+  it("offsets the request modal overlay below the pane header so the mobile back button stays clickable (U5)", async () => {
+    await open();
+    const head = container.querySelector<HTMLElement>("section.cli-pane > .cli-pane-head")!;
+    vi.spyOn(head, "getBoundingClientRect").mockReturnValue({
+      top: 0, left: 0, right: 390, bottom: 58, width: 390, height: 58, x: 0, y: 0, toJSON: () => ({}),
+    });
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "p-top-offset" })] });
+    const overlay = container.querySelector<HTMLElement>(".na-request-modal-overlay")!;
+    expect(overlay).not.toBeNull();
+    expect(overlay.style.getPropertyValue("--na-request-overlay-top")).toBe("58px");
+    expect(head.querySelector(".cli-back")).not.toBeNull();
   });
 
   it("expires a card whose time ran out", async () => {

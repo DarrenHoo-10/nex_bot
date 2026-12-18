@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { parse } from "yaml";
 import { buildFeishuAvatars } from "./build-feishu-avatars.mjs";
 import { stagePersonalComputerRuntime } from "./build-personal-computer.mjs";
+import { themeBootPlugin } from "../shared/theme-boot.ts";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const config = parse(readFileSync(path.join(root, "electron-builder.client.yml"), "utf8"));
 const { shell: htmlPreviewShell } = await import('./build-html-preview.mjs');
@@ -39,7 +40,7 @@ if (shellOnly) { console.log("Desktop client runtime prepared"); process.exit(0)
 const serverOutput = path.join(output, "server");
 mkdirSync(path.join(serverOutput, "core"), { recursive: true });
 if (["win32", "darwin", "linux"].includes(process.platform)) await stagePersonalComputerRuntime();
-await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
+await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss(), themeBootPlugin()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
 await buildFeishuAvatars(root, path.join(serverOutput, "ui"));
 const webVersion = config.extraMetadata.version;
 if (typeof webVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(webVersion)) throw new Error("Invalid NexBot release version");

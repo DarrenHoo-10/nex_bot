@@ -2,18 +2,18 @@ import SwiftUI
 import NexClientKit
 
 /// Tone-styled approval request card (used inline on iPad and inside a bottom sheet on phone).
-/// Action order matches `request-cards.css`: 拒绝 · 始终允许 · 允许一次 (ink). No keyboard shortcut hints on iOS.
+/// Action order matches `request-cards.css`: 先聊两句 · 拒绝 · 始终允许 · 允许一次 (ink). No keyboard shortcut hints on iOS.
 struct ApprovalCard: View {
     let approval: Approval
     var botName = ""
     var jobTitle: String? = nil
     var embeddedInSheet = false
-    let decide: (Bool, Bool) async -> Void
+    let decide: (ToolApprovalDecision) async -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pendingAction: Action?
     @State private var showArguments = false
 
-    private enum Action { case allowOnce, allowAlways, deny }
+    private typealias Action = ToolApprovalDecision
     private var busy: Bool { pendingAction != nil }
 
     private var heading: String {
@@ -26,7 +26,7 @@ struct ApprovalCard: View {
             NexBotPlanCard(
                 plan: plan,
                 onDecide: { allow in
-                    await decide(allow, false)
+                    await decide(allow ? .allowOnce : .deny)
                 }
             )
         } else {
@@ -65,7 +65,7 @@ struct ApprovalCard: View {
                     .foregroundStyle(Theme.muted)
                     .padding(.vertical, 2)
                 }
-                .iosTonePress(.button)
+                .chatPress()
                 if showArguments {
                     ScrollView([.vertical, .horizontal]) {
                         Text(details)
@@ -79,15 +79,16 @@ struct ApprovalCard: View {
                     .transition(.opacity)
                 }
             }
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                actionButton("拒绝", action: .deny, style: .quiet) { run(false, action: .deny) }
+            OutlineFlow(spacing: 6, trailing: true) {
+                actionButton("先聊两句", action: .discuss, style: .quiet)
+                actionButton("拒绝", action: .deny, style: .quiet)
                 if approval.canRemember {
-                    actionButton("始终允许", action: .allowAlways, style: .secondary) { run(true, remember: true, action: .allowAlways) }
+                    actionButton("始终允许", action: .allowAlways, style: .secondary)
                 }
-                actionButton("允许一次", action: .allowOnce, style: .primary) { run(true, action: .allowOnce) }
+                actionButton("允许一次", action: .allowOnce, style: .primary)
             }
             .disabled(busy)
+            .chatFeedback(.confirmation, trigger: busy) { _, started in started }
             .padding(.top, 4)
         }
         .padding(embeddedInSheet ? 16 : 14)
@@ -97,7 +98,7 @@ struct ApprovalCard: View {
 
     private enum ButtonKind { case quiet, secondary, primary }
 
-    private func actionButton(_ title: String, action: Action, style: ButtonKind, perform: @escaping @MainActor () -> Void) -> some View {
+    private func actionButton(_ title: String, action: Action, style: ButtonKind) -> some View {
         let isThisBusy = pendingAction == action
         let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
         let fg: Color = switch style {
@@ -110,7 +111,7 @@ struct ApprovalCard: View {
         case .secondary: Theme.secondary
         case .primary: Theme.ink
         }
-        return Button { perform() } label: {
+        return Button { run(action) } label: {
             ZStack {
                 Text(title)
                     .font(Theme.font(13, weight: style == .primary ? .semibold : .medium))
@@ -121,7 +122,7 @@ struct ApprovalCard: View {
                 }
             }
             .foregroundStyle(fg)
-            .padding(.horizontal, style == .primary ? 14 : 12)
+            .padding(.horizontal, style == .primary ? 12 : 8)
             .frame(height: 36)
             .background(bg, in: shape)
             .overlay {
@@ -131,7 +132,7 @@ struct ApprovalCard: View {
             }
             .contentShape(shape)
         }
-        .iosTonePress(.button)
+        .chatPress()
         .opacity(busy && !isThisBusy ? 0.55 : 1)
     }
 
@@ -146,10 +147,10 @@ struct ApprovalCard: View {
         return prettyJSON(.object(object)) ?? approval.argumentsText
     }
 
-    private func run(_ allow: Bool, remember: Bool = false, action: Action) {
+    private func run(_ action: Action) {
         pendingAction = action
         Task {
-            await decide(allow, remember)
+            await decide(action)
             pendingAction = nil
         }
     }

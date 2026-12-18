@@ -421,7 +421,7 @@ describe("dispatches", () => {
     expect(L.ownerOf(k1)).toEqual({ botId: a, origin: "linked" });
     await expect(L.send(caller(a), k1, { text: "又一单", title: "二单" }, deliver)).rejects.toThrow("该会话已有进行中的派活「一单」");
     expect(await L.send(caller(a), k1, { text: "补充" }, deliver)).toEqual({ sent: true, key: k1, dispatchId: first.dispatchId });
-    expect(L.listFor(a, f.app.cliHub.list().sessions).find((entry) => entry.session.key === k1)?.dispatch).toEqual({ title: "一单", status: "running", reworks: 0 });
+    expect(L.listFor(a, f.app.cliHub.list().sessions).find((entry) => entry.session.key === k1)?.dispatch).toEqual({ dispatchId: first.dispatchId, title: "一单", status: "running", reworks: 0 });
 
     // a definite failure removes the dispatch and the link it made; an unknown outcome keeps them
     await expect(L.send(caller(a), k2, { text: "x", title: "失败单" }, async () => { throw new CliOpError("not_found"); })).rejects.toThrow();
@@ -2137,6 +2137,10 @@ describe("PR #33 residual fixes", () => {
 
     deliver.mockClear();
     const callFromA = { bot_id: a, task_id: taskA, conversation_id: convA };
+    const unbound = { bot_id: a, task_id: null, conversation_id: convA };
+    await expect(f.links.send(unbound, k1, { text: "旧单补充", dispatchId: idA }, deliver)).rejects.toThrow("派活已变更");
+    await expect(f.links.review(unbound, { key: k1, verdict: "cancelled", dispatchId: idA }, deliver)).rejects.toThrow("派活已变更");
+    expect(f.dispatch(idB)?.status).toBe("running");
     for (const args of [
       { key: k1, verdict: "cancelled" },
       { key: k1, verdict: "accepted" },
@@ -2166,7 +2170,7 @@ describe("PR #33 residual fixes", () => {
     expect(deliver).not.toHaveBeenCalled();
 
     // B's own delivery task can still review B normally.
-    expect(await f.links.review({ bot_id: a, task_id: taskB, conversation_id: convA }, { key: k1, verdict: "accepted" }, deliver))
+    expect(await f.links.review({ bot_id: a, task_id: taskB, conversation_id: convA }, { key: k1, verdict: "accepted", dispatchId: idB }, deliver))
       .toEqual({ reviewed: true, key: k1, dispatchId: idB, status: "accepted" });
     expect(f.dispatch(idB)?.status).toBe("accepted");
 

@@ -13,8 +13,6 @@ enum IOSToneMotion {
     static let standard = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.22)
     static let overlay = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.30)
     static let tactile = Animation.timingCurve(0.22, 1.08, 0.36, 1, duration: 0.38)
-    static let pressIn = Animation.easeOut(duration: 0.09)
-    static let pressOut = Animation.spring(response: 0.22, dampingFraction: 0.76)
     static let fade = Animation.easeOut(duration: 0.16)
 
     static func animation(_ curve: Animation = IOSToneMotion.standard, reduceMotion: Bool) -> Animation {
@@ -209,40 +207,6 @@ struct IOSToneComposerSurface: ViewModifier {
     }
 }
 
-// MARK: - Press feedback
-
-/// Tactile press scale (button 0.96, row 0.985, icon/send 0.94). Uses opacity fade only under Reduce Motion.
-struct IOSTonePressButtonStyle: ButtonStyle {
-    enum Kind {
-        case button
-        case row
-        case icon
-
-        var scale: CGFloat {
-            switch self {
-            case .button: 0.96
-            case .row: 0.985
-            case .icon: 0.94
-            }
-        }
-    }
-
-    var kind: Kind = .button
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed && isEnabled
-        configuration.label
-            .scaleEffect(reduceMotion || !pressed ? 1 : kind.scale)
-            .opacity(reduceMotion && pressed ? 0.72 : 1)
-            .animation(
-                reduceMotion ? IOSToneMotion.fade : (pressed ? IOSToneMotion.pressIn : IOSToneMotion.pressOut),
-                value: pressed
-            )
-    }
-}
-
 // MARK: - Completion checkmark
 
 /// Solid circular completion checkmark: ink in light mode, green in dark mode (`Theme.done` / `Theme.onDone`).
@@ -302,12 +266,13 @@ struct IOSToneSegmentedControl<Item: Hashable & Identifiable>: View {
                         }
                         .contentShape(inner)
                 }
-                .buttonStyle(IOSTonePressButtonStyle(kind: .row))
+                .chatPress(.row)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(3)
         .iosToneInset(outer)
+        .chatFeedback(.selection, trigger: selection)
     }
 }
 
@@ -455,8 +420,8 @@ extension View {
         modifier(IOSToneComposerSurface(focused: focused, dictation: dictation))
     }
 
-    func iosTonePress(_ kind: IOSTonePressButtonStyle.Kind = .button) -> some View {
-        buttonStyle(IOSTonePressButtonStyle(kind: kind))
+    func iosTonePress(_ kind: TonePressTarget = .button) -> some View {
+        buttonStyle(TonePressStyle(kind))
     }
 
     func iosToneConfirmSheet(
@@ -501,5 +466,19 @@ extension View {
                 onConfirm: { onConfirm(value) }
             )
         }
+    }
+}
+
+/// Keep the sheet legible even if the app appearance changes while it is open.
+struct PhoneWorkspaceSheet: ViewModifier {
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
+
+    func body(content: Content) -> some View {
+        content
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(Theme.canvas)
+            .preferredColorScheme(AppAppearance(rawValue: appearance)?.colorScheme)
     }
 }

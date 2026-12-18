@@ -1,4 +1,5 @@
 import { DictationButton } from "../dictation/DictationButton";
+import { Select } from "../ui";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight, GitBranch } from "lucide-react";
@@ -760,7 +761,9 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
             }
             setPanel(null); draftRef.current?.focus();
           }}/>}
-        {panel==="model"&&review?<><label>模型<select aria-label="模型" value={model} onChange={e=>configure(e.target.value,effort)}>{(review.models[session.engine]??[]).map(m=><option key={m}>{m}</option>)}</select></label><label>推理强度<select aria-label="推理强度" value={effort} onChange={e=>configure(model!,e.target.value)}><option>标准</option><option>高</option></select></label></>:null}
+        {panel==="model"&&review?<><label>模型<Select aria-label="模型" value={model} onChange={value => configure(value, effort)}
+          options={(review.models[session.engine] ?? []).map(value => ({ value, label: value }))}/></label><label>推理强度<Select aria-label="推理强度" value={effort} onChange={value => configure(model, value)}
+          options={[{ value: "标准", label: "标准" }, { value: "高", label: "高" }]}/></label></>:null}
         {panel === "notes" ? (
           <div className="na-notes-list" role="list" aria-label="注释列表">
             {notes.map((n, index) => {

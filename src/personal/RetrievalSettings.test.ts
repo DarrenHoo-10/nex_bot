@@ -2,6 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { chooseOption } from "./ui/select-test-utils";
 import type { RetrievalView } from "./RetrievalSettings";
 
 const f = vi.hoisted(() => ({ api: vi.fn() }));
@@ -69,7 +70,8 @@ it("sends the rerank format and shows the server's reason when the test request 
   f.api.mockResolvedValueOnce(initial);
   await render();
   f.api.mockRejectedValueOnce(new Error("测试请求失败：重排服务返回 500"));
-  fill(form("重排模型"), { baseUrl: "https://rerank.example/v1", model: "", format: "tei" });
+  fill(form("重排模型"), { baseUrl: "https://rerank.example/v1", model: "" });
+  await chooseOption(form("重排模型"), "tei");
   await submit(form("重排模型"));
   expect(f.api).toHaveBeenLastCalledWith("memory/retrieval", { kind: "rerank", version: 0, enabled: true, baseUrl: "https://rerank.example/v1", model: "", apiKey: "", format: "tei" });
   expect(host.querySelector('[role="alert"]')!.textContent).toBe("测试请求失败：重排服务返回 500");

@@ -1,5 +1,6 @@
 import type { CliItem, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import type { CliWorkbenchSession } from "./api";
+import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
 import { isLaunchKey } from "./launch-key";
 import { requestBody } from "./notifications";
 import { pendingOf, type RequestStore } from "./requests";
@@ -14,10 +15,12 @@ export interface FloatRow {
   tone: FloatTone;
   label: string;
   request?: CliRequestView;
+  /** undefined before a snapshot (including legacy Core), null for a quiet session. */
+  attention?: CliAttentionView | null;
 }
 
 export function floatRows(sessions: readonly CliSessionView[], tree: readonly CliWorkbenchSession[], store: RequestStore,
-  now: number, workerName: (key: CliSessionKey) => string | undefined): FloatRow[] {
+  now: number, workerName: (key: CliSessionKey) => string | undefined, attention?: AttentionSnapshot): FloatRow[] {
   const metadata = new Map(tree.map(row => [row.sessionKey, row]));
   const rows: FloatRow[] = [];
   for (const session of sessions) {
@@ -26,8 +29,13 @@ export function floatRows(sessions: readonly CliSessionView[], tree: readonly Cl
     const pending = pendingOf(store, key, now);
     const shown = askedSession(session, pending.length);
     const request = session.online ? pending[0]?.view : undefined;
-    const label = request?.kind === "question" ? "等你选择" : request?.kind === "permission" ? "等你批准" : sessionStatusLabel(shown);
-    rows.push({ session, key, title: listTitle(session, meta?.title, workerName(key)), tone: sessionTone(shown), label, request });
+    const view = attention?.byKey.get(key);
+    const tone = view?.counted ? "waiting" : sessionTone(shown);
+    const label = request?.kind === "question" ? "等你选择" : request?.kind === "permission" ? "等你批准"
+      : view?.phase === "error" ? "出错" : view?.phase === "decide" ? "待你决定"
+      : view?.phase === "asked" ? "在问你" : sessionStatusLabel(shown);
+    rows.push({ session, key, title: listTitle(session, meta?.title, workerName(key)), tone, label, request,
+      attention: attention ? view ?? null : undefined });
   }
   return rows.sort((a, b) => b.session.lastActivityAt - a.session.lastActivityAt);
 }
@@ -48,7 +56,7 @@ export function replyPreview(items: readonly CliItem[], since: number) {
   if (text) return { id: reply.id, text: text.length > 80 ? text.slice(0, 79) + "…" : text };
 }
 
-type Observation = { tone: FloatTone; at: number; since: number; requestId?: string };
+type Observation = { tone: FloatTone; at: number; since: number; requestId?: string; result?: number; hasSnapshot: boolean };
 export type FloatSignal = { key: CliSessionKey; kind: "waiting"; text: string }
   | { key: CliSessionKey; kind: "ended" | "check"; since: number; text: string };
 
@@ -61,16 +69,26 @@ export class FloatTracker {
   observe(rows: readonly FloatRow[]): FloatSignal[] {
     const next = new Map<CliSessionKey, Observation>();
     const signals: FloatSignal[] = [];
-    for (const { key, session, tone, request, label } of rows) {
+    for (const { key, session, tone, request, label, attention } of rows) {
       const old = this.previous?.get(key);
       const at = session.lastActivityAt;
       const since = old?.tone === "running" ? old.since : old?.at ?? at;
-      next.set(key, { tone, at, since, requestId: request?.id ?? old?.requestId });
+      const result = isUnreadResult(attention?.phase) || attention?.phase === "error" || attention?.phase === "decide"
+        ? attention?.since : undefined;
+      next.set(key, { tone, at, since, requestId: request?.id ?? old?.requestId, result, hasSnapshot: attention !== undefined });
       if (!this.previous || tone === "offline") continue;
       if (tone === "waiting") {
         const fresh = request && request.id !== old?.requestId && request.createdAt >= this.openedAt;
         const waiting = old && old.tone !== "waiting" && old.tone !== "offline" && session.state === "waiting";
-        if (fresh || (waiting && !request)) signals.push({ key, kind: "waiting", text: request ? requestPreview(request) : label });
+        const actionable = old?.hasSnapshot && result !== undefined && old.result !== result;
+        if (fresh || ((waiting || actionable) && !request)) signals.push({ key, kind: "waiting", text: request ? requestPreview(request) : label });
+      } else if (attention !== undefined) {
+        // Core owns grace, read state and coordinator routing. A raw transition
+        // to idle cannot announce a new result once we have an attention feed.
+        if (old?.hasSnapshot && result !== undefined && result !== old.result) {
+          signals.push({ key, kind: "ended", since: old.since, text: attention?.phase === "asked" ? label
+            : tone === "stopped" ? "会话已停止" : "本轮已结束" });
+        }
       } else if (old?.tone === "running" && (tone === "idle" || tone === "stopped")) {
         signals.push({ key, kind: "ended", since, text: tone === "idle" ? "本轮已结束" : "会话已停止" });
       } else if (old && (old.tone === "idle" || old.tone === "waiting") && tone === "idle" && at > old.at && at >= this.openedAt) {

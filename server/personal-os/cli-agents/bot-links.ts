@@ -26,6 +26,7 @@ import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { isHumanSendActor, type CliInputGuard } from "./attention.ts";
 import { CliOpError, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
 import { LEADING_BOT_SENDER_HEADER } from "./sender-label.ts";
+import { UNCLAIMED_TEAM_RUN } from "./team-links.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
 /** How long after a turn end the cache gets to receive the closing text (as the supervisor waits). */
@@ -760,13 +761,13 @@ export class BotLinks {
     const scoped = this.mainBotId() !== botId && snap.projects.some((project) => project.botId === botId);
     const names = new Map(this.store.all("SELECT id,name FROM bots WHERE status='active'").map((row) => [String(row.id), String(row.name)]));
     const open = new Map<string, Row>();
-    for (const row of this.store.all(`SELECT session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
-    const out: Array<{ session: CliSessionView; owner?: { botId: string; name: string }; dispatch?: { title: string; status: string; reworks: number } }> = [];
+    for (const row of this.store.all(`SELECT id,session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
+    const out: Array<{ session: CliSessionView; owner?: { botId: string; name: string }; dispatch?: { dispatchId: string; title: string; status: string; reworks: number } }> = [];
     for (const session of sessions) {
       const owner = snap.owner(session.key, session.deviceId, session.cwd);
       if (scoped && owner?.botId !== botId) continue;
       const row = open.get(session.key);
-      out.push({ session, ...(owner ? { owner: { botId: owner.botId, name: names.get(owner.botId) ?? "" } } : {}), ...(row ? { dispatch: { title: String(row.title), status: String(row.status), reworks: Number(row.rework_count) } } : {}) });
+      out.push({ session, ...(owner ? { owner: { botId: owner.botId, name: names.get(owner.botId) ?? "" } } : {}), ...(row ? { dispatch: { dispatchId: String(row.id), title: String(row.title), status: String(row.status), reworks: Number(row.rework_count) } } : {}) });
     }
     return out;
   }
@@ -902,6 +903,7 @@ export class BotLinks {
     const textBody = typeof args.text === "string" ? args.text : "";
     const hash = textBody.trim() ? dispatchPromptHash(textBody) : null;
     const definite = (error: unknown) => !(error instanceof CliOpError && error.code === "unknown");
+    if (title && args.dispatchId !== undefined) throw new Error("新派活不能指定 dispatchId");
     this.expireStale();
     if (title) {
       const task = this.store.get("SELECT conversation_id,authorized_session_id FROM tasks WHERE id=?", call.task_id);
@@ -955,6 +957,7 @@ export class BotLinks {
       const latest = active ?? this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND bot_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", key, botId);
       // A follow-up to running work moves the turn it waits for; an answer to a question reopens the dispatch.
       const open = latest && (latest.status === "running" || latest.status === "needs_user") ? latest : undefined;
+      if (args.dispatchId !== undefined && args.dispatchId !== open?.id) throw new Error("派活已变更，请重新确认 dispatchId");
       if (!open) return { touched: undefined as Row | undefined, written: undefined as { afterTurn: number; sentAt: number } | undefined };
       const at = Math.max(this.clock(), Number(open.sent_at) + 1);
       const base = this.turnBase(key);
@@ -1024,6 +1027,7 @@ export class BotLinks {
         row = candidate;
       }
       if (row.bot_id !== botId) throw new Error(`这一单由 ${this.name(String(row.bot_id))} 派出，只有它能验收`);
+      if (args.dispatchId !== undefined && args.dispatchId !== row.id) throw new Error("派活已变更，请重新确认 dispatchId");
       const dispatchId = String(row.id), at = this.clock();
       if (verdict === "cancelled") {
         const changed = this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=? AND status IN ${ACTIVE}`, at, dispatchId).changes;
@@ -1140,7 +1144,8 @@ export class BotLinks {
     return Boolean(this.store.get(
       `SELECT 1 FROM bot_cli_dispatches d JOIN cli_team_runs r ON r.lead_key=d.session_key
        WHERE d.id=? AND r.status IN ('active','paused')
-         AND (d.team_runs_json IS NULL OR r.id IN (SELECT json_extract(value,'$.id') FROM json_each(d.team_runs_json)))
+         AND CASE WHEN d.team_runs_json IS NULL THEN ${UNCLAIMED_TEAM_RUN}
+             ELSE r.id IN (SELECT json_extract(value,'$.id') FROM json_each(d.team_runs_json)) END
        LIMIT 1`,
       dispatchId,
     ));
@@ -1152,7 +1157,7 @@ export class BotLinks {
     return this.store.get(
       `SELECT r.id,r.status,r.summary FROM bot_cli_dispatches d JOIN cli_team_runs r ON r.lead_key=d.session_key
        WHERE d.id=? AND r.status IN ('finished','cancelled') AND (? IS NULL OR r.id=?)
-         AND CASE WHEN d.team_runs_json IS NULL THEN COALESCE(r.finished_at,r.updated_at)>=d.sent_at
+         AND CASE WHEN d.team_runs_json IS NULL THEN COALESCE(r.finished_at,r.updated_at)>=d.sent_at AND ${UNCLAIMED_TEAM_RUN}
              ELSE r.id IN (SELECT json_extract(value,'$.id') FROM json_each(d.team_runs_json)
                            WHERE json_extract(value,'$.round')=d.rework_count) END
        ORDER BY CASE WHEN d.team_runs_json IS NULL THEN COALESCE(r.finished_at,r.updated_at) ELSE r.rowid END DESC,
@@ -1197,7 +1202,8 @@ export class BotLinks {
       const key = run.leadKey;
       if (checked.has(key)) continue;
       const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status='running'", key);
-      if (!row || !this.latestEndedTeamRun(String(row.id), run.id)) continue;
+      if (!row || (run.dispatchId !== undefined && run.dispatchId !== row.id)
+        || !this.latestEndedTeamRun(String(row.id), run.id)) continue;
       checked.add(key);
       this.onTeamEnded(key, row);
     }

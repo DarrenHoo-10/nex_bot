@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { Select } from "../ui";
 import { X } from "lucide-react";
 import { userErrorText } from "../../lib/http-errors";
 import { api } from "../api";
@@ -162,11 +163,9 @@ function AgentWorkLinks({ botId, onChanged, onOpenSession }: BotWorkLinksProps) 
       onClick={() => draft ? setDraft(undefined) : openDraft()}>添加</button></h2>
     <div className="bot-link-block is-projects">
       {draft ? <form className="bot-link-form" onSubmit={(event) => void submitDraft(event)}>
-        <select aria-label="设备" value={deviceId} disabled={busy || !devices.length}
-          onChange={(event) => setDraft({ ...draft, deviceId: event.target.value })}>
-          {devices.length ? devices.map((device) => <option key={device.id} value={device.id}>{device.online ? device.name : `${device.name}（离线）`}</option>)
-            : <option value="">没有设备</option>}
-        </select>
+        <Select aria-label="设备" value={deviceId} disabled={busy || !devices.length}
+          onChange={value => setDraft({ ...draft, deviceId: value })} placeholder="没有设备"
+          options={devices.map(device => ({ value: device.id, label: device.online ? device.name : `${device.name}（离线）` }))}/>
         <input aria-label="目录" placeholder="项目目录的绝对路径" list={listId} value={draft.cwd} disabled={busy} spellCheck={false} autoComplete="off"
           aria-invalid={draft.error ? true : undefined} onChange={(event) => setDraft({ ...draft, cwd: event.target.value, error: undefined })}/>
         <datalist id={listId}>{suggestedCwds().map((cwd) => <option key={cwd} value={cwd}/>)}</datalist>

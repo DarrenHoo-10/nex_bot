@@ -234,10 +234,14 @@
 }
 
 /* ---------- Switches: ink when on, thumb springs; segmented troughs are recessed ---------- */
-.cli-app .cli-switch { background: var(--switch-track); transition: background-color 200ms var(--ease-out); }
-.cli-app .cli-switch::after { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); transition: translate 320ms var(--ease-tactile), transform 320ms var(--ease-tactile); }
-.cli-app .cli-switch[aria-checked="true"] { background: var(--primary); }
-.cli-app .cli-switch[aria-checked="true"]::after { background: var(--primary-foreground); }
+.cli-app .cli-switch,
+.cli-term-options .cli-switch { background: var(--switch-track); transition: background-color 200ms var(--ease-out); }
+.cli-app .cli-switch::after,
+.cli-term-options .cli-switch::after { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); transition: translate 320ms var(--ease-tactile), transform 320ms var(--ease-tactile); }
+.cli-app .cli-switch[aria-checked="true"],
+.cli-term-options .cli-switch[aria-checked="true"] { background: var(--primary); }
+.cli-app .cli-switch[aria-checked="true"]::after,
+.cli-term-options .cli-switch[aria-checked="true"]::after { background: var(--primary-foreground); }
 .rk-workspace .lib-switch { background: var(--trough); box-shadow: var(--recessed); border-radius: 999px; }
 .rk-workspace .lib-switch button { border-radius: 999px; }
 

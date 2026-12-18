@@ -1,7 +1,8 @@
 import {useContext,useEffect,useMemo,useRef,useState} from "react";
 import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
 import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
-import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
+import {AGENT_LABEL,terminalBlocker,folderLabel,samePath,worktreeName} from "./session-model";
+import { terminalLabels } from "./terminal-i18n";
 import { sessionActivity, type ActivityEntry } from "../../../shared/cli-session-activity";
 import {useReview} from "./WorkbenchReview";
 import type { SavedSessionSummary } from "../../../shared/cli-timeline";
@@ -137,6 +138,7 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
     : linked ?? (branch ? "主工作树" : "");
   const deviceName = device?.name?.trim() || session.deviceId;
   const deviceOnline = device ? device.online : session.online;
+  const labels = terminalLabels(), blocker = terminalBlocker(session);
   return <aside className="na-info" aria-label="工作区信息">
     {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}
     <section className="na-info-card" aria-label="会话概览">
@@ -163,7 +165,7 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
       {(activity.todos.length + activity.agents.length + activity.jobs.length > 0) && <div className="na-info-activity"><ActivityGroup title="待办" entries={activity.todos} icon={ListChecks}/>
         <ActivityGroup title="子代理" entries={activity.agents} icon={Network}/><ActivityGroup title="后台任务" entries={activity.jobs} icon={Activity} compact/></div>}
       {onTerminalOpen && <footer>
-        <button disabled={!canAttach(session)} title={canAttach(session)?"连接当前会话的终端":"当前会话没有可连接的终端"} onClick={onTerminalOpen}><SquareTerminal size={15}/>打开远程终端</button>
+        <button type="button" disabled={!!blocker} title={blocker ? labels[blocker] : labels.open} onClick={onTerminalOpen}><SquareTerminal size={15}/>{labels.open}</button>
       </footer>}
     </section>
   </aside>;

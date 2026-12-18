@@ -30,6 +30,7 @@ struct ComposerView: View {
     let botName: String
     @Binding var quote: QuoteDraft?
     @Binding var menu: ComposerMenu?
+    @FocusState.Binding var composerFocused: Bool
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var dictation = DictationController()
@@ -54,7 +55,7 @@ struct ComposerView: View {
     @State private var suppressPasteDetect = false
     @State private var lastDraftBotID = ""
     @State private var revokingRule = false
-    @FocusState private var composerFocused: Bool
+    @State private var composerInput = ComposerInput()
 
     private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
@@ -104,12 +105,12 @@ struct ComposerView: View {
                     if case .acceptedSyncFailed = conversation.sendStatus {
                         Button("重新同步") { Task { await workspace.refresh() } }
                             .font(.footnote.weight(.medium))
-                            .iosTonePress(.button)
+                            .chatPress()
                             .foregroundStyle(Theme.brandInk)
                     } else if conversation.sendStatus != nil && canSend {
                         Button("重试") { Task { await send() } }
                             .font(.footnote.weight(.medium))
-                            .iosTonePress(.button)
+                            .chatPress()
                             .foregroundStyle(Theme.brandInk)
                     }
                 }
@@ -146,20 +147,17 @@ struct ComposerView: View {
                 }
                 DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                     VStack(spacing: 0) {
-                        TextField(conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…", text: $conversation.draft, axis: .vertical)
-                            .focused($composerFocused)
-                            .lineLimit(2...6)
-                            .textFieldStyle(.plain)
-                            .font(Theme.font(14))
-                            .frame(minHeight: 34, alignment: .topLeading)
-                            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+                        ChatComposerField(
+                            prompt: conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…",
+                            text: $conversation.draft, focus: $composerFocused, input: composerInput
+                        )
                             .accessibilityLabel("发送给 Agent 的消息")
                             .onChange(of: conversation.draft) { oldText, newText in
                                 showMentionsDismissed = false
                                 menu = nil
                                 if suppressPasteDetect {
                                     suppressPasteDetect = false
-                                } else if lastDraftBotID == botID, !dictating,
+                                } else if lastDraftBotID == botID, !dictating, !(composerFocused && composerInput.composing),
                                           let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
                                     suppressPasteDetect = true
                                     conversation.draft = oldText
@@ -176,7 +174,7 @@ struct ComposerView: View {
                                 onSend: { Task { await send() } },
                                 onError: { actionError = $0 }
                             )
-                        HStack(spacing: 6) {
+                        HStack(spacing: 2) {
                             Button { toggle(.add) } label: {
                                 Image(systemName: "plus")
                                     .font(.system(size: 17, weight: .medium))
@@ -188,14 +186,14 @@ struct ComposerView: View {
                                     )
                                     .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                             }
-                            .iosTonePress(.icon)
+                            .chatPress(.icon)
                             .disabled(conversation.isSending || conversation.isUploadingAttachments)
                             .accessibilityLabel("添加文件或指令")
 
                             Button { menu = nil; showModels = true } label: {
                                 modelTriggerLabel
                             }
-                            .iosTonePress(.button)
+                            .chatPress()
                             .disabled(bot == nil || conversation.isSending)
 
                             Spacer(minLength: 4)
@@ -210,7 +208,7 @@ struct ComposerView: View {
 
                             sendActionButton
                         }
-                        .padding(.horizontal, 10).padding(.bottom, 8)
+                        .padding(.horizontal, 5).padding(.bottom, 3)
                     }
                 }
             }
@@ -271,6 +269,12 @@ struct ComposerView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(IOSToneRadius.xl)
+        }
+        .onChange(of: nav.composerFocusBotID == botID, initial: true) { _, requested in
+            if requested {
+                nav.composerFocusBotID = nil
+                composerFocused = true
+            }
         }
         .onAppear {
             lastDraftBotID = botID
@@ -343,7 +347,7 @@ struct ComposerView: View {
 
     /// Three-state Tone send button: idle (muted gray), ready (ink), running (stop square).
     @ViewBuilder private var sendActionButton: some View {
-        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+        let shape = Circle()
         let isStop = sendState == .stop
         let isActive = sendState != .idle
         let stopDisabled = stopping || allCancelling || workspace.connection == .resyncing
@@ -376,7 +380,7 @@ struct ComposerView: View {
             .background(isActive ? Theme.ink : Theme.secondary, in: shape)
             .contentShape(shape)
         }
-        .iosTonePress(.icon)
+        .chatPress(.icon)
         .disabled(isStop ? stopDisabled : !canSend)
         .opacity(isStop && stopDisabled ? 0.55 : 1)
         .animation(IOSToneMotion.animation(IOSToneMotion.standard, reduceMotion: reduceMotion), value: sendState)
@@ -392,7 +396,7 @@ struct ComposerView: View {
             Text("回复后台任务：\(job.title)").font(.caption.weight(.semibold)).foregroundStyle(Theme.identityAccent).lineLimit(1)
             Spacer(minLength: 4)
             Button { conversation.replyJob = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
-                .buttonStyle(.plain).accessibilityLabel("取消回复")
+                .chatPress(.icon).accessibilityLabel("取消回复")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .iosToneInset(radius: IOSToneRadius.md)
@@ -408,7 +412,7 @@ struct ComposerView: View {
             }
             Spacer(minLength: 4)
             Button { self.quote = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
-                .buttonStyle(.plain).accessibilityLabel("取消引用")
+                .chatPress(.icon).accessibilityLabel("取消引用")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .iosToneInset(radius: IOSToneRadius.md)
@@ -429,7 +433,7 @@ struct ComposerView: View {
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
                 }
-                .iosTonePress(.row)
+                .chatPress(.row)
             }
         }
         .iosToneFloatingSurface(radius: IOSToneRadius.lg)
@@ -455,7 +459,7 @@ struct ComposerView: View {
             .padding(.horizontal, 12).padding(.vertical, 11)
             .contentShape(Rectangle())
         }
-        .iosTonePress(.row)
+        .chatPress(.row)
         .disabled(disabled)
         .opacity(disabled ? 0.4 : 1)
     }
@@ -535,7 +539,7 @@ struct ComposerView: View {
                     .background(option == mode ? Theme.wash : Color.clear)
                     .contentShape(Rectangle())
                 }
-                .iosTonePress(.row)
+                .chatPress(.row)
                 .accessibilityLabel(option.title).accessibilityAddTraits(option == mode ? .isSelected : [])
             }
             let rules = workspace.approvalRules(botID: conversation.botID)
@@ -629,7 +633,7 @@ struct ComposerView: View {
                             }
                         }
                 }
-                .iosTonePress(.button)
+                .chatPress()
                 .accessibilityLabel(file.canRetry ? "重试上传 \(file.name)" : "查看图片 \(file.name)")
             } else { ComposerImagePlaceholder(uploading: file.isUploading) }
             Button { conversation.removeAttachment(file) } label: {
@@ -637,8 +641,9 @@ struct ComposerView: View {
                     .foregroundStyle(.white).frame(width: 26, height: 26)
                     .background(Color.black.opacity(0.75), in: Circle())
                     .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2))
+                    .frame(width: 44, height: 44, alignment: .topTrailing)
             }
-            .iosTonePress(.icon).disabled(conversation.isSending).offset(x: 5, y: -5)
+            .chatPress(.icon).disabled(conversation.isSending).offset(x: 5, y: -5)
             .accessibilityLabel("移除 \(file.name)")
         }.padding(5)
     }
@@ -669,7 +674,7 @@ struct ComposerView: View {
             Button { conversation.removeAttachment(file) } label: {
                 Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain).disabled(conversation.isSending)
+            .chatPress(.icon).disabled(conversation.isSending)
             .accessibilityLabel("移除 \(file.name)")
         }
         .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 4)
@@ -842,7 +847,7 @@ private struct IOSComposerVideoTile: View {
                     }
                 }
             }
-            .iosTonePress(.button)
+            .chatPress()
             .accessibilityLabel(file.canRetry ? "重试上传 \(file.name)" : "预览视频 \(file.name)")
 
             Button { conversation.removeAttachment(file) } label: {
@@ -850,8 +855,9 @@ private struct IOSComposerVideoTile: View {
                     .foregroundStyle(.white).frame(width: 26, height: 26)
                     .background(Color.black.opacity(0.75), in: Circle())
                     .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2))
+                    .frame(width: 44, height: 44, alignment: .topTrailing)
             }
-            .iosTonePress(.icon).disabled(conversation.isSending).offset(x: 5, y: -5)
+            .chatPress(.icon).disabled(conversation.isSending).offset(x: 5, y: -5)
             .accessibilityLabel("移除 \(file.name)")
         }
         .padding(5)

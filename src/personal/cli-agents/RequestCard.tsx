@@ -5,7 +5,7 @@
 // Questions go one at a time (docs/plans/2026-12-16-tone-ui-redesign.md §9.4): the next one slides
 // in as the card eases to its height, the step number rolls, a single choice shows its pick before
 // moving on, and a free answer is always the last row. Enter takes the primary action, Esc minimizes.
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Check, ChevronDown, ChevronUp, Clock3, RotateCcw, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
@@ -433,6 +433,29 @@ export function RequestCard({
     : !question ? () => void run("allow")
     : multiQ && !isLast ? (canAdvance ? () => goTo(currentStep + 1) : undefined)
     : complete ? () => void run("allow") : undefined;
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const [overlayTop, setOverlayTop] = useState<number>();
+  const modalOpen = pending && !secret && !(minimized && onExpand);
+  useLayoutEffect(() => {
+    if (!modalOpen) { setOverlayTop(undefined); return; }
+    const overlay = overlayRef.current;
+    const head = overlay?.closest(".cli-pane")?.querySelector<HTMLElement>(":scope > .cli-pane-head");
+    if (!head) { setOverlayTop(undefined); return; }
+    const measure = () => {
+      const bottom = Math.ceil(head.getBoundingClientRect().bottom);
+      setOverlayTop(bottom > 0 ? bottom : undefined);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(head);
+    window.addEventListener("resize", measure);
+    window.visualViewport?.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      window.visualViewport?.removeEventListener("resize", measure);
+    };
+  }, [modalOpen, question]);
   useDialogKeys(pending && !secret && !minimized && !!onMinimize, detail ? undefined : primary, detail ? () => setDetail(null) : onMinimize);
 
   if (secret && view.secret) {
@@ -509,9 +532,12 @@ export function RequestCard({
     </button>
   ) : null;
 
+  const overlayStyle = overlayTop ? ({ "--na-request-overlay-top": `${overlayTop}px` } as CSSProperties) : undefined;
+
   const detailModal = detail ? (
     <div
       className="na-request-detail-overlay"
+      style={overlayStyle}
       onClick={(event) => {
         if (event.target === event.currentTarget) setDetail(null);
       }}
@@ -556,12 +582,19 @@ export function RequestCard({
     </div>
   ) : null;
 
+  const secondaryActions = <>
+    <ConversationActionButton tone="dark" disabled={!!busy} onClick={() => void run("discuss")}>先聊两句</ConversationActionButton>
+    {question && <ConversationActionButton tone="dark" title="跳过，按你的判断继续" disabled={!!busy} onClick={() => void run("skip")}>跳过</ConversationActionButton>}
+  </>;
+
   if (!question) {
     const diffs = permissionDiffs(view.tool, view.detail);
     return (
       <>
         <div
+          ref={overlayRef}
           className="na-request-modal-overlay"
+          style={overlayStyle}
           onClick={(event) => {
             if (event.target === event.currentTarget && onMinimize) onMinimize();
           }}
@@ -598,6 +631,7 @@ export function RequestCard({
             <div className="na-request-modal-foot">
               <span className="na-request-modal-foot-hint">授权前不会执行</span>
               <div className="cli-request-actions na-island-pill">
+                {secondaryActions}
                 <ConversationActionButton tone="dark" disabled={!!busy} onClick={() => void run("deny")}>
                   {busy === "deny" ? "拒绝中…" : "拒绝"}
                 </ConversationActionButton>
@@ -654,7 +688,9 @@ export function RequestCard({
   return (
     <>
       <div
+        ref={overlayRef}
         className="na-request-modal-overlay"
+        style={overlayStyle}
         onClick={(event) => {
           if (event.target === event.currentTarget && onMinimize) onMinimize();
         }}
@@ -706,12 +742,13 @@ export function RequestCard({
               </div>
             ) : <span/>}
             <div className="cli-request-actions na-island-pill">
+              {secondaryActions}
               <ConversationActionButton tone="dark" disabled={!!busy} onClick={() => void run("deny")}>
                 {busy === "deny" ? "拒绝中…" : "拒绝"}
               </ConversationActionButton>
               {multiQ && !isLast ? (
                 <ConversationActionButton disabled={!!busy || !canAdvance} data-key={onMinimize ? "↩" : undefined} onClick={() => goTo(currentStep + 1)}>
-                  {entry?.optional && !currentAnswered ? "跳过" : "继续"}
+                  {entry?.optional && !currentAnswered ? "跳过本题" : "继续"}
                 </ConversationActionButton>
               ) : (
                 <ConversationActionButton disabled={!!busy || !complete} data-key={onMinimize ? "↩" : undefined} onClick={() => void run("allow")}>

@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { chooseOption } from './ui/select-test-utils';
 const fixture=vi.hoisted(()=>({api:vi.fn()}));
 vi.mock('./api',()=>({api:fixture.api}));
 import { FeishuOutboxSettings } from './FeishuOutboxSettings';
@@ -38,7 +39,7 @@ it('sends deliberate non-delivery attestation with exact part ID and shows verif
   await act(async()=>root.render(createElement(FeishuOutboxSettings,{revision:1})));
   fixture.api.mockImplementation(async(route:string)=>{if(route.endsWith('/reconcile'))throw new Error('完整卡片内容不匹配');return {parts:[]};});
   const form=container.querySelector('form')!;
-  (form.elements.namedItem('action') as HTMLSelectElement).value='not_delivered';
+  await chooseOption(form, 'not_delivered');
   (form.elements.namedItem('evidence') as HTMLTextAreaElement).value='Verified absent in full chat history';
   (form.elements.namedItem('confirmedNotDelivered') as HTMLInputElement).checked=true;
   await act(async()=>{form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});

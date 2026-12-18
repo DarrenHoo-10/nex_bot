@@ -2,7 +2,10 @@ import { WecomModule, type WecomOptions } from "./wecom/module.ts";
 import { pruneCoreCalls } from "./call-retention.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
 import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-shell.mjs';
+import { THEME_BOOT_SCRIPT } from "../../shared/theme-boot.ts";
+const THEME_BOOT_CSP_HASH = `'sha256-${createHash("sha256").update(THEME_BOOT_SCRIPT, "utf8").digest("base64")}'`;
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
@@ -340,6 +343,7 @@ export async function createPersonalApp(options: AppOptions) {
   });
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
+  cliSupervisor.onActionChange = notifyAttention;
   gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
   agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
   runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard);
@@ -653,7 +657,7 @@ export async function createPersonalApp(options: AppOptions) {
       response.writeHead(410, { "Content-Type": "text/plain; charset=utf-8" });
       response.end("二维码已失效，请回到 NexBot 重新生成。"); return;
     }
-    response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' ${THEME_BOOT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
     if (url.pathname === '/html-preview.html' && request.method === 'GET') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': HTML_PREVIEW_CSP + "; sandbox allow-scripts; frame-ancestors 'self'" });
       response.end(htmlPreviewShell()); return;
@@ -1622,6 +1626,11 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/agents/input") {
         const botId = text(data.botId, 100), clientId = text(data.clientId, 200), attachments = data.attachments ?? [];
         if(data.newConversation!==undefined&&typeof data.newConversation!=='boolean'||data.conversationId!==undefined&&typeof data.conversationId!=='string'||data.sourceContext!==undefined&&(!data.sourceContext||typeof data.sourceContext!=='object'||Array.isArray(data.sourceContext))) throw new Error('话题参数无效');
+        if (data.askAction !== undefined || data.askId !== undefined) {
+          if ((data.askAction !== "discuss" && data.askAction !== "skip") || data.newConversation || data.conversationId !== undefined || !Array.isArray(attachments) || attachments.length) throw new Error("提问选项无效");
+          const result = agents.answerAsk(botId, text(data.askId, 100), data.askAction, clientId, String(session.id));
+          json(response, 202, result); return;
+        }
         const links = files.references(botId, attachments, String(session.id));
         const content = text(`${typeof data.text === "string" ? data.text.trim() : ""}${links ? "\n\n" + links : ""}`);
         const result = store.transaction(() => { const sent = agents.send(botId, content, clientId, String(session.id), { ...(data.newConversation===true ? {newConversation:true} : {}), ...(typeof data.conversationId==="string" ? {conversationId:data.conversationId} : {}), ...(data.sourceContext && typeof data.sourceContext==="object" && !Array.isArray(data.sourceContext) ? {sourceContext:data.sourceContext as Record<string,unknown>} : {}), ...(data.audience ? {audience:data.audience as "private"|"public"} : {}) }); files.bind(attachments as string[], botId, clientId); return sent; });
@@ -1738,7 +1747,8 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/resume") { runtime.resume(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/approvals") {
         if (typeof data.allow !== "boolean" || (data.remember !== undefined && typeof data.remember !== "boolean")) throw new Error("审批选项无效");
-        runtime.decide(text(data.id, 100), text(data.hash, 100), data.allow, String(session.id), data.remember === true);
+        if (data.action !== undefined && data.action !== "discuss") throw new Error("审批选项无效");
+        runtime.decide(text(data.id, 100), text(data.hash, 100), data.allow, String(session.id), data.remember === true, data.action);
         json(response, 200, { ok: true }); return;
       }
       if (url.pathname === "/api/approvals/revoke") { revokeApprovalRule(store, text(data.id, 100), text(data.botId, 100)); changed(); json(response, 200, { ok: true }); return; }

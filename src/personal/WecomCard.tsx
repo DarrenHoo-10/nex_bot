@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Select } from "./ui";
 import { MessagesSquare, Plus } from "lucide-react";
 import { userErrorText } from "../lib/http-errors";
 import { wecomApi, type State, type WecomAppView } from "./api";
@@ -18,10 +19,11 @@ function WecomEditor({ base, latest, bots, busy, cancel, reload, save }: {
     <label className="field">BotID<input name="wecomBotId" value={draft.wecomBotId} onChange={event => set('wecomBotId', event.target.value)} readOnly={!!base} maxLength={128} required/></label>
     <label className="field">Secret<input name="secret" value={draft.secret} onChange={event => set('secret', event.target.value)} type="password" autoComplete="new-password" maxLength={512} placeholder={base ? '留空保留原 Secret' : undefined} required={!base}/></label>
     <label className="field">名称（选填）<input name="name" value={draft.name} onChange={event => set('name', event.target.value)} maxLength={80}/></label>
-    <label className="field">接收助手<select name="botId" value={draft.botId} onChange={event => set('botId', event.target.value)} required>
-      <option value="">请选择助手</option>{bots.map(bot => <option key={String(bot.id)} value={String(bot.id)}>{String(bot.name)}</option>)}
-      {draft.botId && !bots.some(bot => bot.id === draft.botId) && <option disabled value={draft.botId}>助手不可用</option>}
-    </select></label>
+    <label className="field">接收助手<Select name="botId" value={draft.botId} onChange={value => set('botId', value)} required options={[
+      { value: "", label: "请选择助手" },
+      ...bots.map(bot => ({ value: String(bot.id), label: String(bot.name) })),
+      ...(draft.botId && !bots.some(bot => bot.id === draft.botId) ? [{ value: draft.botId, label: "助手不可用", disabled: true }] : []),
+    ]}/></label>
     <div className="actions"><button className="primary" disabled={busy}>{base ? '保存' : '保存并连接'}</button>
       {cancel && <button type="button" disabled={busy} onClick={cancel}>取消</button>}</div>
   </form>;

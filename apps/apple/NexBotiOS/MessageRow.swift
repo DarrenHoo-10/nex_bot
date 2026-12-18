@@ -1,6 +1,5 @@
 import SwiftUI
 import NexClientKit
-import NexMarkdown
 
 /// Day divider: 今天 / 昨天 / M月D日.
 struct DateDivider: View {
@@ -18,32 +17,11 @@ struct ChatMarkdown: View {
     var pending = false
     /// Shrink to the content width (bubbles) instead of filling the column.
     var hug = false
-    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
-    private var size: CGFloat { fontSize * scale }
-
     /// URL scheme of a file-path chip; `ChatView` turns taps into previews.
     static let fileScheme = ChatLinks.scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: size * 0.6) {
-            ForEach(Array(HTMLPreview.parts(source).enumerated()), id: \.offset) { _, part in
-                switch part {
-                case .markdown(let text): ordinary(text)
-                case .preview(let html, let complete): HTMLPreviewMessage(source: html, complete: complete, pending: pending)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func ordinary(_ source: String) -> some View {
-        let document = pending ? ChatDocument(source) : ChatDocument.cached(source)
-        if let html = document.staticHTML {
-            StaticHTMLMessage(fragment: html, fontSize: size, pending: pending)
-        } else {
-            ChatMarkdownBlocks(blocks: document.blocks, fontSize: size)
-                .textSelection(.enabled)
-                .frame(maxWidth: hug ? nil : .infinity, alignment: .leading)
-        }
+        MarkdownText(source: source, fontSize: fontSize, pending: pending, hug: hug)
     }
 }
 
@@ -53,7 +31,6 @@ struct MessageRow: View {
     let message: AgentMessage
     let workspace: WorkspaceStore
     let botName: String
-    @Binding var actionMessageID: String?
     var bot: Bot?
     /// Last message of its group: it carries the avatar and the time.
     var groupEnd = true
@@ -64,6 +41,7 @@ struct MessageRow: View {
     var onOpenLibrary: ((String) -> Void)? = nil
     var onOpenAttachment: ((String, String) -> Void)? = nil
     var onAnswerAsk: ((String) async -> Bool)? = nil
+    var onAskReply: ((TaskAskReply) async -> Void)? = nil
     var onConnectAsk: ((TaskAskConnectDestination) -> Void)? = nil
     var onQuote: (_ author: String, _ text: String) -> Void = { _, _ in }
     var onOpenStep: (ToolStep) -> Void = { _ in }
@@ -72,7 +50,6 @@ struct MessageRow: View {
     var onOpenJob: (String) -> Void = { _ in }
     var onReplyJob: (Job) -> Void = { _ in }
     @State private var folded = true
-    @State private var copied = false
 
     private var peerID: String? { message.a2aPeerID ?? message.senderBotID }
     private var peer: Bot? { peerID.flatMap { workspace.bot($0) } }
@@ -86,7 +63,14 @@ struct MessageRow: View {
     }
     /// The Markdown text without the trailing attachment link lines, and those links.
     private var parsed: (links: [AttachmentLink], body: String) { AttachmentLink.parse(message.content) }
-    private var quotable: Bool { ["user", "assistant", "peer"].contains(message.role) && message.secretCard == nil && !parsed.body.isEmpty }
+    private var quotableText: String? {
+        guard ["user", "assistant", "peer"].contains(message.role), message.secretCard == nil,
+              !message.isJobStart, !message.isJobReport, !isMarker, !replied else { return nil }
+        let text = parsed.body
+        guard text.contains(where: { !$0.isWhitespace }) else { return nil }
+        if !message.isFromUser, text.contains("](/api/attachments/"), AttachmentLink.stripped(text).isEmpty { return nil }
+        return text
+    }
     private var replied: Bool { message.a2aDirection == "replied" && message.role == "assistant" }
     private var isMarker: Bool { message.a2aDirection.map { ["sent", "returned", "received"].contains($0) } ?? false }
 
@@ -155,23 +139,10 @@ struct MessageRow: View {
         }
     }
 
-    @ViewBuilder private var messageActions: some View {
-        if actionMessageID == message.id && quotable {
-            HStack(spacing: 14) {
-                Button { actionMessageID = nil; onQuote(author, parsed.body) } label: {
-                    Label("引用", systemImage: "arrow.turn.up.left")
-                }
-                Button {
-                    UIPasteboard.general.string = parsed.body
-                    copied = true
-                    Task { try? await Task.sleep(for: .seconds(1.8)); copied = false }
-                } label: {
-                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .foregroundStyle(copied ? Theme.done : Theme.muted)
-                }
-            }
-            .font(.caption).foregroundStyle(Theme.muted).iosTonePress(.button).labelStyle(.titleAndIcon)
-            .frame(minHeight: 32)
+    @ViewBuilder var messageActions: some View {
+        if let text = quotableText {
+            Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
+            Button("引用", systemImage: "arrow.turn.up.left") { onQuote(author, text) }
         }
     }
 
@@ -194,12 +165,10 @@ struct MessageRow: View {
                     .foregroundStyle(Theme.onUserBubble)
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(Theme.userBubble, in: IOSToneBubble.user)
-                    .chatActionTrigger(message.id, active: $actionMessageID)
             }
             if !files.isEmpty {
                 AttachmentCards(links: files, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
             }
-            messageActions
         }
     }
 
@@ -234,10 +203,7 @@ struct MessageRow: View {
             if !pictures.isEmpty {
                 AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id, onOpenImage: onOpenImage)
             }
-            if !body.isEmpty {
-                if quotable && !replied { reply(body).chatActionTrigger(message.id, active: $actionMessageID) }
-                else { reply(body) }
-            }
+            if !body.isEmpty { reply(body) }
             if message.role == "assistant", let refs = message.references {
                 MessageReferencesView(
                     references: refs,
@@ -245,21 +211,17 @@ struct MessageRow: View {
                     onOpenAttachment: onOpenAttachment
                 )
             }
-            if message.role == "assistant", !message.asks.isEmpty, let onAnswerAsk, let onConnectAsk {
+            if message.role == "assistant", !message.asks.isEmpty, let onAnswerAsk, let onAskReply, let onConnectAsk {
                 AskCardsView(
                     asks: message.asks,
                     answer: askAnswer,
                     busy: conversation.isSending,
                     onAnswer: onAnswerAsk,
+                    onAskReply: onAskReply,
                     onConnect: onConnectAsk
                 )
             }
-            if groupEnd || message.role != "assistant" || actionMessageID == message.id {
-                HStack(spacing: 10) {
-                    if groupEnd || message.role != "assistant" { time }
-                    messageActions
-                }.padding(.horizontal, 4)
-            }
+            if groupEnd || message.role != "assistant" { time.padding(.horizontal, 4) }
         }
     }
 

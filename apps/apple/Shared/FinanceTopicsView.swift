@@ -457,9 +457,11 @@ struct FinanceTopicsView: View {
             #if os(macOS)
             ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
             #else
-            ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle) { allow, remember in
-                do { try await workspace.decide(approval, allow: allow, remember: remember) }
-                catch { errorText = error.localizedDescription }
+            ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle) { decision in
+                do {
+                    try await workspace.decide(approval, decision: decision)
+                    if decision == .discuss { composerFocused = true }
+                } catch { errorText = error.localizedDescription }
             }
             #endif
         }

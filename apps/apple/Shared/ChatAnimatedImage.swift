@@ -17,20 +17,39 @@ struct ChatAnimatedImage: View {
     let maxPixels: Int
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var frame: CGImage?
 
-    var body: some View {
-        (frame.map { Image(decorative: $0, scale: 1) } ?? still)
-            .resizable()
-            .aspectRatio(contentMode: contentMode)
-            .task(id: reduceMotion ? nil : data) {
-                frame = nil
-                if !reduceMotion, let data { await play(data) }
-            }
+    private struct Playback: Equatable {
+        let data: Data
+        let maxPixels: Int
     }
 
-    @MainActor
-    private func play(_ data: Data) async {
+    var body: some View {
+        let playback = scenePhase == .active && !reduceMotion
+            ? data.map { Playback(data: $0, maxPixels: maxPixels) } : nil
+        return (frame.map { Image(decorative: $0, scale: 1) } ?? still)
+            .resizable()
+            .aspectRatio(contentMode: contentMode)
+            // SwiftUI cancels this task on disappearance or when the source/scene changes.
+            .task(id: playback) {
+                guard !Task.isCancelled else { return }
+                frame = nil
+                guard let playback else { return }
+                await ChatGIFDecoder().play(playback.data, maxPixels: playback.maxPixels) { next in
+                    guard !Task.isCancelled else { return }
+                    frame = next
+                }
+            }
+            .onDisappear { frame = nil }
+    }
+}
+
+/// ImageIO and the frame clock stay on this actor. Awaiting each swap bounds playback
+/// to the displayed frame and one decoding frame, even if the main actor is busy.
+private actor ChatGIFDecoder {
+    func play(_ data: Data, maxPixels: Int, display: @MainActor @Sendable (CGImage) -> Void) async {
+        guard !Task.isCancelled else { return }
         guard data.starts(with: [0x47, 0x49, 0x46]),
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetType(source) as String? == UTType.gif.identifier else { return }
@@ -42,12 +61,14 @@ struct ChatAnimatedImage: View {
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            kCGImageSourceShouldCacheImmediately: true,
         ] as CFDictionary
         var pass = 0
         repeat {
             for index in 0..<count {
-                guard !Task.isCancelled, let next = CGImageSourceCreateThumbnailAtIndex(source, index, options) else { return }
-                frame = next
+                guard !Task.isCancelled, let next = CGImageSourceCreateThumbnailAtIndex(source, index, options),
+                      !Task.isCancelled else { return }
+                await display(next)
                 let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
                 let metadata = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
                 let raw = (metadata?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)

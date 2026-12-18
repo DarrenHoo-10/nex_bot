@@ -1,24 +1,37 @@
-import { createElement } from "react";
+// @vitest-environment happy-dom
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { FeishuCard } from "./FeishuCard";
-import type { State } from "./api";
+import { chooseOption } from "./ui/select-test-utils";
 
-vi.mock("./api", () => ({ api: vi.fn() }));
+vi.mock("./api", () => ({ api: vi.fn(async (route: string) =>
+  route === "feishu/stickers" ? { stickers: [] } : route === "feishu/deliveries" ? { parts: [] } : []) }));
 
-function render(bots: State["bots"]) {
-  return renderToStaticMarkup(createElement(FeishuCard, {
-    state: { bots, feishu: { apps: [] } },
-    refresh: async () => {},
-  }));
-}
-
-it("requires an explicit receiver even when there is only one assistant", () => {
-  const single = render([{ id: "finance", name: "金融助手" }]);
-  expect(single).toContain('<option value="" selected="">请选择助手');
-  expect(single).toContain('<option value="finance">金融助手');
-  expect(single).toMatch(/<button class="primary" disabled="">扫码创建应用/);
-  expect(single).toContain('<button disabled="">使用已有应用');
+it("requires an explicit receiver even when there is only one assistant", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(FeishuCard, {
+      state: { bots: [{ id: "finance", name: "金融助手" }], feishu: { apps: [] } },
+      refresh: async () => {},
+    })));
+    const trigger = host.querySelector('[role="combobox"]')!;
+    const actions = [...host.querySelectorAll<HTMLButtonElement>(".feishu-add-form .actions button")];
+    expect(trigger.textContent).toBe("请选择助手");
+    expect(actions.map(button => button.textContent)).toEqual(["扫码创建应用", "使用已有应用"]);
+    expect(actions.every(button => button.disabled)).toBe(true);
+    await chooseOption(host, "finance");
+    expect(trigger.textContent).toBe("金融助手");
+    expect(actions.every(button => !button.disabled)).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
 });
 
 it("renders a low-density Web QR and retains the full provider link for direct opening", () => {

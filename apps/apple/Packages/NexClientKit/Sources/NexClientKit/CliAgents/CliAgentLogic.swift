@@ -622,6 +622,43 @@ public enum CliTranscript {
         return turns
     }
 
+    /// Reclassify just the open turn when its final assistant record is replaced.
+    /// The caller can keep preceding rows, user anchors and translation eligibility.
+    /// A projected page may also update its leading turn metadata on every chunk.
+    public static func updatedLiveReply(_ last: CliConversationTurn, previous: [CliItem],
+                                        items: [CliItem], active: Bool) -> CliConversationTurn? {
+        guard active, last.showsProgress, previous.count == items.count,
+              let old = previous.last, let reply = items.last,
+              old.kind == .assistant, reply.kind == .assistant, old.replyPhase == nil, reply.replyPhase == nil,
+              old.id == reply.id, old.turnId == reply.turnId,
+              last.items.last?.id == reply.id, last.items.last?.kind == .assistant else { return nil }
+
+        let start: Int
+        if let turnID = reply.turnId {
+            guard last.localDetails == nil, last.id == turnID else { return nil }
+            start = previous.lastIndex { $0.turnId != turnID }.map { $0 + 1 } ?? 0
+        } else {
+            // Classic turns are named after the first raw item, including a start marker.
+            guard last.localDetails != nil, let index = previous.lastIndex(where: { $0.id == last.id }) else { return nil }
+            start = index
+        }
+        let end = items.count - 1
+        guard previous[..<start] == items[..<start] else { return nil }
+        if start < end {
+            var first = previous[start]
+            if reply.turnId != nil { first.turnInfo = items[start].turnInfo }
+            guard first == items[start], previous[(start + 1)..<end] == items[(start + 1)..<end] else { return nil }
+        }
+        // Compaction notices can merge across a turn boundary. Never reuse a prefix
+        // if a standalone classification changes the visible shape of this turn.
+        let turns = conversation(Array(items[start...]), active: active)
+        guard turns.count == 1, let next = turns.first, next.id == last.id, next.showsProgress,
+              (next.localDetails == nil) == (last.localDetails == nil),
+              next.items.last?.id == reply.id, next.items.last?.kind == .assistant,
+              next.items.count == last.items.count else { return nil }
+        return next
+    }
+
     public static func completedReplies(_ items: [CliItem], active: Bool) -> Set<String> {
         var ids: Set<String> = []
         var closed = !active
@@ -822,6 +859,13 @@ public enum CliTranscript {
         if let removeIds, !removeIds.isEmpty {
             let removed = Set(removeIds)
             out.removeAll { removed.contains($0.id) }
+        }
+        // A single in-place stream update needs only the first matching ID. Leave sequence
+        // changes and batches to the ordered merge below.
+        if items.count == 1, let item = items.first,
+           let at = out.firstIndex(where: { $0.id == item.id }), out[at].seq == item.seq {
+            if out[at] != item { out[at] = item }
+            return SyncState(epoch: nextEpoch, items: out, more: nextMore)
         }
         if !items.isEmpty {
             var index = Dictionary(out.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })

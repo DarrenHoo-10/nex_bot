@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { Select } from "../ui";
 import { api, desktop } from "../api";
 import { userErrorText } from "../../lib/http-errors";
 import "./message-selection.css";
@@ -133,10 +134,8 @@ export function MessageSelectionBar({ botId, groupId, ids, close, deleted, updat
   return <div className="message-selection-bar" role="toolbar" aria-label="聊天记录操作">
     <span>已选 {ids.length} 条</span>
     {mode ? <>
-      {mode !== "delete" && <select aria-label="目标会话" value={target} onChange={e => setTarget(e.target.value)}>
-        <option value="">选择目标会话</option>
-        {targets.map((item,index) => <option key={JSON.stringify([item.botId,item.conversationId,item.groupId])} value={index}>{item.name}</option>)}
-      </select>}
+      {mode !== "delete" && <Select aria-label="目标会话" value={target} onChange={setTarget}
+        options={[{ value: "", label: "选择目标会话" }, ...targets.map((item, index) => ({ value: String(index), label: item.name }))]}/>}
       <button disabled={busy || !ids.length || (mode !== "delete" && !target)} onClick={() => void submit()}>{mode === "delete" ? "确认删除" : "确认转发"}</button>
       <button disabled={busy} onClick={() => setMode(null)}>返回</button>
     </> : <>

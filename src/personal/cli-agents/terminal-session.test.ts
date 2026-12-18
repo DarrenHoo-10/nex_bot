@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { CREDIT_CHUNK } from "../../../shared/cli-agents";
-import { acceptsOpened, closeReasonText, createCreditMeter, fitScale, initialTermState, TERM_STATUS_TEXT, termReducer, termStatus, type TermEvent, type TermState } from "./terminal-session";
+import { acceptsOpened, closeReasonText, createCreditMeter, fitScale, initialTermState, TERM_STATUS_TEXT, termReducer, termStatus, termWaitStatus, type TermEvent, type TermState } from "./terminal-session";
 
 const run = (events: TermEvent[], from: TermState = initialTermState()) => events.reduce(termReducer, from);
 const opened = (req = "r1", sid = 7, observe = true): TermEvent => ({ type: "opened", req, sid, cols: 100, rows: 30, observe });
-const live = () => run([{ type: "start" }, { type: "requested", req: "r1" }, opened()]);
+const live = () => run([{ type: "start" }, { type: "requested", req: "r1" }, opened(), { type: "frame", sid: 7 }]);
+const tick = (state: TermState, seconds: number) => termReducer(state, { type: "tick", attempt: state.attempt, seconds });
 
 describe("terminal state machine", () => {
-  it("requests control when a terminal tab opens", () => {
+  it("requests control by default", () => {
     expect(run([{ type: "start" }])).toMatchObject({ phase: "idle", want: "control", needsOpen: true });
   });
 
@@ -16,9 +17,40 @@ describe("terminal state machine", () => {
   });
 
   it("follows the mode the server actually granted", () => {
-    const state = run([{ type: "start", want: "control" }, { type: "requested", req: "r1" }, opened("r1", 7, true)]);
+    const state = run([{ type: "start", want: "control" }, { type: "requested", req: "r1" }, opened("r1", 7, true), { type: "frame", sid: 7 }]);
     expect(state.phase).toBe("observing");
     expect(state.want).toBe("observe");
+  });
+
+  it("warns from 4s and times out at 10s even when opened but still missing output", () => {
+    const pending = run([{ type: "start" }, { type: "requested", req: "r1" }]);
+    expect(termWaitStatus(tick(pending, 3))).toBeNull();
+    const slow = tick(pending, 4);
+    expect(termWaitStatus(slow)).toBe("slow");
+    const waiting = termReducer(slow, opened());
+    expect(termStatus(waiting, true)).toBe("connecting");
+    expect(termReducer(waiting, { type: "frame", sid: 8 })).toBe(waiting);
+    expect(termWaitStatus(tick(waiting, 9))).toBe("slow");
+    expect(tick(waiting, 9).waitSeconds).toBe(9);
+    const timeout = tick(waiting, 10);
+    expect(termWaitStatus(timeout)).toBe("timeout");
+    expect(timeout).toMatchObject({ phase: "closed", needsOpen: false, sid: null, req: null });
+    expect(termReducer(timeout, { type: "frame", sid: 7 })).toBe(timeout);
+    expect(termReducer(timeout, { type: "disconnected" })).toBe(timeout);
+    expect(tick(live(), 12)).toEqual(live());
+  });
+
+  it("drops late acknowledgments and restarts the wait on retry or mode change", () => {
+    const pending = run([{ type: "start" }, { type: "requested", req: "r1" }]);
+    const timeout = tick(pending, 11);
+    expect(termReducer(timeout, opened())).toBe(timeout);
+    const retry = termReducer(timeout, { type: "start" });
+    expect(retry).toMatchObject({ needsOpen: true, waitSeconds: 0, reason: null });
+    expect(termReducer(retry, { type: "tick", seconds: 12, attempt: pending.attempt })).toBe(retry);
+    const observe = termReducer(tick(retry, 6), { type: "mode", want: "observe" });
+    expect(observe.waitSeconds).toBe(0);
+    expect(termWaitStatus(observe)).toBeNull();
+    expect(termWaitStatus(tick(termReducer(live(), { type: "disconnected" }), 4))).toBe("slow");
   });
 
   it("ignores a term.opened for another request", () => {
@@ -76,7 +108,7 @@ describe("terminal state machine", () => {
 
 describe("status text", () => {
   it("names each state", () => {
-    const control = run([{ type: "start", want: "control" }, { type: "requested", req: "r1" }, opened("r1", 7, false)]);
+    const control = run([{ type: "start", want: "control" }, { type: "requested", req: "r1" }, opened("r1", 7, false), { type: "frame", sid: 7 }]);
     expect(TERM_STATUS_TEXT[termStatus(live(), true)]).toBe("只看");
     expect(TERM_STATUS_TEXT[termStatus(control, true)]).toBe("操作中");
     expect(TERM_STATUS_TEXT[termStatus(run([{ type: "start" }]), true)]).toBe("正在连接");
@@ -113,9 +145,18 @@ describe("credit meter", () => {
 
 describe("fitScale", () => {
   it("shrinks to fit and never enlarges", () => {
-    expect(fitScale(500, 1000)).toBe(0.5);
-    expect(fitScale(2000, 1000)).toBe(1);
-    expect(fitScale(0, 1000)).toBe(1);
-    expect(fitScale(500, 0)).toBe(1);
+    expect(fitScale(500, 1000, 20)).toBe(0.5);
+    expect(fitScale(2000, 1000, 14)).toBe(1);
+    expect(fitScale(0, 1000, 14)).toBe(1);
+    expect(fitScale(500, 0, 14)).toBe(1);
+  });
+
+  it("leaves horizontal overflow instead of shrinking text below 9px", () => {
+    for (const font of [11, 14, 18, 22]) {
+      const ratio = fitScale(370, 1000, font);
+      expect(ratio).toBeCloseTo(9 / font);
+      expect(1000 * ratio).toBeGreaterThan(370);
+    }
+    expect(fitScale(600, 1000, 15)).toBe(0.6);
   });
 });

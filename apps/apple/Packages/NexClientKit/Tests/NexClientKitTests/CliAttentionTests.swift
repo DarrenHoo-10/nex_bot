@@ -296,6 +296,22 @@ final class CliAttentionTests: XCTestCase {
 
     // MARK: Seen deduplication
 
+    func testPendingResultIsSilentAndSharesTheSeenTokenWithTheFinalResult() throws {
+        let message = try parse([
+            "type": "attention", "needsYou": 0, "unread": 0,
+            "sessions": [
+                ["key": "d1:claude:s1", "phase": "idle", "rank": 40, "counted": false, "since": 42, "pendingResult": true],
+                ["key": "d1:claude:s2", "phase": "idle", "rank": 40, "counted": false, "since": 42],
+            ],
+        ])
+        guard case .attention(let sessions, _, _)? = message, sessions.count == 2 else { return XCTFail("missing snapshot") }
+        var tracker = CliAttentionSeenTracker()
+        XCTAssertNil(CliAttention.badge(for: sessions[0]))
+        XCTAssertEqual(tracker.begin(sessions[0]), CliAttentionSeenKey(key: "d1:claude:s1", since: 42))
+        XCTAssertNil(tracker.begin(view("d1:claude:s1", phase: .error, since: 42)))
+        XCTAssertNil(tracker.begin(sessions[1]))
+    }
+
     func testSeenTrackerDeduplicatesAndAllowsRetryOnRollback() {
         var tracker = CliAttentionSeenTracker()
         let working = view("d1:claude:s1", phase: .working, since: 100)

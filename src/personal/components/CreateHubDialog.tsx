@@ -69,8 +69,8 @@ export function CreateHubDialog({
     const dialog = dialogRef.current;
     if (!dialog) return;
     dialog.dataset.dark =
-      dialog.closest<HTMLElement>("[data-dark]")?.dataset.dark ??
       document.documentElement.dataset.dark ??
+      dialog.closest<HTMLElement>("[data-dark]")?.dataset.dark ??
       "0";
     if (!dialog.open) {
       if (typeof dialog.showModal === "function") dialog.showModal();

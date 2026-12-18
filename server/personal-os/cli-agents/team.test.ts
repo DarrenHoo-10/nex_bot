@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { CLI_FEATURES, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_FEATURES, parseCliOpArgs, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { buildTeamReportBrief, isPureNexCommand, summarizeFindingCounts } from "../../../shared/cli-team.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
@@ -541,6 +541,69 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     return { f, dev, leadRef, leadKey } as const;
   }
 
+  it("carries the Bot dispatch and durable task through start, views, report and follow-up", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    const caller = { bot_id: f.app.store.createBot("协作助手"), task_id: null, conversation_id: null };
+    const { dispatchId } = await f.app.botLinks.send(caller, leadKey, { title: "派活", text: "检查" }, async () => undefined);
+    const start = await dev.teamCall(leadRef, "start", { agent: "agy", title: "检查", body: "逐项核对" });
+    expect(start.data).toMatchObject({ dispatchId, runId: expect.any(String), taskId: expect.any(String) });
+    const { taskId, runId } = start.data;
+    const link = { dispatchId, runId, taskId };
+    const worker = dev.started[0]!.ref as CliSessionRef;
+    const op = dev.msgs.find((m) => m.type === "cli.op" && m.op === "start");
+    expect(parseCliOpArgs("start", op?.args)?.team).toMatchObject(link);
+    const run = f.app.cliTeams.runView(runId)!;
+    expect(run).toMatchObject({ id: runId, dispatchId, workers: [link] });
+    expect(run.workers[0]?.id).not.toBe(taskId);
+    expect(parseServerMessage({ type: "cli.team", run })).toMatchObject({ run: { dispatchId, workers: [link] } });
+    expect(parseServerMessage({ type: "cli.team", runs: [run] })).toMatchObject({ runs: [{ dispatchId, workers: [link] }] });
+    expect(parseServerMessage({ type: "cli.team", run: { ...run, workers: [{ ...run.workers[0], dispatchId: "other" }] } })).toBeNull();
+    const board = (await f.get("cli-agents/board")).data;
+    expect(board.dispatches[0]).toMatchObject({ id: dispatchId, teamRunIds: [runId] });
+    expect(board.runs[0]).toMatchObject({ id: runId, dispatchId, tasks: [{ id: taskId, runId, dispatchId }] });
+    expect((await dev.teamCall(worker, "task")).data).toMatchObject(link);
+    const report = { outcome: "succeeded", body: "检查完成" };
+    expect((await dev.teamCall(worker, "report", { ...report, taskId: "stale" })).ok).toBe(false);
+    expect((await dev.teamCall(worker, "report", { ...report, ...link })).data).toMatchObject({ ...link, outcome: "succeeded" });
+    expect((await dev.teamCall(worker, "report", report)).data).toMatchObject({ ...link, idempotent: true });
+    const followUp = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "再核一次", ...link });
+    expect(followUp.data).toMatchObject({ ...link, followUp: true });
+    expect((await dev.teamCall(worker, "task")).data).toMatchObject(link);
+    expect(f.app.store.all("SELECT id FROM cli_team_dispatches WHERE task_id=?", taskId)).toHaveLength(2);
+
+    // If a reused device session is still recorded on two live workers,
+    // refuse an ambiguous report and allow only an exact session/task pair.
+    const other = await dev.teamCall(leadRef, "start", { agent: "agy", title: "并行检查", body: "检查另一个文件" });
+    expect(other.data).toMatchObject({ dispatchId, runId, taskId: expect.any(String) });
+    expect(other.data?.taskId).not.toBe(taskId);
+    expect((await dev.teamCall(worker, "task", { taskId: other.data.taskId })).ok).toBe(false);
+    f.app.store.run("UPDATE cli_team_workers SET session_key=? WHERE run_id=? AND name=?", `${dev.id}:${worker}`, runId, other.data.worker);
+    expect((await dev.teamCall(worker, "report", report)).ok).toBe(false);
+    expect((await dev.teamCall(worker, "task", link)).data).toMatchObject(link);
+  });
+
+  it("does not attach a delayed start to a replacement dispatch on the same lead", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    const caller = { bot_id: f.app.store.createBot("协作助手"), task_id: null, conversation_id: null };
+    const send = (title: string) => f.app.botLinks.send(caller, leadKey, { title, text: title }, async () => undefined);
+    const first = await send("旧单");
+    const original = dev.onOp;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    dev.onOp = async (message) => {
+      if (message.op === "models") await pending;
+      return original(message);
+    };
+    const start = dev.teamCall(leadRef, "start", { agent: "codex", model: "gpt-5.4", title: "旧单", body: "检查" });
+    await until(() => dev.msgs.some((m) => m.type === "cli.op" && m.op === "models"), "model lookup");
+    f.app.botLinks.cancelDispatch({ id: first.dispatchId });
+    const next = await send("新单");
+    release();
+    expect(await start).toMatchObject({ ok: false, error: expect.stringContaining("派活已变更") });
+    expect(f.app.cliTeams.listRuns(leadKey)).toHaveLength(0);
+    expect(f.app.store.get("SELECT team_runs_json FROM bot_cli_dispatches WHERE id=?", String(next.dispatchId))?.team_runs_json).toBe("[]");
+  });
+
   it.each([
     { source: "worktree", branch: "feat/x", missing: "", base: "feat/x" },
     { source: "folder", branch: "feat/x", missing: "", base: undefined },
@@ -582,12 +645,15 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     };
     const start = await dev.teamCall(leadRef, "start", { agent: "codex", role: "验收", title: "验收", body: "检查结果", in: "worktree" });
     expect(start.data?.deferred).toBe(true);
+    expect(start.data?.taskId).toEqual(expect.any(String));
+    expect(start.data).not.toHaveProperty("dispatchId");
     f.app.cliTeams.recover();
     await until(() => dev.sentTexts.some((s) => s.ref === dev.started[0]?.ref), "retried task delivered");
     const starts = dev.msgs.filter((m) => m.type === "cli.op" && m.op === "start");
     expect(starts).toHaveLength(2);
     expect(starts[0]!.args).toMatchObject({ permissions: "readonly", worktree: { baseBranch: "feat/x" } });
     expect(starts[1]!.args).toEqual(starts[0]!.args);
+    expect(starts[1]!.args.team.taskId).toBe(start.data.taskId);
     expect(dev.msgs.filter((m) => m.type === "cli.op" && m.op === "git")).toHaveLength(1);
     const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
     expect(task.text).toContain("工作树只包含主会话分支 feat/x 已提交的内容。");

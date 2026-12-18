@@ -1,4 +1,6 @@
+import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { TooltipLayer } from "./ui";
 import { AgentDesktop } from "./AgentDesktop";
 import { LoginGate } from "./auth";
 import { api, desktop } from "./api";
@@ -9,18 +11,23 @@ import "@fontsource-variable/inter";
 import "@luzixu/mi-sans";
 import "./theme.css";
 import { installMenuGlide } from "./ui/glide";
+import { installThemeSync } from "./theme-sync";
 async function boot() {
  installMenuGlide();
+ const render = (content: ReactNode) => createRoot(document.getElementById("root")!).render(
+   <ErrorBoundary><TooltipLayer/>{content}</ErrorBoundary>
+ );
  if (desktop?.platform === "win32" && desktop.floating) {
    const bridge = desktop.floating;
    window.addEventListener("nex-session-expired", () => bridge.expired(), { once: true });
    document.documentElement.classList.add("nex-float-host");
    const { FloatingWorkspace } = await import("./cli-agents/FloatingWorkspace");
-   createRoot(document.getElementById("root")!).render(<ErrorBoundary><FloatingWorkspace bridge={bridge}/></ErrorBoundary>);
+   render(<FloatingWorkspace bridge={bridge}/>);
    return;
  }
+ installThemeSync();
  const token = new URLSearchParams(location.hash.slice(1)).get("token");
  if (token) { await api("session", { token }); history.replaceState(null, "", location.pathname); }
- createRoot(document.getElementById("root")!).render(<ErrorBoundary><LoginGate><AgentDesktop/></LoginGate></ErrorBoundary>);
+ render(<LoginGate><AgentDesktop/></LoginGate>);
 }
 void boot().catch(() => { document.getElementById("root")!.textContent = "NexBot 连接失败，请重启应用。"; });

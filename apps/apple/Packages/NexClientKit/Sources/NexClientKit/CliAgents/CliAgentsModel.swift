@@ -89,7 +89,7 @@ public final class CliAgentsModel {
     private var compactRequests: [CliSessionKey: UUID] = [:]
     /// A claim can complete between two SwiftUI renders. Keep its original position and the native
     /// user records already present before dispatch until the session subscription closes.
-    public struct QueueAnchor: Sendable {
+    public struct QueueAnchor: Sendable, Equatable {
         public var entry: CliQueuedEntry
         public let priorEchoIDs: Set<String>
     }
@@ -1843,6 +1843,21 @@ public final class CliAgentsModel {
     /// The terminal view of the session in front. Stream events for terminals go to it.
     public func attach(_ controller: CliTerminalController?) {
         terminal = controller
+    }
+
+    // A server may grant observe-only access in response to a control request.
+    // Only an explicit choice should change the preference for the next controller.
+    private func terminalModeKey(_ key: CliSessionKey) -> String {
+        "nexbot.terminal.mode." + LocalContentCache.digest("\(authorizedScope ?? ""):\(key)")
+    }
+
+    public func preferredTerminalMode(for key: CliSessionKey) -> CliTermMode {
+        defaults.string(forKey: terminalModeKey(key)).flatMap(CliTermMode.init(rawValue:)) ?? .control
+    }
+
+    public func setPreferredTerminalMode(_ mode: CliTermMode, for key: CliSessionKey) {
+        guard authorized else { return }
+        defaults.set(mode.rawValue, forKey: terminalModeKey(key))
     }
 
     public func makeTerminal(key: CliSessionKey, mode: CliTermMode = .observe) -> CliTerminalController? {

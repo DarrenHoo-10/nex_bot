@@ -1,4 +1,5 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
+import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
@@ -42,6 +43,7 @@ import {
   parseCoreCliMessage,
   parseDeviceCliMessage,
   type CliAgentsCapability,
+  type CliAnswerDecision,
   type CliDeviceView,
   type CliEngine,
   type CliErrorCode,
@@ -168,6 +170,8 @@ interface Pending {
   op: CliOp;
   sessionKey: string | null;
   lock?: Set<string>;
+  /** Terminal menu replies may have to wait for the input they just unblocked. */
+  afterRelease?: Array<() => void>;
   permissions?: CliPermissionMode;
   resolve(value: unknown): void;
   reject(error: CliOpError): void;
@@ -1491,7 +1495,7 @@ export class CliAgentHub {
   /** Answers a pending request on the device. The request is claimed first, so
    * two answers cannot both reach the device; a definite failure gives it back,
    * an unknown outcome keeps it closed (the device may have acted). */
-  async answer(actor: string, requestId: string, decision: "allow" | "deny", answers?: Record<string, string>, message?: string, always?: boolean): Promise<{ outcome: string }> {
+  async answer(actor: string, requestId: string, decision: CliAnswerDecision, answers?: Record<string, string>, message?: string, always?: boolean): Promise<{ outcome: string }> {
     const row = this.store.get("SELECT * FROM cli_agent_requests WHERE id=?", requestId);
     if (!row) throw new CliOpError("not_found");
     const key = String(row.session_key);
@@ -1499,6 +1503,12 @@ export class CliAgentHub {
     if (row.status !== "pending") throw new CliOpError("not_found", "request is closed");
     if (Number(row.expires_at) <= now()) { this.expireRequests(); throw new CliOpError("not_found", "request expired"); }
     const view = this.requestView(row);
+    const guidance = decision === "discuss" || decision === "skip" ? CARD_GUIDANCE[decision] : undefined;
+    if (guidance) {
+      const validCard = view.kind === "question" || (decision === "discuss" && view.kind === "permission");
+      if (!validCard || !isHumanSendActor(actor) || always || answers !== undefined || message !== undefined) throw new CliOpError("invalid");
+    }
+    const nativeDecision = decision === "allow" ? "allow" : "deny";
     const core = view.tool.startsWith(CORE_REQUEST_PREFIX);
     const coreHandler = core ? this.resolveCoreAnswerHandler(view.tool) : undefined;
     if (core && !coreHandler) throw new CliOpError("not_found", "nothing handles this request");
@@ -1521,15 +1531,15 @@ export class CliAgentHub {
       this.store.encrypt(JSON.stringify({ decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}) })), requestId,
     ).changes);
     if (!claimed) throw new CliOpError("not_found", "request is closed");
+    let result: { outcome: string };
     try {
-      const result = core
-        ? await coreHandler!(view, decision, chosen, actor)
+      if (guidance) this.store.audit("cli.answer", "cli_request", requestId, { sessionId: actor, decision });
+      const reason = guidance ?? message;
+      result = core
+        ? await coreHandler!(view, nativeDecision, chosen, actor)
         : await this.beginOp(actor, parsed.deviceId, key, "answer", {
-          id: requestId, decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}),
+          id: requestId, decision: nativeDecision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(reason ? { message: reason } : {}),
         }, undefined, view).promise;
-      this.emitRequestResolved(asKey(key), requestId, "nexbot");
-      this.refreshSummary();
-      return result;
     } catch (error) {
       if (error instanceof CliOpError && error.code !== "unknown") {
         this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", requestId);
@@ -1542,6 +1552,45 @@ export class CliAgentHub {
       }
       throw error;
     }
+    // Once declined, even a failed follow-up must never make this grant available again.
+    this.emitRequestResolved(asKey(key), requestId, "nexbot");
+    this.refreshSummary();
+    const needsMessage = core || parsed.engine === "codex" || parsed.engine === "agy" || view.tool === "TerminalPrompt" || result.outcome === "denied_without_reason";
+    if (guidance && needsMessage) {
+      try {
+        // A Codex startup menu can be answered in the middle of a guarded send. The
+        // follow-up must wait for that operation to release the terminal like any other input.
+        if (view.tool === "TerminalPrompt" && this.codexInputKeys.has(key)) {
+          const input = [...this.pending.values()].find(op => op.sessionKey === key && op.lock === this.codexInputKeys);
+          if (input) await new Promise<void>(resolve => { (input.afterRelease ??= []).push(resolve); });
+        }
+        await this.sendCardGuidance(actor, key, guidance);
+      } catch (error) {
+        this.store.audit("cli.answer.guidance_failed", "cli_request", requestId, {
+          sessionId: actor, decision, code: error instanceof CliOpError ? error.code : "unknown",
+        });
+        throw new CliOpError("unknown", "请求已拒绝，说明消息未确认送达");
+      }
+      return { outcome: "ok" };
+    }
+    return result.outcome === "denied_without_reason" ? { outcome: "ok" } : result;
+  }
+
+  private async sendCardGuidance(actor: string, key: string, text: string) {
+    const { deviceId, ref, engine } = this.requireKey(key);
+    const state = this.session(key)?.state;
+    if (engine === "agy" || state === "waiting" || state === "running") {
+      try {
+        const result = await this.op(actor, deviceId, key, "steer", { ref, text });
+        if (result.delivery === "unconfirmed") throw new CliOpError("unknown");
+        if (result.accepted) return;
+      } catch (error) {
+        // Only a definite refusal to steer is safe to retry as a new turn.
+        if (!(error instanceof CliOpError) || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
+      }
+    }
+    const sent = await this.send(actor, key, text);
+    if (sent.delivery === "unconfirmed" || sent.held) throw new CliOpError("unknown");
   }
 
   /** Raises a request of Core's own for a known session; null when the session is unknown or has too many pending. */
@@ -1867,6 +1916,7 @@ export class CliAgentHub {
   private release(pending: Pending) {
     this.pending.delete(pending.opId);
     if (pending.sessionKey) pending.lock?.delete(pending.sessionKey);
+    for (const resume of pending.afterRelease ?? []) resume();
   }
 
   private settleUnknown(pending: Pending, code: CliErrorCode, message?: string) {

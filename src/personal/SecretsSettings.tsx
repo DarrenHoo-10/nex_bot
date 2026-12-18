@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Select } from "./ui";
 import { ChevronDown, ChevronRight, Eye, KeyRound, Pencil, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import {
   SECRET_MAX_FIELDS,
@@ -312,18 +313,17 @@ export function SecretsSettings({
                     setEditing({ ...editing, fields });
                   }}
                 />
-                <select
+                <Select
                   value={field.type}
                   aria-label="字段类型"
                   disabled={saving}
                   className="secret-input secrets-edit-type"
-                  onChange={(e) => {
-                    const fields = editing.fields.map((f, i) => i === idx ? { ...f, type: e.target.value as SecretFieldType } : f);
+                  options={FIELD_TYPES}
+                  onChange={(value) => {
+                    const fields = editing.fields.map((f, i) => i === idx ? { ...f, type: value as SecretFieldType } : f);
                     setEditing({ ...editing, fields });
                   }}
-                >
-                  {FIELD_TYPES.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-                </select>
+                />
                 {field.type === "multiline" ? (
                   <SecretMaskedTextarea
                     name={field.key}

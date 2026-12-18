@@ -2,7 +2,7 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
+import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, Plus, X, FileText, CodeXml } from "lucide-react";
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
@@ -13,7 +13,6 @@ import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen } from "./api";
-import { isUnreadResult, type CliAttentionView } from "./attention";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -21,7 +20,7 @@ import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launche
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
-import { useWorkbench } from "./use-workbench";
+import { useSeen, useWorkbench } from "./use-workbench";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { TimelinePane } from "./timeline/TimelinePane";
@@ -31,7 +30,6 @@ import { Composer, transferComposerDraft, type ComposerProps } from "./Composer"
 import type { AttachmentPreview } from "./composer-additions";
 import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
-import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
 import { SessionPeek } from "./SessionPeek";
 import { CliSessionActionsContext, type CliSessionActions } from "./session-actions";
@@ -129,6 +127,8 @@ export interface CliAgentsWorkspaceProps {
   /** Optional legacy callback; top-level switching now lives in WorkspaceTabs. */
   onSwitchMode?(): void;
   onModelSettings?(): void;
+  /** Opens Settings › Devices; shown on the empty state when no computer is connected. */
+  onDeviceSettings?(): void;
   /** Opens usage statistics focused on a specific calendar date (YYYY-MM-DD). */
   onOpenStatsDate?(date: string): void;
   /** the user's assistants, for "交给助手" */
@@ -157,31 +157,10 @@ function SideDraftComposer(props: ComposerProps) {
   </section>;
 }
 
-function useSeen(view: CliAttentionView | undefined) {
-  const seen = useRef(new Set<string>());
-  const key = view?.key, since = view?.since, phase = view?.phase;
-  useEffect(() => {
-    if (!key || since === undefined || (!isUnreadResult(phase) && phase !== "error")) return;
-    const result = JSON.stringify([key, since]);
-    const read = () => {
-      if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
-      seen.current.add(result);
-      void markSeen({ key }).catch(() => { seen.current.delete(result); });
-    };
-    read();
-    window.addEventListener("focus", read);
-    document.addEventListener("visibilitychange", read);
-    return () => {
-      window.removeEventListener("focus", read);
-      document.removeEventListener("visibilitychange", read);
-    };
-  }, [key, since, phase]);
-}
-
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
-function Workspace({ active = true, accountScope, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, accountScope, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -488,8 +467,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     setSideWidth(Math.round(Math.max(SIDE_MIN,Math.min(box.right-clientX,box.width-CONVERSATION_MIN))));
   },[]);
   const saveSideWidth=useCallback(()=>{setSideWidth(width=>{try{if(width)localStorage.setItem(SIDE_WIDTH_KEY,String(width))}catch{}return width})},[]);
-  const terminalActive=sideChats.selected?.id===sideChats.terminalId;
-  const terminalMounted=sideChats.tabs.some(t=>t.id===sideChats.terminalId);
   useEffect(()=>{
     if (!review||!loaded||didSelect.current)return;
     const target=selected || sessions.find(s=>s.key===review.initial);
@@ -722,10 +699,10 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   reportDraft={!!attention && status === "open"}
                   device={selectedDevice}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
-                  onTerminalOpen={sideChats.openTerminal}
+                  terminal={{ connected: status === "open", dark, visible: paneVisible }}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
                   onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
-                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId && !t.pinned).length}
+                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.executionId && !t.pinned).length}
                   stream={stream}
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onOpenFloat={openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived
@@ -766,7 +743,14 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                 />
                 );
               })() : (
-                <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
+                !reading && !error && !groups.length ? <div className="cli-connect-empty" role="status">
+                  <h2>把电脑接进来</h2>
+                  <p>在电脑上安装 NexBot 客户端并登录同一个账号，电脑上的 Claude Code、Codex 会话会出现在这里。</p>
+                  <div className="cli-connect-actions">
+                    <a className="cli-connect-primary" href="https://bot.nexorai.com.cn/#platforms" target="_blank" rel="noreferrer">下载客户端</a>
+                    {onDeviceSettings ? <button type="button" className="cli-connect-link" onClick={onDeviceSettings}>去设置里接入</button> : null}
+                  </div>
+                </div> : <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
               )}
             </div>
             {sideOpen && <aside className="na-side" data-execution={!showPastePreview && mobileExecution ? "page" : !showPastePreview && sideChats.execution ? "tab" : undefined} aria-label={showPastePreview ? "粘贴文本全文" : mobileExecution ? "执行详情" : "右侧工作区"}>
@@ -803,23 +787,21 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
               }}>
                 {sideChats.tabs.map(t => {
                   const active = t.id === sideChats.selected?.id;
-                  const terminal = t.id === sideChats.terminalId;
                   return <div key={t.id} ref={active ? activeTab : undefined} className="na-chat-tab" data-active={active} data-pinned={t.pinned ? "1" : undefined}>
                     <button role="tab" tabIndex={active ? 0 : -1} aria-selected={active} onClick={() => sideChats.select(t.id)} title={t.title}>
-                      {terminal ? <SquareTerminal size={14}/> : t.id === sideChats.executionId ? <ListTree size={14}/> : t.pinned ? <Pin size={13}/> : t.page ? <CodeXml size={13}/> : t.file ? <FileText size={13}/> : <MessageSquare size={13}/>}
+                      {t.id === sideChats.executionId ? <ListTree size={14}/> : t.pinned ? <Pin size={13}/> : t.page ? <CodeXml size={13}/> : t.file ? <FileText size={13}/> : <MessageSquare size={13}/>}
                       <span>{t.title}</span>
                     </button>
-                    <button aria-label={terminal ? "关闭远程终端" : t.pinned ? "取消固定：" + t.title : "关闭标签：" + t.title} title={t.pinned ? "取消固定" : undefined} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
+                    <button aria-label={t.pinned ? "取消固定：" + t.title : "关闭标签：" + t.title} title={t.pinned ? "取消固定" : undefined} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
                   </div>;
                 })}
               </div>{selected && canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
-              <button type="button" className="na-side-hide" aria-label={windowsChrome || terminalActive || sideChats.execution ? "收起侧边栏" : "关闭侧边会话"}
+              <button type="button" className="na-side-hide" aria-label={windowsChrome || sideChats.execution ? "收起侧边栏" : "关闭侧边会话"}
                 title="收起侧边栏" aria-expanded={windowsChrome || undefined} onClick={collapseSide}>
                 {windowsChrome ? <PanelRightClose size={17}/> : <PanelLeftOpen size={15}/>}
               </button></header>}
               {sideChats.execution && <div className="na-execution-host" ref={setExecutionHost} />}
-              {selected && terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
-              {!terminalActive && (sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
+              {sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
                   deviceName={devices.find(d=>d.id===sessions.find(s=>s.key===sideFile.key)?.deviceId)?.name}
                   local={!!localDeviceId && sessions.find(s=>s.key===sideFile.key)?.deviceId===localDeviceId}
                   onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
@@ -862,7 +844,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                 })()
                 : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/>)}
+                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/>}
               </> : null}
             </aside>}
           </div>

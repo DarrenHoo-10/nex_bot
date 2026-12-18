@@ -344,9 +344,16 @@ export function askedSession<T extends Pick<CliSessionView, "state" | "online">>
   return pending > 0 && session.online && session.state !== "waiting" ? { ...session, state: "waiting" } : session;
 }
 
+export function terminalBlocker(session: CliSessionView): "offline" | "stopped" | "unmanaged" | null {
+  if (!session.online) return "offline";
+  if (session.state === "stopped") return "stopped";
+  if (session.liveIn !== "nexbot" || !session.terminal) return "unmanaged";
+  return null;
+}
+
 /** The session runs in a nex_bot terminal this page can attach to. */
 export function canAttach(session: CliSessionView): boolean {
-  return session.online && session.state !== "stopped" && session.liveIn === "nexbot" && !!session.terminal;
+  return terminalBlocker(session) === null;
 }
 
 /** The session runs on the computer outside nex_bot's terminals and takes messages through its own inbox, daemon, ACP or host channel. */

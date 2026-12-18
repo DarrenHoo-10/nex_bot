@@ -42,7 +42,17 @@ export interface CliTeamFinding {
   issue: string;
 }
 
-export interface CliTeamWorkerView {
+/** Only explicit dispatch links are safe to use as identity. Legacy rows omit them. */
+export interface CliDispatchLink {
+  dispatchId?: string;
+}
+
+interface CliTeamTaskLink extends CliDispatchLink {
+  /** Survives worker launch retries and follow-ups. */
+  taskId?: string;
+}
+
+export interface CliTeamWorkerView extends CliTeamTaskLink {
   id: string;
   runId: string;
   name: string;
@@ -65,7 +75,7 @@ export interface CliTeamWorkerView {
   updatedAt: number;
 }
 
-export interface CliTeamRunView {
+export interface CliTeamRunView extends CliDispatchLink {
   id: string;
   leadKey: CliSessionKey;
   title: string;
@@ -116,7 +126,7 @@ export interface CliTeamDeviceConfig {
 }
 
 /** Metadata sent with `cli.op start` when Core launches a team worker. */
-export interface CliTeamStartMeta {
+export interface CliTeamStartMeta extends CliTeamTaskLink {
   runId: string;
   workerName: string;
   role?: string;
@@ -953,6 +963,10 @@ function parseContext(value: unknown): CliContextUsage | undefined {
   return { used: row.used, ...(window ? { window } : {}) };
 }
 
+function validLinkId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value;
+}
+
 export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const row = asRecord(value);
   if (!row || typeof row.id !== "string" || typeof row.runId !== "string" || typeof row.name !== "string" || !isEngine(row.engine)) {
@@ -968,6 +982,8 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   return {
     id: row.id.slice(0, 128),
     runId: row.runId.slice(0, 128),
+    ...(validLinkId(row.taskId) ? { taskId: row.taskId } : {}),
+    ...(validLinkId(row.dispatchId) ? { dispatchId: row.dispatchId } : {}),
     name: row.name.slice(0, 64),
     engine: row.engine,
     sessionKey: isKey(row.sessionKey) ? row.sessionKey : null,
@@ -996,8 +1012,15 @@ export function parseTeamRun(value: unknown): CliTeamRunView | null {
   const workers = Array.isArray(row.workers)
     ? row.workers.slice(0, 100).map(parseTeamWorker).filter((entry): entry is CliTeamWorkerView => entry !== null)
     : [];
+  if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
+  for (const worker of workers) {
+    if ((worker.taskId || row.dispatchId) && worker.runId !== row.id) return null;
+    if (worker.dispatchId && worker.dispatchId !== row.dispatchId) return null;
+    if (row.dispatchId) worker.dispatchId = row.dispatchId;
+  }
   return {
     id: row.id.slice(0, 128),
+    ...(validLinkId(row.dispatchId) ? { dispatchId: row.dispatchId } : {}),
     leadKey: row.leadKey,
     title: typeof row.title === "string" && row.title.trim() ? row.title.trim().slice(0, 200) : "协作",
     status,
@@ -1070,8 +1093,12 @@ export function parseTeamStartMeta(value: unknown): CliTeamStartMeta | null {
   const title = typeof row.title === "string" && row.title.trim() ? row.title.trim().slice(0, 200) : undefined;
   const leadRef = row.leadRef !== undefined ? (isRef(row.leadRef) ? row.leadRef : null) : undefined;
   if (leadRef === null) return null;
+  if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
+  if (row.taskId !== undefined && !validLinkId(row.taskId)) return null;
   return {
     runId: row.runId,
+    ...(row.dispatchId ? { dispatchId: row.dispatchId } : {}),
+    ...(row.taskId ? { taskId: row.taskId } : {}),
     workerName: row.workerName,
     ...(role ? { role } : {}),
     ...(title ? { title } : {}),

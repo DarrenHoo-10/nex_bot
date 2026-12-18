@@ -397,7 +397,7 @@
 .na-peek-btn.is-primary {
   border-color: transparent;
   background: var(--peek-solid);
-  color: #ffffff;
+  color: var(--on-solid);
 }
 .na-peek-btn.is-primary:hover {
   background: var(--peek-solid-hover);

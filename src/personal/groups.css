@@ -120,7 +120,7 @@
   margin-left: auto;
 }
 .group-compose textarea,
-.group-editor :is(input:not([type="checkbox"]), textarea, select) {
+.group-editor :is(input:not([type="checkbox"]), textarea, select, .nb-select-trigger) {
   width: 100%;
   box-sizing: border-box;
   resize: vertical;

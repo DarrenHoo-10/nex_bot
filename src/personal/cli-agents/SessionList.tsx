@@ -381,6 +381,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const snippet=query?contentHits.get(s.key):undefined;
       const slot:RowSlot=options?.activeSection?"active":"tree";
       const rowClass="cli-row "+(s.key===selectedKey?"is-selected":"")+(binding?" is-worker":"")+(options?.historyStyle?" is-team-history":"");
+      const rowLabel=context ? `${label(s)} · ${context}` : undefined;
       return <>
         <div className={rowClass} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
           {has?twist(s.key,label(s)):<span className="na-twist"/>}
@@ -394,7 +395,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
                 if(e.key==="Enter"){e.preventDefault();void saveName(s)}
                 if(e.key==="Escape" && !saving.current){setEditing(null);setError("")}
               }}/>
-          </div> : <button type="button" className="cli-row-main" title={label(s)}
+          </div> : <button type="button" className="cli-row-main" title={label(s)} aria-label={rowLabel}
             onDoubleClick={()=>edit(s,slot)}
             onKeyDown={e=>{
               if(e.key==="F2"){e.preventDefault();edit(s,slot);return}
@@ -651,7 +652,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const ctx=binding?(binding.worker.role?`协作 · ${binding.worker.role}`:"协作"):undefined;
       return <div key={s.key} className="na-node">{row(s,false,ctx)}</div>;
     })}
-      {!flat.length&&!archived?<p className="cli-empty">{query?"没有匹配的会话":"暂无会话"}</p>:null}
+      {!flat.length&&!archived?<p className="cli-empty">{query?"没有匹配的会话":<>{groups.length===1?"这台电脑上还没有会话":"电脑上还没有会话"}{onCreate?<button type="button" className="text-button cli-empty-action" onClick={onCreate}>新建会话</button>:null}</>}</p>:null}
     </div>:groups.map(({device,agents})=>{
       const all=listed(agents);
       const grouped=groupProjects(all);
@@ -660,6 +661,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const projects=orderProjects(grouped,saved);
       const now=Date.now();
       return <section className="cli-device" key={device.id} data-single={single||undefined}>{single?null:<header>{twist(device.id,device.name)}<Monitor size={15}/><strong>{device.name}</strong><small className={device.online?"na-online":undefined}>{device.online?"在线":"离线"}</small><button className="icon-button" aria-label={"管理 "+device.name+" 的项目"} title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(device.id)}><AlignJustify size={15}/></button></header>}
+      {!projects.length&&!archived&&!filter&&(single||!closed.has(device.id))?<p className="cli-empty">这台电脑上还没有会话{device.online?<button type="button" className="text-button cli-empty-action" onClick={()=>onNew(device.id)}>新建会话</button>:null}</p>:null}
       {(single||filter||!closed.has(device.id))&&projects.map(project=>{
         const entries=project.rows;
         const id=JSON.stringify([device.id,project.key]);
@@ -779,7 +781,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
           if(value)themeVars[name]=value;
         }
       }
-      const dark=Boolean(host?.getAttribute("data-dark")==="1"||document.documentElement.getAttribute("data-dark")==="1");
+      const dark=(document.documentElement.dataset.dark??host?.getAttribute("data-dark"))==="1";
       return <ProjectManager
         deviceName={group?.device.name??""}
         projects={managed}

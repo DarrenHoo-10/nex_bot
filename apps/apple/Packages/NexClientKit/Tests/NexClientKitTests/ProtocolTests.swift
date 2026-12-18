@@ -92,6 +92,29 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(s.onlineDevices, ["d1"])
     }
 
+    func testOnboardingUsesCurrentModelAndAnyBotsMessage() throws {
+        var state = try decode(WorkspaceState.self, """
+        {"sync":{},"modelStatus":{"a":{"ready":false}},"modelStatusDefault":{"ready":true},
+         "bots":[{"id":"a","last_message_at":0,"last_message":""},{"id":"b"}],
+         "devices":[{"kind":"phone"}],"feishu":{"apps":[]}}
+        """)
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "a"), [.model, .firstMessage, .computer, .feishu])
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "b"), [.firstMessage, .computer, .feishu])
+
+        state.bots[1] = Bot(row: ["id": .string("b"), "last_message": .string("你好")])
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "a"), [.model, .computer, .feishu])
+    }
+
+    func testOnboardingCountsTimestampOfflineComputerAndFeishuApp() throws {
+        var state = try decode(WorkspaceState.self, """
+        {"sync":{},"modelStatus":{"a":{"ready":true}},"bots":[{"id":"a"},{"id":"b","last_message_at":123}],
+         "devices":[{"id":"desktop","kind":"computer"}],"onlineDevices":[]}
+        """)
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "a"), [.feishu])
+        state.feishu = FeishuState(row: ["apps": .array([.object(["id": .string("app")])])])
+        XCTAssertTrue(state.pendingOnboardingSteps(forBotID: "a").isEmpty)
+    }
+
     func testFeedAndMessages() throws {
         let json = """
         {"sync":{"cursor":3,"privacyEpoch":0,"coreId":"c","bootId":"b"},"hasMore":true,

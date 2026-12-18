@@ -101,7 +101,7 @@ private struct WaitingPlanCard: View {
                     .frame(height: 32)
                     .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
-            .buttonStyle(TonePressStyle(.button))
+            .buttonStyle(TonePressStyle(.button, expandTarget: true))
             .disabled(deciding != nil || onDecide == nil)
 
             Button { decide(true) } label: {
@@ -113,10 +113,11 @@ private struct WaitingPlanCard: View {
                     .background(PlanPalette.inkPrimary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
-            .buttonStyle(TonePressStyle(.button))
+            .buttonStyle(TonePressStyle(.button, expandTarget: true))
             .disabled(deciding != nil || onDecide == nil)
         }
         .opacity(deciding != nil ? 0.65 : 1)
+        .chatFeedback(.confirmation, trigger: deciding != nil) { _, started in started }
     }
 
     private func decide(_ allow: Bool) {
@@ -181,7 +182,7 @@ private struct RunningPlanCard: View {
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.75))
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .chatPress()
                         .disabled(stopping || onStop == nil)
                         .opacity(stopping ? 0.65 : 1)
                     }
@@ -256,7 +257,7 @@ private struct EndedPlanCard: View {
                 .background(PlanPalette.summaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .chatPress(.row)
             .accessibilityValue(open ? "已展开" : "已收起")
 
             if open {

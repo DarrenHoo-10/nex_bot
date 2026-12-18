@@ -1,6 +1,6 @@
 // Read-only task overview ("任务总览") for the Agent area: aggregates Bot dispatches
 // (`bot_cli_dispatches`) and multi-agent collaboration runs (`cli_team_*`) into one snapshot.
-import { CLI_ERROR_TEXT, isCliErrorCode, type CliSessionKey } from "../../../shared/cli-agents.ts";
+import { CLI_ERROR_TEXT, isCliErrorCode, type CliDispatchLink, type CliSessionKey } from "../../../shared/cli-agents.ts";
 import {
   BOARD_MAX_DISPATCHES,
   BOARD_MAX_RUNS,
@@ -16,6 +16,7 @@ import {
 import { parseDispatchChecks } from "../../../shared/cli-dispatch.ts";
 import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import type { CoreStore, Row } from "../store.ts";
+import { teamDispatchLink, UNCLAIMED_TEAM_RUN } from "./team-links.ts";
 
 interface WorkerInfo {
   id: string;
@@ -200,6 +201,7 @@ function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
             (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(d.team_runs_json)) AS team_ids,
             CASE WHEN d.team_runs_json IS NULL THEN (SELECT r.id FROM cli_team_runs r
              WHERE r.lead_key = d.session_key
+               AND ${UNCLAIMED_TEAM_RUN}
                AND (r.status IN ('active','paused') OR COALESCE(r.finished_at, r.updated_at) >= d.created_at)
                AND (d.status IN ('running','reviewing','needs_user') OR r.created_at <= d.updated_at)
              ORDER BY r.created_at DESC, r.rowid DESC
@@ -251,7 +253,7 @@ function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
   });
 }
 
-function readRunTasks(store: CoreStore, runId: string): CliBoardTask[] {
+function readRunTasks(store: CoreStore, runId: string, link: CliDispatchLink): CliBoardTask[] {
   const workerRows = store.all(
     "SELECT id, name, session_key, role FROM cli_team_workers WHERE run_id=? ORDER BY created_at ASC, rowid ASC",
     runId,
@@ -326,6 +328,8 @@ function readRunTasks(store: CoreStore, runId: string): CliBoardTask[] {
 
     return {
       id: meta.id,
+      runId,
+      ...link,
       title: meta.title,
       ...(role ? { role } : {}),
       status,
@@ -357,16 +361,18 @@ function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
 
   return rows.map((row) => {
     const runId = String(row.id);
+    const link = teamDispatchLink(store, runId);
     const heldCount = Number(row.held_count ?? 0);
     const summary = decryptText(store, row.summary);
     return {
       id: runId,
+      ...link,
       leadKey: String(row.lead_key) as CliSessionKey,
       title: String(row.title),
       status: String(row.status) as CliTeamRunStatus,
       ...(summary ? { summary } : {}),
       ...(heldCount > 0 ? { heldCount } : {}),
-      tasks: readRunTasks(store, runId),
+      tasks: readRunTasks(store, runId, link),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       ...(row.finished_at !== null && row.finished_at !== undefined ? { finishedAt: Number(row.finished_at) } : {}),

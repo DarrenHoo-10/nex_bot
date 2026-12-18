@@ -14,7 +14,13 @@ public final class ConversationStore {
     /// Compact topic cards (Feishu / forked / private topics) interleaved inline in the main timeline.
     public private(set) var topics: [FinanceTopic] = []
     /// Live partial replies, one per running task.
-    public private(set) var streaming: [StreamingText] = []
+    public private(set) var streaming: [StreamingText] = [] {
+        didSet {
+            if streaming.isEmpty != oldValue.isEmpty { hasStreamingReplies = !streaming.isEmpty }
+        }
+    }
+    /// Presence changes only at the edges of a stream. History and placeholders do not need each delta.
+    public private(set) var hasStreamingReplies = false
     /// Optimistic user messages currently in flight so sends appear immediately in the transcript.
     public private(set) var optimisticMessages: [OptimisticMessage] = []
     /// More history exists before ``messages``.first; call ``loadOlder()``.
@@ -161,16 +167,7 @@ public final class ConversationStore {
         } else {
             awaitingFreshUnread = false
         }
-        let excludedTaskIDs = topicActiveTaskIDs
-        let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
-        let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
-        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
-        let nextStreaming = streaming.filter { item in
-            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
-            if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
-            return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
-        }
+        let nextStreaming = remainingReplies(streaming, history: history)
         if self.streaming != nextStreaming { self.streaming = nextStreaming }
         deltaLengths = Dictionary(uniqueKeysWithValues: nextStreaming.map { ($0.taskId, $0.text.utf16.count) })
         if !optimisticMessages.isEmpty {
@@ -184,6 +181,21 @@ public final class ConversationStore {
             sendError = nil
         }
         if let hasOlder, self.hasOlder != hasOlder { self.hasOlder = hasOlder }
+    }
+
+    private func remainingReplies(_ streaming: [StreamingText], history: [AgentMessage]) -> [StreamingText] {
+        // A normal snapshot has no partial text to reconcile against the full assistant history.
+        guard !streaming.isEmpty else { return [] }
+        let excludedTaskIDs = topicActiveTaskIDs
+        let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
+        let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
+        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
+        return streaming.filter { item in
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
+            if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
+            return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
+        }
     }
 
     static func applyDelta(to replies: inout [StreamingText], taskID: String, offset: Int, text: String) -> Bool {
@@ -362,15 +374,17 @@ public final class ConversationStore {
     /// after success. Returns false while a file is uploading. A `plain` send (the answer a card under a reply sends) is
     /// only the text, to the main chat, whatever files or job reply target the composer holds.
     @discardableResult
-    public func send(text override: String? = nil, preserveWhitespace: Bool = false, plain: Bool = false) async -> Bool {
+    public func send(text override: String? = nil, preserveWhitespace: Bool = false, plain: Bool = false, ask: TaskAskReply? = nil) async -> Bool {
         let submittedDraft = draft
-        let raw = override ?? draft
+        let plain = plain || ask != nil
+        let raw = ask?.text ?? override ?? draft
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = trimmed.isEmpty ? "" : (preserveWhitespace ? raw : trimmed)
         let ids = plain ? [] : readyAttachments.map(\.id)
         guard (!trimmed.isEmpty || !ids.isEmpty), !isSending, plain || !isUploadingAttachments else { return false }
         if !plain, let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
-        if pending?.text != text || pending?.attachmentIDs != ids { pending = (text, ids, UUID().uuidString) }
+        let receiptKey = ask.map { "ask:\($0.id):\($0.action.rawValue)" } ?? text
+        if pending?.text != receiptKey || pending?.attachmentIDs != ids { pending = (receiptKey, ids, UUID().uuidString) }
         let clientID = pending!.clientID
         if focusedMessageID != nil { workspace.leaveHistory(botID) }
         clearUnreadAnchor()
@@ -380,13 +394,13 @@ public final class ConversationStore {
             optimisticMessages.append(OptimisticMessage(id: clientID, text: text, createdAt: Date(), replyJobTitle: nil, sourceKey: "agent-input:\(botID):\(clientID)"))
         }
         do {
-            try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids)
+            try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids, ask: ask)
             if let index = optimisticMessages.firstIndex(where: { $0.id == clientID }) {
                 optimisticMessages[index].accepted = true
             }
             pending = nil
             attachments.removeAll { $0.attachment.map { ids.contains($0.id) } ?? false }
-            if override == nil && draft == submittedDraft { draft = "" }
+            if ask == nil && override == nil && draft == submittedDraft { draft = "" }
             // refresh() returns when its reload is superseded, before the snapshot that
             // contains this send is on screen. Keep the typing row and optimistic message until commit() observes source_key.
             workspace.noteAcceptedSend(self)

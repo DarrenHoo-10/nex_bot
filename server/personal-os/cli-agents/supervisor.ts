@@ -255,6 +255,8 @@ export class CliAgentSupervisor {
   private closed = false;
   /** The model classifier (triage.ts); without one triage does nothing. */
   triage: TriageHook | null = null;
+  /** Scheduled retries and wakeups can start or stop without a session event. */
+  onActionChange?: () => void;
 
   constructor(
     private readonly hub: CliAgentHub,
@@ -573,6 +575,7 @@ export class CliAgentSupervisor {
       this.timers.delete(id);
       void this.run(id).catch(() => undefined);
     }, Math.max(0, dueAt - this.clock.now())));
+    this.onActionChange?.();
   }
 
   private rearm() {
@@ -585,7 +588,8 @@ export class CliAgentSupervisor {
   private finish(id: string, status: ActionStatus, reason?: string) {
     const timer = this.timers.get(id);
     if (timer !== undefined) { this.clock.clearTimeout(timer); this.timers.delete(id); }
-    this.store.run("UPDATE cli_agent_supervision_actions SET status=?,reason=?,finished_at=? WHERE id=? AND status IN ('pending','sent')", status, reason ?? null, this.clock.now(), id);
+    const changed = this.store.run("UPDATE cli_agent_supervision_actions SET status=?,reason=?,finished_at=? WHERE id=? AND status IN ('pending','sent')", status, reason ?? null, this.clock.now(), id);
+    if (changed.changes) this.onActionChange?.();
   }
 
   // -------------------------------------------------------------------------
@@ -646,7 +650,7 @@ export class CliAgentSupervisor {
         await this.hub.send(SUPERVISOR_ACTOR, key, prependSupervisorSenderHeader(rawText));
       } catch (error) {
         if (error instanceof CliOpError && error.code !== "unknown") {
-          this.store.run("UPDATE cli_agent_supervision_actions SET status='failed',reason=?,finished_at=? WHERE id=?", error.code, this.clock.now(), id);
+          this.finish(id, "failed", error.code);
         } else {
           // the device may have acted: stays `sent`, and is never repeated
           this.store.run("UPDATE cli_agent_supervision_actions SET reason=CASE WHEN reason LIKE 'triage:%' THEN reason ELSE 'unknown' END WHERE id=?", id);

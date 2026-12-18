@@ -3,7 +3,11 @@
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, List, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, X } from "lucide-react";
+import { ArrowLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, SquareTerminal, X } from "lucide-react";
+import { SegmentedControl } from "../ui/motion";
+import { TerminalView } from "./TerminalView";
+import { terminalLabels } from "./terminal-i18n";
+import { useSessionView, type SessionView } from "./session-view";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
@@ -17,7 +21,7 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
-import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone, terminalBlocker } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
 import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type GuideMessage, type PendingSend } from "./transcript";
@@ -53,7 +57,8 @@ export interface SessionPaneProps extends OwnerActions {
   onForkTakeover?(launch?: CliLaunchOptions): Promise<CliSessionKey>;
   onBranchReply?(itemId: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
-  onTerminalOpen?():void;
+  /** Only the main session owns a terminal, never a side chat or a floating window. */
+  terminal?: { connected: boolean; dark: boolean; visible: boolean };
   onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
   sideCount?:number;
@@ -94,12 +99,20 @@ export interface SessionPaneProps extends OwnerActions {
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
   const [teamOpen,setTeamOpen]=useState(false);
+  const labels = terminalLabels();
+  const blocker = terminalBlocker(session);
+  const closePanels = useCallback(() => {
+    setWorkspaceOpen(false);
+    setTeamOpen(false);
+  }, []);
+  const { view, mounted, select: changeView, shortcut } = useSessionView(session.key, !!terminal && !blocker, !!terminal?.visible, closePanels);
+  const inTerminal = view === "terminal";
   const workspaceId=useId();
   const teamPanelId=useId();
   const workspaceToggle=useRef<HTMLButtonElement>(null);
@@ -329,10 +342,10 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     back.current = () => {
       if (teamOpen) { setTeamOpen(false); return true; }
       if (workspaceOpen) { setWorkspaceOpen(false); return true; }
-      return dismissMessage.current?.() ?? false;
+      return !inTerminal && (dismissMessage.current?.() ?? false);
     };
     return () => { back.current = null; };
-  }, [back, teamOpen, workspaceOpen]);
+  }, [back, teamOpen, workspaceOpen, inTerminal]);
   const [launch, setLaunch] = useState<LaunchChoice>(() => getLaunch(session.key));
   /** what the running CLI was started with or last told, so a send only switches when the choice changed.
    * Unknown (a session from before this was kept): the saved choice, which it was started with. */
@@ -609,6 +622,118 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           : workerBinding.worker.status === "reported" ? "reported"
             : "stopped";
 
+  const chat = (
+    <>
+      <div className="cli-pane-main">
+        <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
+          <TranscriptView hidden={inTerminal} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries}
+            pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
+            onStop={session.state === "running" ? () => review ? interruptSession(session.key) : stop() : undefined} />
+        </div>
+        {startFailure ? (
+          <div className="cli-requests" role="region" aria-label="会话没有启动">
+            <div className="cli-msg is-assistant na-launch-reply">
+              <div className="na-byline"><HarnessMark agentId={session.engine}/><b>{AGENT_LABEL[session.engine]}</b></div>
+              <div className="cli-notice na-launch-error" data-level="error" role="alert">
+                <span>{startFailure.error}</span>
+                <ConversationActionButton onClick={startFailure.onRetry}><RotateCcw size={13} aria-hidden="true"/>重试</ConversationActionButton>
+                <ConversationActionButton tone="dark" onClick={startFailure.onDismiss}><X size={13} aria-hidden="true"/>关闭</ConversationActionButton>
+              </div>
+            </div>
+          </div>
+        ) : null}
+        {inlineCards.length && onAnswer ? (
+          <div className="cli-requests" role="region" aria-label="等你处理的请求">
+            {inlineCards.map((record) => (
+              <RequestCard
+                key={record.view.id}
+                record={record}
+                keepDraft={!!onFloatSent}
+                now={now}
+                onAnswer={onAnswer}
+                queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
+                onRetry={() => void send("刚才的请求过期了，我没来得及处理。请重新发起。")}
+                onDismiss={() => setDismissedRequests((current) => new Set(current).add(record.view.id))}
+              />
+            ))}
+          </div>
+        ) : null}
+        {activeModalCard && onAnswer ? (
+          <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
+            <RequestCard
+              key={activeModalCard.view.id}
+              record={activeModalCard}
+              now={now}
+              onAnswer={async (id, decision, answers, always) => {
+                const input = composerInput.current;
+                try {
+                  await onAnswer(id, decision, answers, always);
+                } catch (cause) {
+                  // An acknowledged denial can close the card before the follow-up fails.
+                  if ((decision === "discuss" || decision === "skip") && cause instanceof CliApiError && cause.code === "unknown" && input === composerInput.current) {
+                    setQueueError(cliErrorText(cause));
+                  }
+                  throw cause;
+                }
+                if (decision === "discuss" && input === composerInput.current) {
+                  const next = pendingCards[1];
+                  if (next) setMinimizedRequestId(next.view.id);
+                  input?.focus({ preventScroll: true });
+                }
+              }}
+              queueCount={pendingCards.length}
+              minimized={inTerminal || minimizedRequestId === activeModalCard.view.id}
+              onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
+              onExpand={() => setMinimizedRequestId(null)}
+            />
+          </div>
+        ) : null}
+      </div>
+      {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
+        <span title={compactEntry.errorMessage}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
+          : compactEntry.status === "failed" ? compactEntry.errorMessage || "压缩失败" : "压缩结果待确认"}</span>
+        {compactEntry.status === "failed" && <button type="button" disabled={compactBusy || !canCompact} onClick={() => void changeCompact("retry")}>重试</button>}
+        {!compactClaimed && <button type="button" disabled={compactBusy} onClick={() => void changeCompact("withdraw")}>
+          {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}
+        </button>}
+      </div>}
+      <div className="na-composer-dock">
+        <QueueTray
+          entries={trayEntries}
+          engine={session.engine}
+          steerLabel={steerLabel}
+          paused={queuePausedNotice}
+          pauseReason={effectiveQueue?.pauseReason}
+          online={shown.online}
+          error={queueError}
+          onDismissError={() => setQueueError("")}
+          onResume={resume}
+          onSteer={review ? undefined : guideEntry}
+          onEdit={review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } }}
+          onWithdraw={review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } }}
+          onOpenInSide={!compact && onSideOpen ? openQueuedInSide : undefined}
+        />
+        <Composer
+          session={shown} inputRef={composerInput} notes={notes} onNotes={updateNotes}
+          draftStream={reportDraft ? stream : undefined}
+          onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
+          compactOutstanding={compactOutstanding}
+          features={features} launch={launch} onLaunch={chooseLaunch}
+          permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
+          onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
+          onTakeover={onForkTakeover ? takeover : undefined}
+          onInterrupt={() => review ? interruptSession(session.key) : stop()}
+          steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
+          telemetry={telemetry}
+          companionsEnabled={companionsEnabled !== false && !hasQueueTray}
+          autoFocus={!inTerminal && autoFocusComposer}
+          celebrateNonce={celebrateNonce}
+          onInspectPaste={onInspectPaste}
+        />
+      </div>
+    </>
+  );
+
   return (
     <section className="cli-pane" aria-label={heading}>
       {!onFloatSent && <header className="cli-pane-head">
@@ -619,6 +744,14 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         </div>
         {status?<span className="cli-chip" data-tone={sessionTone(shown)}>{status}</span>
           :(!shown.online||shown.state==="running")?<span className="cli-chip" data-tone={sessionTone(shown)}>{sessionStatusLabel(shown)}</span>:null}
+        {terminal && <SegmentedControl<SessionView> className="cli-view-switch" label={labels.sessionView} value={view}
+          onChange={changeView} options={[
+            { value: "chat", ariaLabel: labels.chat, title: labels.chat,
+              label: <><MessageSquare size={16} aria-hidden="true"/><span>{labels.chat}</span></> },
+            { value: "terminal", ariaLabel: labels.terminal, disabled: !!blocker,
+              title: blocker ? labels[blocker] : `${labels.terminal} ${shortcut}`,
+              label: <><SquareTerminal size={16} aria-hidden="true"/><span>{labels.terminal}</span></> },
+          ]}/>}
         {showTeamControl ? (
           <button
             type="button"
@@ -642,7 +775,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         {!compact && <button type="button" ref={workspaceToggle} className="na-workspace-toggle"
           aria-label="Git 工作区" aria-controls={workspaceId} aria-expanded={workspaceOpen}
           title={workspaceOpen?"收起 Git 工作区":"展开 Git 工作区"} onClick={()=>{setTeamOpen(false);setWorkspaceOpen(open=>!open)}}>
-          <List size={18}/>
+          <GitBranch size={17}/>
         </button>}
         {onSideRestore && <button type="button" className="na-side-restore" title="展开侧边栏" aria-label="展开侧边栏" aria-expanded={false} onClick={onSideRestore}>
           <PanelRightOpen size={17}/>
@@ -683,11 +816,11 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       {noteError?<div role="alert" className="cli-banner">{noteError}<button type="button" className="text-button" onClick={dismissNoteError}>关闭</button></div>:null}
       {branchError?<div role="alert" className="cli-banner">{branchError}<button type="button" className="text-button" onClick={()=>setBranchError("")}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
-      <div className="cli-pane-main">
-      <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries}
-          pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
-          onStop={session.state === "running" ? () => review ? interruptSession(session.key) : stop() : undefined} />
+      {compact ? chat : <div className="cli-view-stack">
+        <div className="cli-chat-view" inert={inTerminal} aria-hidden={inTerminal}>{chat}</div>
+        {terminal && mounted && <TerminalView key={session.key} sessionKey={session.key} stream={stream}
+          connected={terminal.connected} dark={terminal.dark} hidden={!inTerminal || !terminal.visible}/>}
+        {/* Header popovers stay accessible in both views. */}
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -711,97 +844,11 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
             />
           </div>
         ) : null}
-      </div>
-      {startFailure ? (
-        <div className="cli-requests" role="region" aria-label="会话没有启动">
-          <div className="cli-msg is-assistant na-launch-reply">
-            <div className="na-byline"><HarnessMark agentId={session.engine}/><b>{AGENT_LABEL[session.engine]}</b></div>
-            <div className="cli-notice na-launch-error" data-level="error" role="alert">
-              <span>{startFailure.error}</span>
-              <ConversationActionButton onClick={startFailure.onRetry}><RotateCcw size={13} aria-hidden="true"/>重试</ConversationActionButton>
-              <ConversationActionButton tone="dark" onClick={startFailure.onDismiss}><X size={13} aria-hidden="true"/>关闭</ConversationActionButton>
-            </div>
-          </div>
+        <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
+          onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
+          <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={terminal && (() => changeView("terminal"))}/>
         </div>
-      ) : null}
-      {inlineCards.length && onAnswer ? (
-        <div className="cli-requests" role="region" aria-label="等你处理的请求">
-          {inlineCards.map((record) => (
-            <RequestCard
-              key={record.view.id}
-              record={record}
-              keepDraft={!!onFloatSent}
-              now={now}
-              onAnswer={onAnswer}
-              queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
-              onRetry={() => void send("刚才的请求过期了，我没来得及处理。请重新发起。")}
-              onDismiss={() => setDismissedRequests((current) => new Set(current).add(record.view.id))}
-            />
-          ))}
-        </div>
-      ) : null}
-      {activeModalCard && onAnswer ? (
-        <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
-          <RequestCard
-            key={activeModalCard.view.id}
-            record={activeModalCard}
-            now={now}
-            onAnswer={onAnswer}
-            queueCount={pendingCards.length}
-            minimized={minimizedRequestId === activeModalCard.view.id}
-            onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
-            onExpand={() => setMinimizedRequestId(null)}
-          />
-        </div>
-      ) : null}
-      {/* measured against the conversation and the request cards together, so a request does not squeeze it */}
-      {!compact && <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
-        onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
-        <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
       </div>}
-      </div>
-      {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
-        <span title={compactEntry.errorMessage}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
-          : compactEntry.status === "failed" ? compactEntry.errorMessage || "压缩失败" : "压缩结果待确认"}</span>
-        {compactEntry.status === "failed" && <button type="button" disabled={compactBusy || !canCompact} onClick={() => void changeCompact("retry")}>重试</button>}
-        {!compactClaimed && <button type="button" disabled={compactBusy} onClick={() => void changeCompact("withdraw")}>
-          {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}
-        </button>}
-      </div>}
-      <div className="na-composer-dock">
-        <QueueTray
-          entries={trayEntries}
-          engine={session.engine}
-          steerLabel={steerLabel}
-          paused={queuePausedNotice}
-          pauseReason={effectiveQueue?.pauseReason}
-          online={shown.online}
-          error={queueError}
-          onDismissError={() => setQueueError("")}
-          onResume={resume}
-          onSteer={review ? undefined : guideEntry}
-          onEdit={review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } }}
-          onWithdraw={review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } }}
-          onOpenInSide={!compact && onSideOpen ? openQueuedInSide : undefined}
-        />
-        <Composer
-          session={shown} inputRef={composerInput} notes={notes} onNotes={updateNotes}
-          draftStream={reportDraft ? stream : undefined}
-          onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
-          compactOutstanding={compactOutstanding}
-          features={features} launch={launch} onLaunch={chooseLaunch}
-          permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
-          onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
-          onTakeover={onForkTakeover ? takeover : undefined}
-          onInterrupt={() => review ? interruptSession(session.key) : stop()}
-          steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
-          telemetry={telemetry}
-          companionsEnabled={companionsEnabled !== false && !hasQueueTray}
-          autoFocus={autoFocusComposer}
-          celebrateNonce={celebrateNonce}
-          onInspectPaste={onInspectPaste}
-        />
-      </div>
     </section>
   );
 }

@@ -871,6 +871,12 @@ public final class WorkspaceStore {
         try await decideApproval(id: approval.id, hash: approval.argumentHash, allow: allow, remember: remember)
     }
 
+    public func decide(_ approval: Approval, decision: ToolApprovalDecision) async throws {
+        do { try await client.decide(approval: approval.id, hash: approval.argumentHash, decision: decision) }
+        catch { throw report(error) }
+        await refresh()
+    }
+
     /// Approve or deny by explicit approval id and committed argument hash (e.g. a waiting `NexBotPlan`).
     public func decideApproval(id: String, hash: String, allow: Bool, remember: Bool = false) async throws {
         do { try await client.decide(approval: id, hash: hash, allow: allow, remember: remember) } catch { throw report(error) }

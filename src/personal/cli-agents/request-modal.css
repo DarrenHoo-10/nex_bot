@@ -384,7 +384,7 @@
   padding: 4px 10px;
   border-radius: 9999px;
   background: var(--na-accent-solid);
-  color: #ffffff;
+  color: var(--on-solid);
   font-size: 11.5px;
   font-weight: 600;
 }
@@ -392,8 +392,15 @@
 /* ---------- Mobile Bottom Sheet (<= 720px) ---------- */
 @media (max-width: 720px) {
   .na-stage .cli-app .na-request-modal-overlay {
+    top: var(--na-request-overlay-top, var(--workspace-title-height, 56px));
+    height: calc(var(--nex-vh, 1dvh) * 100 - var(--na-request-overlay-top, var(--workspace-title-height, 56px)));
     justify-content: flex-end;
     padding: 0;
+  }
+
+  .na-stage .cli-app .na-request-detail-overlay {
+    top: var(--na-request-overlay-top, var(--workspace-title-height, 56px));
+    height: calc(var(--nex-vh, 1dvh) * 100 - var(--na-request-overlay-top, var(--workspace-title-height, 56px)));
   }
 
   .na-stage .cli-app .cli-request.na-island.is-modal {

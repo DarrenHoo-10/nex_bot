@@ -273,6 +273,8 @@ struct AgentPixelCompanions: View {
     @State private var celebrating = false
     @State private var bobbing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    private var animate: Bool { !reduceMotion && scenePhase == .active }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 5) {
@@ -281,16 +283,27 @@ struct AgentPixelCompanions: View {
             petButton(delay: 0.30, showSparkle: true) { terracottaBotSprite }
             petButton(delay: 0.45, showSparkle: true) { violetBuddySprite }
         }
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.7).repeatForever(autoreverses: true)) {
-                bobbing = true
+        .task(id: animate) {
+            guard !Task.isCancelled else { return }
+            if animate {
+                withAnimation(.easeInOut(duration: 1.7).repeatForever(autoreverses: true)) {
+                    bobbing = true
+                }
+            } else {
+                stopBobbing()
             }
         }
+        .onDisappear { stopBobbing() }
         .onChange(of: celebrateNonce) { _, _ in
             triggerCelebration()
         }
         .accessibilityHidden(true)
+    }
+
+    private func stopBobbing() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { bobbing = false }
     }
 
     private func triggerCelebration() {
@@ -308,7 +321,7 @@ struct AgentPixelCompanions: View {
                 sprite()
                     .offset(y: reduceMotion ? 0 : (running ? (bobbing ? -4 : 0) : (bobbing ? -1.5 : 0)))
                     .animation(
-                        reduceMotion ? nil : .easeInOut(duration: running ? 0.55 : 1.7).repeatForever(autoreverses: true).delay(delay),
+                        animate ? .easeInOut(duration: running ? 0.55 : 1.7).repeatForever(autoreverses: true).delay(delay) : nil,
                         value: bobbing
                     )
                 if showSparkle && celebrating {
@@ -444,7 +457,7 @@ struct AgentTelemetryControl: View {
             } label: {
                 ComposerContextIndicator(fraction: CliContext.share(usage), tint: ringColor, open: open)
             }
-            .buttonStyle(.plain)
+            .chatPress(.icon)
             .help(CliContext.summary(usage))
             .accessibilityLabel(CliContext.summary(usage))
         }

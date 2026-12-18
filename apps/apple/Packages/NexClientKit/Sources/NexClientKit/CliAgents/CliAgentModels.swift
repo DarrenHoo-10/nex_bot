@@ -444,7 +444,7 @@ public enum CliRequestKind: String, Sendable, Hashable, Decodable {
 }
 /// Who closed a request: the CLI in the terminal, the CLI's own timeout, nex_bot's answer, or the session went away.
 public enum CliResolvedBy: String, Sendable, Hashable, Decodable { case terminal, timeout, nexbot, gone }
-public enum CliDecision: String, Sendable, Hashable, Codable { case allow, deny }
+public enum CliDecision: String, Sendable, Hashable, Codable { case allow, deny, discuss, skip }
 
 public struct CliQuestionOption: Sendable, Hashable, Decodable {
     public var label: String

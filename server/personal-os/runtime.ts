@@ -11,6 +11,7 @@ import { ProjectionStore } from "./projection.ts";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./contracts.ts";
 import { actions as policyActions, directory, evaluateTool, isSkillMutation, jobActions } from "./policy.ts";
 import { checkPlanUpdate, planCoverage } from "./task-plans.ts";
+import { CARD_GUIDANCE } from "../../shared/task-asks.ts";
 import { ASK_SHOWN } from "./task-asks.ts";
 import { webFetch } from "./web-fetch.ts";
 import { isApprovalRememberDisabled, rememberApproval } from "./approval-rules.ts";
@@ -1622,7 +1623,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     worker.timer = undefined;
     this.store.run("UPDATE task_runs SET status='active',wait_started_at=NULL,release_after_at=NULL WHERE id=?", worker.runId);
   }
-  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false) {
+  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false, action?: "discuss") {
+    if (action && allow) throw new Error("先聊两句不能同时授权");
     if (remember && !allow) throw new Error("只有允许操作时才能记住授权");
     const approval = this.store.get("SELECT * FROM approvals WHERE id=?", approvalId);
     if (!approval || approval.status !== "pending" || approval.argument_hash !== digest) throw new Error("审批已失效");
@@ -1642,12 +1644,14 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (remember && (snapshot.secretOriginMismatch || evaluated?.secretOriginMismatch)) {
       throw new Error("目标域名与密钥不符的审批不能记住");
     }
+    const rejection = { error: action === "discuss" ? CARD_GUIDANCE.discuss : "用户拒绝" };
+    const result = allow ? null : JSON.stringify(rejection);
     this.store.transaction(() => {
       if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion, { secretOriginMismatch: Boolean(snapshot.secretOriginMismatch || evaluated.secretOriginMismatch) });
       this.store.run("UPDATE approvals SET status=?,decided_by_session_id=?,decided_at=?,version=version+1 WHERE id=?", allow ? "approved" : "rejected", sessionId, now(), approvalId);
-      this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", allow ? null : JSON.stringify({ error: "用户拒绝" }), allow ? null : hash(JSON.stringify({ error: "用户拒绝" })), call.id);
+      this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", result, result === null ? null : hash(result), call.id);
       this.store.run("UPDATE tasks SET status=?,version=version+1 WHERE id=?", this.workers.get(String(task.id)) && !this.workers.get(String(task.id))!.child.killed ? "running" : "queued", task.id);
-      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest });
+      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest, ...(action ? { action, sessionId } : {}) });
     });
     const pending = this.pendingReplies.get(String(call.id));
     if (pending && !pending.worker.child.killed) {
@@ -1657,7 +1661,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         void this.execute(this.store.get("SELECT * FROM tool_calls WHERE id=?", call.id)!, pending.worker).catch((e: unknown) => this.fail(pending.worker, e));
       } else {
         this.pendingReplies.delete(String(call.id));
-        this.reply(pending.worker, pending.requestId, { error: "用户拒绝" });
+        this.reply(pending.worker, pending.requestId, rejection);
         this.syncWait(pending.worker);
       }
     } else this.kick(String(task.id));

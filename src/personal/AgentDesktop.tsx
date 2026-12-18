@@ -37,6 +37,7 @@ import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialo
 import { BotWorkLinks, MainAgentField } from "./components/BotWorkLinks";
 import { firstCreatedBotId } from "./avatars/appearance";
 import { AgentAvatar as Avatar } from "./components/AgentAvatar";
+import { OnboardingChecklist } from "./components/OnboardingChecklist";
 import type { TodoItem } from "../../shared/personal-todos";
 import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
 import { todoListRevision, useTodoCache, type TodoVersion } from "./todo/todo-api";
@@ -57,13 +58,8 @@ import { revealTheme } from "./ui/motion";
 import { StreamingEdge, useStreamReveal } from "./components/StreamingEdge";
 import { rehypeStreamWords } from "./streaming-words";
 import { NexBotPlan } from "./components/NexBotPlan";
+import { applyDocumentTheme, readThemePreference } from "./theme-sync";
 
-function readThemePreference(): ThemePreference {
-  const saved = localStorage.getItem("nexbot.theme");
-  if (saved === "system" || saved === "light" || saved === "dark") return saved;
-  // Before 2026-12-16 the only choice was a dark switch; an explicit dark choice carries over.
-  return localStorage.getItem("nexbot.dark") === "1" ? "dark" : "system";
-}
 function useSystemDark() {
   const query = "(prefers-color-scheme: dark)";
   const [dark, setDark] = useState(() => window.matchMedia?.(query).matches === true);
@@ -71,6 +67,7 @@ function useSystemDark() {
     const media = window.matchMedia?.(query);
     if (!media) return;
     const change = () => setDark(media.matches);
+    setDark(media.matches);
     media.addEventListener?.("change", change);
     return () => media.removeEventListener?.("change", change);
   }, []);
@@ -893,9 +890,11 @@ export function AgentDesktop() {
 
   // Layout effect: the theme reveal captures the new palette in the same frame.
   useLayoutEffect(() => {
-    document.documentElement.dataset.dark = dark ? "1" : "0";
-    localStorage.setItem("nexbot.dark", dark ? "1" : "0");
-    localStorage.setItem("nexbot.theme", themePreference);
+    applyDocumentTheme(dark);
+    try {
+      localStorage.setItem("nexbot.dark", dark ? "1" : "0");
+      localStorage.setItem("nexbot.theme", themePreference);
+    } catch { /* Ignore storage failures in restricted contexts. */ }
   }, [dark, themePreference]);
 
   const reload = useCallback(async (forceHistory = false, signal?: AbortSignal) => {
@@ -1406,14 +1405,15 @@ export function AgentDesktop() {
   }, [conversation, stickToBottom]);
   // Cards under a reply that ask the owner (§11.11–11.12): a pick or a reply goes out as the owner's next
   // message; "去连接" opens the settings page where the tool is connected.
-  const answerAsk = (text: string) => {
+  const answerAsk: AskActions["answer"] = (text, card) => {
     if (!bot || busy) return;
     const target = botId;
     stickToBottom.current = true;
     setSendingBotId(target);
     void run(async () => {
       try {
-        await api("agents/input", { botId: target, text, clientId: crypto.randomUUID(), attachments: [], ...(topicMode && conversation ? { conversationId: conversation } : {}) });
+        await api("agents/input", { botId: target, text, clientId: crypto.randomUUID(), attachments: [], ...card, ...(topicMode && conversation ? { conversationId: conversation } : {}) });
+        if (card?.askAction === "discuss" && destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
         pendingSend.current = { botId: target, acceptedAfter: serial.current };
       } catch (error) { setSendingBotId((id) => id === target ? undefined : id); throw error; }
     });
@@ -1421,7 +1421,7 @@ export function AgentDesktop() {
   const connectAsk = (tool: string) => openSettings(/模型|model|api ?key/i.test(tool) ? "model" : /密钥|secret|token/i.test(tool) ? "secrets" : /设备|电脑|手机|device/i.test(tool) ? "devices" : "connectors");
   const askHandlers = useRef({ answerAsk, connectAsk });
   askHandlers.current = { answerAsk, connectAsk };
-  const askActions = useMemo<AskActions>(() => ({ answer: (text) => askHandlers.current.answerAsk(text), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
+  const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
   const send = (event: FormEvent) => {
     event.preventDefault(); const raw = combineTextAndPasteCards(draft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
@@ -2123,7 +2123,7 @@ export function AgentDesktop() {
     key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)}
     accountScope={state.sync.coreId}
     sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")}
-    onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
+    onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { mainAgentOpened.current = true; navigate("agent"); select(id); }}
     onOpenTopic={openForkedTopic} overlay={dialogOverlay}/>;
@@ -2209,7 +2209,7 @@ export function AgentDesktop() {
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
           {!focusedMessage && !olderEnd && Number(rawMessages[0]?.seq) > 1 ? <button className="older" onClick={() => void loadOlder().catch((failure: unknown) => setError(userErrorText(failure, "加载失败")))}>加载更早的消息</button> : null}
           {!messages.length && !processing && historyLoading ? <div className="history-loading" role="status"><span className="spin"/>正在载入历史会话…</div> : !messages.length && !processing ? <div className="welcome ds-welcome">
-            <Avatar bot={bot} allBots={state.bots} large size={84} state={avatarState} animate/>
+            <span className="welcome-stage"><Avatar bot={bot} allBots={state.bots} large size={136} state={avatarState} animate podium/></span>
             <h1>{bot?.name}</h1>
             <p>{str(bot?.instructions) || "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。"}</p>
             <small>直接发消息，或安排一项定时任务。</small>
@@ -2217,6 +2217,7 @@ export function AgentDesktop() {
               <button type="button" onClick={() => editMemory()}><Sparkles size={13}/>添加长期记忆</button>
               {peers.length ? <button type="button" onClick={() => { changeDraft(`@${peers[0].name} `); composerRef.current?.focus(); }}><AtSign size={13}/>让 {peers[0].name} 协作</button> : null}
             </div>
+            <OnboardingChecklist state={state} botId={bot ? str(bot.id) : undefined} onSettings={(category) => openSettings(category)} onWrite={() => composerRef.current?.focus()}/>
           </div> : historyRows}
           {liveStreaming.map((s) => {
             const link = state.delegations.find((d) => d.child_task_id === s.taskId), peer = state.bots.find((b) => b.id === link?.sender_bot_id);
@@ -2245,7 +2246,15 @@ export function AgentDesktop() {
             ++serial.current; loaded.current = undefined; localHistory.current.clear();
             setMessages(rows => rows.filter(row => !ids.includes(str(row.id))));
           }} updated={reload}/> : <div className="composer-area">
-          {state.approvals.filter((a) => a.bot_id === botId && a.tool_name !== "plan.propose").map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); return <section className="approval" key={str(a.id)}><strong>{bot?.name} 需要你的批准{(() => { const job = botJobs.find((item) => item.taskId === a.task_id); return job ? ` · 后台任务「${job.title}」` : ""; })()}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small><details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions"><ConversationActionButton disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true }))}>允许一次</ConversationActionButton>{!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许当前 Agent：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}<ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: false }))}>拒绝</ConversationActionButton></div></section>; })}
+          {state.approvals.filter((a) => a.bot_id === botId && a.tool_name !== "plan.propose").map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); return <section className="approval" key={str(a.id)}><strong>{bot?.name} 需要你的批准{(() => { const job = botJobs.find((item) => item.taskId === a.task_id); return job ? ` · 后台任务「${job.title}」` : ""; })()}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small><details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
+            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(async () => {
+              await api("approvals", { id: a.id, hash: a.argument_hash, allow: false, action: "discuss" });
+              if (destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
+            })}>先聊两句</ConversationActionButton>
+            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: false }))}>拒绝</ConversationActionButton>
+            {!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许当前 Agent：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}
+            <ConversationActionButton data-decision="once" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true }))}>允许一次</ConversationActionButton>
+          </div></section>; })}
           {waitingPeers.map((approval) => <div className="task-status" key={str(approval.id)}><span>{state.bots.find((peer) => peer.id === approval.bot_id)?.name ?? "同伴"} 等待你的批准</span><button onClick={() => select(str(approval.bot_id))}>前往处理</button></div>)}
           {replyJob ? <div className="quote-bar reply-job-bar"><div><strong>回复后台任务：{replyJob.title}</strong></div><button type="button" aria-label="取消回复" onClick={() => setReplyJob(undefined)}><X size={14}/></button></div> : null}
           {quote ? <div className="quote-bar"><div><strong>引用 {quote.author}</strong><span>{quote.text}</span></div><button type="button" aria-label="取消引用" onClick={() => setQuote(undefined)}><X size={14}/></button></div> : null}

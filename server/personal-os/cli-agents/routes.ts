@@ -481,7 +481,7 @@ export class CliAgentRoutes {
   private async answer(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
     const { id, decision, answers, message, always } = data;
     if (typeof id !== "string" || id.length < 1 || id.length > CLI_LIMITS.requestId) return cliErrorResult("invalid");
-    if (decision !== "allow" && decision !== "deny") return cliErrorResult("invalid");
+    if (decision !== "allow" && decision !== "deny" && decision !== "discuss" && decision !== "skip") return cliErrorResult("invalid");
     if (always !== undefined && typeof always !== "boolean") return cliErrorResult("invalid");
     if (message !== undefined && (typeof message !== "string" || message.length > CLI_LIMITS.answerMessage)) return cliErrorResult("invalid");
     let chosen: Record<string, string> | undefined;
@@ -495,8 +495,10 @@ export class CliAgentRoutes {
         chosen[question] = answer;
       }
     }
-    // The audit row says who answered what kind of decision, never the answer text.
-    this.store.audit("cli.answer", "cli_request", id, { sessionId: request.sessionId, decision, ...(always === true ? { always: true } : {}) });
+    // Card exits are audited after validating the pending card and claiming it in the hub.
+    if (decision === "allow" || decision === "deny") {
+      this.store.audit("cli.answer", "cli_request", id, { sessionId: request.sessionId, decision, ...(always === true ? { always: true } : {}) });
+    }
     const result = await this.hub.answer(request.sessionId, id, decision, chosen, message, always === true);
     return { status: 200, body: { outcome: result.outcome } };
   }

@@ -286,6 +286,9 @@ final class CliAgentStreamTests: XCTestCase {
         let (stream, supply, gate, _) = makeStream([first, second], now: { clock.value })
         await stream.start()
         await eventually { await stream.currentStatus() == .open }
+        // Simulate the first full ping interval. A packet at connect time
+        // must not look like the response to the first ping.
+        clock.value += CliAgentStream.pingInterval
         await gate.releasePing()
         await eventually { first.sentTypes().contains("ping") }
         clock.value += 46
@@ -526,6 +529,48 @@ final class CliAgentsModelTests: XCTestCase {
 
     func listMessage(_ sessions: [[String: Any]]) -> [String: Any] {
         ["type": "list", "devices": [["id": "d1", "name": "办公室", "online": true]], "sessions": sessions]
+    }
+
+    func testTerminalModeSurvivesFailedRecreation() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        func create() -> CliTerminalController? {
+            r.model.makeTerminal(key: key, mode: r.model.preferredTerminalMode(for: key))
+        }
+        XCTAssertEqual(r.model.preferredTerminalMode(for: key), .control)
+        r.model.setPreferredTerminalMode(.observe, for: key)
+        XCTAssertEqual(r.model.preferredTerminalMode(for: "d1:claude:s2"), .control)
+        r.model.suspend(background: true)
+        XCTAssertNil(create())
+        r.model.start()
+        let observer = try XCTUnwrap(create())
+        XCTAssertFalse(observer.wantsControl)
+        observer.stop()
+
+        r.model.setPreferredTerminalMode(.control, for: key)
+        let driver = try XCTUnwrap(create())
+        defer { driver.stop() }
+        driver.handle(.status(.open))
+        let request = try XCTUnwrap(driver.state.req)
+        driver.handle(.message(.termOpened(req: request, sid: 7, cols: 100, rows: 30, observe: true)))
+        XCTAssertEqual(driver.status, .observing)
+        XCTAssertTrue(driver.controlDeclined)
+        XCTAssertEqual(r.model.preferredTerminalMode(for: key), .control)
+    }
+
+    func testTerminalModeIsScopedToWorkspaceAndSession() throws {
+        let suite = "terminal-mode-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = StubCore().client()
+        func model(_ scope: String) -> CliAgentsModel {
+            CliAgentsModel(client: { client }, defaults: defaults, cacheScope: { scope })
+        }
+        let key = "d1:claude:s1"
+        model("a").setPreferredTerminalMode(.observe, for: key)
+        XCTAssertEqual(model("a").preferredTerminalMode(for: key), .observe)
+        XCTAssertEqual(model("b").preferredTerminalMode(for: key), .control)
     }
 
     func testSnapshotThenPushedList() async {

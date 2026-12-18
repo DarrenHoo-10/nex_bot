@@ -77,6 +77,91 @@ final class AgentRenderingTests: XCTestCase {
         return model
     }
 
+    @MainActor func testTimelineCacheTracksEditsImagesAndWindowChanges() {
+        let cache = AgentTimelineCache()
+        var user = CliItem(id: "u", ts: 10, kind: .user, text: "**问题**")
+        let first = cache.turns(from: [.user(user)])
+        XCTAssertEqual(first.first?.question, "问题")
+        XCTAssertEqual(cache.turns(from: [.user(user)]), first)
+        user.text = ""
+        XCTAssertEqual(cache.turns(from: [.user(user)]).first?.question, "消息")
+        user.images = ["photo"]
+        XCTAssertEqual(cache.turns(from: [.user(user)]).first?.question, "图片消息")
+        let earlier = CliItem(id: "old", ts: 1, kind: .user, text: "之前")
+        let interrupt = CliItem(id: "stop", ts: 2, kind: .user, text: "[Request interrupted by user]")
+        user.ts = 11
+        let window: [CliBlock] = [.user(earlier), .user(interrupt), .user(user)]
+        XCTAssertEqual(cache.turns(from: window), AgentTimelineBuilder.turns(from: window))
+        XCTAssertEqual(cache.turns(from: window).last?.index, 2)
+        XCTAssertTrue(cache.turns(from: []).isEmpty)
+        XCTAssertEqual(cache.turns(from: [.user(user)]).first?.ts, 11)
+    }
+
+    @MainActor func testPresentationCacheKeepsHistoryAndRefreshesLiveRows() throws {
+        let cache = AgentPresentationCache()
+        let owner = ObjectIdentifier(self)
+        var session = CliSession(key: "first", deviceId: "dev", nativeId: "s", cwd: "/app", state: .running)
+        var transcript = CliAgentsModel.Transcript()
+        transcript.loaded = true
+        let info = try JSONDecoder().decode(CliTurnInfo.self, from: Data(
+            #"{"state":"running","startedAt":2,"hasDetails":true,"revision":"r1","provisionalId":"a"}"#.utf8))
+        transcript.items = [
+            CliItem(id: "h", ts: 1, kind: .user, text: "之前"),
+            CliItem(id: "u", ts: 2, kind: .user, text: "问题", turnId: "turn", turnInfo: info),
+            CliItem(id: "a", ts: 4, kind: .assistant, text: "甲", seq: 3, turnId: "turn")
+        ]
+        var queued = try JSONDecoder().decode(CliQueuedEntry.self, from: Data(
+            #"{"id":"q","version":1,"text":"排队","status":"sent","createdAt":3}"#.utf8))
+        var direct: [AgentPendingSend] = []
+        func render(_ memo: AgentPresentationCache) -> AgentPresentationCache.Presentation {
+            memo.presentation(transcript, owner: owner, session: session, active: true, running: true,
+                              pendingCodexTurn: false, direct: direct, guides: [], entries: [queued], anchors: [:])
+        }
+        let initial = render(cache)
+        XCTAssertEqual(initial.queuedRows?.map(\.id), ["h", "u", "outbox:q", "a"])
+        XCTAssertTrue(render(cache).rows.last === initial.rows.last)
+        transcript.items[1].turnInfo?.revision = "r2"
+        transcript.items[1].turnInfo?.pages = ["/app/index.html"]
+        transcript.items[2].text = "乙"
+        let next = render(cache)
+        XCTAssertEqual(initial.rows.dropLast(), next.rows.dropLast())
+        XCTAssertTrue(initial.rows[1] === next.rows[1])
+        XCTAssertFalse(initial.rows.last === next.rows.last)
+        XCTAssertEqual(next.queuedRows, render(AgentPresentationCache()).queuedRows)
+        XCTAssertEqual(next.last?.conclusion?.text, "乙")
+        XCTAssertEqual(next.rows.last?.footer?.pages, ["/app/index.html"])
+        transcript.items[2].ts = 3
+        XCTAssertEqual(render(cache).queuedRows?.map(\.id), ["h", "u", "a", "outbox:q"])
+        transcript.items[0].text = "改写"
+        XCTAssertEqual(render(cache).turns.first?.question, "改写")
+        queued = try JSONDecoder().decode(CliQueuedEntry.self, from: Data(
+            #"{"id":"q","version":2,"text":"修改","status":"sent","createdAt":3}"#.utf8))
+        XCTAssertEqual(render(cache).queuedRows?.last?.queuedEntry?.text, "修改")
+        direct = [AgentPendingSend(text: "待发", at: 2, known: ["h", "u"])]
+        XCTAssertEqual(render(cache).turns.last?.question, "待发")
+        direct[0].text = "重写"
+        XCTAssertEqual(render(cache).turns.last?.question, "重写")
+        transcript.epoch = 7
+        session.key = "second"
+        XCTAssertEqual(render(cache).target?.key, "second")
+        XCTAssertEqual(render(cache).target?.epoch, 7)
+        transcript.items[2].replyPhase = "final"
+        transcript.items[1].turnInfo?.provisionalId = nil
+        XCTAssertEqual(render(cache).translatable, ["a"])
+        XCTAssertEqual(render(cache).conclusions, ["a"])
+        XCTAssertNil(render(cache).target)
+    }
+
+    @MainActor func testPlainCaptionAndImagePaths() {
+        let plain = AgentImageMessage.contents(of: " \n**正文** ![图](https://example.org/img)\t")
+        XCTAssertEqual(plain.caption, "**正文** ![图](https://example.org/img)")
+        XCTAssertTrue(plain.images.isEmpty)
+        let path = "/api/cli-agents/images/12345678-1234-1234-1234-123456789abc"
+        let media = AgentImageMessage.contents(of: " 说明 ![图](\(path)?ticket=x)\n\(path)")
+        XCTAssertEqual(media.caption, "说明")
+        XCTAssertEqual(media.images.map { $0.path }, [path])
+    }
+
     /// The list (new-session button, pinned 进行中 with state dots, projects as headings) beside the new-session page.
     @MainActor func testListAndNewSessionPage() async throws {
         let model = try await model()
