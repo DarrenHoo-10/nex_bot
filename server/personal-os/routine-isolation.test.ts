@@ -286,6 +286,21 @@ describe('Routine execution isolation in disposable Core fixtures', () => {
     expect(reports(app, resumed)).toHaveLength(1);
   }, 40_000);
 
+  it('hides unprefixed provider failures in new and previously saved routine reports', async () => {
+    const { app, bot } = await fixture();
+    const raw = JSON.stringify({ type: 'error', error: { type: 'service_unavailable_error', message: 'private upstream payload' } });
+    const failed = app.agents.startRoutine(bot, '执行检查', '示例检查', 'overload-report');
+    app.runtime.finishTask(failed, 'failed', raw);
+    app.agents.reportRoutine(failed);
+    const safe = '定时任务「示例检查」\n模型服务暂时繁忙，请稍后再试。';
+    expect(reports(app, failed)).toHaveLength(1);
+    expect(reports(app, failed)[0].content).toBe(safe);
+    const prior = { ...reports(app, failed)[0], content: '定时任务「示例检查」\n' + raw };
+    expect(app.agents.projectMessages([prior])[0].content).toBe(safe);
+    expect(app.agents.projectMessages([{ ...prior, role: 'assistant', kind: 'result' }])[0].content).toBe(prior.content);
+    expect(app.agents.contacts(true).find(b => b.id === bot)?.last_message).toBe(safe);
+  });
+
   it('backfills a completed routine after restart and publishes failures once without intermediate errors', async () => {
     const f = await fixture(), { app, bot } = f;
     const routine = app.agents.startRoutine(bot, '恢复后补报', '合成恢复报告', 'recover-report');

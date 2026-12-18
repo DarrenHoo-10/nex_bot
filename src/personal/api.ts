@@ -1,5 +1,5 @@
 import type { TodoSummary } from "../../shared/personal-todos";
-import { httpErrorText, isTechnicalMessage, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
+import { httpErrorText, readJson, responseErrorText, safeFetch, userErrorText } from "../lib/http-errors";
 import type { FileSyntaxSpan } from "../../shared/chat-file-formats";
 import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
 export type { ConnectorTool, ConnectorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
@@ -225,7 +225,7 @@ export async function listModels(settings: { provider: string; endpoint: string;
   const result = await readJson<{ models: string[]; hasMore: boolean; error?: string }>(response);
   if (!response.ok) {
     if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
-    throw new Error(result?.error && !isTechnicalMessage(result.error) ? result.error : response.status === 400 ? "获取模型列表失败，请检查服务地址和 Key" : httpErrorText(response.status));
+    throw new Error(response.status === 400 ? userErrorText(result?.error, "获取模型列表失败，请检查服务地址和 Key") : responseErrorText(response.status, result));
   }
   if (!result) throw new Error(httpErrorText(502));
   return result;

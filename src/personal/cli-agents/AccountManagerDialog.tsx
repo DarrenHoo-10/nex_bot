@@ -1,3 +1,4 @@
+import { userErrorText } from "../../lib/http-errors";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, Copy, ExternalLink, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import {
@@ -531,7 +532,7 @@ export function AccountManagerDialog({
 
               {flow && (flow.phase === "failed" || flow.phase === "cancelled") && (
                 <div className="na-acc-form">
-                  {flow.error && <div className="na-acc-error">{flow.error}</div>}
+                  {flow.error && <div className="na-acc-error">{userErrorText(flow.error)}</div>}
                   <div className="na-acc-foot">
                     <button type="button" className="na-acc-btn" onClick={() => setFlow(null)}>重试</button>
                   </div>

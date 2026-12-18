@@ -1,3 +1,4 @@
+import { publicFailureText } from "../../../shared/public-errors.ts";
 import { appOnlyApproval, channelOrigin } from "../channel-tasks.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -422,11 +423,11 @@ export class FeishuModule {
 
   state() {
     return {
-      ...(this.job ? { job: { stage: this.job.stage, ...(this.job.url ? { url: this.job.url } : {}), ...(this.job.stage === "qr" && this.job.scanToken ? { scanPath: feishuScanPrefix + this.job.scanToken } : {}), ...(this.job.expiresAt ? { expiresAt: this.job.expiresAt } : {}), ...(this.job.error ? { error: this.job.error } : {}) } } : {}),
-      ...(this.userAuth ? { userAuth: { id: this.userAuth.id, stage: this.userAuth.stage, ...(this.userAuth.url ? { url: this.userAuth.url } : {}), ...(this.userAuth.expiresAt ? { expiresAt: this.userAuth.expiresAt } : {}), ...(this.userAuth.error ? { error: this.userAuth.error } : {}) } } : {}),
+      ...(this.job ? { job: { stage: this.job.stage, ...(this.job.url ? { url: this.job.url } : {}), ...(this.job.stage === "qr" && this.job.scanToken ? { scanPath: feishuScanPrefix + this.job.scanToken } : {}), ...(this.job.expiresAt ? { expiresAt: this.job.expiresAt } : {}), ...(this.job.error ? { error: publicFailureText(this.job.error, "飞书连接失败，请稍后重试") } : {}) } } : {}),
+      ...(this.userAuth ? { userAuth: { id: this.userAuth.id, stage: this.userAuth.stage, ...(this.userAuth.url ? { url: this.userAuth.url } : {}), ...(this.userAuth.expiresAt ? { expiresAt: this.userAuth.expiresAt } : {}), ...(this.userAuth.error ? { error: publicFailureText(this.userAuth.error, "飞书授权失败，请稍后重试") } : {}) } } : {}),
       apps: this.store.all("SELECT a.connector_id AS id, a.app_id, a.brand, a.connection AS status, a.error, a.owner_open_id, a.bot_id, a.bot_name, a.bot_avatar, a.profile_status, a.user_token, a.user_scopes_json, a.user_token_expires_at, c.enabled, c.version FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at")
         .map((row) => ({
-          id: String(row.id), appId: String(row.app_id), brand: String(row.brand), status: String(row.status), error: row.error === null ? null : String(row.error),
+          id: String(row.id), appId: String(row.app_id), brand: String(row.brand), status: String(row.status), error: row.error === null ? null : publicFailureText(row.error, "飞书连接失败，请稍后重试"),
           ownerBound: !!row.owner_open_id, botId: String(row.bot_id), botName: String(this.store.get("SELECT name FROM bots WHERE id=?", String(row.bot_id))?.name ?? ""),
           enabled: row.enabled === 1, version: Number(row.version),
           name: row.bot_name ? String(row.bot_name) : null, avatarUrl: row.bot_avatar ? String(row.bot_avatar) : null,

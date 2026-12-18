@@ -1,3 +1,4 @@
+import { publicModelFailure } from "./model-errors.ts";
 import { canonical, CoreStore, hash, id, now, optionalText, text, type Row } from "./store.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import { IdentityError } from "./identity-provider.ts";
@@ -170,7 +171,7 @@ export class GroupChats {
     return {
       group: this.view(group),
       messages,
-      deliveries,
+      deliveries: deliveries.map(item => item.status === "failed" && item.detail ? { ...item, detail: publicModelFailure(item.detail) } : item),
       manualOnly: this.manualOnly(),
       hasMore: rows.length > limit,
     };
@@ -820,7 +821,7 @@ export class GroupChats {
     } catch (error) {
       this.store.run(
         "UPDATE group_deliveries SET status='failed',detail=? WHERE id=? AND status='queued'",
-        error instanceof Error ? error.message : "投递失败",
+        error instanceof Error ? publicModelFailure(error.message) : "投递失败",
         d.id,
       );
     }
@@ -855,7 +856,7 @@ export class GroupChats {
     this.store.run(
       "UPDATE group_deliveries SET status=?,detail=? WHERE id=?",
       status,
-      status === "failed" ? String(task.result_summary ?? "回复失败").slice(0, 600) : "",
+      status === "failed" ? publicModelFailure(String(task.result_summary ?? "回复失败")) : "",
       d.id,
     );
     if (

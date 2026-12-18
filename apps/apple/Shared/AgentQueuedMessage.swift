@@ -396,7 +396,7 @@ struct AgentQueueTray: View {
             return ("待确认", true)
         case "failed":
             if codex && entry?.errorCode == "read_only" {
-                return (entry?.errorMessage ?? "Codex 未就绪", true)
+                return (FailureText.message(entry?.errorMessage ?? "", fallback: "Codex 未就绪"), true)
             }
             return ("发送失败", true)
         default:

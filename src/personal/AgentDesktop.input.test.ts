@@ -810,6 +810,19 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
   const cardButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".job-card .actions button, .job-card + .job-response-actions button")].map(button => button.textContent);
   const cardButton = (label: string) => [...container.querySelectorAll<HTMLButtonElement>(".job-card .actions button, .job-card + .job-response-actions button")].find(button => button.textContent === label)!;
 
+  it("renders old routine errors as plain notices without changing quoted JSON in normal replies", async () => {
+    const raw = '{"type":"error","error":{"type":"service_unavailable_error","message":"private payload"}}';
+    await show([], [
+      { id: "old-report", role: "system", kind: "error", content: "定时任务「示例检查」\n" + raw, source_key: "routine-report:r1", seq: 1, created_at: 1 },
+      { id: "quote", role: "assistant", kind: "message", content: raw, seq: 2, created_at: 2 },
+    ]);
+    const notice = container.querySelector('[data-message-id="old-report"]')!;
+    expect(notice.querySelector(".failure-notice strong")?.textContent).toBe("定时任务「示例检查」");
+    expect(notice.querySelector(".failure-notice p")?.textContent).toBe("模型服务暂时繁忙，请稍后再试。");
+    expect(notice.outerHTML).not.toMatch(/private payload|service_unavailable_error|<details/);
+    expect(container.querySelector('[data-message-id="quote"]')?.textContent).toContain("private payload");
+  });
+
   it("shows the hand-off as a marker and the report as a card whose actions follow the job's current stage", async () => {
     const latest = { id: "r1", state: "question", summary: "已整理 12 个文件", question: "要保留截图吗？", messageId: "report-msg", createdAt: 2 };
     await show([job({ stage: "question", latestReport: latest })], [
@@ -830,14 +843,14 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(cardButtons()).toEqual([]);
     await show([job({ stage: "done", endedAt: 3, latestReport: { ...latest, state: "ready", question: null } })], [report("ready")]);
     expect(cardButtons()).toEqual([]);
-    // A failed job is retried or opened, not stopped; its card leads with the first sentence and folds the rest.
+    // Keep actions, but never put private diagnostics into the DOM, even inside a disclosure.
     await show([job({ stage: "failed", latestReport: { ...latest, state: "failed", question: null } })], [report("failed", { content: "后台任务「整理下载文件夹」\n模型服务连接超时。请求地址：http://127.0.0.1:1/v1。错误代码 ETIMEDOUT" })]);
     expect(cardButtons()).toEqual(["重试", "查看"]);
-    expect(container.querySelector(".job-card-body > p")?.textContent).toBe("模型服务连接超时。");
-    expect(container.querySelector(".job-card-detail")?.textContent).toBe("详细信息请求地址：http://127.0.0.1:1/v1。错误代码 ETIMEDOUT");
+    expect(container.querySelector(".job-card .failure-notice p")?.textContent).toBe("服务响应超时，请稍后重试");
+    expect(container.querySelector(".job-card")?.outerHTML).not.toMatch(/ETIMEDOUT|127\.0\.0\.1|详细信息/);
     await show([job({ stage: "failed", latestReport: { ...latest, state: "failed", question: null } })], [report("failed", { content: '后台任务「整理下载文件夹」\n400: {"type":"rate_limit_error"}' })]);
-    expect(container.querySelector(".job-card-body > p")?.textContent).toBe("执行时出错了。");
-    expect(container.querySelector(".job-card-detail")?.textContent).toBe('详细信息400: {"type":"rate_limit_error"}');
+    expect(container.querySelector(".job-card .failure-notice p")?.textContent).toBe("请求太频繁，请稍后再试。");
+    expect(container.querySelector(".job-card")?.outerHTML).not.toMatch(/rate_limit_error|详细信息/);
     await act(async () => cardButton("重试").click());
     expect(fixture.api).toHaveBeenCalledWith("jobs/input", { jobId: "job-1", text: "再试一次", clientId: expect.any(String) });
     await act(async () => cardButton("查看").click());

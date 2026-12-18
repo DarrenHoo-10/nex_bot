@@ -925,8 +925,12 @@ private struct MessageRow: View {
         } else if message.role == "system" {
             VStack(alignment: .leading) {
                 if !message.streamProgress.isEmpty { MoreContent { MarkdownText(source: message.streamProgress) } }
-                Text(message.content).font(Theme.font(12)).foregroundStyle(Theme.muted)
-                    .frame(maxWidth: .infinity).textSelection(.enabled)
+                if message.kind == "error" {
+                    FailureNotice(text: message.content).frame(maxWidth: .infinity)
+                } else {
+                    Text(message.content).font(Theme.font(12)).foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity).textSelection(.enabled)
+                }
             }
         } else if message.isFromUser {
             userRow
@@ -1023,9 +1027,7 @@ private struct MessageRow: View {
             }
             if !message.content.isEmpty {
                 if message.kind == "error" {
-                    Text(message.content).font(Theme.font(14)).foregroundStyle(Theme.danger).textSelection(.enabled)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Theme.assistantBubble, in: Bubble.assistant(tail: groupEnd))
+                    FailureNotice(text: message.content)
                         .chatActionTrigger(message.id, active: $actionMessageID)
                 } else {
                     let media = AttachmentLink.embeddedImages(message.content)

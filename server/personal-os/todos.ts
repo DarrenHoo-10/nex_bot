@@ -1,3 +1,4 @@
+import { publicTask } from "./model-errors.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
   CoreStore,
@@ -212,7 +213,7 @@ export class TodoModule {
       attachments: this.attachmentsFor(String(row.id)),
       taskId: row.task_id ? String(row.task_id) : null,
       taskStatus: task ? String(task.status) : null,
-      result: forgotten ? "" : String(task?.result_summary ?? ""),
+      result: forgotten || !task ? "" : String(publicTask(task).result_summary ?? ""),
       log: this.store
         .all(
           "SELECT label FROM todo_events WHERE todo_id=? ORDER BY id DESC LIMIT 50",

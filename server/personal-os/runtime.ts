@@ -1,3 +1,4 @@
+import { publicModelFailure } from "./model-errors.ts";
 import type {FileEntry} from '@earendil-works/pi-coding-agent';
 import { htmlRenderMessage } from '../../shared/html-render.ts';
 import { fork, type ChildProcess } from "node:child_process";
@@ -2009,7 +2010,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.completeDelegations();
       const fresh = this.store.get("SELECT * FROM tool_calls WHERE id=?", call.id);
       if (fresh?.status === "executing") {
-        const resultJson = link.result ? String(link.result) : JSON.stringify({ agentId: link.receiver_bot_id, taskId: link.child_task_id, status: child.status, result: child.result_summary });
+        const resultJson = link.result ? String(link.result) : JSON.stringify({ agentId: link.receiver_bot_id, taskId: link.child_task_id, status: child.status, result: child.status === "failed" ? publicModelFailure(String(child.result_summary ?? "")) : child.result_summary });
         this.store.run("UPDATE tool_calls SET status='succeeded',result_json=?,result_hash=? WHERE id=? AND status='executing'", resultJson, hash(resultJson), call.id);
       }
       this.deliverSettledCall(String(call.id));
@@ -2022,7 +2023,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   }
   completeDelegations() {
     for (const link of this.store.all("SELECT a.*,t.status child_status,t.result_summary child_result FROM a2a_messages a JOIN tasks t ON t.id=a.child_task_id WHERE t.ended_at IS NOT NULL AND a.status IN ('queued','running')")) {
-      const result = this.maskToolResult({ agentId: link.receiver_bot_id, taskId: link.child_task_id, status: link.child_status, result: link.child_result });
+      const result = this.maskToolResult({ agentId: link.receiver_bot_id, taskId: link.child_task_id, status: link.child_status, result: link.child_status === "failed" ? publicModelFailure(String(link.child_result ?? "")) : link.child_result });
       this.store.transaction(() => {
         this.store.run("UPDATE a2a_messages SET status=?,result=?,finished_at=? WHERE id=?", link.child_status === "succeeded" ? "succeeded" : link.child_status === "cancelled" ? "cancelled" : "failed", JSON.stringify(result), now(), link.id);
         this.onDelegation?.(this.store.get("SELECT * FROM a2a_messages WHERE id=?", link.id)!, true);
@@ -2051,11 +2052,12 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const task = this.store.get("SELECT * FROM tasks WHERE id=?", worker.taskId)!;
     if (task.status === "needs_reconciliation" || task.status === "awaiting_approval" || task.status === "cancelling" || this.closing || worker.child.killed) return;
     this.flushStreamMasker(worker, task);
-    const detail = this.maskRunText(worker, rawDetail);
+    const diagnostic = this.maskRunText(worker, rawDetail);
+    const detail = publicModelFailure(diagnostic);
     this.store.transaction(() => {
       this.store.message(String(task.conversation_id), worker.taskId, "system", detail, `error:${worker.runId}`, worker.streaming);
       this.onResult?.(task, "system", detail, `error:${worker.runId}`);
-      this.finishTask(worker.taskId, "failed", detail);
+      this.finishTask(worker.taskId, "failed", diagnostic.startsWith("模型服务返回 404。请求地址：") ? diagnostic : detail);
     });
     this.store.run("UPDATE model_invocations SET status='failed',finished_at=? WHERE run_id=? AND status='in_flight'", now(), worker.runId);
     worker.streaming = ""; worker.streamMasker?.discard(); worker.finished = true; worker.child.kill(); this.changed();

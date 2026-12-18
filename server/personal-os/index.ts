@@ -1,3 +1,5 @@
+import { publicDelegation, publicMessage, publicTask, publicToolFailure } from "./model-errors.ts";
+import { httpErrorText, isSwitchSignal, publicFailureText } from "../../shared/public-errors.ts";
 import { WecomModule, type WecomOptions } from "./wecom/module.ts";
 import { pruneCoreCalls } from "./call-retention.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
@@ -557,6 +559,10 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.linuxCommand = linuxCommand;
   const node = new DeviceNode(store, changed, options.hostDevice !== false);
   function json(response: ServerResponse, status: number, value: unknown) {
+    if (status >= 400 && value && typeof value === "object" && "error" in value) {
+      const control = "code" in value && value.code === "busy" && typeof value.error === "string" && isSwitchSignal(value.error);
+      if (!control) value = { ...value, error: publicFailureText(value.error, httpErrorText(status)) };
+    }
     response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); response.end(JSON.stringify(value));
   }
   /** The client snapshot. `summary` drops the fields a phone never renders
@@ -578,11 +584,13 @@ export async function createPersonalApp(options: AppOptions) {
     ] : []) : base.tasks;
     return {
       ...base,
+      tasks: tasks.map(publicTask),
+      delegations: chat ? base.delegations.map(publicDelegation) : [],
       ...(view === "full" ? {} : { view }),
       ...(scoped ? {
-        tasks, conversations: [],
+        conversations: [],
         ...(chat && botId ? { historySeq: agents.historySeq(botId, conversationId) } : {}), approvals: chat ? base.approvals : [],
-        delegations: chat ? base.delegations : [], memories: chat ? base.memories : [],
+        memories: chat ? base.memories : [],
         devices: settings ? base.devices : [],
       } : {}),
       ...(settings ? { connectors: connectors.list(), connectorCatalog: connectors.catalog(), connectorMonitors: monitors.list() } : {}),
@@ -1440,7 +1448,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/messages" && request.method === "GET") {
         const conv = text(url.searchParams.get("conversation"), 100);
         if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv) || store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1",conv)) throw new IdentityError(404,"会话不存在");
-        json(response, 200, { messages: store.all("SELECT * FROM transcript WHERE conversation_id=? ORDER BY created_at,rowid", conv), streaming: [...runtime.workers.values()].filter((w) => store.get("SELECT conversation_id FROM tasks WHERE id=?", w.taskId)?.conversation_id === conv).map((w) => ({ taskId: w.taskId, text: w.streaming })) }); return;
+        json(response, 200, { messages: store.all("SELECT * FROM transcript WHERE conversation_id=? ORDER BY created_at,rowid", conv).map(publicMessage), streaming: [...runtime.workers.values()].filter((w) => store.get("SELECT conversation_id FROM tasks WHERE id=?", w.taskId)?.conversation_id === conv).map((w) => ({ taskId: w.taskId, text: w.streaming })) }); return;
       }
       const loadPreviewAttachment = async (bot: unknown, attachmentId: unknown, hasPath: boolean, raw: boolean) => {
         if (hasPath) throw new IdentityError(400, "请指定一个文件");
@@ -1486,7 +1494,9 @@ export async function createPersonalApp(options: AppOptions) {
           if (!call || groups.isExecution(String(call.task_id)) || store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) throw new Error("操作记录不存在或已遗忘");
           let resultPreview = "";
           let previewImages: Array<{ mimeType: string; data: string }> | undefined;
-          if (call.result_json) {
+          if (call.status === "failed") {
+            resultPreview = publicToolFailure(String(call.result_json ?? ""));
+          } else if (call.result_json) {
             try {
               const parsed = JSON.parse(String(call.result_json));
               const { images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;

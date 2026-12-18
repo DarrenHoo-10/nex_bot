@@ -1,7 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { compactionFailureReason, modelConnectionError } from "./model-errors.ts";
+import { compactionFailureReason, modelConnectionError, publicCliItem, publicDelegation, publicMessage, publicTask, publicToolFailure } from "./model-errors.ts";
 
 describe("model transport errors", () => {
+  it("projects the same safe explanation for all failure surfaces, without touching user data", () => {
+    const envelope = { type: "error", error: { type: "service_unavailable_error", message: "upstream private detail" } };
+    const raw = JSON.stringify(envelope);
+    const safe = "模型服务暂时繁忙，请稍后再试。";
+    expect(publicMessage({ role: "system", kind: "error", content: raw }).content).toBe(safe);
+    expect(publicMessage({ role: "system", source_key: "error:one", content: raw }).content).toBe(safe);
+    expect(publicTask({ status: "failed", result_summary: raw }).result_summary).toBe(safe);
+    expect(publicCliItem({ id: "one", ts: 1, kind: "notice", level: "error", text: raw })).toMatchObject({ text: safe });
+    expect(publicToolFailure(JSON.stringify({ error: raw, debug: "private" }))).toBe(safe);
+    const link = publicDelegation({ status: "failed", receiver_bot_id: "peer", result: JSON.stringify({ result: raw }) });
+    expect(JSON.parse(String(link.result))).toMatchObject({ agentId: "peer", result: safe });
+    for (const role of ["user", "assistant"]) {
+      expect(publicMessage({ role, kind: "message", content: raw }).content).toBe(raw);
+    }
+    expect(publicTask({ status: "succeeded", result_summary: raw }).result_summary).toBe(raw);
+    expect(publicMessage({ role: "system", kind: "error", content: "[已遗忘]" }).content).toBe("[已遗忘]");
+  });
   it("reports only distinct compression status codes and known causes", () => {
     const error = new Error("模型服务返回 503；备用模型 private：模型服务返回 503；对话模型 private：模型服务返回 429");
     expect(compactionFailureReason(error)).toBe("模型服务返回 HTTP 503、429");

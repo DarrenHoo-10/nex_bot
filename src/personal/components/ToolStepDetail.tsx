@@ -1,3 +1,4 @@
+import { userErrorText } from "../../lib/http-errors";
 import { type PreviewItem } from "../api";
 import { phoneOperationLabel } from "../../../shared/phone-control";
 
@@ -102,9 +103,11 @@ export function toolStepBlocks(tool: string, item: PreviewItem): ToolStepBlock[]
     if (pretty && pretty !== "{}" && pretty !== "[]") push("调用参数", pretty, true);
     else if (String(item.arguments ?? "").trim() && args === undefined) push("调用参数", String(item.arguments), true);
   }
-  if (String(item.content ?? "").trim()) {
+  if (item.status === "failed") {
+    push("执行失败", userErrorText(item.content));
+  } else if (String(item.content ?? "").trim()) {
     const result = resultOf(item);
-    if (!(result.mono && item.status !== "failed" && quietResults.has(tool))) push(resultLabels[tool] ?? "执行结果", result.text, result.mono || tool === "device.exec");
+    if (!(result.mono && quietResults.has(tool))) push(resultLabels[tool] ?? "执行结果", result.text, result.mono || tool === "device.exec");
   }
   return blocks;
 }

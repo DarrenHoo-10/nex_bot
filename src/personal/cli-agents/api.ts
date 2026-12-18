@@ -1,3 +1,4 @@
+import { isSwitchSignal } from "../../../shared/public-errors";
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
@@ -74,7 +75,7 @@ import type {
   CliStatsSkillsResponse,
 } from "../../../shared/cli-stats";
 
-import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
+import { httpErrorText, readJson, userErrorText } from "../../lib/http-errors";
 
 export function markSeen(target: { key: CliSessionKey } | { all: true }) {
   return call<{ ok: true }>("/seen", target);
@@ -119,8 +120,8 @@ export class CliApiError extends Error {
 /** The one line the page shows for a failed call: Core's wording when it sent some, else the code's standard text. */
 export function cliErrorText(error: unknown, fallback = "操作失败"): string {
   if (error instanceof CliApiError) {
-    if (error.code) return error.detail?.trim() || CLI_ERROR_TEXT[error.code];
-    return error.message && !isTechnicalMessage(error.message) ? error.message : fallback;
+    if (error.code) return userErrorText(error.detail, CLI_ERROR_TEXT[error.code]);
+    return userErrorText(error, fallback);
   }
   return userErrorText(error, fallback);
 }
@@ -147,7 +148,8 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
     if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
     if (response.status === 402) window.dispatchEvent(new CustomEvent("nex-subscription-required", { detail: record }));
     const code = isCliErrorCode(record.code) ? record.code : undefined;
-    const detail = typeof record.error === "string" && record.error && !isTechnicalMessage(record.error) ? record.error : undefined;
+    const control = code === "busy" && typeof record.error === "string" && isSwitchSignal(record.error);
+    const detail = control ? String(record.error) : userErrorText(record.error, "") || undefined;
     throw new CliApiError(detail ?? httpErrorText(response.status), code, response.status, detail);
   }
   return data as T;

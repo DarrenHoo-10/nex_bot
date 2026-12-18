@@ -1,3 +1,4 @@
+import { publicTaskFailure } from "../../../shared/public-errors";
 // Task overview ("任务") pane: summarizes Bot dispatches and collaboration runs.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -229,6 +230,7 @@ function WaitingRow({
     && Boolean(item.question)
     && Boolean(item.options?.length);
   const isSecret = item.kind === "request" && (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal");
+  const waitingText = item.kind === "error" ? publicTaskFailure(item.text) : item.text;
   const dotStatus = item.kind === "error" ? "error" : "needs_user";
 
   return (
@@ -252,8 +254,8 @@ function WaitingRow({
               <span className="tb-run-status tb-waiting-tag" data-kind={item.kind}>{kindLabel}</span>
               {relativeTime ? <span className="tb-meta-time">{relativeTime}</span> : null}
             </span>
-            <span className="tb-waiting-text" data-expanded={expanded ? "1" : undefined} title={item.text}>
-              {item.text}
+            <span className="tb-waiting-text" data-expanded={expanded ? "1" : undefined} title={waitingText}>
+              {waitingText}
             </span>
           </span>
         </button>
@@ -485,7 +487,7 @@ function RunTaskRow({
   onPin?(key: CliSessionKey): void;
 }) {
   const waitingText = formatWaitingDependencies(task, allTasks);
-  const errorNote = (task.status === "failed" || task.status === "blocked") && task.note ? task.note : null;
+  const errorNote = (task.status === "failed" || task.status === "blocked") && task.note ? publicTaskFailure(task.note) : null;
   const assignee = task.workerName || task.role;
   const assigneeTitle = task.workerName && task.role ? `${task.workerName} · ${task.role}` : assignee;
   const content = (

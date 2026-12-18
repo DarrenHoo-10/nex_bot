@@ -1153,7 +1153,7 @@ describe("readBoard", () => {
     });
     expect(byId.get(`error:${kError}`)).toMatchObject({
       kind: "error",
-      text: "API usage limit reached",
+      text: "模型服务额度不足，请检查账户余额或更换模型。",
       since: NOW - 7_000,
     });
   });

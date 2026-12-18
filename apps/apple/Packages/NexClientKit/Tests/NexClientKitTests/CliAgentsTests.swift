@@ -418,6 +418,16 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(turns.first?.localDetails?.map(\.id), ["t1", "q-agent", "q-cross"])
     }
 
+    func testFailureTextProtectsCachedRoutineErrorsAndLeavesRepliesAlone() {
+        let raw = #"{"type":"error","error":{"type":"service_unavailable_error","message":"private payload"}}"#
+        let report = "定时任务「示例检查」\n" + raw
+        let failed = AgentMessage(row: ["role": .string("system"), "kind": .string("error"), "content": .string(report)])
+        XCTAssertEqual(failed.content, "定时任务「示例检查」\n模型服务暂时繁忙，请稍后再试。")
+        XCTAssertEqual(AgentMessage(row: ["role": .string("assistant"), "content": .string(raw)]).content, raw)
+        XCTAssertEqual(FailureText.message("错误 token: private", fallback: "提交失败"), "提交失败")
+        XCTAssertEqual(FailureText.message("模型服务连接超时。请求地址：https://example.invalid"), "服务响应超时，请稍后重试")
+    }
+
     func testHTTPStatusWordingWithoutServerText() {
         XCTAssertEqual(CoreClient.httpError(status: 502, data: Data("<html><h1>502 Bad Gateway</h1></html>".utf8)).message, "网关连接异常（502），请稍后重试")
         XCTAssertEqual(CoreClient.httpError(status: 400, data: Data(#"{"error":"名称不能为空"}"#.utf8)).message, "名称不能为空")

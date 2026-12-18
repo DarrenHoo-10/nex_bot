@@ -1,3 +1,4 @@
+import { FailureNotice } from "../components/FailureNotice";
 // Read-only quick preview ("速览") of a session: anchored popover on desktop,
 // bottom sheet on narrow viewports (<=720px). Reads recent items once via HTTP
 // without opening a live transcript subscription.
@@ -415,7 +416,7 @@ export function SessionPeek({
           ) : null}
 
           {attention?.phase === "error" && attention.error?.trim() ? (
-            <p className="na-peek-error" role="alert">{attention.error}</p>
+            <div className="na-peek-error" role="alert"><FailureNotice text={attention.error}/></div>
           ) : null}
 
           {pending.length > 0 ? (

@@ -1,5 +1,10 @@
+import { publicMessage, publicModelFailure, publicTask } from "./model-errors.ts";
 import { CoreStore, id, now, text, type Row } from "./store.ts";
 import { AgentModule } from "./agents.ts";
+
+function publicOccurrence(row: Row): Row {
+  return row.status === "failed" && row.reason ? { ...row, reason: publicModelFailure(String(row.reason)) } : row;
+}
 
 export function nextDaily(time: string, zone: string, after: number): number {
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error("每日时间须为 HH:mm");
@@ -23,16 +28,16 @@ export class RoutineModule {
   close() { clearInterval(this.timer); }
   list() { return this.store.all("SELECT * FROM agent_routines WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND deleted_at IS NULL ORDER BY created_at DESC"); }
   occurrences() {
-    return this.store.all("SELECT o.*,r.bot_id,t.status task_status FROM routine_occurrences o JOIN agent_routines r ON r.id=o.routine_id LEFT JOIN tasks t ON t.id=o.task_id WHERE r.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY o.created_at DESC,o.rowid DESC LIMIT 100");
+    return this.store.all("SELECT o.*,r.bot_id,t.status task_status FROM routine_occurrences o JOIN agent_routines r ON r.id=o.routine_id LEFT JOIN tasks t ON t.id=o.task_id WHERE r.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY o.created_at DESC,o.rowid DESC LIMIT 100").map(publicOccurrence);
   }
   occurrence(occurrenceId: string) {
     const occurrence = this.store.get("SELECT o.*,r.bot_id,t.status task_status FROM routine_occurrences o JOIN agent_routines r ON r.id=o.routine_id LEFT JOIN tasks t ON t.id=o.task_id WHERE o.id=? AND r.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", occurrenceId);
     if (!occurrence || (occurrence.task_id && this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", occurrence.task_id))) throw new Error("执行记录不存在或已遗忘");
     const task = occurrence.task_id ? this.store.get("SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at FROM tasks WHERE id=?", occurrence.task_id) ?? null : null;
-    const messages = task ? this.store.all("SELECT id,role,content,created_at FROM transcript WHERE task_id=? ORDER BY created_at,rowid", task.id) : [];
+    const messages = task ? this.store.all("SELECT id,role,content,source_key,created_at FROM transcript WHERE task_id=? ORDER BY created_at,rowid", task.id) : [];
     const steps = task ? this.store.all("SELECT id,tool_name,status,created_at FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid", task.id).map((call) => ({ ...call, summary: String(call.tool_name), preview: "" })) : [];
     const streaming = task ? this.agents.runtime.workers.get(String(task.id))?.streaming ?? "" : "";
-    return { occurrence, task, messages, steps, streaming };
+    return { occurrence: publicOccurrence(occurrence), task: task && publicTask(task), messages: messages.map(publicMessage).map(({ source_key: _source, ...message }) => message), steps, streaming };
   }
   tool(call: Row, args: Record<string, unknown>) {
     const botId = String(call.bot_id);
@@ -189,7 +194,7 @@ export class RoutineModule {
           this.store.db.exec("RELEASE routine_dispatch");
         } catch (error) {
           this.store.db.exec("ROLLBACK TO routine_dispatch; RELEASE routine_dispatch");
-          this.store.run("UPDATE routine_occurrences SET status='failed',reason=?,finished_at=? WHERE id=?", error instanceof Error ? error.message : "无法派发任务", at, occurrence.id);
+          this.store.run("UPDATE routine_occurrences SET status='failed',reason=?,finished_at=? WHERE id=?", error instanceof Error ? publicModelFailure(error.message) : "无法派发任务", at, occurrence.id);
         }
       }
     });

@@ -1,3 +1,5 @@
+import { publicCliItem } from "../model-errors.ts";
+import { isSwitchSignal, publicFailureText } from "../../../shared/public-errors.ts";
 // HTTP surface of Agent mode. index.ts has already authenticated the caller
 // and handed over the parsed body; this returns a status and a JSON body so
 // index.ts writes the response the way it does for every other route.
@@ -88,7 +90,7 @@ const MAX_NOTE_BODY = 4000;
 export function cliErrorResult(code: CliErrorCode, message?: string): CliRouteResult {
   const own = typeof message === "string" ? message.trim().slice(0, MAX_ERROR_TEXT) : "";
   // CliOpError's default message is the code itself, which says nothing more than the code
-  const error = own && own !== code ? own : CLI_ERROR_TEXT[code];
+  const error = code === "busy" && isSwitchSignal(own) ? own : publicFailureText(own, CLI_ERROR_TEXT[code]);
   return { status: STATUS[code] ?? 409, body: { error, code } };
 }
 
@@ -757,11 +759,11 @@ export class CliAgentRoutes {
             ...page,
             key,
             turnId: rawTurnIdParam,
-            items: page.items.map((item) => ({ ...item, ...(item.turnId ? { turnId: rawTurnIdParam } : {}) })),
+            items: page.items.map((item) => ({ ...publicCliItem(item), ...(item.turnId ? { turnId: rawTurnIdParam } : {}) })),
           },
         };
       }
-      return { status: 200, body: { ...page, key, turnId: rawTurnIdParam } };
+      return { status: 200, body: { ...page, key, turnId: rawTurnIdParam, items: page.items.map(publicCliItem) } };
     }
     const latestSeq = segments.length > 0 ? segments[segments.length - 1].seq : null;
     const isOlderSeg = segments.length > 1 && currentSeq !== null && latestSeq !== null && currentSeq < latestSeq;
@@ -887,7 +889,7 @@ export class CliAgentRoutes {
       status: 200,
       body: {
         ...page,
-        items,
+        items: items.map(publicCliItem),
         more,
         ...(nextBefore !== undefined ? { nextBefore } : {}),
         ...(translation.version ? { translationEnabled: translation.available } : {}),

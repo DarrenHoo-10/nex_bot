@@ -543,9 +543,9 @@ public enum CliErrorText {
         let e = CoreError.wrap(error)
         if let code = e.code, let standard = byCode[code] {
             let detail = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
-            return detail.isEmpty ? standard : detail
+            return FailureText.message(detail, fallback: standard)
         }
-        return e.message.isEmpty ? fallback : e.message
+        return FailureText.message(e.message, fallback: fallback)
     }
 }
 

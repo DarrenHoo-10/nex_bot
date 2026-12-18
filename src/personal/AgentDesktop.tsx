@@ -106,6 +106,8 @@ import { RoutineOccurrenceDetail } from "./components/RoutineOccurrenceDetail";
 import { JobChat } from "./components/JobChat";
 import { AssistantSwitcher } from "./components/AssistantSwitcher";
 import { ConversationActionButton } from "./components/ConversationActionButton";
+import { FailureNotice } from "./components/FailureNotice";
+import { publicTaskFailure } from "../../shared/public-errors";
 import { JobReportCard, type JobCardActions } from "./components/JobReportCard";
 import { copyText as writeCopyText } from "../lib/copy-text";
 import { findUnreadJumpTarget, mediaFilesFromClipboard, optimisticOutgoing, SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
@@ -702,7 +704,12 @@ export function AgentDesktop() {
         return entry && historySync.current && sameHistory(entry.sync, historySync.current) ? entry : undefined;
       })()
     : undefined;
-  const rawMessages = transcriptState.key === draftKey ? transcriptState.messages : (switchCached?.messages ?? EMPTY_ROWS);
+  const currentMessages = transcriptState.key === draftKey ? transcriptState.messages : (switchCached?.messages ?? EMPTY_ROWS);
+  // Cached histories can predate Core's error projection. Protect search, copy
+  // and attachment detection as well as the visible bubble.
+  const rawMessages = useMemo(() => currentMessages.map((row): RecordRow =>
+    row.kind === "error" && row.role !== "user" && row.job_state !== "blocked"
+      ? { ...row, content: publicTaskFailure(str(row.content)) } : row), [currentMessages]);
   const historyLoading = transcriptState.key === draftKey ? transcriptState.loading : !switchCached;
   const messages = useMemo(() => topicMode && !conversation && !focusedMessage ? topicTimeline(rawMessages,topics) : rawMessages, [topicMode, conversation, focusedMessage, rawMessages, topics]);
   const summary = state?.todoSummary;
@@ -2621,6 +2628,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
         {steps.length > 0 ? <div className="step-list">{steps.map((step) => <div className="step-item" key={step.id} data-status={step.status}><button type="button" className="step-row" aria-expanded={stepDetail?.id === step.id ? "true" : "false"} onClick={() => toggleStep(step)} title={stepDetail?.id === step.id ? "点击收起" : "点击展开详情"}><StepMark icon={toolIcon(step.tool_name)} running={step.status === "running"}/><strong>{toolLabel(step.tool_name)}</strong>{step.summary ? <span className="step-chip" data-mono={monoTool(step.tool_name) || undefined}>{step.summary}</span> : null}{step.status !== "succeeded" ? <small data-status={step.status}>{statuses[step.status] ?? step.status}</small> : null}</button>{stepDetail?.id === step.id ? <div className="step-detail"><ToolStepDetail tool={step.tool_name} item={stepDetail.item} loading={stepDetail.loading}/></div> : null}</div>)}</div> : null}
       </>}</MoreContent> : null}
       {screenStep ? <AgentScreen step={screenStep} live={steps.some((step) => step.status === "executing" || step.status === "running")}/> : null}
+      {m.kind === "error" && m.role !== "user" ? <FailureNotice text={str(m.content)}/> : <>
       <MessageImages images={images} messageKey={str(m.id)} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
       {document ? <DocumentCard markdown={text} onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
         {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
@@ -2628,6 +2636,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
           {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={str(m.id).startsWith("optimistic:")}/>)}
         </div>}
       </div> : null}
+      </>}
       {assistant && m.references?.total && references ? <MessageReferences references={m.references} actions={references}/> : null}
       {assistant && m.asks?.length && askActions ? <AskCards asks={m.asks} answer={askAnswer} actions={askActions} busy={busy}/> : null}
       {cards}

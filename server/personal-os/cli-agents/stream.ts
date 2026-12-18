@@ -1,3 +1,4 @@
+import { publicCliItem, publicModelFailure } from "../model-errors.ts";
 import { ownerSocketLogin, refuseUpgrade, type OwnerSocketAccess } from "../owner-socket.ts";
 import { createHash } from "node:crypto";
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
@@ -164,6 +165,13 @@ export class CliAgentStream {
     const { ws } = connection;
     if (ws.readyState !== WebSocket.OPEN) return;
     if (ws.bufferedAmount > SOCKET_BUFFER_MAX) { ws.terminate(); return; }
+    if (message.type === "items") {
+      message = { ...message, items: message.items.map(publicCliItem) };
+    } else if (message.type === "attention") {
+      message = { ...message, sessions: message.sessions.map(row => row.error ? { ...row, error: publicModelFailure(row.error) } : row) };
+    } else if (message.type === "error" && message.message) {
+      message = { ...message, message: publicModelFailure(message.message) };
+    }
     ws.send(JSON.stringify(message));
   }
 

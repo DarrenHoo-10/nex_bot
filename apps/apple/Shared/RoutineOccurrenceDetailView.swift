@@ -254,17 +254,19 @@ struct RoutineOccurrenceDetailView: View {
             Text(detail.status == "running" ? "最新进展" : "本次结果")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.muted)
-            if !summary.isEmpty {
+            if detail.status == "failed" {
+                FailureNotice(text: summary.isEmpty ? reason : summary)
+            } else if !summary.isEmpty {
                 MarkdownText(source: summary, fontSize: 15)
             } else if !streaming.isEmpty {
                 MarkdownText(source: streaming, fontSize: 15, pending: true)
             } else if !latestAssistant.isEmpty {
                 MarkdownText(source: latestAssistant, fontSize: 15)
             }
-            if !reason.isEmpty && reason != summary {
+            if detail.status != "failed" && !reason.isEmpty && reason != summary {
                 Text(reason).foregroundStyle(Theme.muted).textSelection(.enabled)
             }
-            if !hasResult && reason.isEmpty {
+            if detail.status != "failed" && !hasResult && reason.isEmpty {
                 let emptyText = (detail.status == "skipped" || detail.status == "cancelled") ? "本次未执行"
                     : RoutineCopy.activeStatuses.contains(detail.status) ? "有新进展会显示在这里" : "暂无结果"
                 Text(emptyText).foregroundStyle(Theme.muted)
@@ -363,7 +365,10 @@ struct RunTranscriptView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             if let date = message.createdAt { Text(TimeFormat.formatClock(date)).font(.caption).foregroundStyle(Theme.muted) }
                             if !message.streamProgress.isEmpty { MarkdownText(source: message.streamProgress) }
-                            if message.id != finalID || message.content != shownResult { MarkdownText(source: message.content) }
+                            if message.id != finalID || message.content != shownResult {
+                                if message.role == "system" { FailureNotice(text: message.content) }
+                                else { MarkdownText(source: message.content) }
+                            }
                         }
                     }
                     if !streaming.isEmpty { MarkdownText(source: streaming, pending: true) }

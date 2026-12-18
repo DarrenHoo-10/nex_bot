@@ -1,3 +1,4 @@
+import { FailureNotice } from "./FailureNotice";
 import type { ReactNode } from "react";
 import { jobStageLabels, str, type Job, type RecordRow } from "../api";
 import { parseMessageMedia, type MessageImage } from "../message-media";
@@ -11,15 +12,6 @@ export interface JobCardActions {
   accept(job: Job): void;
   revise(job: Job): void;
 }
-/** A failure reads as its first sentence; the technical rest (addresses, codes, counts) folds into 详细信息. */
-export function splitFailure(text: string) {
-  // A raw provider error (status code, JSON, a URL) has no readable sentence to lead with.
-  if (/^\s*\d{3}\b|^\s*[{[]|https?:\/\//.test(text.split(/[。！？!?]/)[0] ?? "")) return { lead: "执行时出错了。", rest: text.trim() };
-  const end = text.search(/[。！？!?]/);
-  if (end < 0 || end >= text.length - 1) return { lead: text, rest: "" };
-  return { lead: text.slice(0, end + 1), rest: text.slice(end + 1).trim() };
-}
-
 /**
  * A background job's report in the message stream: title, its current stage (from state, not the message), the
  * conclusion and its files, and the actions that stage allows. Actions appear only on the job's latest report.
@@ -30,15 +22,15 @@ export function JobReportCard({ message, job, hasReply, busy, renderContent, act
   const title = job?.title ?? str(message.job_title);
   // The first line repeats the title; the card shows it in its heading.
   const body = str(message.content).replace(/^后台任务「[^\n]*」\n?/, "");
-  const { text, images } = parseMessageMedia(body);
+  const failed = str(message.job_state) === "failed";
+  const { text, images } = parseMessageMedia(failed ? "" : body);
   const activeReport = !!job?.taskId && job.taskId === message.task_id && job.latestReport?.messageId === message.id && !hasReply;
   const stage = job?.stage;
-  const failed = str(message.job_state) === "failed", failure = failed ? splitFailure(text) : undefined;
   return <>
     <article className={`job-card ${str(message.job_state)}`} data-job-id={jobId} data-tone={tone} data-message-id={str(message.id)}>
       <header><button type="button" className="job-card-title" onClick={() => actions.open(jobId)}>{title}</button>{stage ? <span className={`job-stage ${stage}`}>{jobStageLabels[stage] ?? stage}</span> : null}</header>
       <MessageImages images={images} messageKey={str(message.id)} onDelete={onDeleteImage}/>
-      {failure ? <div className="job-card-body"><p>{failure.lead}</p>{failure.rest ? <details className="job-card-detail"><summary>详细信息</summary><p>{failure.rest}</p></details> : null}</div>
+      {failed ? <div className="job-card-body"><FailureNotice text={body}/></div>
         : text ? <div className="job-card-body">{renderContent(text)}</div> : null}
       {activeReport && job && (stage === "failed" || (stage === "review" && job.todoId)) ? <div className="actions">
         {stage === "review" && job.todoId ? <><ConversationActionButton disabled={busy} onClick={() => actions.accept(job)}>验收</ConversationActionButton><ConversationActionButton tone="dark" disabled={busy} onClick={() => actions.revise(job)}>修改</ConversationActionButton></> : null}

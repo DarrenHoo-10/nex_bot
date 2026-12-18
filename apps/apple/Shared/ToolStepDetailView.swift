@@ -213,9 +213,11 @@ enum ToolStepFormatter {
             }
         }
 
-        if !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if item.status == "failed" {
+            push("执行失败", FailureText.message(item.content, fallback: "操作失败，请稍后重试"), mono: false)
+        } else if !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let result = resultOf(item)
-            if !(result.mono && item.status != "failed" && quietResults.contains(tool)) {
+            if !(result.mono && quietResults.contains(tool)) {
                 push(resultLabels[tool] ?? "执行结果", result.text, mono: result.mono || tool == "device.exec")
             }
         }

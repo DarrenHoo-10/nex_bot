@@ -1,3 +1,4 @@
+import { SERVICE_BUSY } from "../../shared/public-errors.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -737,9 +738,10 @@ async function main(value: WorkerConfig) {
     await session.agent.continue();
     const last = manager.buildSessionContext().messages.at(-1);
     if (last?.role !== "assistant" || last.stopReason !== "stop") {
+      if (httpFailure?.status === 503 || httpFailure?.status === 529) throw new Error(SERVICE_BUSY);
       if (httpFailure && httpFailure.status >= 500) throw new Error(MODEL_CONNECTION_FAILURE);
       const detail = last?.role === "assistant" ? last.errorMessage ?? "Model did not finish" : "Model did not finish";
-      if (httpFailure?.status === 404) throw new Error(`模型服务返回 404。请求地址：${httpFailure.address}。请检查 API 基础地址（OpenAI 兼容地址通常包含 /v1）、API 协议和模型 ID。服务响应：${detail}`);
+      if (httpFailure?.status === 404) throw new Error(`模型服务返回 404。请求地址：${httpFailure.address}。请检查 API 基础地址（OpenAI 兼容地址通常包含 /v1）、API 协议和模型 ID。`);
       throw requestFailure ?? new Error(detail);
     }
     const result = last.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
