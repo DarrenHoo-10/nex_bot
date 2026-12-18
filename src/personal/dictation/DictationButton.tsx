@@ -583,8 +583,10 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         interrupt();
         return;
       }
-      if (session.allowTapUpgrade && !session.overlay) { interrupt(); return; }
-      // A system interruption is not an explicit release on Send.
+      if (session.allowTapUpgrade && !session.overlay && !session.preview.trim()) {
+        cancel();
+        return;
+      }
       release("draft");
     };
 

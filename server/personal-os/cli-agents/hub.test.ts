@@ -1712,6 +1712,13 @@ describe("search, launch options and attachments", () => {
     // the next turn: only the usage moved, and it still reaches the page
     device.sessions([wire("c1", { context: { used: 90000, window: 200000 } })]);
     await until(() => byKey().get("c1")?.context?.used === 90000, "usage updated");
+    device.sessions([wire("c1", { context: { used: 90000, window: 200000, cacheHitRate: 0 } })]);
+    await until(() => byKey().get("c1")?.context?.cacheHitRate === 0, "cache rate updated independently");
+    const context = { used: 90000, window: 200000, cacheHitRate: 0, totalTokens: 380000 };
+    device.sessions([wire("c1", { context })]);
+    await until(() => byKey().get("c1")?.context?.totalTokens === 380000, "session total updated independently");
+    expect(byKey().get("c1")?.context).toEqual(context);
+    expect(byKey().get("c2")?.context).toBeUndefined();
   });
 
   it("has a computer look for its CLIs again and shows what it found, and refuses an executor that cannot", async () => {

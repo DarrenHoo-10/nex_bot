@@ -139,14 +139,20 @@ export class FakeHc extends EventEmitter implements HcLike {
     return plain(terminal);
   }
 
-  async read(address: string): Promise<{ text: string }> {
+  async read(address: string): Promise<{ text: string; complete: boolean }> {
     if (!this.terminals.has(address)) throw new HcError("not_found", "no such terminal");
     const terminal = this.terminals.get(address)!;
-    return { text: terminal.screen ?? terminal.reason ?? "" };
+    return { text: terminal.screen ?? terminal.reason ?? "", complete: true };
   }
 
   /** plays the CLI after keys were pressed */
   onKeys: ((terminal: FakeTerminal, keys: string[]) => void) | null = null;
+
+  async enterGuarded(address: string, deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
+    const [terminal, screen] = await Promise.all([this.get(address), this.read(address)]);
+    if (this.closed || this.drafts.has(address) || !screen.complete || !allow(terminal, screen.text) || signal?.aborted || Date.now() >= deadline) return;
+    await this.keys(address, ["enter"]);
+  }
 
   async keys(address: string, keys: string[]): Promise<{ turn: number }> {
     const terminal = this.terminals.get(address);

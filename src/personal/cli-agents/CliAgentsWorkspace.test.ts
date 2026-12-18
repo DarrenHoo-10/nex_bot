@@ -2035,6 +2035,27 @@ describe("session pane", () => {
     expect(transcript().querySelector(".na-note-comment")?.textContent).toBe("请核对");
   });
 
+  it.each(["pending", "failed", "uncertain", "missing", "offline"] as const)("restores queue controls after losing a steer response: %s", async status => {
+    const row = session({ state: "running" });
+    const original = queueEntry({ text: "先检查日志" });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [original] }));
+    fixture.steerQueued.mockRejectedValueOnce(new CliApiError("offline"));
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    const latest = status === "offline" || status === "missing" || status === "pending" ? original : { ...original, status, version: 3 };
+    if (status === "offline") fixture.fetchQueue.mockRejectedValueOnce(new CliApiError("offline"));
+    else fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: status === "missing" ? [] : [latest] }));
+    await click(button("引导", queueRows()[0]));
+    expect(transcript().textContent).not.toContain(original.text);
+    expect(queueRows()).toHaveLength(status === "missing" ? 0 : 1);
+    if (status === "missing") return;
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [] }));
+    await click(button("撤销排队", queueRows()[0]));
+    expect(fixture.withdrawQueued).toHaveBeenCalledWith(original.id, latest.version);
+    expect(queueRows()).toHaveLength(0);
+    expect(transcript().textContent).not.toContain(original.text);
+  });
+
   it("renders a guide before acknowledgement and keeps one bubble through echo and split reset", async () => {
     const key = session().key;
     const reply = { kind: "assistant", id: "reply", text: "正在查", ts: 5 };

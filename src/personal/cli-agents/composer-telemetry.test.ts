@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import type { CliStatsQuotaAgent, CliStatsQuotaWindow } from "../../../shared/cli-stats";
+import type { CliStatsOverviewResponse, CliStatsQuotaAgent, CliStatsQuotaWindow } from "../../../shared/cli-stats";
 import { buildQuotaAccounts, composeTelemetry, selectedQuota, type ComposerTelemetryData } from "./composer-telemetry";
 import { ContextTelemetryPopover } from "./ComposerTelemetry";
 
@@ -22,6 +22,25 @@ it("shows the weekly quota once and rounds both context TPS readings to the same
   expect(quotaOnly).not.toContain("na-tube-foot");
   const text = render({ ...telemetry, liveTps: 99.5 }).replace(/<[^>]*>/g, "");
   expect(text.match(/100 tok\/s/g)).toHaveLength(2);
+});
+
+it("shows the active session's cache hits even without quotas and never substitutes workspace usage", () => {
+  const overview = { configured: true, summary: { cacheHitRate: { value: 0.964 } } } as CliStatsOverviewResponse;
+  const workspace = { overview, quotas: null, refresh() {} };
+  const session = { engine: "zcode", deviceId: "mac", online: true, state: "running" } as const;
+  const usage = { used: 83_985, window: 272_000, cacheHitRate: 0.875 };
+  const telemetry = composeTelemetry(workspace, undefined, { ...session, context: usage });
+  const popup = renderToStaticMarkup(createElement(ContextTelemetryPopover, { usage, telemetry }));
+  expect(popup).toContain("31%");
+  expect(popup).toContain("87.5%");
+  expect(popup).not.toContain("96.4%");
+  expect(composeTelemetry(workspace, undefined, session)?.cacheHitRate).toBeNull();
+  const rate = (cacheHitRate: number) => composeTelemetry(undefined, undefined, {
+    ...session, context: { used: 420, cacheHitRate },
+  })?.cacheHitRate;
+  expect(rate(0)).toBe(0);
+  expect(rate(1)).toBe(100);
+  expect(rate(1.1)).toBeUndefined();
 });
 
 it("shows only the current stream's speed and clears it when output or the session stops", () => {

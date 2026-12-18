@@ -409,10 +409,10 @@ final class DictationController: ObservableObject {
     }
 
     func interruptHold() {
-        guard phase == .recording else { return }
+        guard phase == .recording, inputMode == .hold else { return }
         if zone == .cancel { cancel() }
-        // Only a completed tap may switch the microphone to hands-free mode.
-        else if awaitingPermission || (allowTapUpgrade && !showsOverlay) { interrupt() }
+        else if awaitingPermission { interrupt() }
+        else if allowTapUpgrade && !showsOverlay && preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cancel() }
         else { finish(.draft) }
     }
 
@@ -562,7 +562,7 @@ struct DictationButton: View {
     }
 
     var body: some View {
-        Group {
+        ZStack {
             if controller.isHandsFree {
                 handsFreeControls
             } else {

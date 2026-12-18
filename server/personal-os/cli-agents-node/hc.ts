@@ -1193,6 +1193,37 @@ export class HerdrCore extends EventEmitter<HcEvents> {
     }
   }
 
+  /** A key RPC can wait on local input. Drop its own socket on timeout or loss
+   * of the main connection. Only a receipt can establish whether it landed. */
+  async enterGuarded(terminal: string, deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
+    const connection = this.connection;
+    const budget = deadline - Date.now();
+    if (signal?.aborted || !connection || this.current.status !== "ready" || budget <= 0) return;
+    const side = new HerdrCore({ ...this.initial, reconnect: false, handshakeTimeoutMs: Math.min(budget, this.options.handshakeTimeoutMs) });
+    const abort = () => side.close();
+    try {
+      // Recovery must never start a new core or retry against a replacement.
+      await side.connectOnce();
+      const timeoutMs = deadline - Date.now();
+      if (timeoutMs <= 0 || signal?.aborted || this.connection !== connection || !side.connection ||
+          side.current.hello?.core?.id !== this.current.hello?.core?.id) return;
+      this.once("state", abort);
+      signal?.addEventListener("abort", abort, { once: true });
+      const [current, screen] = await Promise.all([
+        side.get(terminal, { timeoutMs }),
+        side.read(terminal, { lines: 0 }, { timeoutMs }),
+      ]);
+      if (!screen.complete || Date.now() >= deadline || !allow(current, screen.text)) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || signal?.aborted || this.connection !== connection || connection.socket.destroyed) return;
+      await side.request("terminal.keys", { terminal, keys: ["enter"] }, remaining);
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      this.off("state", abort);
+      side.close();
+    }
+  }
+
   keys(terminal: string, keys: string[], options?: CallOptions): Promise<{ turn: number; status?: string | null }> {
     return this.call("terminal.keys", { terminal, keys }, options);
   }

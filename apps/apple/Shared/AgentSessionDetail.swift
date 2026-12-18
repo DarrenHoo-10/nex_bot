@@ -296,7 +296,6 @@ struct AgentSessionDetail: View {
     let onKeyChange: (CliSessionKey) -> Void
 
     @State private var forking = false
-    @State private var statsOverview: CliStatsOverviewResponse?
     @State private var statsQuotas: CliStatsQuotasResponse?
     @State private var quotaReadFailed = false
     @State private var celebrateNonce = 0
@@ -437,13 +436,12 @@ struct AgentSessionDetail: View {
             AgentDrafts.notes[key] = value.isEmpty ? nil : value
         }
         .onChange(of: workspace.client.statsCache.generation) { _, _ in
-            statsOverview = nil
             statsQuotas = nil
             quotaReadFailed = false
         }
         .task(id: "\(key)|\(scenePhase == .active)|\(workspace.client.statsCache.generation)") {
             guard scenePhase == .active, !workspace.client.statsCache.accessDenied else { return }
-            await refreshTelemetry()
+            await refreshQuotas()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 await refreshQuotas()
@@ -454,7 +452,7 @@ struct AgentSessionDetail: View {
             prevSessionState = newState
             if previous == .running && newState == .idle {
                 celebrateNonce += 1
-                Task { await refreshTelemetry() }
+                Task { await refreshQuotas() }
             }
         }
         .onChange(of: key) { previous, next in
@@ -775,22 +773,6 @@ struct AgentSessionDetail: View {
             quotaReadFailed = true
         }
     }
-    private func refreshTelemetry() async {
-        let client = workspace.client
-        let scope = client.statsCache.generation
-        async let todayTask = try? client.cachedStatsOverview()
-        await refreshQuotas()
-        let today = await todayTask
-        guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
-        let hasToday = today?.configured == true && (today?.summary?.cacheHitRate.value != nil || today?.summary?.outputTps.value != nil)
-        if hasToday {
-            statsOverview = today
-        } else if today?.configured == true {
-            let fallback = try? await client.cachedStatsOverview(range: "7d")
-            guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
-            statsOverview = fallback ?? today
-        }
-    }
 
     private func content(_ session: CliSession) -> some View {
         let attach = CliSessions.canAttach(session)
@@ -920,7 +902,6 @@ struct AgentSessionDetail: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(key)
-            .agentFileLinks(model: model, key: key)
             .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
                 if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version) }
             }
@@ -983,7 +964,7 @@ struct AgentSessionDetail: View {
                 model: model,
                 session: session,
                 telemetry: AgentComposerTelemetrySnapshot.build(
-                    overview: statsOverview,
+                    context: session.context,
                     quotas: statsQuotas,
                     quotaReadFailed: quotaReadFailed,
                     quotaDenied: workspace.client.statsCache.accessDenied,
@@ -1046,6 +1027,8 @@ struct AgentSessionDetail: View {
             }
             #endif
             }
+            // The iPhone file sheet must outlive the floating card that opened it.
+            .agentFileLinks(model: model, key: key)
         }
         .animation(.easeOut(duration: 0.16), value: sessionInfoOpen)
         .animation(.easeOut(duration: 0.16), value: teamPanelOpen)
@@ -2645,7 +2628,7 @@ struct AgentGuide: Equatable {
             // render a queue handoff observed here, never direct sends or team mail.
             if let delivery = entry.delivery, delivery != "queue" || anchor == nil { continue }
             let detached = !liveIDs.contains(entry.id)
-            let delivered = entry.status == "sent" || entry.status == "confirmed" || (detached && anchor != nil)
+            let delivered = entry.status == "sent" || entry.status == "confirmed" || (detached && anchor != nil && entry.status == "claimed")
             guard delivered else { continue }
             let message = AgentQueuedMessage(entry)
             if var echo = nativeUsers[CliQueuedEntry.echoText(entry.text)]?.first(where: { item in
@@ -3281,7 +3264,7 @@ private struct AgentTranscript: View {
     }
 
     private func steerQueuedEntry(_ entry: CliQueuedEntry) {
-        guard canSteer, !entry.isHiddenInQueue else { return }
+        guard !sending, canSteer, !entry.isHiddenInQueue else { return }
         let items = model.transcript(session.key).items
         let at = Int(Date().timeIntervalSince1970 * 1000)
         let turn = CliTranscript.conversation(items, active: active).last
@@ -3292,14 +3275,11 @@ private struct AgentTranscript: View {
         sessionGuides.append(guide)
         queueAction {
             do {
-                let sent = try await model.steerQueued(entry, questionId: questionId, interruptWaiting: interrupt)
+                let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)
                 if sent.status == "pending" || sent.status == "failed" || sent.status == "uncertain" { sessionGuides.removeAll { $0.id == entry.id } }
                 else if let at = sessionGuides.firstIndex(where: { $0.id == entry.id }) { sessionGuides[at].deliveryStatus = sent.status }
             } catch {
-                let failure = CoreError.wrap(error)
-                if failure.kind == .network || failure.code == "unknown" || (failure.status ?? 0) >= 500 {
-                    if let at = sessionGuides.firstIndex(where: { $0.id == entry.id }) { sessionGuides[at].deliveryStatus = "uncertain" }
-                } else { sessionGuides.removeAll { $0.id == entry.id } }
+                sessionGuides.removeAll { $0.id == entry.id && $0.key == guide.key }
                 throw error
             }
         }
@@ -5866,7 +5846,7 @@ struct AgentCompactStatus: View {
                 defer { changing = false }
                 do {
                     if retry { try await model.compact(session, retry: entry) }
-                    else { try await model.withdrawQueued(entry) }
+                    else { try await model.withdrawQueued(entry, in: session.key) }
                 } catch { self.error = CliErrorText.text(for: error) }
             }
         } label: {
@@ -6106,7 +6086,7 @@ private struct AgentComposer: View {
         let guided = Set(guides.filter { $0.key == session.key }.map(\.id))
         let liveEntries = (queueSnapshot?.entries ?? []).filter {
             !$0.isHiddenInQueue
-                && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
+                && ($0.revisesMessageId == nil || $0.status != "claimed")
                 && ["pending", "claimed", "uncertain", "failed"].contains($0.status)
                 // Same as Web `isVisibleQueueEntry`: an in-flight direct send or team mail is not a queued message.
                 && ($0.status != "claimed" || $0.delivery != "send")
@@ -6167,7 +6147,7 @@ private struct AgentComposer: View {
     }
 
     private func steerQueuedFromTray(_ entry: CliQueuedEntry) {
-        guard trayCanSteer, !entry.isHiddenInQueue else { return }
+        guard !sending, trayCanSteer, !entry.isHiddenInQueue else { return }
         let items = model.transcript(session.key).items
         let at = Int(Date().timeIntervalSince1970 * 1000)
         let turn = CliTranscript.conversation(items, active: session.state == .running || session.state == .waiting).last
@@ -6184,14 +6164,11 @@ private struct AgentComposer: View {
         guides.append(guide)
         runQueueAction {
             do {
-                let sent = try await model.steerQueued(entry, questionId: questionId, interruptWaiting: interrupt)
+                let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)
                 if sent.status == "pending" || sent.status == "failed" || sent.status == "uncertain" { guides.removeAll { $0.id == entry.id } }
                 else if let index = guides.firstIndex(where: { $0.id == entry.id }) { guides[index].deliveryStatus = sent.status }
             } catch {
-                let failure = CoreError.wrap(error)
-                if failure.kind == .network || failure.code == "unknown" || (failure.status ?? 0) >= 500 {
-                    if let index = guides.firstIndex(where: { $0.id == entry.id }) { guides[index].deliveryStatus = "uncertain" }
-                } else { guides.removeAll { $0.id == entry.id } }
+                guides.removeAll { $0.id == entry.id && $0.key == guide.key }
                 throw error
             }
         }
@@ -6236,14 +6213,14 @@ private struct AgentComposer: View {
                         },
                         onWithdraw: { target in
                             runQueueAction {
-                                try await model.withdrawQueued(target)
+                                try await model.withdrawQueued(target, in: session.key)
                                 if editingQueue?.id == target.id { editingQueue = nil }
                             }
                         },
                         onOpenInSide: onOpenInSide.map { openSide in
                             { target in
                                 runQueueAction {
-                                    try await model.withdrawQueued(target)
+                                    try await model.withdrawQueued(target, in: session.key)
                                     if editingQueue?.id == target.id { editingQueue = nil }
                                     openSide(target.text)
                                 }

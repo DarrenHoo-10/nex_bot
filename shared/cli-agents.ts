@@ -221,13 +221,14 @@ export function isCliKey(value: unknown): value is CliSessionKey {
 // ---------------------------------------------------------------------------
 // Sessions
 
-/** What a device sends for one session. Never a local file path. */
-/** How full a session's context is: the tokens its last request carried, and the window when known. */
+/** The last request's token count and its model window. */
 export interface CliContextUsage {
   used: number;
   window?: number;
   /** Cumulative session usage only when the harness reports it explicitly. */
   totalTokens?: number;
+  /** Fraction of this session's input served from cache (0–1). */
+  cacheHitRate?: number;
 }
 
 /** Verified streaming throughput & first-token latency observed by the local executor. */
@@ -241,6 +242,7 @@ export interface CliSessionTelemetry {
   sampleCount?: number;
 }
 
+/** What a device sends for one session. Never a local file path. */
 export interface CliSessionWire {
   engine: CliEngine;
   nativeId: string;
@@ -1855,6 +1857,7 @@ function contextUsage(o: Rec): CliContextUsage {
     used: int(o.used, 1, TOKENS_MAX),
     window: optInt(o, "window", 1, TOKENS_MAX),
     totalTokens: typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : undefined,
+    cacheHitRate: guard(() => optFinite(o, "cacheHitRate", 0, 1)) ?? undefined,
   });
 }
 

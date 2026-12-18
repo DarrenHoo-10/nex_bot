@@ -39,7 +39,10 @@ struct LossyList<Element: Decodable & Sendable>: Decodable, Sendable {
 public struct CliContextUsage: Sendable, Hashable, Codable {
     public var used: Int
     public var window: Int?
-    public init(used: Int, window: Int? = nil) { self.used = used; self.window = window }
+    public var cacheHitRate: Double?
+    public init(used: Int, window: Int? = nil, cacheHitRate: Double? = nil) {
+        self.used = used; self.window = window; self.cacheHitRate = cacheHitRate
+    }
 }
 
 /// Real-time streaming decode TPS / TTFT telemetry captured by the device's stream observer.
