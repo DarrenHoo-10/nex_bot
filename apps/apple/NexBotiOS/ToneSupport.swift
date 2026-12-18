@@ -482,3 +482,62 @@ struct PhoneWorkspaceSheet: ViewModifier {
             .preferredColorScheme(AppAppearance(rawValue: appearance)?.colorScheme)
     }
 }
+
+/// Keep a short list free of extra controls. Filtering stays in the sheet so it
+/// doesn't invalidate the chat or rebuild the project directory on each key.
+struct PhoneSwitcherList<Item: Identifiable, Row: View>: View {
+    let items: [Item]
+    let selected: Item.ID
+    let prompt: String
+    let matches: (Item, String) -> Bool
+    @ViewBuilder let row: (Item) -> Row
+    @State private var query = ""
+    @FocusState private var searching: Bool
+
+    var body: some View {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let results = term.isEmpty ? items : items.filter { matches($0, term) }
+        if items.count > 6 || searching || !query.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+                TextField(prompt, text: $query)
+                    .focused($searching)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.search).onSubmit { searching = false }
+                    .accessibilityLabel(Text(prompt))
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .chatPress(.icon).accessibilityLabel("清空搜索")
+                }
+            }
+            .font(Theme.font(15)).padding(.leading, 14)
+            .frame(minHeight: 44)
+            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14))
+        }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    if results.isEmpty {
+                        Text("没有匹配结果").foregroundStyle(Theme.muted).padding(.top, 28)
+                    }
+                    ForEach(results) { item in
+                        row(item).id(item.id)
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onAppear { proxy.scrollTo(selected, anchor: .center) }
+            .onChange(of: term) { _, next in
+                if next.isEmpty {
+                    proxy.scrollTo(selected, anchor: .center)
+                } else if let first = results.first {
+                    proxy.scrollTo(first.id, anchor: .top)
+                }
+            }
+        }
+    }
+}

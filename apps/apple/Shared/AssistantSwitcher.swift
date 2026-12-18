@@ -6,7 +6,7 @@ import AppKit
 import UIKit
 #endif
 
-/// The centred row previews the assistant. The conversation changes only when a row is chosen.
+/// Choosing an assistant is explicit. Filtering and scrolling leave the current chat in place.
 struct AssistantSwitcher: View {
     let workspace: WorkspaceStore
     let selectedID: String
@@ -16,33 +16,26 @@ struct AssistantSwitcher: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("切换助手").font(Theme.font(18, weight: .semibold))
                 .padding(.horizontal, 12).padding(.top, 20)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(workspace.bots) { bot in
-                            let selected = bot.id == selectedID
-                            Button { choose(bot.id) } label: {
-                                HStack(spacing: 12) {
-                                    workspace.avatar(of: bot, size: 34, animated: false)
-                                    Text(bot.name).lineLimit(1).font(Theme.font(16, weight: .medium))
-                                    Spacer()
-                                    if selected {
-                                        Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold))
-                                    } else if bot.unreadCount > 0 {
-                                        Text("\(bot.unreadCount)").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
-                                    }
-                                }
-                                .padding(.horizontal, 12).frame(minHeight: 56)
-                                .background(selected ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: 16))
-                                .contentShape(Rectangle())
-                            }
-                            .chatPress(.row)
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                            .id(bot.id)
+            PhoneSwitcherList(items: workspace.bots, selected: selectedID, prompt: "搜索助手",
+                              matches: { bot, term in bot.name.localizedStandardContains(term) }) { bot in
+                let selected = bot.id == selectedID
+                Button { choose(bot.id) } label: {
+                    HStack(spacing: 12) {
+                        workspace.avatar(of: bot, size: 34, animated: false)
+                        Text(bot.name).lineLimit(1).font(Theme.font(16, weight: .medium))
+                        Spacer()
+                        if selected {
+                            Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold))
+                        } else if bot.unreadCount > 0 {
+                            Text("\(bot.unreadCount)").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
                         }
                     }
+                    .padding(.horizontal, 12).frame(minHeight: 56)
+                    .background(selected ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: 16))
+                    .contentShape(Rectangle())
                 }
-                .onAppear { proxy.scrollTo(selectedID, anchor: .center) }
+                .chatPress(.row)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .foregroundStyle(Theme.ink).padding(.horizontal, 14).background(Theme.canvas)

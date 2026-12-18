@@ -52,7 +52,17 @@ struct ChatView: View {
 
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
-    private var isMainChatActive: Bool { scenePhase == .active && nav.rootTab == .bot && openTopicID == nil }
+    // A parked chat may still receive scene changes. Only the visible route
+    // can show an approval or advance this conversation's read position.
+    private var isTopChat: Bool {
+        guard nav.rootTab == .bot, openTopicID == nil else { return false }
+        if nav.isSplit { return nav.path.isEmpty && workspace.selectedBotID == botID }
+        return nav.path.last == .chat(botID)
+    }
+    private var isMainChatActive: Bool {
+        isTopChat && scenePhase == .active && !showMemory && jobSheet == nil && imagePreview == nil
+            && !switchingAssistant && !promptPresented && !modelChooserOpen
+    }
     private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
     private var livePlans: [NexBotPlan] {
@@ -71,7 +81,7 @@ struct ChatView: View {
     }
     private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
     private var activeSheetPrompt: PendingPrompt? {
-        guard isPhone, nav.rootTab == .bot, openTopicID == nil, messageSelection == nil,
+        guard isPhone, isTopChat, messageSelection == nil,
               !showMemory, jobSheet == nil, imagePreview == nil, !switchingAssistant else { return nil }
         return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
     }
@@ -114,7 +124,9 @@ struct ChatView: View {
             }
             .fullScreenCover(item: $imagePreview) { preview in NativeImageViewer(preview: preview) }
             .onAppear {
-                workspace.select(botID)
+                if nav.rootTab == .bot && (nav.isSplit || nav.path.last == .chat(botID)) {
+                    workspace.select(botID)
+                }
                 conv.isActive = isMainChatActive
                 if knownMemories == nil && workspace.state != nil { knownMemories = memorySignature }
             }

@@ -1401,7 +1401,9 @@ private struct ProjectSessionPicker: View {
             !model.isDeleted($0) && !model.isArchived($0) && !model.pendingRemovalKeys.contains($0.key) &&
             (root != nil ? CliSessions.projectRoot($0) == root : $0.cwd == current.cwd)
         }
-        return [current] + peers.sorted { $0.lastActivityAt > $1.lastActivityAt }
+        return [current] + peers.sorted {
+            $0.lastActivityAt == $1.lastActivityAt ? $0.key < $1.key : $0.lastActivityAt > $1.lastActivityAt
+        }
     }
 
     var body: some View {
@@ -1411,29 +1413,30 @@ private struct ProjectSessionPicker: View {
                 Text(CliSessions.projectLabel(current)).lineLimit(1).truncationMode(.middle)
             }
             .font(Theme.font(18, weight: .semibold)).padding(.horizontal, 12).padding(.top, 24)
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    ForEach(sessions) { item in
-                        let active = item.key == current.key
-                        Button { choose(item.key) } label: {
-                            HStack(spacing: 12) {
-                                Circle().fill(item.online ? Theme.success : Theme.offline)
-                                    .frame(width: 7, height: 7)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(model.displayTitle(for: item)).font(Theme.font(15, weight: .medium)).lineLimit(1)
-                                    Text(item.engine.label + " · " + (item.online ? item.gitBranch ?? "在线" : "离线"))
-                                        .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
-                                }
-                                Spacer()
-                                if active { Image(systemName: "checkmark").font(.subheadline.bold()) }
-                            }
-                            .padding(.horizontal, 14).frame(minHeight: 62)
-                            .background(active ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: 16))
-                            .contentShape(Rectangle())
+            PhoneSwitcherList(items: sessions, selected: current.id, prompt: "搜索会话、分支或引擎",
+                              matches: { item, term in
+                model.displayTitle(for: item).localizedStandardContains(term)
+                    || item.gitBranch?.localizedStandardContains(term) == true
+                    || item.engine.label.localizedStandardContains(term)
+            }) { item in
+                let active = item.key == current.key
+                Button { choose(item.key) } label: {
+                    HStack(spacing: 12) {
+                        Circle().fill(item.online ? Theme.success : Theme.offline)
+                            .frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.displayTitle(for: item)).font(Theme.font(15, weight: .medium)).lineLimit(1)
+                            Text(item.engine.label + " · " + (item.online ? item.gitBranch ?? "在线" : "离线"))
+                                .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                         }
-                        .chatPress(.row).accessibilityAddTraits(active ? .isSelected : [])
+                        Spacer()
+                        if active { Image(systemName: "checkmark").font(.subheadline.bold()) }
                     }
+                    .padding(.horizontal, 14).frame(minHeight: 62)
+                    .background(active ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: 16))
+                    .contentShape(Rectangle())
                 }
+                .chatPress(.row).accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .foregroundStyle(Theme.ink).padding(.horizontal, 14)
