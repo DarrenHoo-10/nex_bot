@@ -1664,7 +1664,10 @@ public struct CliRequestStore: Sendable, Equatable {
             guard let duration = Self.closedDuration(for: record) else { return true }
             return now < (record.closedAt ?? 0) + duration
         }
-        return list.filter { !$0.closed } + list.filter(\.closed)
+        let open = list.filter { !$0.closed }
+        let blocking = open.filter { $0.view.tool != "request_user_input_async" }
+        let deferred = open.filter { $0.view.tool == "request_user_input_async" }
+        return blocking + deferred + list.filter(\.closed)
     }
 
     public func pending(_ key: CliSessionKey, now: Int) -> [CliRequestRecord] {

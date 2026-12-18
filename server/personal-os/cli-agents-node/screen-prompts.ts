@@ -55,8 +55,8 @@ export interface ScreenPrompt {
 const OPTION_RE = /^\s*(?:[❯›>▶►→*]\s*)?(\d{1,2})[.)]\s+(.+?)\s*$/u;
 const RULE_RE = /^[\s─━═╌┄┈╍┅┉\-_~·•]+$/u;
 const BOX_EDGE_RE = /^[\s│┃|╭╮╰╯┌┐└┘]+|[\s│┃|╭╮╰╯┌┐└┘]+$/gu;
-const YES_RE = /^(yes|allow|approve|proceed|run|trust|continue|enable|是|允许|同意|确定|继续|信任)\b/iu;
-const NO_RE = /^(no|deny|reject|decline|cancel|quit|exit|skip|否|拒绝|取消|退出|不)\b|without trusting/iu;
+const YES_RE = /^(?:(?:yes|allow|approve|proceed|run|trust|continue|enable)\b|(?:是|允许|同意|确定|继续|信任)(?=[\s，,。.:：(（]|$))/iu;
+const NO_RE = /^(?:(?:no|deny|reject|decline|cancel|quit|exit|skip)\b|(?:否|拒绝|取消|退出|不允许|不同意|不)(?=[\s，,。.:：(（]|$))|without trusting/iu;
 const ALWAYS_RE = /don.?t ask again|during this session|for (?:this|the) session|for the rest of|always allow|本次会话|本会话|不再询问/iu;
 const NOT_ALWAYS_RE = /auto mode|switch to|bypass|自动模式/iu;
 const QUESTION_RE = /[?？]\s*$/u;
@@ -166,6 +166,8 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
     if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label))) return null;
   }
   const below = lines.slice(last + 1).map((line) => line.trim()).filter(Boolean);
+  // Numbered Yes/No text in the previous response must never capture the live composer.
+  if (below.some(line => /^[›❯](?:\s|$)/u.test(line))) return null;
   const cursorIndex = found.findIndex((entry) => entry.selected);
   const footer = below.at(-1) ?? "";
   const confirmSkip = CONFIRM_SKIP_RE.test(footer);
@@ -332,7 +334,7 @@ export interface ScreenPromptsOptions {
   /** nex_bot's live Claude and Codex terminals */
   terminals: () => ScreenTerminal[];
   /** whether a hook or a daemon already reports a prompt of this session */
-  reported: (ref: CliSessionRef) => boolean;
+  reported: (ref: CliSessionRef, prompt?: ScreenPrompt) => boolean;
   /** whether the session may be waiting on a dialog (herdr says blocked, or the CLI's status says waiting) */
   maybeWaiting: (terminal: ScreenTerminal) => Promise<boolean>;
   read: (terminal: ScreenTerminal) => Promise<string>;
@@ -370,7 +372,7 @@ export class ScreenPrompts {
   /** when each dialog was first seen, by session */
   private readonly seen = new Map<CliSessionRef, { terminal: ScreenTerminal; fingerprint: string; at: number }>();
   /** cooldown after answering via hook/daemon so a stale terminal frame does not raise a duplicate card */
-  private readonly cooldownUntil = new Map<CliSessionRef, number>();
+  private readonly cooldown = new Map<CliSessionRef, { until: number; fingerprint?: string }>();
   private scanning = false;
 
   constructor(private readonly options: ScreenPromptsOptions) {}
@@ -381,10 +383,14 @@ export class ScreenPrompts {
 
   /** Suppresses terminal scraping briefly after a hook/daemon/question card was answered on `ref`. */
   noteAnswered(ref: CliSessionRef, ms = ANSWERED_COOLDOWN_MS): void {
-    this.cooldownUntil.set(ref, this.now() + ms);
+    this.cooldown.set(ref, { until: this.now() + ms });
     this.seen.delete(ref);
     const open = this.open.get(ref);
     if (open) this.close(open, "terminal");
+  }
+
+  hasPendingFor(ref: CliSessionRef): boolean {
+    return this.open.has(ref);
   }
 
   owns(id: string): boolean {
@@ -405,7 +411,7 @@ export class ScreenPrompts {
       const live = new Set(terminals.map((terminal) => terminal.ref));
       for (const [ref, open] of Array.from(this.open)) if (!live.has(ref)) this.close(open, "gone");
       for (const ref of Array.from(this.seen.keys())) if (!live.has(ref)) this.seen.delete(ref);
-      for (const ref of Array.from(this.cooldownUntil.keys())) if (!live.has(ref)) this.cooldownUntil.delete(ref);
+      for (const ref of this.cooldown.keys()) if (!live.has(ref)) this.cooldown.delete(ref);
       for (const terminal of terminals) {
         try {
           await this.look(terminal);
@@ -427,18 +433,18 @@ export class ScreenPrompts {
       this.seen.delete(terminal.ref);
       return;
     }
-    const until = this.cooldownUntil.get(terminal.ref);
-    if (until !== undefined) {
-      if (this.now() < until) {
-        if (open) this.close(open, "terminal");
-        this.seen.delete(terminal.ref);
-        return;
-      }
-      this.cooldownUntil.delete(terminal.ref);
-    }
     const waiting = await this.options.maybeWaiting(terminal);
     const prompt = waiting || open ? parsePromptScreen(await this.options.read(terminal)) : null;
     if (open !== this.open.get(terminal.ref) || open?.answering) return;
+    const cooldown = this.cooldown.get(terminal.ref);
+    if (cooldown && (this.now() >= cooldown.until || (cooldown.fingerprint && cooldown.fingerprint !== prompt?.fingerprint))) {
+      this.cooldown.delete(terminal.ref);
+    }
+    if (this.cooldown.has(terminal.ref) || (prompt && this.options.reported(terminal.ref, prompt))) {
+      if (open) this.close(open, "terminal");
+      this.seen.delete(terminal.ref);
+      return;
+    }
     if (open && !sameTerminal(terminal, open.terminal)) this.close(open, "gone");
     else if (open && (!prompt || prompt.fingerprint !== open.prompt.fingerprint)) this.close(open, "terminal");
     if (!prompt) {
@@ -501,7 +507,7 @@ export class ScreenPrompts {
     const { terminal } = open;
     const current = parsePromptScreen(await this.options.read(terminal));
     if (this.open.get(terminal.ref) !== open || open.answering) throw new ScreenPromptError("not_found", "request is closed");
-    if (!current || current.fingerprint !== open.prompt.fingerprint || this.options.reported(terminal.ref) ||
+    if (!current || current.fingerprint !== open.prompt.fingerprint || this.options.reported(terminal.ref, current) ||
         !this.options.linked() || this.now() >= Math.min(open.message.expiresAt, deadline) ||
         !this.options.terminals().some((live) => sameTerminal(live, terminal))) {
       this.close(open, "terminal");
@@ -532,6 +538,9 @@ export class ScreenPrompts {
       if (this.open.get(terminal.ref) === open) {
         this.open.delete(terminal.ref);
         this.seen.delete(terminal.ref);
+        if (terminal.engine === "codex") {
+          this.cooldown.set(terminal.ref, { until: this.now() + ANSWERED_COOLDOWN_MS, fingerprint: current.fingerprint });
+        }
       }
     } finally {
       open.answering = false;
@@ -543,5 +552,6 @@ export class ScreenPrompts {
   clear(): void {
     this.open.clear();
     this.seen.clear();
+    this.cooldown.clear();
   }
 }

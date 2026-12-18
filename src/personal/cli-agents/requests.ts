@@ -166,8 +166,10 @@ export const CARD_STATE_TEXT: Record<CardState, string> = {
 
 /** The cards shown above the box: open ones, and closed ones for CLOSED_SHOW_MS after they closed. Open cards first. */
 export function shownCards(records: readonly RequestRecord[], now: number): RequestRecord[] {
+  // Only one modal is visible. An async question must not cover the approval blocking its answer.
+  const rank = (record: RequestRecord) => record.closed ? 2 : record.view.tool === "request_user_input_async" ? 1 : 0;
   return records.filter((record) => !record.dismissed && (!record.closed || now < (record.closedAt ?? 0) + closedShowMs(record)))
-    .sort((a, b) => Number(a.closed) - Number(b.closed));
+    .sort((a, b) => rank(a) - rank(b));
 }
 
 export function pendingOf(store: RequestStore, key: CliSessionKey, now: number): RequestRecord[] {

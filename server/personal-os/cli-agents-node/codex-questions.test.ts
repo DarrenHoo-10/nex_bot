@@ -1,3 +1,6 @@
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import {
@@ -84,6 +87,51 @@ describe("CodexQuestions cards", () => {
     return { emitted, questions, lines, unlink: () => { linked = false; }, relinkNow: () => { linked = true; questions.relink(); } };
   }
   const requests = (emitted: DeviceCliMessage[]) => emitted.filter((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request");
+
+  it("keeps outstanding calls across long tool output, restart, split UTF-8 lines and a rewritten rollout", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "codex-questions-"));
+    const file = path.join(root, "rollout.jsonl");
+    const messages: DeviceCliMessage[] = [];
+    const open = () => new CodexQuestions({ now: () => NOW, linked: () => true, emit: message => { messages.push(message); return true; } });
+    const a = codexQuestionId(REF, "call_a"), b = codexQuestionId(REF, "call_b");
+    const output = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: "中".repeat(230_000) } }) + "\n";
+    try {
+      const live = open();
+      await writeFile(file, user("start") + "\n" + call("call_a", ASKED) + "\n");
+      await live.check(REF, file);
+      await appendFile(file, output + call("call_b", ASKED) + "\n" + output);
+      await live.check(REF, file);
+      expect(requests(messages).map(r => r.id)).toEqual([a, b]);
+      expect(live.owns(a)).toBe(true);
+      const restarted = open();
+      await restarted.check(REF, file);
+      expect(restarted.owns(a) && restarted.owns(b)).toBe(true);
+      const reply = Buffer.from(user(codexQuestionReply("call_a", parseCodexAsyncQuestions(ASKED)!, { "出现报错的是哪一端？": "电脑" })) + "\n");
+      const split = reply.indexOf("电脑") + 1;
+      await appendFile(file, reply.subarray(0, split));
+      await restarted.check(REF, file);
+      expect(restarted.owns(a)).toBe(true);
+      await appendFile(file, Buffer.concat([reply.subarray(split), Buffer.from(output)]));
+      await restarted.check(REF, file);
+      expect(restarted.owns(a)).toBe(false);
+      expect(restarted.owns(b)).toBe(true);
+      await writeFile(file, call("call_replaced", ASKED) + "\n");
+      await restarted.check(REF, file);
+      expect(restarted.owns(b)).toBe(false);
+      expect(restarted.owns(codexQuestionId(REF, "call_replaced"))).toBe(true);
+      await appendFile(file, user("ordinary user message") + "\n" + output);
+      await restarted.check(REF, file);
+      expect(restarted.openCount).toBe(0);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("does not resurrect a session dropped during an in-flight read", async () => {
+    const questions = new CodexQuestions({ linked: () => true, emit: () => true, now: () => NOW, readTail: async () => [call("q", ASKED)] });
+    const reading = questions.check(REF, "old");
+    questions.drop(REF);
+    await reading;
+    expect(questions.openCount).toBe(0);
+  });
 
   it("raises one question card per unanswered call and answers it with the reply text", async () => {
     const { emitted, questions } = setup([call("call_edef", ASKED)]);

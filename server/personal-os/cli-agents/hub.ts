@@ -1,5 +1,6 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
+import { canQueueCodexAnswer } from "../codex-delivery.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
@@ -1626,7 +1627,9 @@ export class CliAgentHub {
         this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", requestId);
         // A screen change can resolve the card while it is claimed above. Its
         // old id cannot answer the replacement dialog, even after a retry.
-        if (view.tool === "TerminalPrompt" && error.code === "not_found") this.closeRequest(requestId, key, "resolved", "terminal");
+        if ((view.tool === "TerminalPrompt" || (parsed.engine === "codex" && !core)) && error.code === "not_found") {
+          this.closeRequest(requestId, key, "resolved", "terminal");
+        }
       } else {
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
@@ -1645,33 +1648,36 @@ export class CliAgentHub {
           const input = [...this.pending.values()].find(op => op.sessionKey === key && op.lock === this.codexInputKeys);
           if (input) await new Promise<void>(resolve => { (input.afterRelease ??= []).push(resolve); });
         }
-        await this.sendCardGuidance(actor, key, guidance);
+        return await this.sendCardGuidance(actor, key, guidance, view.tool === "request_user_input_async");
       } catch (error) {
         this.store.audit("cli.answer.guidance_failed", "cli_request", requestId, {
           sessionId: actor, decision, code: error instanceof CliOpError ? error.code : "unknown",
         });
         throw new CliOpError("unknown", "请求已拒绝，说明消息未确认送达");
       }
-      return { outcome: "ok" };
     }
     return result.outcome === "denied_without_reason" ? { outcome: "ok" } : result;
   }
 
-  private async sendCardGuidance(actor: string, key: string, text: string) {
+  private async sendCardGuidance(actor: string, key: string, text: string, asyncQuestion: boolean) {
     const { deviceId, ref, engine } = this.requireKey(key);
     const state = this.session(key)?.state;
     if (engine === "agy" || state === "waiting" || state === "running") {
       try {
         const result = await this.op(actor, deviceId, key, "steer", { ref, text });
         if (result.delivery === "unconfirmed") throw new CliOpError("unknown");
-        if (result.accepted) return;
+        if (result.accepted) return { outcome: "ok" };
       } catch (error) {
         // Only a definite refusal to steer is safe to retry as a new turn.
-        if (!(error instanceof CliOpError) || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
+        if (!(error instanceof CliOpError)) throw error;
+        const refused = asyncQuestion && engine === "codex" && error.code === "read_only" && canQueueCodexAnswer(error.message);
+        if (!refused && !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
       }
     }
     const sent = await this.send(actor, key, text);
+    if (engine === "codex" && sent.nativeQueued) return { outcome: "queued" };
     if (sent.delivery === "unconfirmed" || sent.held) throw new CliOpError("unknown");
+    return { outcome: "ok" };
   }
 
   /** Raises a request of Core's own for a known session; null when the session is unknown or has too many pending. */
@@ -1855,6 +1861,14 @@ export class CliAgentHub {
    * consumer waits for it instead of racing a dispatch the user just made. */
   busy(key: string): boolean {
     return this.busyKeys.has(key) || this.codexInputKeys.has(key) || this.compactingKeys.has(key);
+  }
+
+  /** The last idle/list event can precede the release of an answer, send or steer lock. */
+  afterInput(key: string, resume: () => void): boolean {
+    const input = [...this.pending.values()].find(op => op.sessionKey === key && op.lock);
+    if (!input) return false;
+    (input.afterRelease ??= []).push(resume);
+    return true;
   }
 
   /** The workbench pushes one session's queue to its watchers and to listeners. */
