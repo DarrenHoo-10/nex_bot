@@ -542,7 +542,7 @@
 }
 .na-stage .cli-app .cli-row.is-selected .cli-row-title { font-weight: 600; }
 
-/* Row tags become words: only 「等你处理」 keeps a colour. */
+/* Row tags become words; running, waiting, and failed keep semantic status colour. */
 .na-stage .cli-app .cli-row .cli-chip,
 .na-stage .cli-app .cli-row .cli-chip[data-tone] {
   padding: 0;
@@ -553,6 +553,7 @@
   font-size: 12px;
   font-weight: 500;
 }
+.na-stage .cli-app .cli-row .cli-chip[data-tone="running"] { color: var(--success, #16a34a); }
 .na-stage .cli-app .cli-row .cli-chip[data-tone="waiting"] { color: var(--na-warn); }
 .na-stage .cli-app .cli-row .cli-chip[data-tone="failed"] { color: var(--na-danger); }
 .na-stage .cli-app .na-row-context { font-size: 12px; }

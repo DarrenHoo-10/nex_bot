@@ -445,7 +445,7 @@
 
 /* the dot on the CLI mark carries the state */
 .na-engine{position:relative}
-.na-engine[data-tone="running"]::after,.na-engine[data-tone="waiting"]::after{content:"";position:absolute;right:-3px;bottom:-2px;width:8px;height:8px;border-radius:50%;background:#2f9e5f;box-shadow:0 0 0 2px var(--na-nav)}
+.na-engine[data-tone="running"]::after,.na-engine[data-tone="waiting"]::after{content:"";position:absolute;right:-3px;bottom:-2px;width:8px;height:8px;border-radius:50%;background:var(--success,#16a34a);box-shadow:0 0 0 2px var(--na-nav)}
 .na-engine[data-tone="waiting"]::after{background:#d68a12}
 @media(prefers-reduced-motion:no-preference){.na-engine[data-tone="running"]::after{animation:na-breathe 1.8s ease-in-out infinite;will-change:transform,opacity}}
 @keyframes na-breathe{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.18);opacity:.68}}
@@ -459,7 +459,7 @@
 .na-folder .na-twist{opacity:.45}.na-folder:hover .na-twist{opacity:1}
 .na-project>.na-branch{margin-left:6px;padding-left:0;border-left:0}
 
-.na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2f9e5f}.na-dot[data-tone="waiting"]{background:#d68a12}
+.na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--success,#16a34a)}.na-dot[data-tone="waiting"]{background:#d68a12}
 .na-dot[data-tone="done"]{flex:none;background:#2f6fdb}
 .cli-app[data-dark="1"] .na-dot[data-tone="done"]{background:#6b9cff}
 .cli-app .cli-chip[data-tone="muted"]{color:var(--na-muted);background:var(--na-inset)}

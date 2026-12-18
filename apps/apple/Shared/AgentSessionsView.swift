@@ -9,7 +9,7 @@ import UIKit
 extension CliTone {
     var color: Color {
         switch self {
-        case .running: Theme.nexAgentAccent
+        case .running: Theme.success
         case .waiting: Theme.approval
         case .idle: Theme.nexAgentAccent
         case .stopped, .offline: Theme.offline
@@ -3159,10 +3159,10 @@ struct AgentEngineIcon: View {
                     .offset(x: 2, y: 2)
             } else if showStatusDot && (tone == .running || tone == .waiting) {
                 Circle()
-                    .fill(tone == .running ? Theme.nexAgentAccent : Theme.approval)
+                    .fill(tone == .running ? Theme.success : Theme.approval)
                     .frame(width: 6.5, height: 6.5)
                     .overlay(Circle().stroke(Theme.nexAgentSurface, lineWidth: 1.2))
-                    .overlay(Circle().stroke(tone == .running ? Theme.nexAgentAccent.opacity(breathing ? 0 : 0.45) : .clear, lineWidth: breathing ? 4 : 1))
+                    .overlay(Circle().stroke(tone == .running ? Theme.success.opacity(breathing ? 0 : 0.45) : .clear, lineWidth: breathing ? 4 : 1))
                     .offset(x: 2, y: 2)
                     .onAppear {
                         if tone == .running {
@@ -3181,9 +3181,9 @@ struct AgentStateDot: View {
     @State private var breathing = false
     var body: some View {
         Circle()
-            .fill(tone == .running ? Theme.nexAgentAccent : tone == .waiting ? Theme.approval : .clear)
+            .fill(tone == .running ? Theme.success : tone == .waiting ? Theme.approval : .clear)
             .frame(width: 8, height: 8)
-            .overlay(Circle().stroke(tone == .running ? Theme.nexAgentAccent.opacity(breathing ? 0 : 0.35) : .clear, lineWidth: breathing ? 6 : 1))
+            .overlay(Circle().stroke(tone == .running ? Theme.success.opacity(breathing ? 0 : 0.35) : .clear, lineWidth: breathing ? 6 : 1))
             .onAppear { if tone == .running { withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) { breathing = true } } }
             .accessibilityHidden(true)
     }

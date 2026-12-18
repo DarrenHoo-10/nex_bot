@@ -5389,6 +5389,9 @@
     pointer-events: none;
     animation: na-action-appear 120ms ease-out;
   }
+  @media (any-hover: none) {
+    .na-stage .cli-app :is(.na-tps-tip, .na-qbar-tip) { display: none; }
+  }
 
   @media (min-width: 620px) and (max-height: 500px) {
     .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"]:has(.na-ctx-quota-box) { width: 700px; }

@@ -15,6 +15,8 @@ import {
   type QuotaWindowSummary,
 } from "./composer-telemetry";
 
+const canHover = () => !window.matchMedia?.("(any-hover: none)").matches;
+
 export interface ComposerTelemetryPillsProps {
   telemetry?: ComposerTelemetryData;
   selectedQuotaId?: string;
@@ -72,17 +74,17 @@ export function ComposerTelemetryPills({ telemetry, selectedQuotaId, panelOpen, 
       {hasTps && displayTps !== null ? (
         <span
           className="na-tps-wrap"
-          onMouseEnter={() => setTpsHover(true)}
-          onMouseLeave={() => setTpsHover(false)}
+          onPointerEnter={(e) => { if (e.pointerType === "mouse" && canHover()) setTpsHover(true); }}
+          onPointerLeave={() => setTpsHover(false)}
         >
           <button
             type="button"
             className={`na-tel-pill na-tel-tps${burstPill === "tps" ? " is-burst" : ""}`}
             data-panel-trigger="context"
             aria-expanded={panelOpen}
-            onFocus={() => setTpsHover(true)}
+            onFocus={(e) => { if (canHover() && e.currentTarget.matches(":focus-visible")) setTpsHover(true); }}
             onBlur={() => setTpsHover(false)}
-            onClick={() => triggerPill("tps")}
+            onClick={() => { setTpsHover(false); triggerPill("tps"); }}
           >
             <strong>{formatTpsNumber(displayTps)}</strong>
             <span className="na-tel-k">tok/s</span>
@@ -244,6 +246,7 @@ function QuotaPicker({ accounts, account, choose }: {
 function QuotaWindowRow({ win }: { win: QuotaWindowSummary }) {
   const [preview, setPreview] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const touched = useRef(false);
   const bar = <>
     <span className="na-ctx-qbar-label">{win.label}</span>
     <span className="na-ctx-qbar-val">剩余 {win.remainingPercent}%</span>
@@ -254,8 +257,11 @@ function QuotaWindowRow({ win }: { win: QuotaWindowSummary }) {
   </>;
   if (!win.resetsIn) return <div className="na-ctx-qbar-row">{bar}</div>;
   return <button type="button" className="na-ctx-qbar-row has-reset" aria-expanded={expanded}
-    onMouseEnter={() => setPreview(true)} onMouseLeave={() => setPreview(false)}
-    onFocus={() => setPreview(true)} onBlur={() => setPreview(false)}
+    onPointerEnter={e => { if (e.pointerType === "mouse") touched.current = false; }}
+    onPointerDown={e => { touched.current = e.pointerType !== "mouse"; if (touched.current) setPreview(false); }}
+    onMouseEnter={() => { if (canHover() && !touched.current) setPreview(true); }} onMouseLeave={() => setPreview(false)}
+    onFocus={e => { if (canHover() && !touched.current && e.currentTarget.matches(":focus-visible")) setPreview(true); }}
+    onBlur={() => { touched.current = false; setPreview(false); }}
     onClick={() => { setPreview(false); setExpanded(value => !value); }}>
     {bar}
     {expanded ? <span className="na-ctx-qbar-reset">{win.resetsIn} 后重置</span>

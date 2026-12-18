@@ -196,6 +196,9 @@
 
 .tl-tip { position: absolute; z-index: 40; transform: translate(-50%, calc(-100% - 8px)); box-sizing: border-box; max-width: min(340px, calc(100% - 24px)); padding: 8px 11px; border-radius: 9px; background: var(--tl-ink); color: var(--tl-card); font-size: 12px; font-weight: 500; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere; pointer-events: none; font-variant-numeric: tabular-nums; box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }
 .tl-tip.is-below { transform: translate(-50%, 8px); }
+@media (any-hover: none) {
+  .tl-tip { display: none; }
+}
 
 @media (max-width: 720px) {
   .tl-back { display: inline-grid; width: 34px; height: 34px; margin-left: 0; }

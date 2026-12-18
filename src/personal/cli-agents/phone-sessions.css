@@ -72,7 +72,7 @@
     text-overflow: ellipsis;
   }
   .na-stage .cli-app .cli-list .na-worker-line [data-tone] { flex: none; font-weight: 550; }
-  .na-stage .cli-app .cli-list .na-worker-line [data-tone="running"] { color: var(--na-ink); }
+  .na-stage .cli-app .cli-list .na-worker-line [data-tone="running"] { color: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-worker-line [data-tone="reported"] { color: #187753; }
   .na-stage .cli-app[data-dark="1"] .cli-list .na-worker-line [data-tone="reported"] { color: #6fd3a7; }
   .na-stage .cli-app .cli-list .na-worker-line .cli-waiting-tag {
@@ -164,7 +164,7 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
-  .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--na-ink); }
+  .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }
 }
 @media (max-width: 720px) and (prefers-reduced-motion: reduce) {
@@ -238,6 +238,10 @@
     font-size: .75rem;
   }
   .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status::before { display: none; }
+  .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status[data-tone="running"] {
+    color: var(--success, #16a34a);
+    background: color-mix(in srgb, var(--success, #16a34a) 12%, transparent);
+  }
   .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status[data-tone="waiting"] {
     color: var(--na-warn);
     background: color-mix(in srgb, var(--na-warn) 11%, transparent);

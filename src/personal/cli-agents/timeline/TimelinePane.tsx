@@ -41,6 +41,7 @@ export function TimelinePane({ stream, names, onSelect, onBack }: {
 
   const tipApi = useMemo<TipApi>(() => ({
     show(target, text) {
+      if (window.matchMedia?.("(any-hover: none)").matches) return;
       // Positioned inside the pane: a glass ancestor's backdrop filter would offset a fixed element.
       const host = section.current?.getBoundingClientRect();
       if (!host) return;

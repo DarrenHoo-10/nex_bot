@@ -1154,6 +1154,9 @@
   color: rgba(226, 232, 240, 0.78);
   font-variant-numeric: tabular-nums;
 }
+@media (any-hover: none) {
+  .na-tcal-tip { display: none; }
+}
 
 .na-tcal-footer {
   display: flex;
