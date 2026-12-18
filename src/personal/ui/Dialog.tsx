@@ -39,7 +39,7 @@ export function Dialog({
     const dialog = ref.current;
     if (!dialog) return;
     if (open) {
-      dialog.dataset.dark = dialog.closest<HTMLElement>("[data-dark]")?.dataset.dark ?? document.documentElement.dataset.dark ?? "0";
+      dialog.dataset.dark = document.documentElement.dataset.dark ?? dialog.closest<HTMLElement>("[data-dark]")?.dataset.dark ?? "0";
       if (!dialog.open) {
         if (typeof dialog.showModal === "function") dialog.showModal();
         else dialog.setAttribute("open", "");

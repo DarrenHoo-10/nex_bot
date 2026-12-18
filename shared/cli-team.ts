@@ -44,6 +44,16 @@ export interface CliTeamFinding {
   issue: string;
 }
 
+/** Only explicit dispatch links are safe to use as identity. Legacy rows omit them. */
+export interface CliDispatchLink {
+  dispatchId?: string;
+}
+
+interface CliTeamTaskLink extends CliDispatchLink {
+  /** Survives worker launch retries and follow-ups. */
+  taskId?: string;
+}
+
 export interface CliTeamPendingRequest extends Pick<CliRequestView, "id" | "kind" | "tool" | "summary"> {
   trust?: boolean;
 }
@@ -85,7 +95,7 @@ export function formatWorkerStats(stats?: CliTeamWorkerStats): string {
   return parts.join(" · ");
 }
 
-export interface CliTeamWorkerView {
+export interface CliTeamWorkerView extends CliTeamTaskLink {
   id: string;
   runId: string;
   name: string;
@@ -111,7 +121,7 @@ export interface CliTeamWorkerView {
   updatedAt: number;
 }
 
-export interface CliTeamRunView {
+export interface CliTeamRunView extends CliDispatchLink {
   id: string;
   leadKey: CliSessionKey;
   title: string;
@@ -162,7 +172,7 @@ export interface CliTeamDeviceConfig {
 }
 
 /** Metadata sent with `cli.op start` when Core launches a team worker. */
-export interface CliTeamStartMeta {
+export interface CliTeamStartMeta extends CliTeamTaskLink {
   runId: string;
   workerName: string;
   role?: string;
@@ -320,7 +330,7 @@ export function visibleTeamWorkers<T extends Pick<CliTeamWorkerView, "status"> &
 // ---------------------------------------------------------------------------
 // Concise report/review briefing extraction (shared by Core & Web UI)
 
-const TEAM_HEADER_LINE_RE = /^\s*\[NexAgent team\]\s+From\s+[^\n]+(?:\r?\n)*/;
+const TEAM_HEADER_LINE_RE = /^\s*(?:\[NexAgent team\]\s+From\s+[^\n]+|\[来自协作 Team，不是用户本人\])(?:\r?\n)*/;
 const TEAM_WORKER_RULES_RE = /^\s*协作规则\s*[:：]\s*(?:\r?\n-\s[^\n]*)+(?:\r?\n)*/;
 const TEAM_POINTER_LINE_RE = /^\s*\[NexAgent\]\s+(?:The lead assigned you a task\.[\s\S]*|You have \d+ new team messages?\.[\s\S]*)$/;
 const TEAM_FOOTER_LINE_RE = /(?:\r?\n)+(?:如需跟进请运行|如果修改请运行|主控提示（|答复方式：|完成后请(?:再次)?运行|全部完成后运行)[^\n]*\s*$/;
@@ -999,6 +1009,10 @@ function parseContext(value: unknown): CliContextUsage | undefined {
   return { used: row.used, ...(window ? { window } : {}) };
 }
 
+function validLinkId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value;
+}
+
 function parseWorkerStats(value: unknown): CliTeamWorkerStats | undefined {
   const row = asRecord(value);
   if (!row) return undefined;
@@ -1052,6 +1066,8 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   return {
     id: row.id.slice(0, 128),
     runId: row.runId.slice(0, 128),
+    ...(validLinkId(row.taskId) ? { taskId: row.taskId } : {}),
+    ...(validLinkId(row.dispatchId) ? { dispatchId: row.dispatchId } : {}),
     name: row.name.slice(0, 64),
     engine: row.engine,
     sessionKey: isKey(row.sessionKey) ? row.sessionKey : null,
@@ -1082,8 +1098,15 @@ export function parseTeamRun(value: unknown): CliTeamRunView | null {
   const workers = Array.isArray(row.workers)
     ? row.workers.slice(0, 100).map(parseTeamWorker).filter((entry): entry is CliTeamWorkerView => entry !== null)
     : [];
+  if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
+  for (const worker of workers) {
+    if ((worker.taskId || row.dispatchId) && worker.runId !== row.id) return null;
+    if (worker.dispatchId && worker.dispatchId !== row.dispatchId) return null;
+    if (row.dispatchId) worker.dispatchId = row.dispatchId;
+  }
   return {
     id: row.id.slice(0, 128),
+    ...(validLinkId(row.dispatchId) ? { dispatchId: row.dispatchId } : {}),
     leadKey: row.leadKey,
     title: typeof row.title === "string" && row.title.trim() ? row.title.trim().slice(0, 200) : "协作",
     status,
@@ -1156,8 +1179,12 @@ export function parseTeamStartMeta(value: unknown): CliTeamStartMeta | null {
   const title = typeof row.title === "string" && row.title.trim() ? row.title.trim().slice(0, 200) : undefined;
   const leadRef = row.leadRef !== undefined ? (isRef(row.leadRef) ? row.leadRef : null) : undefined;
   if (leadRef === null) return null;
+  if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
+  if (row.taskId !== undefined && !validLinkId(row.taskId)) return null;
   return {
     runId: row.runId,
+    ...(row.dispatchId ? { dispatchId: row.dispatchId } : {}),
+    ...(row.taskId ? { taskId: row.taskId } : {}),
     workerName: row.workerName,
     ...(role ? { role } : {}),
     ...(title ? { title } : {}),

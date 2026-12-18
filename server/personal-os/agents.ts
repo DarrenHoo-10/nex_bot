@@ -2,6 +2,7 @@ import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { CoreStore, hash, id, now, optionalText, text, canonical, type Row } from "./store.ts";
 import { taskReferences } from "./task-references.ts";
+import { CARD_GUIDANCE, type CardAction } from "../../shared/task-asks.ts";
 import { askFromCall, type TaskAsk } from "./task-asks.ts";
 import { conversationAudience, type Audience } from "./memory-scope.ts";
 import { entryPage, entryText } from './context-tools.ts';
@@ -22,6 +23,9 @@ export type PublishedMessage = { botId: string; messageId: string; conversationI
 const withoutTopics = " AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=agent_messages_scope.conversation_id)";
 export const agentMessageColumns = "id,bot_id,workspace_id,owner_user_id,seq,role,kind,sender_bot_id,task_id,content,source_key,created_at,conversation_id";
 const visibleInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages)`;
+// Dispatch wakeups are durable input for the reviewing Bot. Keep them in the
+// transcript without a second human badge or a reply push from the inbox.
+const humanUnread = "m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.source_key NOT LIKE 'cli-dispatch:%'";
 const computerOpLabels: Record<string, string> = {
   tools: "查询界面能力",
   check_permissions: "检查系统权限",
@@ -247,7 +251,7 @@ export class AgentModule {
       this.store.insert("agent_messages", { id: messageId, bot_id: botId, ...this.store.scope(), seq: inbox.next_seq, role, kind, sender_bot_id: sender, task_id: taskId, content, source_key: source, created_at: timestamp, conversation_id: conversationId });
       this.runtime.memory.ledger.message(this.store.get("SELECT * FROM agent_messages WHERE id=?", messageId)!);
       this.store.run("UPDATE agent_inboxes SET next_seq=next_seq+1 WHERE bot_id=?", botId);
-      if (role !== "user") queueMicrotask(() => { if (!this.runtime.closing && this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source)) this.onPublished?.(botId, {botId,messageId,conversationId,taskId: taskId ? String(taskId) : null}); });
+      if (role !== "user" && !source.startsWith("cli-dispatch:")) queueMicrotask(() => { if (!this.runtime.closing && this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source)) this.onPublished?.(botId, {botId,messageId,conversationId,taskId: taskId ? String(taskId) : null}); });
       return messageId;
     });
   }
@@ -298,6 +302,26 @@ export class AgentModule {
       const conversationId = this.store.createConversation(botId, "连续对话");
       this.store.run("INSERT INTO assistant_conversations VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET conversation_id=excluded.conversation_id", botId, conversationId);
       return conversationId;
+    });
+  }
+  /** Unlike a pending tool, an ask is already complete. Its first user reply settles the card. */
+  answerAsk(botId: string, askId: string, action: CardAction, clientId: string, sessionId: string) {
+    return this.store.transaction(() => {
+      const question = this.store.get(`SELECT m.seq FROM visible_agent_messages m
+        JOIN tool_calls c ON c.task_id=m.task_id AND c.bot_id=m.bot_id
+        WHERE c.id=? AND c.tool_name='ask.choice' AND c.status='succeeded' AND c.retention_stage<2
+          AND m.bot_id=? AND m.role='assistant' AND m.kind='message' AND m.source_key NOT LIKE 'image:%'
+          AND m.content!='[已遗忘]'
+          AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id)
+          AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id)
+        ORDER BY m.seq DESC LIMIT 1`, askId, botId);
+      if (!question) throw new Error("提问已失效");
+      const reply = this.store.get(`SELECT source_key FROM ${visibleInbox} agent_messages_scope
+        WHERE bot_id=? AND role='user' AND seq>? ${withoutTopics} ORDER BY seq LIMIT 1`, botId, question.seq);
+      if (reply && reply.source_key !== `agent-input:${botId}:${clientId}`) throw new Error("已回复该提问");
+      const sent = this.send(botId, CARD_GUIDANCE[action], clientId, sessionId);
+      if (!reply) this.store.audit("ask.decide", "tool_call", askId, { action, sessionId, messageId: sent.messageId });
+      return sent;
     });
   }
   send(botId: string, content: string, clientId: string, sessionId?: string): {taskId:string;conversationId:string;messageId:string};
@@ -360,7 +384,7 @@ export class AgentModule {
   }
   topics(botId: string, compact = false, conversationId?: string) {
     this.ensure(botId);
-    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse()) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
+    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN ${humanUnread} AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse()) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
   }
   topicMessages(botId: string, conversationId: string, before = Number.MAX_SAFE_INTEGER, after = -1, limit = 200, until?: number) {
     this.topic(botId,conversationId);
@@ -838,8 +862,8 @@ export class AgentModule {
   }
   contacts(compact = false) {
     const preview = compact ? "SUBSTR(content,1,180)" : "content";
-    const mainUnread = "(SELECT COUNT(*) FROM " + visibleInbox + " m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))";
-    const topicUnread = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%')";
+    const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))`;
+    const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
     return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at");
   }

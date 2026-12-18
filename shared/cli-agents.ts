@@ -10,12 +10,15 @@
 import {
   parseTeamDeviceConfig,
   parseTeamRun,
-  parseTeamRuns,
   parseTeamStartMeta,
+  parseTeamRuns,
   type CliTeamDeviceConfig,
   type CliTeamRunView,
   type CliTeamStartMeta,
+  type CliTeamWorkerView,
+  type CliDispatchLink,
 } from "./cli-team.ts";
+import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem, type DispatchCheck } from "./cli-dispatch.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 import { parseToolEdits, type CliToolEdit } from "./cli-tool-edits.ts";
@@ -35,7 +38,7 @@ import {
   type CliAuthSubmitInput,
 } from "./cli-accounts.ts";
 
-export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
+export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamWorkerView, CliTeamStartMeta, CliDispatchLink, SecretCardView };
 export * from "./cli-accounts.ts";
 
 // ---------------------------------------------------------------------------
@@ -698,17 +701,20 @@ export function cliQuestionToSteer(requests: readonly CliRequestView[]): string 
   return requests.length === 1 && request?.kind === "question" && request.tool === "AskUserQuestion" ? request.id : undefined;
 }
 
-export type CliAnswerDecision = "allow" | "deny";
+/** Only allow/deny cross the device boundary. Core translates the human's card action. */
+type CliDeviceDecision = "allow" | "deny";
+export type CliAnswerDecision = CliDeviceDecision | "discuss" | "skip";
 
 // ---------------------------------------------------------------------------
 // Session attention (Agent area phase 2)
 
 /** What the Agent area shows about a session beyond its own state. */
-export type CliAttentionPhase = "error" | "needs_you" | "decide" | "done" | "working" | "dispatched" | "reviewing" | "idle";
+export type CliAttentionPhase = "error" | "needs_you" | "decide" | "asked" | "done" | "working" | "dispatched" | "reviewing" | "idle";
 export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
   "error",
   "needs_you",
   "decide",
+  "asked",
   "done",
   "working",
   "dispatched",
@@ -729,12 +735,14 @@ export interface CliAttentionDispatch {
 export interface CliAttentionView {
   key: CliSessionKey;
   phase: CliAttentionPhase;
-  /** smaller first: error 0, needs_you 10, decide 11, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
+  /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
   rank: number;
   /** counted in the Agent badge: error, needs_you, decide */
   counted: boolean;
   /** Core epoch ms when the session entered this phase */
   since: number;
+  /** Silent read receipt opportunity for a focused pane before a result surfaces. */
+  pendingResult?: boolean;
   dispatch?: CliAttentionDispatch;
   /** the last turn's error text, only with phase "error" */
   error?: string;
@@ -824,12 +832,13 @@ export interface CliError {
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
+ * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "forkAt" | "accounts";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "forkAt", "accounts"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1133,6 +1142,7 @@ export const CLI_OPS = [
   "interrupt",
   "answer",
   "git",
+  "dispatch_checks",
   "search",
   "attach",
   "history_image",
@@ -1211,7 +1221,9 @@ export interface CliOpArgs {
   interrupt: { ref: CliSessionRef };
   /** answers the pending request `id`; `answers` maps a question to its chosen label(s);
    * `always` (with allow, only for a request that offered it) also allows such calls for the rest of the session */
-  answer: { id: string; decision: CliAnswerDecision; answers?: Record<string, string>; message?: string; always?: boolean };
+  answer: { id: string; decision: CliDeviceDecision; answers?: Record<string, string>; message?: string; always?: boolean };
+  /** Fixed read-only predicates evaluated in the session's own working directory. */
+  dispatch_checks: { ref: CliSessionRef; items: string[] };
   /** a Git query or worktree creation for the session's repository on the device */
   git: { ref: CliSessionRef; action: "info"; base?: string } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
   /** every listed session's user and assistant text, newest sessions first */
@@ -1390,6 +1402,7 @@ export interface CliOpResult {
   steer: { accepted: boolean; started?: boolean; delivery?: CliDelivery };
   interrupt: { outcome: string };
   answer: { outcome: string };
+  dispatch_checks: { checks: (DispatchCheck & { ok: boolean })[] };
   git: CliGitInfo;
   search: { hits: CliSearchHit[] };
   history_image: { data: string };
@@ -1434,6 +1447,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   steer: 70_000,
   interrupt: 10_000,
   answer: 10_000,
+  dispatch_checks: 20_000,
   git: 20_000,
   // the device stops scanning well before this (its own budget is ~8 s)
   search: 10_000,
@@ -1610,7 +1624,7 @@ export type ServerMessage =
   | { type: "term.size"; sid: number; cols: number; rows: number }
   | { type: "term.closed"; sid: number; reason: string }
   | { type: "error"; code: CliErrorCode; req?: string; message?: string }
-  | { type: "summary"; waiting: number; running: number }
+  | { type: "summary"; waiting: number; running: number; paused?: boolean }
   /** the full pending list of one session, sent on subscribe and on every change */
   | { type: "requests"; key: CliSessionKey; requests: CliRequestView[] }
   | { type: "request.resolved"; key: CliSessionKey; id: string; by: CliRequestResolvedBy }
@@ -2138,7 +2152,7 @@ export function parseCliQueueView(value: unknown): CliQueueView | null {
 // ---------------------------------------------------------------------------
 // Parsers: operations
 
-const CLI_ANSWER_DECISIONS: readonly CliAnswerDecision[] = ["allow", "deny"];
+const CLI_ANSWER_DECISIONS: readonly CliDeviceDecision[] = ["allow", "deny"];
 
 function answersMap(value: unknown): Record<string, string> {
   const o = rec(value);
@@ -2244,6 +2258,7 @@ function attentionView(value: unknown): CliAttentionView {
     rank: int(o.rank, 0, 1000),
     counted: bool(o.counted),
     since: int(o.since, 0, COUNTER_MAX),
+    pendingResult: optBool(o, "pendingResult"),
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,
   });
@@ -2433,6 +2448,14 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     return { ref: ref(o.ref), text };
   },
   interrupt: (o) => ({ ref: ref(o.ref) }),
+  dispatch_checks: (o) => {
+    const items = arr(o.items, DISPATCH_DONE_WHEN_MAX);
+    if (!items.length || Object.keys(o).some((key) => key !== "ref" && key !== "items")) fail();
+    return { ref: ref(o.ref), items: items.map((item) => {
+      if (typeof item !== "string" || !isDispatchCheckItem(item)) fail();
+      return item;
+    }) };
+  },
   git: (o) => {
     const action = oneOf(o.action, ["info", "worktree"] as const);
     if (action === "info") {
@@ -2493,6 +2516,15 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   interrupt: (o) => ({ outcome: str(o.outcome, CLI_LIMITS.reason) }),
   // a device that answers with an empty result still counts as delivered
   answer: (o) => ({ outcome: present(o, "outcome") ? str(o.outcome, CLI_LIMITS.reason) : "ok" }),
+  dispatch_checks: (o) => ({
+    checks: arr(o.checks, DISPATCH_DONE_WHEN_MAX).map((raw) => {
+      const { item, ok, detail } = rec(raw);
+      if (typeof item !== "string" || !isDispatchCheckItem(item) || typeof ok !== "boolean"
+        || typeof detail !== "string" || detail.length > CLI_LIMITS.reason || (!ok && !detail.trim())
+        || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(detail)) fail();
+      return { item, ok, detail };
+    }),
+  }),
   git: (o) => {
     const source = oneOf(o.source, ["worktree", "folder", "none", "failed"] as const);
     const files = present(o, "files") ? arr(o.files, 500).map((entry) => str(entry, 1024, 1)) : undefined;
@@ -3125,7 +3157,12 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           message: optStr(o, "message", CLI_LIMITS.message),
         });
       case "summary":
-        return { type: "summary", waiting: int(o.waiting, 0, 1_000_000), running: int(o.running, 0, 1_000_000) };
+        return pick({
+          type: "summary" as const,
+          waiting: int(o.waiting, 0, 1_000_000),
+          running: int(o.running, 0, 1_000_000),
+          paused: present(o, "paused") ? bool(o.paused) : undefined,
+        });
       case "requests": {
         const sessionKey = key(o.key);
         const requests = arr(o.requests, CLI_LIMITS.requestsPerSession).map(requestView);

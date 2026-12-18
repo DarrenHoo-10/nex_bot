@@ -4,6 +4,7 @@ import NexClientKit
 /// Pending approvals, reached from the banner on the contacts list.
 struct ApprovalsView: View {
     let workspace: WorkspaceStore
+    @Environment(Navigation.self) private var nav
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selectedApproval: Approval?
     @State private var sheetError: String?
@@ -25,20 +26,20 @@ struct ApprovalsView: View {
                     }
                     .iosTonePress(.row)
                 } else {
-                    ApprovalCard(approval: approval, botName: botName, jobTitle: jobTitle) { allow, remember in
-                        await decide(approval, allow, remember: remember, inSheet: false)
+                    ApprovalCard(approval: approval, botName: botName, jobTitle: jobTitle) { decision in
+                        await decide(approval, decision, inSheet: false)
                     }
                 }
             }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .swipeActions(edge: .trailing) {
-                Button("拒绝", role: .destructive) { Task { await decide(approval, false, inSheet: false) } }
+                Button("拒绝", role: .destructive) { Task { await decide(approval, .deny, inSheet: false) } }
             }
             .swipeActions(edge: .leading) {
-                Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, true, inSheet: false) } }.tint(Theme.done)
+                Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, .allowOnce, inSheet: false) } }.tint(Theme.done)
                 if approval.canRemember && !approval.isPlanProposal {
-                    Button("始终允许") { Task { await decide(approval, true, remember: true, inSheet: false) } }.tint(Theme.brand)
+                    Button("始终允许") { Task { await decide(approval, .allowAlways, inSheet: false) } }.tint(Theme.brand)
                 }
             }
         }
@@ -64,8 +65,8 @@ struct ApprovalsView: View {
                 subtitle: botName.isEmpty ? nil : botName,
                 errorText: sheetError
             ) {
-                ApprovalCard(approval: current, botName: botName, jobTitle: jobTitle, embeddedInSheet: true) { allow, remember in
-                    await decide(current, allow, remember: remember, inSheet: true)
+                ApprovalCard(approval: current, botName: botName, jobTitle: jobTitle, embeddedInSheet: true) { decision in
+                    await decide(current, decision, inSheet: true)
                 }
             }
         }
@@ -117,12 +118,17 @@ struct ApprovalsView: View {
         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
-    private func decide(_ approval: Approval, _ allow: Bool, remember: Bool = false, inSheet: Bool) async {
+    private func decide(_ approval: Approval, _ decision: ToolApprovalDecision, inSheet: Bool) async {
         do {
-            try await workspace.decide(approval, allow: allow, remember: remember)
+            try await workspace.decide(approval, decision: decision)
             if inSheet {
                 sheetError = nil
                 selectedApproval = nil
+            }
+            if decision == .discuss {
+                workspace.select(approval.botID)
+                nav.composerFocusBotID = approval.botID
+                nav.openChat(approval.botID)
             }
         } catch {
             let text = (error as? CoreError)?.message ?? error.localizedDescription

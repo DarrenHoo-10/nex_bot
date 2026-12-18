@@ -6,6 +6,7 @@
 
 .plan-card {
   width: min(540px, 100%);
+  min-width: 0;
   overflow: hidden;
   border-radius: 16px;
   background: var(--card);
@@ -15,7 +16,7 @@
 }
 [data-dark="1"] .plan-card { background: #1e1e1c; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 32px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.04); }
 @keyframes tone-plan-in { from { opacity: 0; translate: 0 6px; } }
-.plan-head { display: flex; align-items: center; gap: 8px; padding: 14px 16px 8px; }
+.plan-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 14px 16px 8px; }
 .plan-head > svg, .plan-head > .plan-mark { flex: none; color: var(--muted-foreground); }
 .plan-head > .plan-mark { display: grid; place-items: center; width: 20px; height: 20px; }
 .plan-head > .plan-mark > .na-working-dots { scale: 0.82; }
@@ -24,13 +25,12 @@
   flex: 1;
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 15px;
   font-weight: 600;
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
-  mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
 }
-.plan-meta { display: flex; align-items: center; gap: 10px; font-size: 13px; white-space: nowrap; color: var(--muted-foreground); }
+.plan-meta { flex: none; display: flex; align-items: center; gap: 10px; font-size: 13px; white-space: nowrap; color: var(--muted-foreground); }
 .plan-timer { font-variant-numeric: tabular-nums; }
 .plan-state[data-tone="attn"] { color: var(--brand-ink, var(--brand)); font-weight: 500; }
 .plan-state[data-tone="done"] { color: var(--secondary-foreground); }
@@ -160,7 +160,7 @@
 .plan-summary[aria-expanded="true"] .plan-summary-more > svg { rotate: 180deg; }
 
 /* NexAgent: the live plan sits in the turn; a finished one folds into the reply footer */
-.na-stage .cli-app .na-turn-plan { display: grid; gap: 0; }
+.na-stage .cli-app .na-turn-plan { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 0; }
 .na-stage .cli-app .na-turn-plan.is-settled .plan-card { animation: tone-fade 200ms var(--ease-out) both; box-shadow: 0 0 0 0.5px var(--border-strong); }
 .na-stage .cli-app .na-plan-toggle { display: inline-flex; align-items: center; gap: 4px; }
 .na-stage .cli-app .na-plan-toggle[aria-expanded="true"] { color: var(--na-ink, var(--foreground)); }

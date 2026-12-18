@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// SessionList 进行中 section with an attention snapshot present, the row
+// SessionList statuses and search with an attention snapshot present, the row
 // menu's 取消派活, and peek / pin entry points (row menu + Spacebar).
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -13,15 +13,15 @@ import { SessionList, type SessionListProps } from "./SessionList";
 const searchSessions = vi.hoisted(() => vi.fn(async (_query: string, _signal?: AbortSignal): Promise<{ key: CliSessionKey; snippet: string }[]> => []));
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), searchSessions }));
 
-const ranks = { error: 0, needs_you: 10, decide: 11, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 } as const;
+const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 } as const;
 function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
-  return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] < 20, ...extra };
+  return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
 }
 function snapshotOf(...views: CliAttentionView[]): AttentionSnapshot {
   return {
     byKey: new Map(views.map((entry) => [entry.key, entry])),
     needsYou: views.filter((entry) => entry.counted).length,
-    unread: views.filter((entry) => entry.phase === "done").length,
+    unread: views.filter((entry) => entry.phase === "done" || entry.phase === "asked").length,
   };
 }
 
@@ -92,9 +92,43 @@ describe("the list with an attention snapshot", () => {
     expect(container.querySelector(".na-active")).toBeNull();
     expect(container.textContent).not.toContain("进行中");
     expect(container.querySelector(".na-attention-filters, .na-read-all, .na-owner-avatar")).toBeNull();
-    expect(container.querySelector('[aria-label="有新结果"]')).toBeNull();
+    expect(container.querySelector('[aria-label="有新结果"]')).toBeTruthy();
     expect(treeTitles()).toEqual(["失败会话", "新结果", "运行中", "等回复"]);
     expect(orders.at(-1)).toEqual([failed.key, done.key, running.key, waiting.key]);
+  });
+
+  it("filters new results in place, keeps the selected result after it is seen, and restores the tree", async () => {
+    const done = row("n", "测试完成", { lastActivityAt: recent - 1 });
+    const asked = row("q", "确认输入", { lastActivityAt: recent - 2 });
+    const decide = row("d", "架构方案", { lastActivityAt: recent - 3 });
+    const rows = [done, asked, decide];
+    const attention = snapshotOf(view(done, "done"), view(asked, "asked"), view(decide, "decide"));
+    await mount(rows, { attention });
+    expect(container.querySelector('[title="确认输入"] .cli-waiting-tag[data-tone="done"]')?.textContent).toBe("在问你");
+    await click(container.querySelector('[aria-label="搜索会话"]'));
+    const results = container.querySelector('[data-filter="done"]')!;
+    expect(results.textContent).toBe("新结果2");
+    await click(results);
+    expect(treeTitles()).toEqual(["测试完成", "确认输入"]);
+    expect(container.querySelector('.cli-row[draggable="true"]')).toBeNull();
+    await mount(rows, { attention, selectedKey: asked.key });
+    await mount(rows, { attention: snapshotOf(view(done, "done"), view(asked, "idle"), view(decide, "decide")), selectedKey: asked.key });
+    expect(treeTitles()).toEqual(["测试完成", "确认输入"]);
+    await click(results);
+    expect(treeTitles()).toEqual(["测试完成", "确认输入", "架构方案"]);
+  });
+
+  it("combines dispatched and reviewing in search and clears the filter on Escape", async () => {
+    const rows = [row("d", "派活中一"), row("r", "验收中二"), row("i", "日常对话")];
+    await mount(rows, { attention: snapshotOf(view(rows[0], "dispatched"), view(rows[1], "reviewing"), view(rows[2], "idle")) });
+    await click(container.querySelector('[aria-label="搜索会话"]'));
+    const filters = container.querySelectorAll(".na-attention-filters button");
+    expect(filters).toHaveLength(1);
+    expect(filters[0].textContent).toBe("派活中2");
+    await click(filters[0]);
+    expect(treeTitles()).not.toContain("日常对话");
+    await act(async () => { filters[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(treeTitles()).toContain("日常对话");
   });
 
   it("offers only 取消派活 in the row menu, and only for an open dispatch", async () => {

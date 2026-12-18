@@ -347,7 +347,7 @@ describe("read and watch", () => {
     await until(() => pushes().some(m => m.reset && m.epoch === 8 && !m.items.length));
   });
 
-  it("routes compact and mixed watches independently, retracts a provisional answer and finalizes on idle alone", async () => {
+  it("routes compact and mixed watches independently, keeping live segments until idle finalizes the answer", async () => {
     const id = CID(1), ref = `claude:${id}` as const;
     const file = claudeTranscript(id, "first question");
     claudeLive(4242, id, "busy");
@@ -361,8 +361,8 @@ describe("read and watch", () => {
     assistant("draft", { type: "text", text: "tentative" });
     await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.provisionalId === "draft:0")));
     assistant("tool", { type: "tool_use", id: "tool-id", name: "Read", input: { file_path: "private.txt" } });
-    await until(() => pushes().some(frame => frame.removeIds?.includes("draft:0")));
-    expect(pushes().at(-1)).toMatchObject({ items: [{ id: "u-0001", turnInfo: { hasDetails: true } }], removeIds: ["draft:0"] });
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.hasDetails && !item.turnInfo.provisionalId)));
+    expect(pushes().some(frame => frame.removeIds?.includes("draft:0"))).toBe(false);
     expect(pushes().every(frame => frame.view === "conversation" && frame.epoch === 6 && frame.items.every(item => item.kind !== "tool"))).toBe(true);
     expect(await t.call("read", { ref, view: "detail", turnId: "u-0001", epochFloor: 6 })).toMatchObject({
       ok: true, result: { view: "detail", epoch: 6, more: false, items: [{ id: "draft:0" }, { id: "tool:0" }] },
@@ -372,6 +372,7 @@ describe("read and watch", () => {
     claudeLive(4242, id, "idle");
     await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.state === "ended")));
     expect(pushes().at(-1)?.items).toMatchObject([{ id: "u-0001" }, { id: "answer:0", replyPhase: "final" }]);
+    expect(pushes().at(-1)?.removeIds).toContain("draft:0");
     t.messages.length = 0;
     await t.call("watch", { ref, view: "both" });
     expect(pushes().map(frame => [frame.view, frame.reset, frame.epoch])).toEqual([[undefined, true, 6], ["conversation", true, 6]]);
@@ -466,6 +467,24 @@ describe("read and watch", () => {
     await t.call("unwatch", { ref });
     await t.call("watch", { ref, view: "conversation" });
     expect(pushes().at(-1)).toMatchObject({ view: "conversation", reset: true, epoch: 2, items: [] });
+  });
+
+  it("checks files only in the referenced session and rejects commands and path traversal", async () => {
+    claudeTranscript(CID(1), "检查输出");
+    writeFileSync(path.join(workDir, "result.txt"), "private content");
+    const t = setup();
+    await t.start();
+    const ref = `claude:${CID(1)}` as const;
+    expect(await t.call("dispatch_checks", { ref, items: ["file:result.txt", "file:missing"] })).toMatchObject({
+      ok: true, result: { checks: [
+        { item: "file:result.txt", ok: true, detail: "" },
+        { item: "file:missing", ok: false, detail: "文件不存在" },
+      ] },
+    });
+    for (const item of ["file:../result.txt", "git:fetch", "echo bad"]) {
+      expect(await t.call("dispatch_checks", { ref, items: [item] })).toMatchObject({ ok: false, error: { code: "invalid" } });
+    }
+    expect(await t.call("dispatch_checks", { ref: `claude:${CID(9)}`, items: ["git:clean"] })).toMatchObject({ ok: false, error: { code: "not_found" } });
   });
 
   it("answers not_found for an unknown session and invalid for a garbled message", async () => {
@@ -1642,7 +1661,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "forkAt", "accounts"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
@@ -1673,7 +1692,7 @@ describe("launch options, search and attachments", () => {
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=high", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false"]);
   });
 
-  it("turns an approval dialog no hook reported into a card and answers it with the dialog's key", async () => {
+  it.each(["allow", "discuss"])("uses keys for a screen-only approval and reports when it could not forward a reason (%s)", async action => {
     claudeWritesTranscript();
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0 });
     await t.start();
@@ -1698,8 +1717,13 @@ describe("launch options, search and attachments", () => {
     await until(() => t.messages.some((m) => m.type === "cli.request"));
     const card = t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request")!;
     expect(card).toMatchObject({ ref, kind: "permission", tool: "Read", summary: "C:\\Temp\\shot.png", always: true });
-    expect(await t.call("answer", { id: card.id, decision: "allow", always: true })).toMatchObject({ ok: true, result: { outcome: "ok" } });
-    expect(fake.pressed).toEqual(["2"]);
+    if (action === "discuss") {
+      expect(await t.call("answer", { id: card.id, decision: "deny", message: "先聊两句" })).toMatchObject({ ok: true, result: { outcome: "denied_without_reason" } });
+      expect(fake.pressed).toEqual(["3"]);
+    } else {
+      expect(await t.call("answer", { id: card.id, decision: "allow", always: true })).toMatchObject({ ok: true, result: { outcome: "ok" } });
+      expect(fake.pressed).toEqual(["2"]);
+    }
     // answered: a second answer finds nothing and no new card comes for the cleared screen
     expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: false, error: { code: "not_found" } });
     await new Promise((resolve) => setTimeout(resolve, 100));

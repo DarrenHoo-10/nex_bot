@@ -155,3 +155,46 @@ it("keeps web login in the header and hero, separate from the installer and mobi
   expect(host.querySelector('.home-downloads a[href="#login"]')).toBeNull();
   expect(host.querySelectorAll('.home-others a[href$="/releases"]')).toHaveLength(3);
 });
+
+it("focuses the email input when the login dialog opens instead of leaving focus on the close button (U7)", async () => {
+  let resolveMethods!: (value: { loginMethods: string[] }) => void;
+  const methodsPromise = new Promise<{ loginMethods: string[] }>((resolve) => { resolveMethods = resolve; });
+  fixture.api.mockImplementation((route: string) => {
+    if (route === "auth/status") return Promise.resolve({ authenticated: false, initialized: true });
+    if (route === "client/identity") return methodsPromise;
+    return Promise.resolve({});
+  });
+  const origShowModal = HTMLDialogElement.prototype.showModal;
+  HTMLDialogElement.prototype.showModal = function showModalMock(this: HTMLDialogElement) {
+    this.setAttribute("open", "");
+    // Simulate native browser showModal() focusing the first focusable descendant (the close button while loading).
+    this.querySelector<HTMLElement>("button, input")?.focus();
+  };
+  try {
+    history.replaceState(null, "", "/#login");
+    await render();
+    const dialog = host.querySelector<HTMLDialogElement>("dialog.home-auth")!;
+    const closeBtn = dialog.querySelector<HTMLButtonElement>(".home-close")!;
+    expect(dialog.open).toBe(true);
+    expect(document.activeElement).not.toBe(closeBtn);
+
+    await act(async () => {
+      resolveMethods({ loginMethods: ["password"] });
+      await methodsPromise;
+    });
+    const emailInput = dialog.querySelector<HTMLInputElement>('input[name="email"]')!;
+    expect(emailInput).not.toBeNull();
+    expect(document.activeElement).toBe(emailInput);
+
+    // Re-opening after methods are already loaded also focuses the email input directly.
+    closeBtn.focus();
+    dialog.removeAttribute("open");
+    await act(async () => {
+      host.querySelector<HTMLAnchorElement>('.home-nav-actions a[href="#login"]')!.click();
+    });
+    expect(dialog.open).toBe(true);
+    expect(document.activeElement).toBe(emailInput);
+  } finally {
+    HTMLDialogElement.prototype.showModal = origShowModal;
+  }
+});

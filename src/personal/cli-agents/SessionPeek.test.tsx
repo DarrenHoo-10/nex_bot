@@ -171,6 +171,12 @@ describe("SessionPeek component", () => {
     return { trigger, onOpen, onPin, onClose };
   }
 
+  it("uses the done tone and the question label for asked", async () => {
+    fixture.fetchItems.mockResolvedValue({ items: [], more: false });
+    await renderPeek({ attention: { key: s.key, phase: "asked", rank: 15, counted: false, since: 100 }, requests: [] });
+    expect(document.body.querySelector('.na-peek-chip[data-tone="done"]')?.textContent).toBe("在问你");
+  });
+
   it("shows skeleton while loading, then renders all peek sections and footer actions", async () => {
     let resolveItems!: (value: { items: CliItem[]; more: boolean }) => void;
     fixture.fetchItems.mockImplementation(() => new Promise((resolve) => { resolveItems = resolve; }));

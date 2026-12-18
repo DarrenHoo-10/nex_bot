@@ -9,6 +9,7 @@ import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPersonalApp } from "../index.ts";
 import { WAKE_MAX_COUNT, answerText, createTriage, wakeText, type ModelCaller, type TriageInput, type TriageVerdict } from "./triage.ts";
+import { prependSupervisorSenderHeader } from "./sender-label.ts";
 import {
   BOUNDARY_RE, CONTINUE_TEXT, CliAgentSupervisor, RETRY_CAP_MS, STALE_MS, classifyError, detectWait, parseResetTime, retryDelayMs, workspaceScope,
   type SupervisorClock,
@@ -217,7 +218,7 @@ describe("transient retry", () => {
     expect(sent()).toHaveLength(0);
     clock.advance(SECOND);
     await until(() => sent().length === 1, "continue sent");
-    expect(sent()[0].args).toMatchObject({ ref: "claude:s1", text: CONTINUE_TEXT });
+    expect(sent()[0].args).toMatchObject({ ref: "claude:s1", text: prependSupervisorSenderHeader(CONTINUE_TEXT) });
     expect(actions()[0].status).toBe("sent");
     clock.advance(HOUR);
     await wait(50);
@@ -668,7 +669,7 @@ describe("triage: wakeups", () => {
     expect(ctx.sent()).toHaveLength(0);
     ctx.clock.advance(MINUTE);
     await until(() => ctx.sent().length === 1, "wakeup sent");
-    expect(ctx.sent()[0]!.args).toMatchObject({ ref: "claude:s1", text: wakeText("ci") });
+    expect(ctx.sent()[0]!.args).toMatchObject({ ref: "claude:s1", text: prependSupervisorSenderHeader(wakeText("ci")) });
     expect(ctx.actions()[0]).toMatchObject({ status: "sent", reason: "triage:ci" });
   });
 
@@ -692,7 +693,7 @@ describe("triage: wakeups", () => {
       await until(() => ctx.actions().at(-1)!.status === "sent", "marked sent");
     }
     expect(delays).toEqual([10, 20, 40, 80, 160, 240].map((m) => m * MINUTE));
-    expect(ctx.sent().every((op) => op.args.text === wakeText("ci"))).toBe(true);
+    expect(ctx.sent().every((op) => op.args.text === prependSupervisorSenderHeader(wakeText("ci")))).toBe(true);
 
     await finish(ctx, WAKE_MAX_COUNT + 1);
     expect(ctx.sent()).toHaveLength(WAKE_MAX_COUNT);
@@ -776,7 +777,7 @@ describe("triage: wakeups", () => {
     cleanups.push(() => second.close());
     ctx.clock.advance(10 * MINUTE);
     await until(() => ctx.sent().length === 1, "sent after restart");
-    expect(ctx.sent()[0]!.args.text).toBe(wakeText("ci"));
+    expect(ctx.sent()[0]!.args.text).toBe(prependSupervisorSenderHeader(wakeText("ci")));
   });
 });
 
@@ -858,5 +859,38 @@ describe("triage: settings", () => {
     expect(saved.data.workspaces).toEqual([{ cwd: "C:/proj", settings: { triage: true, decide: true } }]);
     expect(saved.data.defaults).toMatchObject({ triage: false, decide: false, wake: false });
     expect((await f.call("cli-agents/supervision", { settings: { triage: "yes" } }, "PUT")).status).toBe(400);
+  });
+
+  it("stops automatic retries/wakeups while workspace-wide pause is active and rejects non-human actors on put", async () => {
+    const { f, clock, supervisor, endTurn, actions, sent } = await ready();
+    // Non-human actors cannot alter supervision settings.
+    for (const actor of ["bot:b1", "team:r1:lead", "supervisor", "system", ""]) {
+      expect(() => supervisor.put(undefined, { transientRetry: false }, actor)).toThrow("只有用户本人可以修改自动监督设置");
+    }
+
+    // 1. A pending retry scheduled before pause is skipped instead of sent once paused.
+    endTurn(1, "error", "overloaded");
+    await until(() => actions().length === 1, "retry scheduled");
+    expect(actions()[0]!.status).toBe("pending");
+    f.app.cliHub.setAutomationPaused("owner-session", true);
+    clock.advance(20_000);
+    await until(() => actions()[0]!.status !== "pending", "pending retry settled while paused");
+    expect(actions()[0]).toMatchObject({ status: "skipped", reason: "paused" });
+    expect(sent()).toHaveLength(0);
+
+    // 2. New error turns during pause schedule no automatic retry.
+    endTurn(2, "error", "overloaded");
+    clock.advance(60_000);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(actions()).toHaveLength(1);
+    expect(sent()).toHaveLength(0);
+
+    // 3. Resuming allows subsequent error turns to retry again with supervisor header.
+    f.app.cliHub.setAutomationPaused("owner-session", false);
+    endTurn(3, "error", "overloaded");
+    await until(() => actions().length === 2, "retry scheduled after resume");
+    clock.advance(15_000);
+    await until(() => sent().length === 1, "retry sent after resume");
+    expect(sent()[0]!.args.text).toBe(prependSupervisorSenderHeader(CONTINUE_TEXT));
   });
 });

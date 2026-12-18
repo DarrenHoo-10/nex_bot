@@ -5,7 +5,7 @@ export interface FinanceTopic {
   conversationId: string;
   title: string;
   audience: 'public' | 'private';
-  sourceContext: { chatName?: string; channel?: string; chatType?: string };
+  sourceContext: { chatName?: string; channel?: string; chatType?: string; inline?: boolean };
   last_activity_at: number;
   message_count: number;
   messages?: RecordRow[];
@@ -32,6 +32,14 @@ export function topicSource(topic: FinanceTopic) {
   if (source.channel === 'wecom') return source.chatType === 'group' ? '企业微信群聊' : '企业微信私聊';
   if (source.channel === 'feishu') return source.chatName ? '飞书 · ' + source.chatName : source.chatType === 'p2p' ? '飞书私聊' : '飞书话题';
   return topic.audience === 'public' ? '飞书话题' : '私人话题';
+}
+
+export function topicContextSubtitle(topic?: FinanceTopic) {
+  const source = topic?.sourceContext;
+  if (topic && source?.channel === 'wecom') return topicSource(topic);
+  if (topic?.audience !== 'public') return '私人话题';
+  const label = source?.inline === true ? '回复到飞书群' : '回复到飞书话题';
+  return source?.chatName ? label + ' · ' + source.chatName : label;
 }
 
 export function TopicBubble({ row, open }: { row: RecordRow; open: () => void }) {

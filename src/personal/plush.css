@@ -1,0 +1,675 @@
+/* ============================================================================
+   Plush theme (2026-12-17). The palette, surfaces and shapes come from the plush
+   companion study (docs/design/nexbot-plush.html): neutral surfaces and high-contrast actions,
+   with each character tinting its own stage.
+   Loaded as the `plush` layer, after `tone`, so it restyles without touching the
+   rules underneath. Light and dark keep the same structure.
+   ============================================================================ */
+
+/* ---------- 1. Shared tokens ---------- */
+:root,
+:root[data-dark="0"],
+:is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="0"] {
+  color-scheme: light;
+
+  --brand: #0d0d0d;
+  --brand-hover: #2a2a2a;
+  --brand-active: #000000;
+  --brand-ink: #0d0d0d;
+  --brand-soft: #f0f0ee;
+  --brand-ring: rgba(13, 13, 13, 0.25);
+  --identity-accent: var(--brand);
+  --accent-blue: var(--brand);
+
+  --stage: #f2f2f0;
+  --atmosphere-base: #ffffff;
+  --atmosphere-blue: #ffffff;
+  --atmosphere-blush: #ffffff;
+  --atmosphere-light: #ffffff;
+  --swirl: transparent;
+
+  --background: #ffffff;
+  --card: #ffffff;
+  --card-foreground: #0d0d0d;
+  --popover: #ffffff;
+  --popover-foreground: #0d0d0d;
+  --sidebar: #f7f7f6;
+  --sidebar-foreground: #0d0d0d;
+  --sidebar-border: rgba(0, 0, 0, 0.06);
+  --sidebar-accent: #ececea;
+  --sidebar-accent-foreground: #0d0d0d;
+  --drawer-surface: #ffffff;
+
+  --glass: #ffffff;
+  --glass-strong: #ffffff;
+  --glass-edge: rgba(0, 0, 0, 0.08);
+  --surface-highlight: #ffffff;
+
+  --foreground: #0d0d0d;
+  --secondary: #f3f3f1;
+  --secondary-foreground: #2e2e2c;
+  --muted: #f3f3f1;
+  --muted-foreground: #6b6b67;
+  --accent: #efefed;
+  --accent-foreground: #0d0d0d;
+  --primary: #0d0d0d;
+  --primary-foreground: #ffffff;
+  --on-solid: #ffffff;
+  --link: #0d0d0d;
+  --ring: #0d0d0d;
+
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.13);
+  --border-hover: rgba(0, 0, 0, 0.2);
+  --input: rgba(0, 0, 0, 0.13);
+  --hair: rgba(0, 0, 0, 0.06);
+  --wash: rgba(0, 0, 0, 0.04);
+  --switch-track: #d6d6d2;
+  --overlay: rgba(0, 0, 0, 0.28);
+
+  --success: #12805c;
+  --success-ink: #0f7353;
+  --warning: #a96a00;
+  --warning-ink: #8f5a00;
+  --destructive: #d1293d;
+  --destructive-foreground: #ffffff;
+  --status-working: #3e3e3b;
+
+  --me-a: #0d0d0d;
+  --me-b: #0d0d0d;
+  --chat-user: #0d0d0d;
+  --chat-user-foreground: #ffffff;
+  --chat-assistant: #f3f3f1;
+
+  /* Depth: a 1px line for anything resting on the page, a soft shadow only for what floats. */
+  --ring-hair: 0 0 0 1px rgba(0, 0, 0, 0.08);
+  --shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.07);
+  --shadow-float: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 14px 34px -14px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.06);
+  --surface-shadow: none;
+  --floating-shadow: var(--shadow-float);
+  --shadow-raised: 0 0 0 1px rgba(0, 0, 0, 0.09), 0 1px 2px rgba(0, 0, 0, 0.05);
+  --recessed: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
+  --trough: #f0f0ee;
+  --scrollbar: rgba(0, 0, 0, 0.16);
+  --scrollbar-hover: rgba(0, 0, 0, 0.3);
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+
+  /* Character stage: the page around a companion picks up a trace of its fur. */
+  --stage-top: #ffffff;
+  --stage-sky: #f7f7f6;
+  --stage-glow: rgba(255, 255, 255, 0.7);
+  --tint: #4579ff;
+}
+
+:root[data-dark="1"],
+:is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="1"] {
+  color-scheme: dark;
+
+  --brand: #f2f2ef;
+  --brand-hover: #ffffff;
+  --brand-active: #dcdcd8;
+  --brand-ink: #f2f2ef;
+  --brand-soft: #262626;
+  --brand-ring: rgba(242, 242, 239, 0.3);
+  --identity-accent: var(--brand);
+  --accent-blue: var(--brand);
+
+  --stage: #0b0b0b;
+  --atmosphere-base: #161616;
+  --atmosphere-blue: #161616;
+  --atmosphere-blush: #161616;
+  --atmosphere-light: #161616;
+  --swirl: transparent;
+
+  --background: #161616;
+  --card: #1c1c1c;
+  --card-foreground: #f2f2ef;
+  --popover: #222222;
+  --popover-foreground: #f2f2ef;
+  --sidebar: #0f0f0f;
+  --sidebar-foreground: #f2f2ef;
+  --sidebar-border: rgba(255, 255, 255, 0.06);
+  --sidebar-accent: #222222;
+  --sidebar-accent-foreground: #f2f2ef;
+  --drawer-surface: #161616;
+
+  --glass: #161616;
+  --glass-strong: #222222;
+  --glass-edge: rgba(255, 255, 255, 0.1);
+  --surface-highlight: rgba(255, 255, 255, 0.04);
+
+  --foreground: #f2f2ef;
+  --secondary: #222222;
+  --secondary-foreground: #d4d4d0;
+  --muted: #222222;
+  --muted-foreground: #9b9b96;
+  --accent: #262626;
+  --accent-foreground: #f2f2ef;
+  --primary: #f2f2ef;
+  --primary-foreground: #0d0d0d;
+  --on-solid: #0d0d0d;
+  --link: #f2f2ef;
+  --ring: #f2f2ef;
+
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-hover: rgba(255, 255, 255, 0.24);
+  --input: rgba(255, 255, 255, 0.14);
+  --hair: rgba(255, 255, 255, 0.06);
+  --wash: rgba(255, 255, 255, 0.05);
+  --switch-track: #3a3a38;
+  --overlay: rgba(0, 0, 0, 0.6);
+
+  --success: #3ccf91;
+  --success-ink: #5bd6a0;
+  --warning: #f2b54a;
+  --warning-ink: #f5c56b;
+  --destructive: #ff6b78;
+  --destructive-foreground: #1c0509;
+  --status-working: #c4c4bf;
+
+  --me-a: #f2f2ef;
+  --me-b: #f2f2ef;
+  --chat-user: #f2f2ef;
+  --chat-user-foreground: #0d0d0d;
+  --chat-assistant: #222222;
+
+  --ring-hair: 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-float: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 18px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --surface-shadow: none;
+  --floating-shadow: var(--shadow-float);
+  --shadow-raised: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --recessed: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --trough: #0f0f0f;
+  --scrollbar: rgba(255, 255, 255, 0.16);
+  --scrollbar-hover: rgba(255, 255, 255, 0.3);
+
+  --stage-top: #1a1a1a;
+  --stage-sky: #151515;
+  --stage-glow: rgba(255, 255, 255, 0.05);
+  --tint: #4579ff;
+}
+
+/* ---------- 2. NexAgent tokens: same paper, same blue ---------- */
+:root[data-dark="0"],
+.workspace-stage.na-stage,
+.workspace-stage.na-stage[data-dark="0"],
+.na-stage .app.rk-workspace.cli-app,
+.na-stage .app.rk-workspace.cli-app[data-dark="0"] {
+  --na-accent: #0d0d0d;
+  --na-accent-hover: #2a2a2a;
+  --na-accent-active: #000000;
+  --na-accent-solid: #0d0d0d;
+  --na-accent-solid-hover: #2a2a2a;
+  --na-accent-solid-active: #000000;
+  --na-accent-2: #4d7cf0;
+  --na-tps: #12805c;
+  --na-cache: #2f6bff;
+  --na-warn: #a96a00;
+  --na-danger: #d1293d;
+  --na-soft: #f0f0ee;
+  --na-ink: #0d0d0d;
+  --na-nav: #f7f7f6;
+  --na-canvas: #ffffff;
+  --na-paper: #ffffff;
+  --na-muted: #6b6b67;
+  --na-line: rgba(0, 0, 0, 0.08);
+  --na-line-strong: rgba(0, 0, 0, 0.13);
+  --na-inset: #f3f3f1;
+  --na-selected: #ececea;
+  --na-hover: rgba(0, 0, 0, 0.04);
+  --na-control: #efefed;
+  --na-user-bubble: #f0f0ee;
+  --na-user-bubble-ink: #0d0d0d;
+  --na-user-bubble-border: transparent;
+  --na-send-bg: #0d0d0d;
+  --na-send-fg: #ffffff;
+  --na-send-hover: #2a2a2a;
+  --na-bubble-a: #f0f0ee;
+  --na-bubble-b: #f0f0ee;
+  --na-shadow-float: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 14px 34px -14px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.06);
+  --na-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.07);
+  --na-card-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+
+:root[data-dark="1"],
+:root[data-dark="1"] .workspace-stage.na-stage,
+.workspace-stage.na-stage[data-dark="1"],
+:root[data-dark="1"] .na-stage .app.rk-workspace.cli-app,
+.na-stage .app.rk-workspace.cli-app[data-dark="1"] {
+  --na-accent: #f2f2ef;
+  --na-accent-hover: #ffffff;
+  --na-accent-active: #dcdcd8;
+  --na-accent-solid: #f2f2ef;
+  --na-accent-solid-hover: #ffffff;
+  --na-accent-solid-active: #dcdcd8;
+  --na-accent-2: #8fb0ff;
+  --na-tps: #5bd6a0;
+  --na-cache: #8fb0ff;
+  --na-warn: #f2b54a;
+  --na-danger: #ff6b78;
+  --na-soft: #262626;
+  --na-ink: #f2f2ef;
+  --na-nav: #0f0f0f;
+  --na-canvas: #161616;
+  --na-paper: #1c1c1c;
+  --na-muted: #9b9b96;
+  --na-line: rgba(255, 255, 255, 0.08);
+  --na-line-strong: rgba(255, 255, 255, 0.14);
+  --na-inset: #222222;
+  --na-selected: #262626;
+  --na-hover: rgba(255, 255, 255, 0.05);
+  --na-control: #262626;
+  --na-user-bubble: #262626;
+  --na-user-bubble-ink: #f2f2ef;
+  --na-user-bubble-border: transparent;
+  --na-send-bg: #f2f2ef;
+  --na-send-fg: #0d0d0d;
+  --na-send-hover: #ffffff;
+  --na-bubble-a: #262626;
+  --na-bubble-b: #262626;
+  --na-shadow-float: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 18px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --na-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --na-card-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.workspace-stage.na-stage,
+.workspace-stage.na-stage[data-dark="0"],
+.na-stage .app.rk-workspace.cli-app,
+.na-stage .app.rk-workspace.cli-app[data-dark="0"] {
+  --brand-ink: #0d0d0d;
+  --link: #0d0d0d;
+}
+:root[data-dark="1"] .workspace-stage.na-stage,
+.workspace-stage.na-stage[data-dark="1"],
+:root[data-dark="1"] .na-stage .app.rk-workspace.cli-app,
+.na-stage .app.rk-workspace.cli-app[data-dark="1"] {
+  --brand-ink: #f2f2ef;
+  --link: #f2f2ef;
+}
+
+/* ---------- 3. Character tints (plush-art.ts), scoped to the places that stage a companion ---------- */
+:root { --tint-blue: #4579ff; --tint-green: #23c590; --tint-apricot: #ffa40e; --tint-iris: #9655eb; --tint-petal: #ff7186; --tint-slate: #52698c; }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="green"]) { --tint: var(--tint-green); }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="apricot"]) { --tint: var(--tint-apricot); }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="iris"]) { --tint: var(--tint-iris); }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="petal"]) { --tint: var(--tint-petal); }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="slate"]) { --tint: var(--tint-slate); }
+
+/* ---------- 4. Companion ring: thin rim, soft fur-coloured glow, the character as the only colour ---------- */
+.rk-workspace .profile-top { gap: 4px; padding: 6px 0 16px; }
+.rk-workspace .profile-avatar-button {
+  position: relative;
+  border: 0;
+  border-radius: 50%;
+  box-shadow: none;
+  transition: transform 220ms var(--ease-out, ease-out);
+}
+.rk-workspace .profile-avatar-button:active { transform: scale(0.97); }
+.rk-workspace .hero-halo { isolation: isolate; width: 136px; height: 136px; }
+.rk-workspace .hero-halo::before {
+  inset: 14px;
+  z-index: -2;
+  filter: blur(14px);
+  background: radial-gradient(circle, color-mix(in srgb, var(--tint) 34%, transparent), transparent 70%);
+}
+.rk-workspace .hero-halo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--tint) 7%, transparent), transparent 72%);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.09);
+  transition: box-shadow 200ms var(--ease-out, ease-out), transform 260ms var(--ease-out, ease-out);
+}
+:root[data-dark="1"] .rk-workspace .hero-halo::after,
+.rk-workspace[data-dark="1"] .hero-halo::after {
+  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--tint) 14%, transparent), transparent 72%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.13);
+}
+.rk-workspace .hero-halo > .agent-glyph { z-index: 0; }
+.rk-workspace .profile-avatar-button:is(:hover, :focus-visible) .hero-halo::after { transform: scale(1.03); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--tint) 55%, transparent); }
+/* Pencil on the rim: shown on hover/focus, always on touch screens. */
+.rk-workspace .profile-avatar-button::after {
+  content: "";
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background:
+    center / 14px 14px no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230d0d0d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20h9'/%3E%3Cpath d='M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z'/%3E%3C/svg%3E"),
+    var(--card);
+  box-shadow: var(--shadow-raised);
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity 160ms var(--ease-out, ease-out), transform 200ms var(--ease-out, ease-out);
+}
+:root[data-dark="1"] .rk-workspace .profile-avatar-button::after,
+.rk-workspace[data-dark="1"] .profile-avatar-button::after {
+  background:
+    center / 14px 14px no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f2f2ef' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20h9'/%3E%3Cpath d='M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z'/%3E%3C/svg%3E"),
+    #2a2a2a;
+}
+.rk-workspace .profile-avatar-button:is(:hover, :focus-visible)::after { opacity: 1; transform: none; }
+@media (hover: none) { .rk-workspace .profile-avatar-button::after { opacity: 1; transform: none; } }
+.rk-workspace .profile-name-button { margin-top: 8px; padding: 2px 10px; border-radius: 999px; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; color: var(--foreground); }
+.rk-workspace .profile-name-button:hover { background: var(--wash); }
+.rk-workspace .hero-state { font-size: 13px; color: var(--muted-foreground); }
+
+/* ---------- 5. Empty chat: the same ring, larger, the companion on its Enter key ---------- */
+.rk-workspace .welcome.ds-welcome { gap: 0; padding-top: 48px; }
+.rk-workspace .welcome-stage {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  width: 196px;
+  height: 196px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 52%, color-mix(in srgb, var(--tint) 16%, transparent), transparent 70%);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+:root[data-dark="1"] .rk-workspace .welcome-stage,
+.rk-workspace[data-dark="1"] .welcome-stage {
+  background: radial-gradient(circle at 50% 52%, color-mix(in srgb, var(--tint) 26%, transparent), transparent 70%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+.rk-workspace .welcome-stage > .agent-glyph { transform: translateY(5%); }
+.rk-workspace .welcome h1 { margin: 22px 0 8px; font-size: 28px; font-weight: 700; letter-spacing: -0.03em; }
+.rk-workspace .welcome p { max-width: 420px; font-size: 14px; line-height: 1.7; color: var(--muted-foreground); }
+.rk-workspace .welcome > small { margin-top: 6px; font-size: 12px; color: var(--muted-foreground); opacity: 0.8; }
+.rk-workspace .welcome-chips { gap: 8px; margin-top: 24px; }
+.rk-workspace .welcome-chips button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 15px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--card);
+  box-shadow: 0 0 0 1px var(--border-strong);
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 500;
+  transition: box-shadow 160ms var(--ease-out, ease-out), background-color 160ms var(--ease-out, ease-out), transform 160ms var(--ease-out, ease-out);
+}
+.rk-workspace .welcome-chips button:hover { background: var(--secondary); box-shadow: 0 0 0 1px var(--border-hover); }
+.rk-workspace .welcome-chips button:active { transform: scale(0.97); }
+
+/* ---------- 6. Composer: paper card, blue focus, blue send ---------- */
+.rk-workspace .composer,
+.rk-workspace .composer.conversation-input {
+  border-radius: 22px;
+  box-shadow: 0 0 0 1px var(--border-strong), 0 6px 20px -14px rgba(0, 0, 0, 0.18);
+}
+.rk-workspace .composer:focus-within,
+.rk-workspace .composer.conversation-input:focus-within {
+  box-shadow: 0 0 0 1px var(--border-hover), 0 0 0 4px var(--wash), 0 6px 20px -14px rgba(0, 0, 0, 0.18);
+}
+.rk-workspace .composer .send:not(:disabled):not(.stop) {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: none;
+}
+.rk-workspace .composer .send:not(:disabled):not(.stop):hover { background: var(--brand-hover); }
+:root[data-dark="1"] .rk-workspace .composer:not(:focus-within),
+.rk-workspace[data-dark="1"] .composer:not(:focus-within) { box-shadow: 0 0 0 1px var(--border-strong), 0 10px 26px -16px rgba(0, 0, 0, 0.8); }
+
+/* ---------- 7. Cards: paper, hairline, quiet lift ---------- */
+.rk-workspace .ask-card,
+.plan-card {
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 26px -18px rgba(0, 0, 0, 0.3);
+}
+[data-dark="1"] .plan-card,
+:root[data-dark="1"] .rk-workspace .ask-card,
+.rk-workspace[data-dark="1"] .ask-card {
+  background: var(--card);
+  box-shadow: 0 0 0 1px var(--border-strong), 0 14px 30px -16px rgba(0, 0, 0, 0.7);
+}
+[data-dark="1"] .task-row { background: var(--card); }
+
+/* ---------- 8. Leftover warm-sand literals from the tone layer ---------- */
+.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222222; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06); }
+.rk-workspace .contact-item.is-selected { box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.05); }
+.rk-workspace .contact-item:hover { background: color-mix(in srgb, var(--card) 60%, transparent); }
+
+.nex-app-shell,
+.nex-app-shell[data-dark="0"],
+.nex-app-shell[data-mode="agent"][data-dark="0"] {
+  --rail-bg: #f7f7f6;
+  --rail-fg: #0d0d0d;
+  --rail-muted: #6b6b67;
+  --rail-hover: rgba(0, 0, 0, 0.045);
+  --rail-active-bg: #ffffff;
+  --rail-active-fg: #0d0d0d;
+}
+.nex-app-shell[data-dark="1"],
+.nex-app-shell[data-mode="agent"][data-dark="1"] {
+  --rail-bg: #0f0f0f;
+  --rail-fg: #f2f2ef;
+  --rail-muted: #9b9b96;
+  --rail-hover: rgba(255, 255, 255, 0.06);
+  --rail-active-bg: #222222;
+  --rail-active-fg: #f2f2ef;
+}
+
+.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a2a; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4); }
+[data-dark="1"] .seg > .seg-thumb { background: #2a2a2a; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.45); }
+:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #0d0d0d; --on-done: #ffffff; }
+:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #3ccf91; --on-done: #0d0d0d; }
+[data-dark="1"] .mode-badge { color: var(--on-solid); }
+
+.ctx-badge[data-tone="ink"] { background: #0d0d0d; }
+[data-dark="1"] .ctx-badge[data-tone="ink"] { background: #f2f2ef; color: #0d0d0d; }
+.rt-tag[data-tone="ink"] { --rt-tone: #0d0d0d; }
+[data-dark="1"] .rt-tag { color: color-mix(in srgb, var(--rt-tone) 55%, #f2f2ef); }
+
+.na-tcal { --na-tcal-0-bg: #f0f0ee; --na-tcal-0-bd: rgba(0, 0, 0, 0.04); }
+:root[data-dark="1"] .na-tcal,
+[data-dark="1"] .na-tcal { --na-tcal-0-bg: rgba(255, 255, 255, 0.05); --na-tcal-0-bd: rgba(255, 255, 255, 0.05); }
+:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"],
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"] { color: #d4d4d0; }
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"] { color: #0d0d0d; }
+
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace .profile-avatar-button,
+  .rk-workspace .hero-halo::after,
+  .rk-workspace .profile-avatar-button::after,
+  .rk-workspace .welcome-chips button { transition: none; }
+}
+.rk-workspace .contact-unread { background: var(--primary); color: var(--primary-foreground); }
+
+/* ---------- 9. Agent sidebar: one quiet list. Colour only where a session needs you. ---------- */
+/* Entry rows: new session / timeline / tasks read as plain rows, not cards and pills. */
+.na-stage .cli-app .na-new-session {
+  justify-content: flex-start;
+  gap: 9px;
+  min-height: 34px;
+  margin: 2px 0 2px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--na-ink);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.na-stage .cli-app .na-new-session svg { color: var(--na-ink); }
+.na-stage .cli-app .na-new-session:hover { background: var(--na-hover); border-color: transparent; }
+.na-stage .cli-app :is(.na-timeline-entry, .na-tasks-entry) { min-height: 34px; padding: 0 10px; border-radius: 8px; gap: 9px; font-size: 13.5px; }
+
+/* Directory header: the label, tools fade in on hover (always shown on touch). */
+.na-stage .cli-app .na-nav-tools { margin-top: 10px; padding: 4px 6px 4px 10px; }
+.na-stage .cli-app .na-nav-tools strong { font-size: 12px; font-weight: 500; color: var(--na-muted); }
+.na-stage .cli-app .na-nav-icons { opacity: 0.55; transition: opacity 140ms ease-out; }
+.na-stage .cli-app .na-nav-tools:is(:hover, :focus-within) .na-nav-icons { opacity: 1; }
+.na-stage .cli-app .na-nav-icon { width: 26px; height: 26px; border-radius: 6px; }
+.na-stage .cli-app .na-nav-icon[aria-pressed="true"] { color: var(--na-ink); background: var(--na-selected); }
+@media (hover: none) { .na-stage .cli-app .na-nav-icons { opacity: 1; } }
+
+/* Section and project heads share one quiet label style. */
+.na-stage .cli-app button.na-section-head { padding: 4px 10px 3px; font-size: 12px; font-weight: 500; letter-spacing: 0; text-transform: none; }
+.na-stage .cli-app .na-folder strong { font-size: 12.5px; font-weight: 600; color: var(--na-ink); }
+.na-stage .cli-app :is(.na-folder-new, .na-project-more) { opacity: 0; transition: opacity 140ms ease-out; }
+.na-stage .cli-app .na-folder:is(:hover, :focus-within) :is(.na-folder-new, .na-project-more) { opacity: 1; }
+@media (hover: none) { .na-stage .cli-app :is(.na-folder-new, .na-project-more) { opacity: 1; } }
+
+/* Rows: tool marks in ink, the status dot keeps its colour. Selection is a soft fill, never a card. */
+.na-stage .cli-app .cli-row { min-height: 32px; border-radius: 8px; }
+.na-stage .cli-app .cli-row-title { font-size: 13.5px; }
+.na-stage .cli-app .na-engine .harness-mark { filter: grayscale(1) contrast(1.1); opacity: 0.72; }
+.na-stage .cli-app .cli-row.is-selected .na-engine .harness-mark { opacity: 1; }
+:root[data-dark="1"] .na-stage .cli-app .na-engine .harness-mark,
+.na-stage .cli-app[data-dark="1"] .na-engine .harness-mark { filter: grayscale(1) brightness(0.8); opacity: 0.5; }
+:root[data-dark="1"] .na-stage .cli-app .cli-row.is-selected .na-engine .harness-mark,
+.na-stage .cli-app[data-dark="1"] .cli-row.is-selected .na-engine .harness-mark { opacity: 0.8; }
+.na-stage .cli-app .cli-row:hover { background: var(--na-hover); }
+.na-stage .cli-app .cli-row[aria-current="true"],
+.na-stage .cli-app .cli-row.is-selected,
+.na-stage .cli-app .cli-row[aria-selected="true"] {
+  background: var(--na-selected);
+  box-shadow: none;
+}
+.na-stage .cli-app .cli-row.is-selected .cli-row-title { font-weight: 600; }
+
+/* Row tags become words: only 「等你处理」 keeps a colour. */
+.na-stage .cli-app .cli-row .cli-chip,
+.na-stage .cli-app .cli-row .cli-chip[data-tone] {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--na-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.na-stage .cli-app .cli-row .cli-chip[data-tone="waiting"] { color: var(--na-warn); }
+.na-stage .cli-app .cli-row .cli-chip[data-tone="failed"] { color: var(--na-danger); }
+.na-stage .cli-app .na-row-context { font-size: 12px; }
+.na-stage .cli-app .na-row-sub { color: var(--na-muted); font-size: 12px; }
+
+/* ---------- 10. Brand icon: plush art, light or dark by theme ---------- */
+.nex-brand-icon { position: relative; display: inline-block; flex: none; overflow: hidden; border-radius: 22.4%; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06); }
+.nex-brand-icon > img { position: absolute; inset: 0; width: 100%; height: 100%; }
+.nex-brand-icon > .is-dark { display: none; }
+:root[data-dark="1"] .nex-brand-icon > .is-light,
+[data-dark="1"] .nex-brand-icon > .is-light { display: none; }
+:root[data-dark="1"] .nex-brand-icon > .is-dark,
+[data-dark="1"] .nex-brand-icon > .is-dark { display: block; }
+:root[data-dark="1"] .nex-brand-icon,
+[data-dark="1"] .nex-brand-icon { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08); }
+
+/* ---------- 11. Agent empty states (G1/G2) ---------- */
+.na-stage .cli-app .cli-connect-empty {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: min(380px, calc(100% - 48px));
+  margin: auto;
+  padding: 28px 24px 24px;
+  border: 1px solid var(--na-border, var(--border));
+  border-radius: 14px;
+  background: var(--na-paper, var(--card));
+  text-align: center;
+}
+.na-stage .cli-app .cli-connect-empty h2 { margin: 0; color: var(--na-ink, var(--foreground)); font-size: 16px; font-weight: 600; letter-spacing: 0; }
+.na-stage .cli-app .cli-connect-empty p { margin: 0; color: var(--na-muted, var(--muted-foreground)); font-size: 13px; line-height: 1.55; }
+.na-stage .cli-app .cli-connect-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.na-stage .cli-app .cli-connect-primary {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: var(--na-accent, var(--primary));
+  color: var(--na-on-accent, var(--primary-foreground));
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.na-stage .cli-app .cli-connect-primary:hover { opacity: .88; }
+.na-stage .cli-app .cli-connect-link,
+.na-stage .cli-app .cli-empty-action {
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--na-ink, var(--foreground));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.na-stage .cli-app .cli-empty-action { display: block; height: 28px; margin: 6px auto 0; font-size: 12px; }
+.na-stage .cli-app .cli-connect-link:hover,
+.na-stage .cli-app .cli-empty-action:hover { background: var(--na-selected, var(--accent)); }
+
+/* ---------- 12. Checkbox and radio: drawn, not native ---------- */
+:is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input) {
+  --check-line: rgba(0, 0, 0, 0.32);
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  display: inline-grid;
+  place-content: center;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid var(--check-line);
+  border-radius: 5px;
+  background: var(--card);
+  box-shadow: none;
+  vertical-align: -3px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+[data-dark="1"] :is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input) { --check-line: rgba(255, 255, 255, 0.34); }
+input[type="radio"]:not(.sr-only) { border-radius: 50%; }
+:is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input)::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: var(--primary-foreground);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.6 5.2 4 7.5l4.4-5' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.6 5.2 4 7.5l4.4-5' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  opacity: 0;
+  transform: scale(0.6);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+input[type="radio"]:not(.sr-only)::after { width: 6px; height: 6px; border-radius: 50%; -webkit-mask: none; mask: none; }
+:is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input):is(:checked, :indeterminate) {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+:is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input):checked::after { opacity: 1; transform: none; }
+input[type="checkbox"]:not(.sr-only, [role="switch"], .device-switch input):indeterminate::after {
+  height: 2px;
+  border-radius: 1px;
+  -webkit-mask: none;
+  mask: none;
+  opacity: 1;
+  transform: none;
+}
+:is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input):not(:checked, :disabled):hover { border-color: var(--muted-foreground); }
+:is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+:is(input[type="checkbox"], input[type="radio"]):not(.sr-only, [role="switch"], .device-switch input):disabled { opacity: 0.45; cursor: not-allowed; }
+@media (prefers-reduced-motion: reduce) {
+  :is(input[type="checkbox"], input[type="radio"])::after { transition: none; }
+}

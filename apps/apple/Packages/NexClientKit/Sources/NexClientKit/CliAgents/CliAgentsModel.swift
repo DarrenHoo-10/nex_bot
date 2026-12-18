@@ -87,6 +87,8 @@ public final class CliAgentsModel {
     }
     /// Deduplicated session keys currently visible in the session list, for keyboard stepping.
     @ObservationIgnored public var visibleSessionKeys: [CliSessionKey] = []
+    @ObservationIgnored private var seenTracker = CliAttentionSeenTracker()
+    @ObservationIgnored private var seenGeneration = 0
     public private(set) var deletedKeys: Set<CliSessionKey> = []
     private var pendingRemovals: [CliSessionKey: UUID] = [:]
     private var pendingHides: [CliSessionKey: Int] = [:]
@@ -98,7 +100,7 @@ public final class CliAgentsModel {
     private var compactRequests: [CliSessionKey: UUID] = [:]
     /// A claim can complete between two SwiftUI renders. Keep its original position and the native
     /// user records already present before dispatch until the session subscription closes.
-    public struct QueueAnchor: Sendable {
+    public struct QueueAnchor: Sendable, Equatable {
         public var entry: CliQueuedEntry
         public let priorEchoIDs: Set<String>
     }
@@ -107,6 +109,9 @@ public final class CliAgentsModel {
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     public private(set) var supervision: CliSupervision?
+    /// Workspace-wide automation pause toggle (Bot dispatches, Team deliveries, automatic supervision).
+    public private(set) var automationPaused = false
+    public private(set) var automationPauseBusy = false
     /// New sessions being started, newest first.
     public private(set) var launches: [CliLaunch] = []
     /// The first message of a session started here, until its transcript holds it.
@@ -144,6 +149,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var workbenchGeneration = 0
     @ObservationIgnored private var teamGeneration = 0
+    @ObservationIgnored private var pauseGeneration = 0
     @ObservationIgnored private var boardGeneration = 0
     @ObservationIgnored private var boardRequest = 0
     @ObservationIgnored private var boardDebounceTask: Task<Void, Never>?
@@ -494,10 +500,13 @@ public final class CliAgentsModel {
         setWorkbench([]); setTeams([])
         attention = nil
         clearBoard()
+        seenGeneration &+= 1
+        seenTracker.reset()
         visibleSessionKeys = []
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         catalogs.removeAll(); supervision = nil
+        automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
     }
 
     /// The token changed or the app came back: connect again now.
@@ -528,10 +537,13 @@ public final class CliAgentsModel {
     public func refresh() async {
         guard authorized else { return }
         snapshotRequest += 1
-        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration
+        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
+            if pauseMine == pauseGeneration, let paused = snapshot.paused {
+                automationPaused = paused
+            }
             let deleted = Set(snapshot.deletedKeys)
             for key in deleted.subtracting(deletedKeys) { discardTranscript(key) }
             deletedKeys = deleted
@@ -691,7 +703,37 @@ public final class CliAgentsModel {
         boardError = nil
     }
 
+    // MARK: Attention
+
+    /// Sends `POST /api/cli-agents/seen { key }` once per `(key, since)` for pending results, replies and errors.
+    /// Rolls back on failure so the next focus / foreground transition retries silently.
+    @discardableResult
+    public func markSeenIfNeeded(_ view: CliAttentionView) -> Task<Void, Never>? {
+        guard authorized, !CliLaunches.isLaunchKey(view.key), let token = seenTracker.begin(view) else { return nil }
+        let gen = seenGeneration
+        let client = clientProvider()
+        return Task { [weak self] in
+            do {
+                try await client.markSeen(key: token.key)
+            } catch {
+                guard let self, self.seenGeneration == gen else { return }
+                self.seenTracker.rollback(token)
+            }
+        }
+    }
+
+    /// Marks every unread session result seen (`POST /api/cli-agents/seen { all: true }`).
+    public func markAllSeen() async {
+        guard authorized else { return }
+        try? await clientProvider().markAllSeen()
+    }
+
     // MARK: Dispatches
+
+    public func acceptDispatch(id: String) async throws {
+        try await clientProvider().acceptBotDispatch(id: id)
+        if boardVisible { await refreshBoard() }
+    }
 
     /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
     public func cancelDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
@@ -1659,7 +1701,6 @@ public final class CliAgentsModel {
         return (try? await loadModels(deviceId: deviceId, engine: engine, accountId: accountId)) ?? fallback
     }
 
-    public func currentClient() -> CoreClient { clientProvider() }
 
     public func accounts(for deviceId: String, engine: CliEngine? = nil) -> [CliAccountView] {
         let all = device(deviceId)?.accounts ?? []
@@ -2007,6 +2048,15 @@ public final class CliAgentsModel {
         supervision = try await clientProvider().cliSaveSupervision(transientRetry: transientRetry, usageLimit: usageLimit, wakeup: wakeup, triage: triage, decide: decide, wake: wake)
     }
 
+    public func setAutomationPaused(_ paused: Bool) async throws {
+        guard !automationPauseBusy else { return }
+        automationPauseBusy = true
+        defer { automationPauseBusy = false }
+        let next = try await clientProvider().cliSetPaused(paused)
+        pauseGeneration += 1
+        automationPaused = next
+    }
+
     // MARK: Notifications
 
     /// The bell. Turning it on is the caller's job after the system permission was granted.
@@ -2055,6 +2105,21 @@ public final class CliAgentsModel {
     /// The terminal view of the session in front. Stream events for terminals go to it.
     public func attach(_ controller: CliTerminalController?) {
         terminal = controller
+    }
+
+    // A server may grant observe-only access in response to a control request.
+    // Only an explicit choice should change the preference for the next controller.
+    private func terminalModeKey(_ key: CliSessionKey) -> String {
+        "nexbot.terminal.mode." + LocalContentCache.digest("\(authorizedScope ?? ""):\(key)")
+    }
+
+    public func preferredTerminalMode(for key: CliSessionKey) -> CliTermMode {
+        defaults.string(forKey: terminalModeKey(key)).flatMap(CliTermMode.init(rawValue:)) ?? .control
+    }
+
+    public func setPreferredTerminalMode(_ mode: CliTermMode, for key: CliSessionKey) {
+        guard authorized else { return }
+        defaults.set(mode.rawValue, forKey: terminalModeKey(key))
     }
 
     public func makeTerminal(key: CliSessionKey, mode: CliTermMode = .observe) -> CliTerminalController? {
@@ -2311,7 +2376,12 @@ public final class CliAgentsModel {
             if Self.boardAttentionSignature(of: next) != prevSig {
                 scheduleBoardRefresh()
             }
-        case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
+        case .summary(_, _, let paused):
+            if let paused {
+                pauseGeneration += 1
+                if automationPaused != paused { automationPaused = paused }
+            }
+        case .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }
     }
@@ -2500,7 +2570,7 @@ public final class CliAgentsModel {
                     return "\(view.key)|\(view.phase.rawValue)"
                 case .error:
                     return "\(view.key)|\(view.phase.rawValue)|\(view.since)|\(view.error ?? "")"
-                case .done, .working, .idle:
+                case .asked, .done, .working, .idle:
                     return nil
                 }
             }

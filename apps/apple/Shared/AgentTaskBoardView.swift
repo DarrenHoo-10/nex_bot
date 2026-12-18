@@ -23,7 +23,8 @@ struct AgentTaskBoardView: View {
     @State private var busyWaiting: [String: String] = [:]
     @State private var waitingErrors: [String: String] = [:]
     @State private var confirmingCancelDispatch: CliBoardDispatch?
-    @State private var cancelError: String?
+    @State private var dispatchError: String?
+    @State private var acceptingDispatches: Set<String> = []
     #if os(macOS)
     private enum BoardFocusRow: Hashable {
         case waiting(String, CliSessionKey)
@@ -61,7 +62,7 @@ struct AgentTaskBoardView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().overlay(Theme.nexAgentBorder)
-            if let error = cancelError ?? model.boardError, !error.isEmpty {
+            if let error = dispatchError ?? model.boardError, !error.isEmpty {
                 errorRow(error)
             }
             content
@@ -72,8 +73,12 @@ struct AgentTaskBoardView: View {
         .navigationTitle("任务")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("自动处理") { supervisionOpen = true }
+                Button(model.automationPaused ? "恢复" : "全部暂停") {
+                    toggleAutomationPause()
+                }
+                .disabled(model.automationPauseBusy)
             }
         }
         #else
@@ -99,9 +104,9 @@ struct AgentTaskBoardView: View {
             Button("确认", role: .destructive) {
                 confirmingCancelDispatch = nil
                 Task {
-                    cancelError = nil
+                    dispatchError = nil
                     do { try await model.cancelDispatch(id: target.id) }
-                    catch { cancelError = CliErrorText.text(for: error, fallback: "取消派活失败") }
+                    catch { dispatchError = CliErrorText.text(for: error, fallback: "取消派活失败") }
                 }
             }
         } message: { target in
@@ -138,12 +143,14 @@ struct AgentTaskBoardView: View {
                 Spacer(minLength: 8)
                 segmentedPicker.frame(width: 156)
                 supervisionButton
+                pauseButton
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     titleCluster
                     Spacer(minLength: 8)
                     supervisionButton
+                    pauseButton
                 }
                 segmentedPicker.frame(maxWidth: 180)
             }
@@ -181,7 +188,32 @@ struct AgentTaskBoardView: View {
         .buttonStyle(.plain)
         .help("自动处理设置")
     }
+
+    private var pauseButton: some View {
+        let paused = model.automationPaused
+        return Button { toggleAutomationPause() } label: {
+            Text(paused ? "恢复" : "全部暂停")
+                .font(Theme.font(12, weight: .medium))
+                .foregroundStyle(paused ? Theme.approval : Theme.nexAgentInk)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(paused ? Theme.approval.opacity(0.14) : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(paused ? Theme.approval.opacity(0.35) : Theme.nexAgentBorder))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.automationPauseBusy)
+    }
     #endif
+
+    private func toggleAutomationPause() {
+        let target = !model.automationPaused
+        Task {
+            dispatchError = nil
+            do { try await model.setAutomationPaused(target) }
+            catch { dispatchError = CliErrorText.text(for: error, fallback: target ? "全部暂停失败" : "恢复失败") }
+        }
+    }
 
     // MARK: - Error / Body
 
@@ -196,7 +228,7 @@ struct AgentTaskBoardView: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             Button("重试") {
-                cancelError = nil
+                dispatchError = nil
                 Task { await model.refreshBoard() }
             }
             .font(.caption.weight(.medium))
@@ -539,6 +571,12 @@ struct AgentTaskBoardView: View {
                                     .foregroundStyle(Theme.nexAgentMuted)
                                     .lineLimit(1)
                             }
+                            ForEach(Array(dispatch.checks.enumerated()), id: \.offset) { _, check in
+                                Text(check.label)
+                                    .font(Theme.font(12))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if dispatch.status == .needsUser, let question = dispatch.question, !question.isEmpty {
                                 Text(question)
                                     .font(Theme.font(12.5))
@@ -582,20 +620,26 @@ struct AgentTaskBoardView: View {
                     .accessibilityAddTraits(expanded ? .isSelected : [])
                 }
 
-                if dispatch.isOpen {
-                    Button {
-                        confirmingCancelDispatch = dispatch
-                    } label: {
-                        Text("取消派活")
-                            .font(Theme.font(11.5, weight: .medium))
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
+                if dispatch.isOpen && dispatch.status != .needsUser {
+                    dispatchButton("取消派活", color: Theme.nexAgentMuted) { confirmingCancelDispatch = dispatch }
                 }
+            }
+
+            if dispatch.status == .needsUser {
+                HStack(spacing: 6) {
+                    dispatchButton("算完成", color: Theme.nexAgentAccent) {
+                        acceptingDispatches.insert(dispatch.id)
+                        dispatchError = nil
+                        Task {
+                            defer { acceptingDispatches.remove(dispatch.id) }
+                            do { try await model.acceptDispatch(id: dispatch.id) }
+                            catch { dispatchError = CliErrorText.text(for: error, fallback: "验收派活失败") }
+                        }
+                    }
+                    dispatchButton("取消这一单", color: Theme.nexAgentMuted) { confirmingCancelDispatch = dispatch }
+                }
+                .padding(.leading, 18)
+                .disabled(acceptingDispatches.contains(dispatch.id))
             }
 
             if expanded, !dispatch.doneWhen.isEmpty {
@@ -624,6 +668,19 @@ struct AgentTaskBoardView: View {
             onOpenSideSession: pinAction,
             onCancelDispatch: dispatch.isOpen ? { confirmingCancelDispatch = dispatch } : nil
         ))
+    }
+
+    private func dispatchButton(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(Theme.font(11.5, weight: .medium))
+                .foregroundStyle(color)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
     }
 
     private func dispatchSubtitle(_ dispatch: CliBoardDispatch) -> String {

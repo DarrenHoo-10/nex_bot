@@ -4,7 +4,7 @@ import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
 import { computeSessionSortUpdates } from "../../../shared/cli-agents";
-import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
 
 describe("grouping", () => {
   it("groups by computer, then agent, newest first, online computers first", () => {
@@ -122,6 +122,22 @@ describe("what the composer offers", () => {
     expect(canAttach(session({ terminal: undefined }))).toBe(false);
     expect(canAttach(session({ state: "stopped" }))).toBe(false);
     expect(canAttach(session({ liveIn: "terminal" }))).toBe(false);
+  });
+
+  it("distinguishes terminal blockers in order of availability", () => {
+    expect(terminalBlocker(session())).toBeNull();
+    expect(terminalBlocker(session({ online: false, state: "stopped" }))).toBe("offline");
+    expect(terminalBlocker(session({ state: "stopped", terminal: undefined }))).toBe("stopped");
+    expect(terminalBlocker(session({ liveIn: "desktop" }))).toBe("unmanaged");
+    expect(terminalBlocker(session({ terminal: undefined }))).toBe("unmanaged");
+  });
+
+  it("can start a pending account handoff only on a connected terminal-capable engine", () => {
+    const stopped = session({ state: "stopped", terminal: undefined });
+    expect(terminalBlocker(stopped, true)).toBeNull();
+    expect(terminalBlocker({ ...stopped, online: false }, true)).toBe("offline");
+    expect(terminalBlocker(session({ engine: "agy" }), true)).toBe("unmanaged");
+    expect(terminalBlocker(session({ engine: "zcode" }), true)).toBe("unmanaged");
   });
 });
 

@@ -24,12 +24,13 @@ public struct FinanceTopic: RowBacked, Identifiable {
         }
         return audience == "public" ? "飞书话题" : "私人话题"
     }
-    /// Subtitle shown in the in-place topic context bar (`回复到飞书话题 · <群名>` / `私人话题`).
+    /// Reply destination shown in the in-place topic context bar.
     public var contextSubtitle: String {
         if source.string("channel") == "wecom" { return sourceLabel }
         if audience == "public" {
-            if let name = source.string("chatName"), !name.isEmpty { return "回复到飞书话题 · \(name)" }
-            return "回复到飞书话题"
+            let label = source.bool("inline") == true ? "回复到飞书群" : "回复到飞书话题"
+            if let name = source.string("chatName"), !name.isEmpty { return "\(label) · \(name)" }
+            return label
         }
         return "私人话题"
     }

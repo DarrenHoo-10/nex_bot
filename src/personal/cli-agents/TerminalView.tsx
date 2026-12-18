@@ -1,8 +1,8 @@
-// The right-hand terminal tab attaches a stream and provides Persona-inspired
+// The session's terminal view attaches a stream and provides Persona-inspired
 // terminal ergonomics: control/observe toggle, floating status banners, find bar,
 // tri-state KeyBar + saved quick commands, theme/font/cursor settings, OSC 52
 // write-only clipboard, clickable web links, and drag/paste file path upload.
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { Keyboard, RefreshCw, Search, Settings2 } from "lucide-react";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
@@ -12,7 +12,9 @@ import { desktop } from "../api";
 import { attachTerminalFile, cliErrorText } from "./api";
 import type { CliStream } from "./stream";
 import { BASE_TERMINAL_FONT_STACK, cjkFontStack, terminalFontReady } from "./terminal-cjk";
+import { terminalLabels } from "./terminal-i18n";
 import {
+  claimScrollHint,
   copyText,
   dragHasFiles,
   encodeKey,
@@ -35,9 +37,11 @@ import {
   pastedPaths,
   queryFromSelection,
   readTerminalPrefs,
+  readTermMode,
   refuseUpload,
   resolveTerminalPalette,
   saveTerminalPrefs,
+  saveTermMode,
   transferFiles,
   typedWithModifiers,
   uploadingText,
@@ -57,6 +61,7 @@ import {
   TERM_STATUS_TEXT,
   termReducer,
   termStatus,
+  termWaitStatus,
   type TermMode,
 } from "./terminal-session";
 import { ShortcutsEditor, TerminalKeyBar } from "./TerminalKeyBar";
@@ -100,12 +105,14 @@ export interface TerminalViewProps {
   connected: boolean;
   /** page dark mode, used by themes that follow the page appearance */
   dark?: boolean;
-  /** keeps the stream alive while another side tab is in front */
+  /** Keeps an attached stream alive behind the conversation. */
   hidden?: boolean;
 }
 
 export function TerminalView({ stream, sessionKey, connected, dark = false, hidden = false }: TerminalViewProps) {
-  const [state, dispatch] = useReducer(termReducer, "control" as TermMode, initialTermState);
+  const labels = terminalLabels();
+  const [state, dispatch] = useReducer(termReducer, undefined, () => initialTermState(readTermMode()));
+  const liveMode = state.waitSeconds === null ? state.mode : null;
   const [ready, setReady] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [prefs, setPrefs] = useState<TerminalPrefs>(readTerminalPrefs);
@@ -121,10 +128,12 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   const [dropping, setDropping] = useState(false);
   const [controlDeclined, setControlDeclined] = useState(false);
   const [toast, setToast] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
+  const [scrollHint, setScrollHint] = useState(false);
   const requestedObserveRef = useRef(false);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const scaleRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -132,6 +141,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   const searchRef = useRef<SearchAddon | null>(null);
   const sidRef = useRef<number | null>(null);
   const reqRef = useRef<string | null>(null);
+  const firstFrameRef = useRef<{ cols: number; rows: number; observe: boolean } | null>(null);
   const modeRef = useRef<TermMode | null>(null);
   const meterRef = useRef<ReturnType<typeof createCreditMeter> | null>(null);
   const streamRef = useRef(stream);
@@ -177,7 +187,12 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
     setOptionsAnchor(null);
     setContextMenu(null);
     setPendingPaste(null);
+    setEditingShortcuts(false);
   }, [hidden]);
+
+  useEffect(() => {
+    if (hidden || liveMode !== "observe" || toast) setScrollHint(false);
+  }, [hidden, liveMode, toast]);
 
   const updatePrefs = useCallback((patch: Partial<TerminalPrefs>) => {
     setPrefs((current) => {
@@ -197,13 +212,14 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   const release = useCallback(() => {
     const sid = sidRef.current;
     const req = reqRef.current;
-    if (sid !== null) streamRef.current.closeTerm(sid);
-    else if (req) streamRef.current.abandonReq(req);
+    if (sid !== null) stream.closeTerm(sid);
+    else if (req) stream.abandonReq(req);
     sidRef.current = null;
     reqRef.current = null;
+    firstFrameRef.current = null;
     modeRef.current = null;
     meterRef.current = null;
-  }, []);
+  }, [stream]);
 
   const appCursorActive = useCallback(() => {
     return Boolean((termRef.current?.modes as { applicationCursorKeysMode?: boolean } | undefined)?.applicationCursorKeysMode);
@@ -350,18 +366,17 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   }, [pasteIntoTerminal, readClipboardImages, showToast]);
 
   const applyObserveScale = useCallback(() => {
-    const host = hostRef.current;
-    const scaleEl = scaleRef.current;
-    if (!host || !scaleEl) return;
-    if (modeRef.current !== "observe") {
-      scaleEl.style.transform = "";
-      return;
-    }
-    const screen = scaleEl.querySelector<HTMLElement>(".xterm-screen");
-    const natural = screen?.offsetWidth ?? 0;
-    const available = Math.max(0, host.clientWidth - 16);
-    const ratio = fitScale(available, natural);
-    scaleEl.style.transform = ratio < 0.999 ? `scale(${ratio})` : "";
+    if (modeRef.current !== "observe" || hiddenRef.current) return;
+    const viewport = viewportRef.current;
+    const screen = scaleRef.current?.querySelector<HTMLElement>(".xterm-screen");
+    if (!viewport?.clientWidth || !screen?.offsetWidth) return;
+    const ratio = fitScale(viewport.clientWidth, screen.offsetWidth, prefsRef.current.fontSize);
+    // Transforms alone leave the unscaled box in the scrollable area.
+    const width = Math.round(screen.offsetWidth * ratio);
+    viewport.style.setProperty("--term-scale", String(ratio));
+    viewport.style.setProperty("--term-width", `${width}px`);
+    viewport.style.setProperty("--term-height", `${Math.ceil(screen.offsetHeight * ratio)}px`);
+    if (width > viewport.clientWidth && document.visibilityState !== "hidden" && claimScrollHint()) setScrollHint(true);
   }, []);
 
   // Create xterm once the lazy chunk and fonts are ready
@@ -553,11 +568,27 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   // One terminal stream per session: reset on session change, release on unmount
   useEffect(() => {
     setControlDeclined(false);
-    dispatch({ type: "start", want: "control" });
+    dispatch({ type: "start", want: readTermMode() });
     setMods(NO_MODIFIERS);
     dispatchFind({ type: "close" });
     return release;
   }, [sessionKey, stream, release]);
+
+  // Keep one deadline across the handshake and the first binary output. A
+  // background view that has not requested a stream yet waits until it is shown.
+  const counting = !loadFailed && state.waitSeconds !== null && !(hidden && state.needsOpen);
+  useEffect(() => {
+    if (!counting) return;
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      dispatch({ type: "tick", attempt: state.attempt, seconds: Math.floor((Date.now() - start) / 1000) });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [counting, state.attempt]);
+
+  useLayoutEffect(() => {
+    if (state.reason === "timeout") release();
+  }, [state.reason, release]);
 
   // Stream events from Core
   useEffect(() => stream.on((event) => {
@@ -565,6 +596,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
       if (event.status !== "open") {
         sidRef.current = null;
         reqRef.current = null;
+        firstFrameRef.current = null;
         modeRef.current = null;
         meterRef.current = null;
         setControlDeclined(false);
@@ -573,35 +605,41 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
       return;
     }
     if (event.type === "output") {
-      if (event.sid !== sidRef.current) return;
+      if (event.sid !== sidRef.current || !event.data.length) return;
+      const first = firstFrameRef.current;
+      const term = termRef.current;
+      if (first && term) {
+        // Keep the previous screen until there is data to replace it.
+        firstFrameRef.current = null;
+        modeRef.current = first.observe ? "observe" : "control";
+        term.options.disableStdin = first.observe;
+        term.reset();
+        term.resize(first.cols, first.rows);
+        dispatch({ type: "frame", sid: event.sid });
+      }
       const meter = meterRef.current;
       const bytes = event.data.length;
-      termRef.current?.write(event.data, () => meter?.wrote(bytes));
+      term?.write(event.data, () => meter?.wrote(bytes));
       return;
     }
     const message = event.message;
     switch (message.type) {
       case "term.opened": {
         if (message.req !== reqRef.current) return;
-        const term = termRef.current;
         const sid = message.sid;
         reqRef.current = null;
         sidRef.current = sid;
-        modeRef.current = message.observe ? "observe" : "control";
+        firstFrameRef.current = message;
         setControlDeclined(message.observe && !requestedObserveRef.current);
         meterRef.current = createCreditMeter((bytes) => { stream.credit(sid, bytes); });
-        if (term) {
-          term.options.disableStdin = message.observe;
-          term.reset();
-          term.resize(message.cols, message.rows);
-        }
-        requestAnimationFrame(applyObserveScale);
         dispatch({ type: "opened", req: message.req, sid, cols: message.cols, rows: message.rows, observe: message.observe });
         return;
       }
       case "term.size":
         if (message.sid !== sidRef.current) return;
-        if (termRef.current && (termRef.current.cols !== message.cols || termRef.current.rows !== message.rows)) {
+        if (firstFrameRef.current) {
+          firstFrameRef.current = { ...firstFrameRef.current, cols: message.cols, rows: message.rows };
+        } else if (termRef.current && (termRef.current.cols !== message.cols || termRef.current.rows !== message.rows)) {
           termRef.current.resize(message.cols, message.rows);
           requestAnimationFrame(applyObserveScale);
         }
@@ -610,6 +648,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
       case "term.closed":
         if (message.sid !== sidRef.current) return;
         sidRef.current = null;
+        firstFrameRef.current = null;
         modeRef.current = null;
         meterRef.current = null;
         setControlDeclined(false);
@@ -624,7 +663,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
     }
   }), [stream, applyObserveScale]);
 
-  // Open stream when state machine asks and the terminal tab is actually visible
+  // Never request a new PTY size from the hidden conversation or mobile list.
   useEffect(() => {
     if (!state.needsOpen || !connected || !ready || hidden) return;
     const observe = state.want === "observe";
@@ -645,7 +684,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
     if (hidden || !ready) return;
     const term = termRef.current;
     if (!term) return;
-    if (state.mode === "control") {
+    if (liveMode === "control") {
       try {
         const before = { cols: term.cols, rows: term.rows };
         fitRef.current?.fit();
@@ -658,14 +697,16 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
         // ignore
       }
       term.focus();
-    } else if (state.mode === "observe") {
+    } else if (liveMode === "observe") {
       applyObserveScale();
+      document.addEventListener("visibilitychange", applyObserveScale);
+      return () => document.removeEventListener("visibilitychange", applyObserveScale);
     }
-  }, [hidden, ready, state.mode, applyObserveScale]);
+  }, [hidden, ready, liveMode, applyObserveScale]);
 
   // Keep pane & PTY synchronized on resize
   useEffect(() => {
-    const host = hostRef.current;
+    const host = viewportRef.current;
     if (!host || !ready || typeof ResizeObserver === "undefined") return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const observer = new ResizeObserver(() => {
@@ -688,11 +729,13 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
       }, RESIZE_DEBOUNCE_MS);
     });
     observer.observe(host);
+    const screen = scaleRef.current?.querySelector(".xterm-screen");
+    if (liveMode === "observe" && screen) observer.observe(screen);
     return () => {
       clearTimeout(timer);
       observer.disconnect();
     };
-  }, [ready, state.mode, applyObserveScale]);
+  }, [ready, liveMode, applyObserveScale]);
 
   // Search sync with @xterm/addon-search
   const runSearch = useCallback((query: string, caseSensitive: boolean, dir: 0 | 1 | -1) => {
@@ -783,17 +826,20 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   }, []);
 
   const switchMode = useCallback((want: TermMode) => {
-    if (want === state.want && state.sid !== null) return;
+    saveTermMode(want);
     setControlDeclined(false);
+    if (want === state.want && state.sid !== null) return;
     release();
     dispatch({ type: "mode", want });
   }, [state.want, state.sid, release]);
 
   const reconnect = useCallback((want?: TermMode) => {
+    if (want) saveTermMode(want);
     setControlDeclined(false);
     release();
+    if (!connected) stream.reconnectNow();
     dispatch({ type: "start", want: want ?? state.want });
-  }, [release, state.want]);
+  }, [release, state.want, connected, stream]);
 
   const openFind = useCallback(() => {
     const selected = termRef.current?.getSelection() ?? "";
@@ -847,8 +893,9 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   }, [copySelection, openFind, pasteFromClipboard]);
 
   const status = termStatus(state, connected);
+  const waitStatus = termWaitStatus(state);
   const driving = status === "controlling";
-  const stale = status === "reconnecting" || status === "closed";
+  const stale = status === "connecting" || status === "reconnecting" || status === "closed";
   const closedText = state.error ? CLI_ERROR_TEXT[state.error] : closeReasonText(state.reason);
   const dimsText = state.cols > 0 && state.rows > 0 ? `${state.cols}×${state.rows}` : "";
   const termVars = {
@@ -863,6 +910,8 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
       className="cli-term"
       data-status={status}
       data-hidden={hidden ? "1" : undefined}
+      inert={hidden}
+      aria-hidden={hidden}
       style={termVars}
       tabIndex={-1}
       onKeyDownCapture={(e) => {
@@ -911,7 +960,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
           >
             <Search size={14} />
           </button>
-          <button
+          {state.want === "control" && <button
             type="button"
             className="cli-term-icon-btn"
             data-active={prefs.keyBar ? "1" : undefined}
@@ -921,7 +970,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
             onClick={() => updatePrefs({ keyBar: !prefs.keyBar })}
           >
             <Keyboard size={14} />
-          </button>
+          </button>}
           <button
             type="button"
             className="cli-term-icon-btn"
@@ -951,7 +1000,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
       <div
         className="cli-term-host"
         ref={hostRef}
-        data-mode={state.mode ?? "none"}
+        data-mode={state.mode ?? state.want}
         data-stale={stale ? "1" : undefined}
         data-dropping={dropping ? "1" : undefined}
         onContextMenu={(e) => {
@@ -962,19 +1011,28 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
           setContextMenu({ x: e.clientX, y: e.clientY, selection: termRef.current?.hasSelection?.() ?? false });
         }}
       >
-        <div className="cli-term-scale" ref={scaleRef} />
+        <div className="cli-term-viewport" ref={viewportRef}>
+          <div className="cli-term-extent">
+            <div className="cli-term-scale" ref={scaleRef} />
+          </div>
+        </div>
 
         {loadFailed ? <div className="cli-term-overlay" role="alert">终端组件加载失败</div> : null}
 
         {!loadFailed ? (
           <div className="cli-term-banners">
-            {status === "reconnecting" ? (
+            {waitStatus ? (
+              <div className="cli-term-banner cli-term-wait" data-tone={waitStatus === "timeout" ? "error" : "warn"} role="status">
+                <span>{waitStatus === "timeout" ? labels.timeout : labels.waiting(state.waitSeconds!)}</span>
+                <button type="button" onClick={() => reconnect()}>{labels.retry}</button>
+              </div>
+            ) : status === "reconnecting" ? (
               <div className="cli-term-banner" data-tone="warn" role="status">
                 <span>正在重新连接…</span>
                 <button type="button" onClick={() => reconnect()}>立即重试</button>
               </div>
             ) : null}
-            {status === "closed" ? (
+            {!waitStatus && status === "closed" ? (
               <div className="cli-term-banner" data-tone="error" role="status">
                 <span>{closedText || TERM_STATUS_TEXT.closed}</span>
                 <button type="button" onClick={() => reconnect()}>重新连接</button>
@@ -1009,12 +1067,16 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
           <div className="cli-term-toast" data-tone={toast.tone} role="status">
             {toast.text}
           </div>
+        ) : scrollHint && liveMode === "observe" ? (
+          <div className="cli-term-toast cli-term-scroll-hint" role="status" onAnimationEnd={() => setScrollHint(false)}>
+            {labels.scrollHint}
+          </div>
         ) : null}
       </div>
 
-      {prefs.keyBar ? (
+      {state.want === "control" && prefs.keyBar ? (
         <TerminalKeyBar
-          disabled={!driving}
+          disabled={!driving || hidden}
           mods={mods}
           hasSelection={hasSelection}
           onPressKey={pressKey}

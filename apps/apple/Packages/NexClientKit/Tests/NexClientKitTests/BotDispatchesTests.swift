@@ -3,6 +3,32 @@ import XCTest
 
 // Bot dispatch cancel endpoint and Bot list helpers.
 final class BotDispatchesTests: XCTestCase {
+    private func decode<T: Decodable>(_ type: T.Type, _ object: Any) throws -> T {
+        try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    func testAgentSummaryWithAttentionAndPause() throws {
+        let decoded = try decode(WorkspaceState.self, [
+            "sync": ["coreId": "c", "bootId": "b"],
+            "cliAgents": ["waiting": 1, "running": 0, "needsYou": 3, "paused": true],
+        ])
+        XCTAssertEqual(decoded.cliAgents?.paused, true)
+        XCTAssertEqual(decoded.cliAgents?.needsYou, 3)
+        XCTAssertEqual(decoded.cliAgents?.badge, 3)
+        let old = try decode(CliAgentsSummary.self, ["waiting": 2, "running": 1])
+        XCTAssertNil(old.needsYou)
+        XCTAssertEqual(old.badge, 2, "older Cores fall back to waiting")
+    }
+
+    func testAcceptDispatchSendsOnlyCapturedId() async throws {
+        let core = StubCore()
+        core.handle { _ in .json(["ok": true]) }
+        try await core.client().acceptBotDispatch(id: "disp-decide")
+        let request = try XCTUnwrap(core.recorded("/api/bots/dispatches/accept").first)
+        XCTAssertEqual(request.json["id"] as? String, "disp-decide")
+        XCTAssertNil(request.json["key"])
+    }
+
     func testFirstCreatedBotIdIgnoresListOrder() {
         let newer = Bot(row: ["id": "b-new", "name": "总管", "created_at": .number(2000)])
         let olderFirst = Bot(row: ["id": "b-old", "name": "初始", "created_at": .number(1000)])

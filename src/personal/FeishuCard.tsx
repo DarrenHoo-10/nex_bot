@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { ArrowUpRight, MoreHorizontal, Plus } from "lucide-react";
@@ -152,9 +153,11 @@ export function FeishuCard({ state, refresh, onOpenApp }: { state: Pick<State, "
     <span>用飞书「扫一扫」扫码并确认。</span><a href={job.url} target="_blank" rel="noreferrer">打开飞书授权页</a><button disabled={!!busy} onClick={() => void action("cancel", () => api("feishu/register/cancel", {}))}>取消</button>
   </div> : job?.stage === "preparing" ? <p className="muted">正在生成二维码…</p> : <>
     {job?.stage === "error" && <p className="connector-feedback is-error">{job.error}</p>}
-    <label className="field">接收助手<select value={botId} disabled={!!busy || manual} onChange={(event) => setBotId(event.target.value)}><option value="">请选择助手</option>{state.bots.map((bot) => <option key={String(bot.id)} value={String(bot.id)}>{String(bot.name)}</option>)}</select></label>
+    <label className="field">接收助手<Select value={botId} disabled={!!busy || manual} onChange={setBotId}
+      options={[{ value: "", label: "请选择助手" }, ...state.bots.map(bot => ({ value: String(bot.id), label: String(bot.name) }))]}/></label>
     {manual ? <form className="feishu-credentials" onSubmit={saveManual} noValidate>
-      <label className="field">品牌<select name="brand" value={brand} disabled={busy === "save"} onChange={(event) => setBrand(event.target.value === "lark" ? "lark" : "feishu")}><option value="feishu">飞书</option><option value="lark">Lark</option></select></label>
+      <label className="field">品牌<Select name="brand" value={brand} disabled={busy === "save"} onChange={value => setBrand(value === "lark" ? "lark" : "feishu")}
+        options={[{ value: "feishu", label: "飞书" }, { value: "lark", label: "Lark" }]}/></label>
       {credField("appId")}{credField("appSecret")}
       <div className="actions">
         <a className="feishu-console" href={brand === "lark" ? "https://open.larksuite.com/app" : "https://open.feishu.cn/app"} target="_blank" rel="noreferrer">打开开发者后台<ArrowUpRight size={13} aria-hidden="true"/></a>

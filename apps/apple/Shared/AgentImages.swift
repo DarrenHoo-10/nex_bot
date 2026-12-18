@@ -591,6 +591,10 @@ private struct AgentImageDraft: View {
                 Button { _ = ImageClipboard.copy(data: image.data) } label: { Label("复制图片", systemImage: "doc.on.doc") }
             }
         }
+        #if os(iOS)
+        // Keep the remove target out of the 48 pt preview.
+        .padding(.trailing, 44)
+        #endif
         .overlay(alignment: .topTrailing) {
             Button(action: remove) {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
@@ -599,8 +603,10 @@ private struct AgentImageDraft: View {
                     .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
                     .contentShape(Circle().inset(by: -6))
             }
-            .buttonStyle(.plain)
+            .chatPress(.icon)
+            #if os(macOS)
             .offset(x: 7, y: -7)
+            #endif
             .accessibilityLabel("移除 " + image.name)
         }
         .task(id: image.id) {
@@ -653,6 +659,7 @@ extension EnvironmentValues {
 struct AgentImageMessage: View {
     let text: String
     var markdown = false
+    var streaming = false
     var linkSentFiles = false
     var messageID: String? = nil
     var localImages: [CliImageUpload] = []
@@ -726,8 +733,10 @@ struct AgentImageMessage: View {
 
     /// The inline editor reuses the displayed media paths, never expiring delivery tickets.
     static func contents(of text: String) -> (caption: String, images: [(name: String, path: String)]) {
-        // Rows ask on every render while scrolling; both patterns need an image path, most messages have none.
-        guard text.contains("/api/cli-agents/images/") else { return (text.trimmingCharacters(in: .whitespacesAndNewlines), []) }
+        // Both image syntaxes require this literal path. Avoid four regex passes over plain replies.
+        guard text.contains("/api/cli-agents/images/") else {
+            return (text.trimmingCharacters(in: .whitespacesAndNewlines), [])
+        }
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
         let matches = text.matches(of: Self.pattern).map {
             (name: String($0.output.1), path: String($0.output.2), start: $0.range.lowerBound)
@@ -747,7 +756,7 @@ struct AgentImageMessage: View {
             if markdown {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path, allImages: images) }
-                    if !caption.isEmpty { MarkdownText(source: caption, fontSize: 14.5) }
+                    if !caption.isEmpty { AgentReplyCaption(caption: caption, streaming: streaming).equatable() }
                 }
             } else {
                 let parsedAnn = CliTranscript.parseSentAnnotations(caption)
@@ -767,6 +776,7 @@ struct AgentImageMessage: View {
                     }
                     if !bodyText.isEmpty {
                         AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
+                            .equatable()
                             .padding(.horizontal, 15).padding(.vertical, 10)
                             .background(Theme.nexAgentUserBubble, in: Bubble.user)
                             .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
@@ -853,7 +863,18 @@ private struct AgentSentAnnotationsPill: View {
     }
 }
 
-private struct AgentUserCaptionView: View {
+/// Only the text subtree is comparable. Media loaders, gallery actions and
+/// translation controls continue to receive their live bindings and callbacks.
+private struct AgentReplyCaption: View, Equatable {
+    let caption: String
+    let streaming: Bool
+
+    var body: some View {
+        MarkdownText(source: caption, fontSize: 14.5, streaming: streaming)
+    }
+}
+
+private struct AgentUserCaptionView: View, Equatable {
     let caption: String
     let linkSentFiles: Bool
 

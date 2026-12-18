@@ -49,6 +49,7 @@ function makeDispatch(overrides: Partial<CliBoardDispatch> = {}): CliBoardDispat
     status: "running",
     reworkCount: 0,
     doneWhen: ["单测通过", "类型检查通过"],
+    checks: [],
     createdAt: 1_000_000,
     updatedAt: 1_060_000,
     ...overrides,
@@ -145,6 +146,43 @@ describe("parseBoard", () => {
     expect(parsed.runs[0]!.tasks).toHaveLength(2);
     expect(parsed.runs[0]!.tasks[1]!.sessionKey).toBeNull();
     expect(parsed.runs[0]!.tasks[1]!.after).toEqual(["t-1"]);
+  });
+
+  it("parses check results and indexes every linked collaboration, including old snapshots", () => {
+    const checks = [
+      { item: "git:clean", ok: true, detail: "" },
+      { item: "git:pushed", ok: false, detail: "当前分支没有上游分支" },
+      { item: "file:report", ok: null, detail: "设备离线，未检查" },
+    ];
+    const board = parseBoard({ at: 1, runs: [], dispatches: [
+      { ...makeDispatch(), checks: [...checks, { item: "bad" }], teamRunIds: ["a", "b"] },
+      { ...makeDispatch({ id: "old", teamRunId: "legacy" }), checks: undefined },
+    ] });
+    expect(board.dispatches[0]).toMatchObject({ checks, teamRunId: "b" });
+    expect(board.dispatches[1]?.checks).toEqual([]);
+    expect([...dispatchByTeamRun(board.dispatches).keys()]).toEqual(["a", "b", "legacy"]);
+  });
+
+  it("keeps explicit run and task IDs and never substitutes a different dispatch", () => {
+    const source = makeDispatch({ id: "source", status: "accepted" });
+    const legacy = makeDispatch({ id: "legacy", teamRunId: "r1", teamRunIds: ["r2", "r1"] });
+    const board = parseBoard({
+      dispatches: [source, legacy],
+      runs: [
+        makeRun({ id: "r1", dispatchId: source.id, tasks: [
+          makeTask({ runId: "r1", dispatchId: source.id }),
+          makeTask({ runId: "other", dispatchId: source.id }),
+          makeTask({ runId: "r1", dispatchId: legacy.id }),
+        ] }),
+        makeRun({ id: "r2", dispatchId: "outside-window" }),
+      ],
+    });
+    expect(board.runs[0]?.tasks).toEqual([makeTask({ runId: "r1", dispatchId: source.id })]);
+    const byRun = dispatchByTeamRun(board.dispatches, board.runs);
+    expect(byRun.get("r1")?.id).toBe(source.id);
+    expect(byRun.has("r2")).toBe(false);
+    expect(teamRunForDispatch(source, board.runs)?.id).toBe("r1");
+    expect(teamRunForDispatch(legacy, board.runs)).toBeUndefined();
   });
 
   it("drops malformed entries individually instead of failing the whole board", () => {

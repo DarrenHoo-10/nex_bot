@@ -32,6 +32,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { isCodexInputHint } from "../codex-delivery.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
+import { isHumanSendActor } from "./attention.ts";
 import { summarizeForTopic } from "./fork.ts";
 import { CliOpError, TrackedOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import type { CliImages } from "./images.ts";
@@ -222,6 +223,7 @@ export class CliAgentWorkbench {
   ) {
     hub.workbench = {
       queueForSessionKey: (key) => this.queueForSessionKey(key),
+      autoSendingKeys: (keys) => this.autoSendingKeys(keys),
       list: () => this.list(),
       foldedSessionKeys: () => this.foldedSessionKeys(),
       hasOlderSegments: (key) => this.hasOlderSegments(key),
@@ -1961,7 +1963,7 @@ export class CliAgentWorkbench {
 
   private pendingRequests(key: string) {
     const at = now();
-    return this.hub.requests(key).filter((request) => request.expiresAt > at);
+    return this.hub.requests(key, { includeHidden: true }).filter((request) => request.expiresAt > at);
   }
 
   private requireSteering(session: CliSessionView, { questionId, interruptWaiting }: WaitingSteer, text: string): void {
@@ -2366,9 +2368,11 @@ export class CliAgentWorkbench {
     }
   }
 
-  /** Clears whatever pause holds the queue and tries the head again. */
+  /** Clears whatever pause holds the queue and tries the head again. Human-only. */
   resume(actor: string, key: string): void {
-    void actor;
+    if (!isHumanSendActor(actor)) {
+      throw new CliOpError("invalid", "只有用户本人可以恢复暂停的队列");
+    }
     const row = this.resolve(key);
     const workbenchId = String(row.id);
     if (this.switching.has(workbenchId)) {
@@ -2379,6 +2383,27 @@ export class CliAgentWorkbench {
     this.reconcileUncertain(workbenchId);
     this.pushQueue(workbenchId);
     this.pump(workbenchId);
+  }
+
+  /** Keep the previous result quiet through the claim and send receipt, even
+   * when the device still reports idle until the next session update. */
+  private autoSendingKeys(keys: readonly string[]): Set<string> {
+    const active = new Set<string>();
+    if (!keys.length) return active;
+    for (const row of this.store.all(
+      `SELECT w.id,w.session_key,o.status FROM cli_agent_workbench w
+       LEFT JOIN cli_agent_queue_state q ON q.workbench_id=w.id
+       LEFT JOIN cli_agent_outbox o ON o.workbench_id=w.id AND o.status IN ('pending','claimed')
+       WHERE w.session_key IN (SELECT value FROM json_each(?))
+         AND w.deleted_at IS NULL AND COALESCE(q.paused,0)=0`,
+      JSON.stringify(keys),
+    )) {
+      const id = String(row.id);
+      if (row.status === "pending" || (row.status === "claimed" && this.pumping.has(id)) || this.awaitingTurnEnd.has(id)) {
+        active.add(String(row.session_key));
+      }
+    }
+    return active;
   }
 
   queueForSessionKey(key: string): CliQueueView | null {
@@ -2570,7 +2595,6 @@ export class CliAgentWorkbench {
     const before = this.hub.lastTurn(key);
     const failure = await this.dispatch(this.entryActor(head), key, session.deviceId, "send", String(head.id), outcome);
     if (!failure) {
-      this.pushQueue(workbenchId);
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
       // Internal `/model` and `/effort` switches never open an LLM turn.
@@ -2582,6 +2606,7 @@ export class CliAgentWorkbench {
       const alreadyEnded = turn !== null && ended !== (actualKey === key ? before : undefined) && ended?.turn === turn;
       if (!hiddenCommand && outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
       else this.pump(workbenchId);
+      this.pushQueue(workbenchId);
       return;
     }
     if (failure.code === "unknown") {

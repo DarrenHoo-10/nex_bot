@@ -1,15 +1,37 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
-import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, parseWorkbenchRows, type CliWorkbenchSession, type WorkbenchRef } from "./api";
+import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, markSeen, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
 import { localCacheScope } from "../local-content-cache";
 import { dropMissingTranscripts, forgetTranscript, persistDirectory, readDirectory, recordSessionActivity, updateProtectedSessions } from "./transcript-cache";
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
-import type { AttentionSnapshot } from "./attention";
+import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
 
 const BACKGROUND_GRACE_MS = 120_000;
+
+/** Main and floating windows acknowledge the same turn only while it is visible and focused. */
+export function useSeen(view: CliAttentionView | undefined) {
+  const seen = useRef(new Set<string>());
+  const key = view?.key, since = view?.since, phase = view?.phase, pendingResult = view?.pendingResult;
+  useEffect(() => {
+    if (!key || since === undefined || (!pendingResult && !isUnreadResult(phase) && phase !== "error")) return;
+    const result = JSON.stringify([key, since]);
+    const read = () => {
+      if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
+      seen.current.add(result);
+      void markSeen({ key }).catch(() => { seen.current.delete(result); });
+    };
+    read();
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [key, since, phase, pendingResult]);
+}
 
 /** One directory per authenticated workspace. Only the visible pane watches a device transcript. */
 export function useWorkbench(stream: CliStream, active: boolean, keepAlive = false) {
@@ -18,11 +40,14 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
   const [attention, setAttention] = useState<AttentionSnapshot>();
   const [tree, setTree] = useState<CliWorkbenchSession[]>([]);
   const [runs, updateRuns] = useState<CliTeamRunView[]>([]);
+  const [paused, setPaused] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [serverLoaded, setServerLoaded] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
   const changing = useRef(new Set<CliSessionKey>());
+  const pauseInFlight = useRef(false);
   const [pendingRemoval, setPendingRemoval] = useState<ReadonlySet<CliSessionKey>>(() => new Set());
   const [status, setStatus] = useState(stream.status);
   const requests = useCliRequests(stream);
@@ -30,7 +55,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
   const currentRead = useRef<AbortController | null>(null);
   // List, tree, teams and cards are pushed separately. A late HTTP answer may fill in
   // sections that haven't arrived, but must not undo a newer push in any other section.
-  const versions = useRef({ list: 0, tree: 0, teams: 0, requests: 0 });
+  const versions = useRef({ list: 0, tree: 0, teams: 0, requests: 0, pause: 0 });
   const setRuns = useCallback((change: SetStateAction<CliTeamRunView[]>) => {
     versions.current.teams++;
     updateRuns(change);
@@ -81,6 +106,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
       }
       if (before.requests === now.requests) mergeRequests(snapshot.requests ?? []);
       if (before.tree === now.tree) setTree(snapshot.workbench ?? []);
+      if (before.pause === now.pause && typeof snapshot.paused === "boolean") setPaused(snapshot.paused);
       setLoaded(true);
       setServerLoaded(true);
       if (before.teams === now.teams) {
@@ -134,6 +160,23 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     }
   }, [reload, stream, teams.index]);
 
+  const togglePause = useCallback(async (next: boolean) => {
+    if (pauseInFlight.current) return;
+    pauseInFlight.current = true;
+    setPauseBusy(true);
+    setActionError("");
+    try {
+      const result = await setAutomationPause(next);
+      versions.current.pause++;
+      setPaused(result.paused);
+    } catch (cause) {
+      setActionError(cliErrorText(cause, next ? "全部暂停失败" : "恢复失败"));
+    } finally {
+      pauseInFlight.current = false;
+      setPauseBusy(false);
+    }
+  }, []);
+
   useEffect(() => {
     setAttention(undefined);
     const off = stream.on((event) => {
@@ -179,6 +222,11 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
         const { runs, run } = message;
         if (runs) setRuns(runs);
         else if (run) setRuns((current) => mergeRun(current, run));
+      } else if (message.type === "summary") {
+        if (typeof message.paused === "boolean") {
+          revision.pause++;
+          setPaused(message.paused);
+        }
       } else if (message.type === "cli.accounts") {
         setDevices((current) => current.map((device) => (
           device.id === message.deviceId ? { ...device, accounts: message.accounts } : device
@@ -227,6 +275,6 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     };
   }, [online, stream, reload]);
 
-  return { devices, sessions, setSessions, attention, tree, teams, requests, loaded, serverLoaded, error, setError, status, reload,
+  return { devices, sessions, setSessions, attention, tree, teams, requests, paused, pauseBusy, togglePause, loaded, serverLoaded, error, setError, status, reload,
     pendingRemoval, removeFromDirectory, actionError, setActionError };
 }

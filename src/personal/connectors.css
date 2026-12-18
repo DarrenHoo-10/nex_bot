@@ -200,7 +200,7 @@
 .rk-workspace .feishu-receiver-change { flex-shrink: 0; padding: 6px 9px; border: 0; background: transparent; color: var(--primary); font-size: 13px; }
 .rk-workspace .feishu-receiver-change:hover { background: var(--secondary); }
 .feishu-receiver-editor { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 16px 12px; }
-.feishu-receiver-editor select { flex: 1 1 160px; max-width: 260px; min-width: 0; }
+.feishu-receiver-editor select, .feishu-receiver-editor .nb-select-trigger { flex: 1 1 160px; max-width: 260px; min-width: 0; }
 .feishu-receiver-editor .actions { margin: 0 0 0 auto; gap: 6px; }
 .feishu-app-groups { margin-top: 22px; }
 .feishu-group-list-title { display: flex; justify-content: space-between; align-items: baseline; padding: 0 10px 9px; }

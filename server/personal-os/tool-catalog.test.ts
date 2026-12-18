@@ -102,7 +102,7 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   // Field types are a wire contract, not an optional instruction manual. Full
   // action help is still on demand; don't optimize the schema back to action-only.
   // 1400 → 1430: cli.send doneWhen and cli.review verdict (allowed verdicts are checked in tool-args.ts, not the schema).
-  // 1430 → 1470: cli.start worktree/branch/baseBranch and cli.send shareDir so tool.search matches runtime args.
+  // 1430 → 1470: cli.start worktree/branch/baseBranch and cli.send/cli.review dispatchId so tool.search matches runtime args.
   expect(tokens(brokerDeclaration)).toBeLessThan(1470);
   for (const entry of toolCatalog) for (const key of entry.fields.split(" ").filter(Boolean))
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
@@ -113,8 +113,17 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
     branch: { type: "string" },
     baseBranch: { type: "string" },
   });
-  const cliSendSchema = searchTools(schemaStore, schemaBot, { query: "cli.send" }).items[0].parameters!;
-  expect(cliSendSchema.properties).not.toHaveProperty("shareDir");
+  const cliSend = searchTools(schemaStore, schemaBot, { query: "cli.send" }).items[0];
+  for (const item of ["git:clean", "git:pushed", "file:<相对会话目录的路径>"]) {
+    expect(cliSend.description).toContain(item);
+    expect(prompt).not.toContain(item);
+  }
+  expect(cliSend.parameters!.properties).toMatchObject({
+    dispatchId: { type: "string" },
+  });
+  expect(cliSend.parameters!.properties).not.toHaveProperty("shareDir");
+  expect(searchTools(schemaStore, schemaBot, { query: "cli.review" }).items[0].parameters!.properties)
+    .toMatchObject({ dispatchId: { type: "string" } });
   expect(brokerParameters.properties).toMatchObject({
     title: { type: "string" }, sources: { type: "array", items: { type: "string" } }, note: { type: "string" },
     date: { anyOf: [{ type: "string" }, { type: "null" }] },

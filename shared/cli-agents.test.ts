@@ -513,6 +513,18 @@ describe("parseCliAgentsCapability", () => {
 });
 
 describe("parseCliOpArgs", () => {
+  it("restricts dispatch checks to session-scoped, read-only predicates", () => {
+    const ref = `codex:${UUID}`;
+    expect(CLI_OP_MUTATING.has("dispatch_checks")).toBe(false);
+    for (const item of ["git:fetch", "git:status; id", "file:/tmp/a", "file:C:\\tmp", "file:../secret", "file:sub\\..\\a", "file:", "file:a\nb"]) {
+      expect(parseCliOpArgs("dispatch_checks", { ref, items: [item] })).toBeNull();
+    }
+    expect(parseCliOpArgs("dispatch_checks", { ref, items: ["git:clean"], command: "ls" })).toBeNull();
+    expect(parseCliOpArgs("dispatch_checks", { ref, items: ["git:clean"], cwd: "/" })).toBeNull();
+    expect(parseCliOpArgs("dispatch_checks", { ref, items: Array(7).fill("git:clean") })).toBeNull();
+    expect(parseCliOpResult("dispatch_checks", { checks: [{ item: "git:clean", ok: false, detail: "" }] })).toBeNull();
+  });
+
   it("keeps commands optional and validates command metadata like skills", () => {
     const row = { name: "plugin:review", description: "Review changes" };
     expect(parseCliOpResult("skills", { skills: [row] })).toEqual({ skills: [row] });
@@ -764,6 +776,7 @@ describe("parseCoreCliMessage", () => {
       interrupt: { ref },
       answer: { id: "req-1", decision: "allow", answers: { "Which one?": "A" }, message: "ok" },
       git: { ref, action: "info" },
+      dispatch_checks: { ref, items: ["git:clean", "git:pushed", "file:docs/result.md"] },
       search: { query: "部署 main", limit: 20 },
       history_image: { ref, itemId: "message", locator: `history:0:${"a".repeat(64)}` },
       attach: { ref, name: "截图.png", data: "aGk=" },
@@ -942,6 +955,15 @@ describe("parseServerMessage", () => {
       { type: "error", code: "open_elsewhere" },
       { type: "error", code: "busy", req: "r1", message: "later" },
       { type: "summary", waiting: 2, running: 0 },
+      { type: "summary", waiting: 2, running: 1, paused: true },
+      { type: "attention", needsYou: 0, unread: 0, sessions: [
+        { key, phase: "idle", since: 123, counted: false, rank: 40, pendingResult: true },
+      ] },
+      { type: "attention", needsYou: 0, unread: 1, sessions: [
+        { key, phase: "asked", since: 123, counted: false, rank: 15,
+          dispatch: { id: "d1", botId: "b1", title: "审查", status: "running", reworkCount: 0, doneWhen: ["git:clean"] } },
+      ] },
+      { type: "summary", waiting: 0, running: 0, paused: false },
       { type: "requests", key, requests: [] },
       { type: "requests", key, requests: [requestView(), requestView({ id: "r2", kind: "question", questions: QUESTIONS })] },
       { type: "request.resolved", key, id: "r1", by: "terminal" },
@@ -984,6 +1006,10 @@ describe("parseServerMessage", () => {
       { type: "summary", waiting: -1, running: 0 },
       { type: "summary", waiting: 1.5, running: 0 },
       { type: "summary", waiting: "1", running: 0 },
+      { type: "summary", waiting: 0, running: 0, paused: "yes" },
+      { type: "attention", needsYou: 0, unread: 0, sessions: [
+        { key, phase: "idle", since: 123, counted: false, rank: 40, pendingResult: "yes" },
+      ] },
       { type: "requests", key: "x", requests: [] },
       { type: "requests", key },
       { type: "requests", key, requests: [{ ...requestView(), key: "dev-2:claude:other" }] },
@@ -1160,6 +1186,8 @@ describe("features", () => {
     expect(parseCliAgentsCapability(capability)).not.toHaveProperty("features");
     expect(parseCliAgentsCapability({ ...capability, features: ["search", "attach", "search", "teleport"] })?.features).toEqual(["search", "attach"]);
     expect(parseCliAgentsCapability({ ...capability, features: "search" })).toBeNull();
+    const combined = ["accounts", "forkAt", "dispatchChecks"];
+    expect(parseCliAgentsCapability({ ...capability, features: combined })?.features).toEqual(combined);
     expect(parseCliAgentsCapability({ ...capability, features: [1] })).toBeNull();
     const parsed = parseCliAgentsCapability({ ...capability, features: ["launchOptions"] });
     expect(hasCliFeature(parsed, "launchOptions")).toBe(true);

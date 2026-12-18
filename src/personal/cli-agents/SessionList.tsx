@@ -1,7 +1,7 @@
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
+import { Archive, ArchiveRestore, CheckCheck, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { CompanionsMenu } from "./CompanionsMenu";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
@@ -12,8 +12,8 @@ import {HarnessMark} from "./tokendance/HarnessMark";
 import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 import { useReview } from "./WorkbenchReview";
 import type { BackStep } from "../android-back";
-import type { AttentionSnapshot } from "./attention";
-import { DispatchMenuItems, focusMenuItem, type DispatchActions } from "./SessionDispatch";
+import { isUnreadResult, type AttentionSnapshot, type CliAttentionPhase } from "./attention";
+import { AttentionStatus, DispatchMenuItems, focusMenuItem, type DispatchActions } from "./SessionDispatch";
 import { isLaunchKey } from "./launch-key";
 
 /** One logical-session row as the list sees it, from the review fixture or from Core. */
@@ -42,7 +42,8 @@ export interface WorkbenchActions {
 
 export interface SessionListProps extends Pick<DispatchActions, "onCancelDispatch"> {
   groups: readonly DeviceGroup[];
-  /** open dispatches per session, for the row menu's 取消派活 */
+  onReadAll?(): void;
+  /** Session state and open dispatches, without changing the user’s tree order. */
   attention?: AttentionSnapshot;
   onVisibleOrder?(keys: CliSessionKey[]): void;
   /** Directory feedback belongs below the navigation and search controls. */
@@ -95,6 +96,14 @@ interface PendingFork {
   key?: CliSessionKey;
 }
 type Action = "id"|"rename"|"fork"|"archive"|"delete";
+type AttentionFilter = "error" | "needs_you" | "decide" | "done" | "dispatched";
+const ATTENTION_FILTERS: readonly { id: AttentionFilter; label: string; matches: (phase: CliAttentionPhase | undefined) => boolean }[] = [
+  { id: "error", label: "出错", matches: (p) => p === "error" },
+  { id: "needs_you", label: "等你处理", matches: (p) => p === "needs_you" },
+  { id: "decide", label: "待你决定", matches: (p) => p === "decide" },
+  { id: "done", label: "新结果", matches: isUnreadResult },
+  { id: "dispatched", label: "派活中", matches: (p) => p === "dispatched" || p === "reviewing" },
+];
 
 const ORDER_KEY="nexagent.projectOrder", TIME_KEY="nexagent.timeSort";
 type OrderMap = Record<string, string[]>;
@@ -104,7 +113,7 @@ function readOrderMap(key:string):OrderMap{
 function writeOrderMap(key:string,order:OrderMap){try{localStorage.setItem(key,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,onCancelDispatch,onVisibleOrder}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -112,7 +121,10 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   const [earlier,setEarlier]=useState<Set<string>>(()=>new Set());
   /** lead sessions whose historical collaboration workers are expanded */
   const [teamHistoryOpen,setTeamHistoryOpen]=useState<Set<CliSessionKey>>(()=>new Set());
-  const [filter,setFilter]=useState(""),[archived,setArchived]=useState(false);
+  const [searchText,setFilter]=useState(""),[archived,setArchived]=useState(false);
+  const [statusFilter, setStatusFilter] = useState<AttentionFilter | null>(null);
+  const activeFilter = !archived && attention && statusFilter ? ATTENTION_FILTERS.find(item => item.id === statusFilter) : undefined;
+  const filter = !!(searchText || activeFilter);
   const [searchOpen,setSearchOpen]=useState(false);
   /** sessions whose conversation matches the search, with the matching line */
   const [contentHits,setContentHits]=useState<ReadonlyMap<CliSessionKey,string>>(()=>new Map());
@@ -187,7 +199,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   function toggle(id:string){setClosed(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
   function toggleEarlier(id:string){setEarlier(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
   function toggleTeamHistory(leadKey:CliSessionKey){setTeamHistoryOpen(previous=>{const next=new Set(previous);if(next.has(leadKey))next.delete(leadKey);else next.add(leadKey);return next})}
-  const query=filter.trim();
+  const query=searchText.trim();
   useEffect(()=>{
     setContentHits(new Map());
     if(!query || review)return;
@@ -198,7 +210,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     return ()=>{clearTimeout(timer);abort.abort()};
   },[query,review]);
   function toggleTime(){const next=!byTime;setByTime(next);try{localStorage.setItem(TIME_KEY,next?"1":"0")}catch{/* lasts for the page */}}
-  function closeSearch(){setSearchOpen(false);setFilter("")}
+  function closeSearch(){setSearchOpen(false);setFilter("");setStatusFilter(null)}
   useEffect(()=>{
     if(!back)return;
     back.current=()=>{if(searchOpen){closeSearch();return true}if(archived){setArchived(false);return true}return false};
@@ -363,6 +375,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   /** One session row, and under it the conversation line a content search matched. */
   function row(s:CliSessionView,has:boolean,context?:string,options?:{historyStyle?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
       visibleKeys.add(s.key);
+      const view = attention?.byKey.get(s.key);
       const asked=pending?.get(s.key)||0;
       const binding=workerBinding(s.key);
       const shown=askedSession(s,asked);
@@ -380,6 +393,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const snippet=query?contentHits.get(s.key):undefined;
       const slot:RowSlot="tree";
       const rowClass="cli-row "+(s.key===selectedKey?"is-selected":"")+(binding?" is-worker":"")+(options?.historyStyle?" is-team-history":"");
+      const rowLabel=context ? `${label(s)} · ${context}` : undefined;
       return <>
         <div className={rowClass} draggable={options?.draggable||undefined} data-dragging={options?.dragging?"1":undefined} onDragStart={options?.onDragStart} onDragEnd={options?.onDragEnd} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
           {has?twist(s.key,label(s)):<span className="na-twist"/>}
@@ -393,7 +407,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
                 if(e.key==="Enter"){e.preventDefault();void saveName(s)}
                 if(e.key==="Escape" && !saving.current){setEditing(null);setError("")}
               }}/>
-          </div> : <button type="button" className="cli-row-main" title={label(s)}
+          </div> : <button type="button" className="cli-row-main" title={label(s)} aria-label={rowLabel}
             onDoubleClick={()=>edit(s,slot)}
             onKeyDown={e=>{
               if(e.key==="F2"){e.preventDefault();edit(s,slot);return}
@@ -422,7 +436,9 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             {binding?.worker.role && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
             {status&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))?<span className="na-sr cli-chip" data-tone={tone}>{status}</span>:null}
             {context?<small className="na-row-context">{context}</small>:null}
-            {waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
+            {view && view.phase !== "idle" && view.phase !== "working" && (!waiting || view.counted)
+              ? <AttentionStatus view={view} asked={asked}/>
+              : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
               : binding && tone==="failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
               : null}
           </button>}
@@ -437,7 +453,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   /** Worth showing without opening history: live, recent, or the open session. */
   const current=(s:CliSessionView,now:number)=>{
     const shown=askedSession(s,pending?.get(s.key)||0);
-    return s.key===selectedKey || (shown.online && (shown.state==="running"||shown.state==="waiting")) || now-s.lastActivityAt<=RECENT_MS;
+    const view = attention?.byKey.get(s.key);
+    return s.key===selectedKey || view?.counted || isUnreadResult(view?.phase) || (shown.online && (shown.state==="running"||shown.state==="waiting")) || now-s.lastActivityAt<=RECENT_MS;
   };
   const actions:Record<Action,string>={rename:"重命名",fork:"创建分支",archive:"归档会话",delete:"删除会话",id:"查看会话 ID"};
   /** What a search looks at without asking the computers: names, folders, harness, role and branch. */
@@ -445,7 +462,15 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     const binding=workerBinding(s.key);
     return [label(s),project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout(s).worktree,checkout(s).branch,binding?.worker.role,binding?.worker.name,binding?.run.title].filter(Boolean).join(" ");
   };
-  const found=(s:CliSessionView,project:{label:string;root:string})=>!query||matchesTerms(haystack(s,project),query)||contentHits.has(s.key);
+  // A visible result can be acknowledged as soon as it opens. Keep that row
+  // selectable in the same filter until the user moves on.
+  const held = useRef<{ key: CliSessionKey; filter: AttentionFilter } | null>(null);
+  const matchesStatus = (key: CliSessionKey) => !activeFilter || activeFilter.matches(attention?.byKey.get(key)?.phase)
+    || (key === selectedKey && held.current?.key === key && held.current.filter === activeFilter.id);
+  useLayoutEffect(() => {
+    held.current = activeFilter && selectedKey && matchesStatus(selectedKey) ? { key: selectedKey, filter: activeFilter.id } : null;
+  });
+  const found=(s:CliSessionView,project:{label:string;root:string})=>matchesStatus(s.key) && (!query||matchesTerms(haystack(s,project),query)||contentHits.has(s.key));
   // The device may publish an unlabelled new session before the fork response identifies it.
   const visibleDuringFork=(s:CliSessionView)=>!forking || forking.known.has(s.key) ||
     s.deviceId!==forking.parent.deviceId || s.engine!==forking.parent.engine || s.cwd!==forking.parent.cwd ||
@@ -479,6 +504,9 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
   }
   const allListedSessions=groups.flatMap(({agents})=>listed(agents));
+  const filterPills = searchOpen && !archived && attention ? ATTENTION_FILTERS
+    .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
+    .filter(item => item.count || item.id === activeFilter?.id) : [];
   /** new projects to remember in front, per computer, once this render is on screen */
   const remembered:OrderMap={};
   useEffect(()=>{
@@ -508,6 +536,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     </button>}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>
       <span className="na-nav-icons">
+        {!archived && attention && attention.unread > 0 && onReadAll ?
+          <button type="button" className="icon-button na-nav-icon na-read-all" aria-label="全部已读" title="全部已读" onClick={onReadAll}><CheckCheck size={16}/></button> : null}
         {onCompanionsChange?<CompanionsMenu companionsEnabled={companionsEnabled} onCompanionsChange={onCompanionsChange}/>:null}
         {/* single device: the list has no device header, so the manager lives in the toolbar */}
         {single?<button type="button" className="icon-button na-nav-icon" aria-label="管理项目" title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(groups[0].device.id)}><AlignJustify size={16}/></button>:null}
@@ -515,13 +545,20 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         <button type="button" className="icon-button na-nav-icon" aria-pressed={searchOpen} aria-label="搜索会话" title="搜索会话" onClick={()=>{if(searchOpen)closeSearch();else{setSearchOpen(true);setTimeout(()=>searchRef.current?.focus())}}}><Search size={16}/></button>
       </span>
     </div>
-    {searchOpen&&<label className="na-search"><Search size={15}/><input ref={searchRef} aria-label="搜索会话" value={filter} placeholder="搜索会话标题或内容" onChange={e=>setFilter(e.target.value)} onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();closeSearch()}}}/>{filter?<button type="button" className="na-search-clear" aria-label="清除搜索" onClick={()=>{setFilter("");searchRef.current?.focus()}}><X size={13}/></button>:null}</label>}
+    {searchOpen&&<label className="na-search"><Search size={15}/><input ref={searchRef} aria-label="搜索会话" value={searchText} placeholder="搜索会话标题或内容" onChange={e=>setFilter(e.target.value)} onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();closeSearch()}}}/>{searchText?<button type="button" className="na-search-clear" aria-label="清除搜索" onClick={()=>{setFilter("");searchRef.current?.focus()}}><X size={13}/></button>:null}</label>}
+    {filterPills.length > 0 && <div className="na-attention-filters" role="group" aria-label="按状态筛选"
+      onKeyDown={event => { if (event.key === "Escape") { setStatusFilter(null); searchRef.current?.focus(); } }}>
+      {filterPills.map(item => <button key={item.id} type="button" data-filter={item.id} aria-pressed={activeFilter?.id === item.id}
+        onClick={() => setStatusFilter(current => current === item.id ? null : item.id)}>
+        <span>{item.label}</span><small>{item.count}</small>
+      </button>)}
+    </div>}
     {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{flat.map(s=>{
       const binding=workerBinding(s.key);
       const ctx=binding?(binding.worker.role?`协作 · ${binding.worker.role}`:"协作"):undefined;
       return <div key={s.key} className="na-node">{row(s,false,ctx)}</div>;
     })}
-      {!flat.length&&!archived?<p className="cli-empty">{query?"没有匹配的会话":"暂无会话"}</p>:null}
+      {!flat.length&&!archived?<p className="cli-empty">{filter?"没有匹配的会话":<>{groups.length===1?"这台电脑上还没有会话":"电脑上还没有会话"}{onCreate?<button type="button" className="text-button cli-empty-action" onClick={onCreate}>新建会话</button>:null}</>}</p>:null}
     </div>:groups.map(({device,agents})=>{
       const all=listed(agents);
       const grouped=groupProjects(all);
@@ -532,6 +569,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const projects=orderProjects(grouped,saved);
       const now=Date.now();
       return <section className="cli-device" key={device.id} data-single={single||undefined}>{single?null:<header>{twist(device.id,device.name)}<Monitor size={15}/><strong>{device.name}</strong><small className={device.online?"na-online":undefined}>{device.online?"在线":"离线"}</small><button className="icon-button" aria-label={"管理 "+device.name+" 的项目"} title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(device.id)}><AlignJustify size={15}/></button></header>}
+      {!projects.length&&!archived&&!filter&&(single||!closed.has(device.id))?<p className="cli-empty">这台电脑上还没有会话{device.online?<button type="button" className="text-button cli-empty-action" onClick={()=>onNew(device.id)}>新建会话</button>:null}</p>:null}
       {(single||filter||!closed.has(device.id))&&projects.map(project=>{
         const entries=project.rows;
         const id=JSON.stringify([device.id,project.key]);
@@ -567,7 +605,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       <summary><ChevronRight size={13}/>Harness 图标示例<small>{Object.keys(HARNESS_SAMPLES).length}</small></summary>
       <ul>{Object.entries(HARNESS_SAMPLES).map(([id,label])=><li key={id}><HarnessMark agentId={id} size="sm"/><span>{label}</span></li>)}</ul>
     </details>}
-    {review||wbActions?<button className="text-button na-archive-toggle" onClick={()=>setArchived(!archived)}><Archive size={14}/>{archived?"返回会话目录":"已归档"}</button>:null}
+    {review||wbActions?<button className="text-button na-archive-toggle" onClick={()=>{setStatusFilter(null);setArchived(!archived)}}><Archive size={14}/>{archived?"返回会话目录":"已归档"}</button>:null}
     {menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={focusMenuItem}
       onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setMenu(null)}}
       style={{left:Math.max(5,Math.min(menu.x-140,innerWidth-198)),top:menuTop,
@@ -651,7 +689,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
           if(value)themeVars[name]=value;
         }
       }
-      const dark=Boolean(host?.getAttribute("data-dark")==="1"||document.documentElement.getAttribute("data-dark")==="1");
+      const dark=(document.documentElement.dataset.dark??host?.getAttribute("data-dark"))==="1";
       return <ProjectManager
         deviceName={group?.device.name??""}
         projects={managed}

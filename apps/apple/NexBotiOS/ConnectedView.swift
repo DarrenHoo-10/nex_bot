@@ -5,7 +5,17 @@ import NexClientKit
 struct ConnectedView: View {
     let model: AppModel
     let workspace: WorkspaceStore
-    @State private var nav = Navigation()
+
+    var body: some View {
+        ConnectedWorkspace(model: model, workspace: workspace)
+            .id(ObjectIdentifier(workspace))
+    }
+}
+
+private struct ConnectedWorkspace: View {
+    let model: AppModel
+    let workspace: WorkspaceStore
+    @State private var nav: Navigation
     @State private var preferences = ContactPreferences()
     @State private var updater = IOSAppUpdater()
     @State private var update: ClientUpdateOffer?
@@ -17,7 +27,9 @@ struct ConnectedView: View {
     init(model: AppModel, workspace: WorkspaceStore) {
         self.model = model
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope })
+        _agents = State(initialValue: agents)
+        _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))
     }
 
     private var chatVisible: Bool {
@@ -66,8 +78,10 @@ struct ConnectedView: View {
             .onDisappear {
                 if model.workspace !== workspace {
                     agents.stop()
-                    RemoteNotifications.shared.stop()
-                    AgentNotifier.shared.disconnect()
+                    if AgentNotifier.shared.connectedWorkspace === workspace {
+                        RemoteNotifications.shared.stop()
+                        AgentNotifier.shared.disconnect()
+                    }
                 }
             }
     }
@@ -80,8 +94,9 @@ struct ConnectedView: View {
 
     private var agentStreamBoundContacts: some View {
         workspaceBoundContacts
-            .onChange(of: nav.rootTab, initial: false, handleNavTabChange)
-            .onChange(of: nav.path, initial: false, handleNavPathChange)
+            .onChange(of: nav.path) { _, next in
+                if !next.contains(.library) { nav.libraryItemID = nil }
+            }
     }
 
     private var workspaceBoundContacts: some View {
@@ -109,20 +124,19 @@ struct ConnectedView: View {
         }
     }
 
-    private func handleNavTabChange(_: Navigation.RootTab, _: Navigation.RootTab) {
-        syncAgentStream()
-    }
-
-    private func handleNavPathChange(_: [Navigation.Route], _ next: [Navigation.Route]) {
-        if !next.contains(.library) { nav.libraryItemID = nil }
-        syncAgentStream()
-    }
-
     private func handleChatVisibleChange(_: Bool, _ visible: Bool) {
         workspace.setChatVisible(visible)
     }
 
     private func handleCacheScopeChange(_ old: String?, _ new: String?) {
+        if old != nil {
+            nav.resetConversations()
+            preferences.selectedAgentID = nil
+            workspace.select(nil)
+            // Do not carry subscriptions for the old workspace into the new stream.
+            agents.stop()
+            agents.select(nil)
+        }
         if old != nil || new != nil {
             agents.invalidateCachedTranscripts(waitForScope: new == nil)
             if new != nil { syncAgentStream() }
@@ -130,17 +144,26 @@ struct ConnectedView: View {
     }
 
     private func syncPush() {
-        guard model.workspace === workspace, workspace.state != nil, let session = model.credential?.sessionId else { return }
+        guard model.workspace === workspace, workspace.state != nil,
+              AgentNotifier.shared.connectedWorkspace === workspace, let session = model.credential?.sessionId else { return }
         AgentNotifier.shared.ready(session: session)
         RemoteNotifications.shared.connect(workspace, cliEnabled: agents.notificationsOn)
     }
 
     private func configureLifecycle() {
+        guard model.workspace === workspace else { return }
+        let notifier = AgentNotifier.shared
+        if let previous = notifier.connectedWorkspace, previous !== workspace {
+            RemoteNotifications.shared.stop()
+            notifier.disconnect()
+        }
+        notifier.connectedWorkspace = workspace
         agents.installNotifier()
-        agents.onUnauthorized = {
+        agents.onUnauthorized = { [weak agents, weak workspace] in
             Task {
+                guard let workspace else { return }
                 await workspace.refresh()
-                if workspace.connection == .connected { agents.reconnect(force: true) }
+                if workspace.connection == .connected { agents?.reconnect(force: true) }
             }
         }
         nav.onSelectSplitBot = { botID in
@@ -149,25 +172,25 @@ struct ConnectedView: View {
         }
         AgentNotifier.shared.activeBotID = { nav.rootTab != .bot || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
         AgentNotifier.shared.onOpenBot = { botID in
-            nav.rootTab = .bot
-            preferences.selectedAgentID = botID
-            workspace.showLatest(botID: botID)
-            workspace.select(botID)
-            nav.openChat(botID)
+            guard model.workspace === workspace else { return }
+            nav.selectTab(.bot, target: botID)
+            if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
-            nav.rootTab = .agent
-            nav.path = []
+            guard model.workspace === workspace else { return }
             agents.start()
-            agents.select(key)
-            agents.pendingNavigationKey = key
+            nav.selectTab(.agent, target: key)
         }
-        workspace.onNotify = { title, body, botID, kind in
+        workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
+            guard let workspace, model?.workspace === workspace else { return }
             let push = RemoteNotifications.shared
             if kind == "reply" && push.enabled && !push.replyBotIDs.contains(botID) { return }
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
         Task {
+            #if DEBUG
+            guard ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_AUTOLOGIN_ACCOUNT"] == nil else { return }
+            #endif
             _ = await AgentNotifier.requestAuthorization()
             syncPush()
         }

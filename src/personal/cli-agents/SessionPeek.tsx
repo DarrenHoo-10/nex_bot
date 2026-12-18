@@ -112,6 +112,7 @@ function peekStatus(
       case "error": return { tone: "failed", label: "出错" };
       case "needs_you": return { tone: "waiting", label: asked > 1 ? `等你处理 ${asked}` : "等你处理" };
       case "decide": return { tone: "waiting", label: "待你决定" };
+      case "asked": return { tone: "done", label: "在问你" };
       case "done": return { tone: "done", label: "新结果" };
       case "working": return { tone: "running", label: "运行中" };
       case "dispatched": {
@@ -148,10 +149,10 @@ function readThemeVars(anchor: HTMLElement | null): { vars: CSSProperties; dark:
       if (value) vars[name] = value;
     }
   }
-  const dark = Boolean(
-    host?.getAttribute("data-dark") === "1" ||
-    (typeof document !== "undefined" && document.documentElement.getAttribute("data-dark") === "1"),
-  );
+  const dark = (
+    (typeof document !== "undefined" ? document.documentElement.dataset.dark : undefined) ??
+    host?.getAttribute("data-dark")
+  ) === "1";
   return { vars: vars as CSSProperties, dark };
 }
 

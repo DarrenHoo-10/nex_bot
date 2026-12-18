@@ -210,6 +210,29 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(store.selectedBotID, "b1", "falls back to the first bot")
     }
 
+    func testStreamingPresenceAcrossDeltasSnapshotsAndReset() {
+        let store = makeStore(StubCore())
+        let conversation = store.conversation(for: "b1")
+        let sync = SyncIdentity(coreId: "core", bootId: "boot")
+        XCTAssertFalse(conversation.hasStreamingReplies)
+        XCTAssertTrue(conversation.appendLiveReply(taskID: "t", offset: 0, text: "🙂"))
+        XCTAssertTrue(conversation.hasStreamingReplies)
+        XCTAssertTrue(conversation.appendLiveReply(taskID: "t", offset: 2, text: "追加"))
+        XCTAssertFalse(conversation.appendLiveReply(taskID: "t", offset: 8, text: "跳过"))
+        let first = StreamingText(taskId: "t", text: "🙂追加")
+        let second = StreamingText(taskId: "other", text: "另一条")
+        let done = AgentMessage(row: ["role": .string("assistant"), "task_id": .string("t"), "content": .string(" 🙂追加\n")])
+        conversation.commit([done], sync: sync, streaming: [first, second], hasOlder: false)
+        XCTAssertEqual(conversation.streaming, [second])
+        XCTAssertTrue(conversation.hasStreamingReplies)
+        conversation.commit([done], sync: sync, streaming: [], hasOlder: false)
+        XCTAssertFalse(conversation.hasStreamingReplies)
+        conversation.commit([], sync: sync, streaming: [first], hasOlder: false)
+        XCTAssertTrue(conversation.hasStreamingReplies)
+        conversation.reset()
+        XCTAssertFalse(conversation.hasStreamingReplies)
+    }
+
     func testCommittedReplyDropsIdenticalStreaming() async throws {
         let core = StubCore()
         core.handle { request in

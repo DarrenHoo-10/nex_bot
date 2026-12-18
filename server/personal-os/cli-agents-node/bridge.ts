@@ -79,6 +79,7 @@ import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue
 import { inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
 import { compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
 import { CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
+import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
@@ -2160,6 +2161,8 @@ export class CliAgentBridge {
         return this.exclusive(message.args.ref, () => this.opInterrupt(message.args), true);
       case "answer":
         return this.opAnswer(args as CliOpArgs["answer"], budget);
+      case "dispatch_checks":
+        return dispatchChecks(this.session(message.args.ref).cwd, message.args.items, { env: this.options.env });
       case "git":
         return this.opGit(args as CliOpArgs["git"]);
       case "search":
@@ -4161,7 +4164,10 @@ export class CliAgentBridge {
     if (this.codexQuestions.owns(args.id)) return this.answerCodexQuestion(args, Date.now() + budget);
     if (this.screens.owns(args.id)) {
       try {
-        return { outcome: await this.screens.answer(args, Date.now() + budget) };
+        const outcome = await this.screens.answer(args, Date.now() + budget);
+        // A terminal permission can have the same tool name as a Claude hook. Only the bridge knows
+        // that this dialog accepted keys alone, so Core must deliver any card guidance separately.
+        return { outcome: args.decision === "deny" && args.message ? "denied_without_reason" : outcome };
       } catch (error) {
         if (error instanceof ScreenPromptError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
         throw error;

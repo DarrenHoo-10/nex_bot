@@ -229,6 +229,69 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertFalse(CliTranscript.shouldLoadEarlierTurns(page.items, pages: 0))
     }
 
+    func testLiveReplyReuseTracksHeaderAndSameLengthEdits() throws {
+        let page = try decode(CliItemsPage.self, [
+            "view": "conversation", "epoch": 1, "more": false,
+            "items": [
+                ["id": "h", "kind": "user", "ts": 1, "text": "旧", "turnId": "first",
+                 "turnInfo": ["state": "ended", "startedAt": 1, "hasDetails": false, "revision": "done"]],
+                ["id": "u", "kind": "user", "ts": 2, "text": "问题", "turnId": "last",
+                 "turnInfo": ["state": "running", "startedAt": 2, "hasDetails": true, "revision": "r1"]],
+                ["id": "a", "kind": "assistant", "ts": 3, "seq": 3, "text": "甲", "turnId": "last"]
+            ]
+        ])
+        let previous = page.items
+        let last = try XCTUnwrap(CliTranscript.conversation(previous, active: true).last)
+        var items = previous
+        items[1].turnInfo?.revision = "r2"
+        items[1].turnInfo?.pages = ["/index.html"]
+        items[2].text = "乙"
+        func update() -> CliConversationTurn? {
+            CliTranscript.updatedLiveReply(last, previous: previous, items: items, active: true)
+        }
+        let updated = try XCTUnwrap(update())
+        let full = try XCTUnwrap(CliTranscript.conversation(items, active: true).last)
+        XCTAssertEqual(updated.items, full.items)
+        XCTAssertEqual(updated.info, full.info)
+        XCTAssertEqual(updated.conclusion?.text, "乙")
+        items[0].text = "改"
+        XCTAssertNil(update())
+        items[0] = previous[0]
+        items[1].images = ["photo"]
+        XCTAssertNil(update())
+        items[1] = previous[1]
+        items[1].turnInfo?.state = .ended
+        XCTAssertNil(update())
+        items[1] = previous[1]
+        items[2].replyPhase = "final"
+        XCTAssertNil(update())
+        items.removeFirst()
+        XCTAssertNil(update())
+    }
+
+    func testClassicLiveReplyReuseKeepsDetailsAndRejectsBoundaryChanges() throws {
+        let previous = [
+            CliItem(id: "old", ts: 1, kind: .user, text: "之前"),
+            CliItem(id: "start", ts: 2, kind: .turn, phase: .started),
+            CliItem(id: "u", ts: 3, kind: .user, text: "问题"),
+            CliItem(id: "a", ts: 4, kind: .assistant, text: "回")
+        ]
+        let last = try XCTUnwrap(CliTranscript.conversation(previous, active: true).last)
+        var next = previous
+        next[3].text += "复"
+        next[3].ts += 1
+        let update = try XCTUnwrap(CliTranscript.updatedLiveReply(last, previous: previous, items: next, active: true))
+        let full = try XCTUnwrap(CliTranscript.conversation(next, active: true).last)
+        XCTAssertEqual(update.items, full.items)
+        XCTAssertEqual(update.localDetails, full.localDetails)
+        XCTAssertEqual(update.info, full.info)
+        XCTAssertNil(CliTranscript.updatedLiveReply(last, previous: previous, items: next, active: false))
+        next[3].text = " "
+        XCTAssertNil(CliTranscript.updatedLiveReply(last, previous: previous, items: next, active: true))
+        next[3] = CliItem(id: "a", ts: 5, kind: .tool, name: "Read")
+        XCTAssertNil(CliTranscript.updatedLiveReply(last, previous: previous, items: next, active: true))
+    }
+
     func testPendingQueueFollowsTheStreamAsItMovesToAPreview() throws {
         let page = try decode(CliItemsPage.self, [
             "view": "conversation", "epoch": 1, "more": false,
@@ -271,7 +334,7 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliTranscript.parseSentAnnotations(turn.items[2].text).annotations.first?.body, "换个方向")
     }
 
-    func testClassicRunningTurnPromotesOneReplyOrMovesItOutOfChat() {
+    func testClassicRunningTurnKeepsLiveTextAndHidesToolDetails() {
         let prompt = CliItem(id: "u", ts: 1, kind: .user, text: "看看")
         let maybe = CliItem(id: "a", ts: 2, kind: .assistant, text: "已完成检查")
         let tool = CliItem(id: "t", ts: 3, kind: .tool, name: "Bash", input: "private input")
@@ -286,8 +349,9 @@ final class CliAgentsTests: XCTestCase {
         var latest = CliItem(id: "p", ts: 5, kind: .assistant, text: "正在修复")
         latest.replyPhase = "commentary"
         let live = CliTranscript.conversation([prompt, maybe, tool, thinking, latest], active: true).first
-        XCTAssertEqual(live?.items.map(\.id), ["u"])
-        XCTAssertEqual(live?.preview, "正在修复")
+        XCTAssertEqual(live?.items.map(\.id), ["u", "a", "p"])
+        XCTAssertEqual(live?.items.last?.text, "正在修复")
+        XCTAssertNil(live?.preview)
         XCTAssertEqual(live?.localDetails?.map(\.id), ["a", "t", "h", "p"])
         let error = CliItem(id: "e", ts: 6, kind: .notice, text: "电脑离线", level: .error)
         let failed = CliTranscript.conversation([prompt, maybe, tool, thinking, latest, error], active: false).first
@@ -355,7 +419,7 @@ final class CliAgentsTests: XCTestCase {
     }
 
     func testHTTPStatusWordingWithoutServerText() {
-        XCTAssertEqual(CoreClient.httpError(status: 502, data: Data("<html><h1>502 Bad Gateway</h1></html>".utf8)).message, "服务暂时不可用，可能正在更新，请稍后重试")
+        XCTAssertEqual(CoreClient.httpError(status: 502, data: Data("<html><h1>502 Bad Gateway</h1></html>".utf8)).message, "网关连接异常（502），请稍后重试")
         XCTAssertEqual(CoreClient.httpError(status: 400, data: Data(#"{"error":"名称不能为空"}"#.utf8)).message, "名称不能为空")
     }
 
@@ -639,6 +703,19 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertTrue(guarded.kept)
         XCTAssertEqual(guarded.items.map(\.id), ["u0", "t1", "u2"], "stale mid-history reset does not drop newer user turns")
         XCTAssertEqual(CliTranscript.prepend([item("c", 3, text: "shown")], [item("a", 1), item("c", 3, text: "old")]).map(\.text), ["", "shown"])
+    }
+
+    func testSingleItemDeltaPreservesOrderingAndPageState() {
+        let first = CliItem(id: "u", ts: 1, kind: .user, text: "问题", seq: 10)
+        var answer = CliItem(id: "a", ts: 2, kind: .assistant, text: "回", seq: 20)
+        let base = CliTranscript.SyncState(epoch: 1, items: [first, answer], more: true)
+        answer.text = "回复"
+        let updated = CliTranscript.applyDelta(base, items: [answer], epoch: 2, more: false)
+        XCTAssertEqual(updated, .init(epoch: 2, items: [first, answer], more: false))
+        XCTAssertEqual(CliTranscript.applyDelta(updated, items: [answer]), updated)
+        XCTAssertEqual(CliTranscript.applyDelta(base, items: [answer], removeIds: ["u"]).items, [answer])
+        answer.seq = 5
+        XCTAssertEqual(CliTranscript.applyDelta(base, items: [answer]).items, [answer, first])
     }
 
     func testEpochSeqSync() {
@@ -937,6 +1014,11 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(answer?["answers"] as? [String: String], ["选哪个": "甲, 丙"])
         try await client.cliAnswer(id: "r2", decision: .deny)
         XCTAssertNil(core.recorded("/api/cli-agents/answer").last?.json["answers"], "no answers key for a plain decision")
+        for decision in [CliDecision.discuss, .skip] {
+            try await client.cliAnswer(id: "r3", decision: decision, answers: ["选哪个": "草稿"], always: true)
+            let exit = try XCTUnwrap(core.recorded("/api/cli-agents/answer").last?.json)
+            XCTAssertEqual(exit as? [String: String], ["id": "r3", "decision": decision.rawValue])
+        }
         let fork = try await client.cliFork(key: "k", botId: "b1")
         XCTAssertEqual(fork, CliForkResult(botId: "b1", conversationId: "c1"))
         let supervision = try await client.cliSupervision()
@@ -1035,5 +1117,56 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(parsedMixed.text, "请按注释修改\n\n附件：a.txt\n/tmp/a.txt")
         XCTAssertEqual(parsedMixed.annotations, [CliSentAnnotation(quote: "第一行\n第二行", body: "改成简洁文案")])
         XCTAssertEqual(CliTranscript.summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar"), "请按注释修改 · 1 条注释")
+    }
+
+    func testAutomationPauseRoutesAndProtocolDecoding() async throws {
+        final class PauseBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var paused: Bool {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let core = StubCore()
+        let state = PauseBox()
+        core.handle { r in
+            switch (r.method, r.path) {
+            case ("GET", "/api/cli-agents"):
+                return .json(["devices": [], "sessions": [], "requests": [], "paused": state.paused])
+            case ("GET", "/api/cli-agents/pause"):
+                return .json(["paused": state.paused])
+            case ("PUT", "/api/cli-agents/pause"):
+                if let next = r.json["paused"] as? Bool { state.paused = next }
+                return .json(["paused": state.paused])
+            default:
+                return .json(["error": "unhandled"], status: 404)
+            }
+        }
+        let client = core.client(token: "tok")
+        let initialPaused = try await client.cliPauseState()
+        XCTAssertEqual(initialPaused, false)
+        let pausedAfterSet = try await client.cliSetPaused(true)
+        XCTAssertEqual(pausedAfterSet, true)
+        XCTAssertEqual(core.recorded("/api/cli-agents/pause").last?.method, "PUT")
+        XCTAssertEqual(core.recorded("/api/cli-agents/pause").last?.json["paused"] as? Bool, true)
+        let snapshot = try await client.cliSnapshot()
+        XCTAssertEqual(snapshot.paused, true)
+        let pausedAfterResume = try await client.cliSetPaused(false)
+        XCTAssertEqual(pausedAfterResume, false)
+
+        let summaryWithPause = try JSONSerialization.data(withJSONObject: ["type": "summary", "waiting": 1, "running": 2, "paused": true])
+        if case .summary(let waiting, let running, let paused)? = CliServerMessage.parse(summaryWithPause) {
+            XCTAssertEqual(waiting, 1)
+            XCTAssertEqual(running, 2)
+            XCTAssertEqual(paused, true)
+        } else {
+            XCTFail("expected summary with paused")
+        }
+
+        let stateSummary = try decode(CliAgentsSummary.self, ["waiting": 0, "running": 1, "needsYou": 0, "paused": true])
+        XCTAssertEqual(stateSummary.paused, true)
+
+        XCTAssertEqual(CliTeamBriefing.stripFraming("[来自协作 Team，不是用户本人]\n正文内容"), "正文内容")
     }
 }

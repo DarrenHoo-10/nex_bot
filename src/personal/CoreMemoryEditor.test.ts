@@ -2,6 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { chooseOption } from "./ui/select-test-utils";
 import type { CoreView } from "./CoreMemoryEditor";
 
 const f = vi.hoisted(() => ({ api: vi.fn() }));
@@ -48,7 +49,7 @@ it("shows the stored lines of the chosen assistant and of the workspace, with th
   expect(host.querySelector("p")).toBeNull();
   // Another assistant loads its own memory.
   f.api.mockResolvedValue({ ...initial, bot: { version: 0, content: { about: [], topics: [] } } });
-  await act(async () => { const select = host.querySelector<HTMLSelectElement>("select")!; select.value = "b2"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await chooseOption(host, "b2");
   expect(f.api).toHaveBeenLastCalledWith("memory/core?botId=b2");
   expect(area(form("助手乙"), "about").value).toBe("");
 });

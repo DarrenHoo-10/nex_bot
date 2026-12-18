@@ -2,6 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeTermFrame, TERM_OUTPUT } from "../../../shared/cli-agent-frames";
 import type { CliStatsQuotasResponse } from "../../../shared/cli-stats";
 import { CliApiError, type CliQueue, type CliQueueEntry } from "./api";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, rememberSentPreview } from "../local-content-cache";
@@ -22,6 +23,7 @@ const fixture = vi.hoisted(() => ({
   fetchSessionSummary: vi.fn(),
   startSession: vi.fn(),
   continueSession: vi.fn(),
+  materializeHandoff: vi.fn(),
   sendMessage: vi.fn(),
   answerRequest: vi.fn(),
   stopSession: vi.fn(),
@@ -49,10 +51,33 @@ const fixture = vi.hoisted(() => ({
   uploadAttachment: vi.fn(),
   fetchStatsOverview: vi.fn(),
   fetchStatsQuotas: vi.fn(),
+  setAutomationPause: vi.fn(),
 }));
 
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
 vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", null, value) }));
+// Exercise the real browser stream and terminal lifecycle without loading a canvas.
+vi.mock("./terminal-cjk", () => ({ BASE_TERMINAL_FONT_STACK: "monospace", cjkFontStack: () => null, terminalFontReady: () => {} }));
+vi.mock("@xterm/xterm", () => ({
+  Terminal: class {
+    options = {};
+    loadAddon() {}
+    open() {}
+    onData() {}
+    onBinary() {}
+    reset() {}
+    resize() {}
+    focus() {}
+    write(_data: Uint8Array, done: () => void) { done(); }
+    dispose() {}
+  },
+}));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { proposeDimensions() { return { cols: 100, rows: 30 }; } fit() {} } }));
+vi.mock("@xterm/addon-unicode-graphemes", () => ({ UnicodeGraphemesAddon: class {} }));
+vi.mock("@xterm/addon-search", () => ({ SearchAddon: class {} }));
+vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
+vi.mock("@xterm/addon-clipboard", () => ({ ClipboardAddon: class {} }));
+vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 import { CliAgentsWorkspace, type CliAgentsWorkspaceProps } from "./CliAgentsWorkspace";
 
@@ -132,6 +157,7 @@ beforeEach(() => {
   fixture.fetchStatsQuotas.mockReset();
   fixture.fetchStatsQuotas.mockResolvedValue({ configured: false, devices: [] });
   for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "compactSession", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "uploadAttachment", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
+  fixture.materializeHandoff.mockReset();
   fixture.answerRequest.mockReset().mockResolvedValue({ outcome: "ok" });
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
@@ -144,6 +170,8 @@ beforeEach(() => {
   fixture.sendMessage.mockResolvedValue({});
   fixture.stopSession.mockResolvedValue({ outcome: "ok" });
   fixture.hideSession.mockResolvedValue({});
+  fixture.setAutomationPause.mockReset();
+  fixture.setAutomationPause.mockImplementation(async (paused: boolean) => ({ paused }));
   socket = new FakeSocket();
   stream = new CliStream({ url: "ws://test", createSocket: () => socket });
   container = document.createElement("div");
@@ -185,12 +213,12 @@ describe("Agent attention snapshots", () => {
   };
   const recent = Date.now();
   const row = (title: string, order = 0) => session({ title, nativeId: "attention-" + order, lastActivityAt: recent - order });
-  const ranks = { error: 0, needs_you: 10, decide: 11, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
+  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
   function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
-    return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] < 20, ...extra };
+    return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
   }
   const push = (...sessions: CliAttentionView[]) => act(async () => socket.push({
-    type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done").length,
+    type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done" || s.phase === "asked").length,
   }));
   const post = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{"ok":true}'));
   const bodies = (path: string) => post.mock.calls.filter(([url, init]) => url === "/api/" + path && init?.method === "POST")
@@ -203,8 +231,8 @@ describe("Agent attention snapshots", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); });
 
-  it("shows no 进行中 section and no Bot or phase marks on rows after attention arrives", async () => {
-    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲"].map(row);
+  it("keeps attention on the original rows with no duplicate section or owner marks", async () => {
+    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲", "返修", "验收"].map(row);
     rows[4].state = "running";
     rows[1].state = "waiting";
     await mount({ devices: [device()], sessions: rows }, undefined, { bots });
@@ -213,23 +241,81 @@ describe("Agent attention snapshots", () => {
       view(rows[0], "error"), view(rows[1], "needs_you"),
       view(rows[2], "decide", { dispatch: { ...dispatch, status: "needs_user", question: "继续吗？" } }),
       view(rows[3], "done"), view(rows[4], "working"), view(rows[5], "dispatched", { dispatch }),
-      view(rows[6], "idle"),
+      view(rows[6], "idle"), view(rows[7], "dispatched", { dispatch: { ...dispatch, reworkCount: 1 } }),
+      view(rows[8], "reviewing", { dispatch }),
     );
     expect(container.querySelector(".na-active")).toBeNull();
     expect(text()).not.toContain("进行中");
+    const item = (title: string) => container.querySelector('.cli-device .cli-row-main[title="' + title + '"]')!;
+    for (const [title, tone, label] of [
+      ["故障", "failed", "出错"], ["待处理", "waiting", "等你处理"], ["决策", "waiting", "待你决定"],
+      ["执行", "bot", "派活中"], ["返修", "bot", "返工 1/2"], ["验收", "muted", "待验收"],
+    ]) expect(item(title).querySelector(`.cli-waiting-tag[data-tone="${tone}"]`)?.textContent).toBe(label);
+    expect(item("运行").querySelector(".cli-waiting-tag")).toBeNull();
+    expect(item("完成").querySelector('[aria-label="有新结果"]')).toBeTruthy();
+    expect(container.querySelectorAll(".cli-device .cli-row")).toHaveLength(rows.length);
+    await click(button("全部已读"));
+    expect(bodies("cli-agents/seen")).toEqual([{ all: true }]);
+    await push();
     expect(container.querySelector(".na-owner-avatar")).toBeNull();
     expect(container.querySelector('[aria-label="有新结果"]')).toBeNull();
     expect(container.querySelector('.cli-waiting-tag[data-tone="bot"]')).toBeNull();
     expect(button("全部已读")).toBeNull();
   });
-  it("does not mark results seen when a focused pane shows them", async () => {
+  it("acknowledges visible results only while the session pane is focused", async () => {
     const s = row("结果");
+    await mount({ devices: [device()], sessions: [s] }, s.key, { sidebarList: false });
+    await act(async () => socket.open());
+    const done = view(s, "done");
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await push(done);
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    await click(container.querySelector(".cli-device .cli-row-main"));
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    visibility.mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await push(done);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await click(button("返回会话列表"));
+    await click(container.querySelector(".cli-device .cli-row-main"));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    await push(view(s, "needs_you", { since: 200 }));
+    await push(view(s, "error", { since: 300 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    await push(view(s, "asked", { since: 400 }));
+    await push(view(s, "asked", { since: 400 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }, { key: s.key }]);
+  });
+
+  it("acknowledges a silent pending result only in a focused pane and shares its seen token", async () => {
+    const s = row("前台会话");
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push(view(s, "idle", { pendingResult: true }));
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    await push(view(s, "error"));
+    await push(view(s, "idle", { since: 200 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+  });
+
+  it("retries a failed seen on the next focus without an error banner", async () => {
+    const s = row("重试");
     await mount({ devices: [device()], sessions: [s] }, s.key);
     await act(async () => socket.open());
     vi.mocked(document.hasFocus).mockReturnValue(true);
+    post.mockRejectedValueOnce(new Error("offline"));
     await push(view(s, "done"));
+    expect(container.querySelector(".cli-banner")).toBeNull();
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    expect(bodies("cli-agents/seen")).toEqual([]);
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
   });
 
   it("starts reporting the main draft only when the connected Core supports attention", async () => {
@@ -419,8 +505,9 @@ describe("Agent attention snapshots", () => {
     await click(button("取消派活", bar));
     expect(container.querySelector("dialog")?.textContent).toContain("取消派活「核对导航」？");
     expect(bodies("bots/dispatches/cancel")).toEqual([]);
+    await push(view(s, "dispatched", { dispatch: { ...dispatch, id: "d2" } }));
     await click(button("确认", container.querySelector("dialog")!));
-    expect(bodies("bots/dispatches/cancel")).toEqual([{ key: s.key }]);
+    expect(bodies("bots/dispatches/cancel")).toEqual([{ id: dispatch.id }]);
     await push(view(s, "idle"));
     expect(container.querySelector(".na-owner")).toBeNull();
   });
@@ -436,7 +523,7 @@ describe("Agent attention snapshots", () => {
     post.mockResolvedValueOnce(new Response('{"error":"取消失败"}', { status: 400 }));
     await click(button("取消派活", menu()));
     await click(button("确认", container.querySelector("dialog")!));
-    expect(bodies("bots/dispatches/cancel")).toEqual([{ key: s.key }]);
+    expect(bodies("bots/dispatches/cancel")).toEqual([{ id: dispatch.id }]);
     expect(container.querySelector(".cli-banner")?.textContent).toContain("取消失败");
   });
 
@@ -1594,7 +1681,9 @@ describe("session pane", () => {
     expect(first.open).toBe(true);
     expect(first.textContent).toContain("完成");
     expect(details.querySelectorAll("details")).toHaveLength(2);
-    expect(transcript().querySelector(".na-working-preview")?.textContent).toBe("变更已确认");
+    // Live legacy segments now stay inline. Do not duplicate them in the activity preview.
+    expect(transcript().textContent?.match(/变更已确认/g)).toHaveLength(1);
+    expect(transcript().querySelector(".na-working-preview")).toBeNull();
     expect(transcript().querySelector("details")).toBeNull();
     expect(fixture.fetchTurnDetails).not.toHaveBeenCalled();
   });
@@ -2098,7 +2187,189 @@ it("opens attachable sessions directly in chat without subscribing to terminal o
   expect(container.querySelector(".cli-transcript")).not.toBeNull();
   expect(container.querySelector(".cli-composer textarea")).not.toBeNull();
   expect(container.querySelector(".cli-pane [role=tablist]")).toBeNull();
+  expect(container.querySelector('.cli-view-switch [data-value="chat"]')?.getAttribute("aria-pressed")).toBe("true");
+  expect(container.querySelector(".cli-term")).toBeNull();
   expect(socket.messages().some(message => message.type === "term.open")).toBe(false);
+});
+
+describe("main session terminal", () => {
+  const segment = (view: "chat" | "terminal") => container.querySelector<HTMLButtonElement>(`.cli-view-switch [data-value="${view}"]`)!;
+  const opens = () => socket.messages().filter(message => message.type === "term.open");
+  const closes = () => socket.messages().filter(message => message.type === "term.close");
+  const waitForOpen = async (count: number) => {
+    await vi.waitFor(async () => {
+      await flush();
+      expect(opens()).toHaveLength(count);
+    });
+  };
+  const accept = (sid: number, frame = true) => act(async () => {
+    const { req, observe } = opens().at(-1);
+    socket.push({ type: "term.opened", req, sid, cols: 100, rows: 30, observe });
+    if (frame) socket.onmessage?.({ data: encodeTermFrame(TERM_OUTPUT, sid, new Uint8Array([65])) });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("starts a pending account handoff once and opens the replacement terminal in the main pane", async () => {
+    const from = session({ title: "切换账号", state: "stopped", terminal: undefined });
+    const to = session({ nativeId: "new-account" });
+    const logical = { id: "wb", sessionKey: from.key, cwd: from.cwd, kind: "main", title: from.title,
+      archived: false, deleted: false, version: 1, createdAt: 1, updatedAt: 1, hasPendingHandoff: true };
+    let finish!: (result: { key: string }) => void;
+    fixture.materializeHandoff.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    await mount({ devices: [device()], sessions: [from, to], workbench: [logical] }, from.key);
+    await act(async () => socket.open());
+    expect(segment("terminal").disabled).toBe(false);
+    await click(segment("terminal"));
+    await click(segment("terminal"));
+    expect(fixture.materializeHandoff).toHaveBeenCalledTimes(1);
+    expect(fixture.materializeHandoff.mock.calls[0][0]).toBe(from.key);
+    expect(opens()).toHaveLength(0);
+    await act(async () => { socket.push({ type: "workbench",
+      sessions: [{ ...logical, sessionKey: to.key, hasPendingHandoff: false, version: 2 }] }); });
+    await act(async () => { finish({ key: to.key }); });
+    await waitForOpen(1);
+    expect(opens()[0]).toMatchObject({ key: to.key });
+    expect(container.querySelector(".cli-content .cli-term")).toBeTruthy();
+    expect(container.querySelector(".na-side")).toBeNull();
+  });
+
+  it.each(["MacIntel", "Win32"])("toggles in place on %s and releases only when chat goes into the background", async platform => {
+    const mac = platform === "MacIntel";
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const setVisibility = (value: DocumentVisibilityState) => act(async () => {
+      visibility.mockReturnValue(value);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const toggle = (extra: KeyboardEventInit = {}) => act(async () => {
+      const key = new KeyboardEvent("keydown", { key: "j", ctrlKey: !mac, metaKey: mac, bubbles: true, cancelable: true, ...extra });
+      (container.querySelector(".cli-term") ?? window).dispatchEvent(key);
+    });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    await act(async () => socket.open());
+    expect(segment("terminal").title).toBe(mac ? "终端 ⌘J" : "终端 Ctrl+J");
+    await toggle({ shiftKey: true });
+    expect(container.querySelector(".cli-term")).toBeNull();
+    const input = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+    await typeText(input, "保留草稿");
+    await toggle();
+    await waitForOpen(1);
+    expect(opens()[0]).toMatchObject({ observe: false, key: session().key });
+    await accept(7);
+    const terminal = container.querySelector(".cli-content .cli-term")!;
+    expect(terminal.getAttribute("data-status")).toBe("controlling");
+    expect(container.querySelector(".na-side")).toBeNull();
+    expect(input.closest("[inert]")).not.toBeNull();
+    await setVisibility("hidden");
+    await setVisibility("visible");
+    await toggle();
+    expect(input.closest("[inert]")).toBeNull();
+    expect(input.value).toBe("保留草稿");
+    expect(terminal.hasAttribute("inert")).toBe(true);
+    await click(segment("terminal"));
+    expect(container.querySelector(".cli-term")).toBe(terminal);
+    expect(opens()).toHaveLength(1);
+    expect(closes()).toHaveLength(0);
+    await click(segment("chat"));
+    await setVisibility("hidden");
+    expect(container.querySelector(".cli-term")).toBeNull();
+    expect(closes()).toEqual([{ type: "term.close", sid: 7 }]);
+    await setVisibility("visible");
+    expect(opens()).toHaveLength(1);
+  });
+
+  it("uses the same view from Git, restores observe mode and releases on session change or leaving Agent", async () => {
+    const first = session(), second = session({ nativeId: "s2", title: "写测试" });
+    localStorage.setItem("nexagent.terminal.keyBar", "1");
+    const media = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation(query => media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    await mount({ devices: [device()], sessions: [first, second] }, first.key);
+    await act(async () => socket.open());
+    await click(button("Git 工作区"));
+    await click(button("打开远程终端"));
+    await waitForOpen(1);
+    await accept(8);
+    expect(segment("terminal").getAttribute("aria-pressed")).toBe("true");
+    expect(container.querySelector(".na-workspace-layer[data-open=true]")).toBeNull();
+    expect(container.querySelector(".cli-term-keybar")).not.toBeNull();
+    expect(container.querySelector(".cli-term-keybar-row > [data-term-shortcuts-trigger]")).not.toBeNull();
+    await click(button("只看"));
+    expect(opens().at(-1).observe).toBe(true);
+    const viewport = container.querySelector<HTMLElement>(".cli-term-viewport")!;
+    Object.defineProperty(viewport, "clientWidth", { value: 370 });
+    const screen = document.createElement("div");
+    screen.className = "xterm-screen";
+    Object.defineProperty(screen, "offsetWidth", { value: 1000 });
+    viewport.querySelector(".cli-term-scale")!.append(screen);
+    await accept(9);
+    expect(container.querySelector(".cli-term-keybar")).toBeNull();
+    expect(Number(viewport.style.getPropertyValue("--term-scale"))).toBeCloseTo(9 / 14);
+    expect(container.querySelector(".cli-term-scroll-hint")?.textContent).toBe("左右滑动查看完整画面");
+    await click(container.querySelector('.cli-row-main[title="写测试"]'));
+    expect(closes()).toContainEqual({ type: "term.close", sid: 9 });
+    expect(container.querySelector(".cli-term")).toBeNull();
+    await click(container.querySelector('.cli-row-main[title="修复登录"]'));
+    await waitForOpen(3);
+    expect(opens().at(-1)).toMatchObject({ key: first.key, observe: true });
+    await accept(10);
+    await act(async () => root.render(createElement(CliAgentsWorkspace, { sidebar: null, dark: false, collapsed: false, stream, active: false })));
+    expect(closes()).toContainEqual({ type: "term.close", sid: 10 });
+  });
+
+  it("abandons a pending open when switching sessions and closes a late acknowledgment", async () => {
+    await mount({ devices: [device()], sessions: [session(), session({ nativeId: "s2", title: "写测试" })] }, session().key);
+    await act(async () => socket.open());
+    await click(segment("terminal"));
+    await waitForOpen(1);
+    await click(container.querySelector('.cli-row-main[title="写测试"]'));
+    await accept(14, false);
+    expect(closes()).toEqual([{ type: "term.close", sid: 14 }]);
+    expect(container.querySelector(".cli-term")).toBeNull();
+  });
+
+  it("waits for terminal bytes, times out, and retries with a new request", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    await act(async () => socket.open());
+    await click(segment("terminal"));
+    await waitForOpen(1);
+    await accept(11);
+    vi.useFakeTimers();
+    await click(button("重新连接", container.querySelector(".cli-term")!));
+    await accept(12, false);
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const banner = () => container.querySelector(".cli-term-banner");
+    await advance(3999);
+    expect(banner()).toBeNull();
+    await advance(1);
+    expect(banner()?.textContent).toContain("电脑还没响应 · 已等 4 秒");
+    await advance(1000);
+    expect(banner()?.textContent).toContain("已等 5 秒");
+    await advance(5000);
+    expect(banner()?.textContent).toContain("连接超时：电脑可能离线或休眠");
+    expect(container.querySelector('.cli-term-host[data-stale="1"]')).not.toBeNull();
+    expect(closes()).toContainEqual({ type: "term.close", sid: 12 });
+    await click(button("重试", banner()!));
+    expect(opens()).toHaveLength(3);
+    await accept(13);
+    await advance(11000);
+    expect(banner()).toBeNull();
+    expect(closes()).not.toContainEqual({ type: "term.close", sid: 13 });
+  });
+
+  it.each([
+    [session({ online: false }), "电脑离线"],
+    [session({ state: "stopped" }), "会话已停止"],
+    [session({ terminal: undefined }), "这个会话不在 NexBot 管理的终端里运行"],
+  ] as const)("disables unavailable sessions %o with reason %s", async (row, reason) => {
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    expect(segment("terminal").disabled).toBe(true);
+    expect(segment("terminal").title).toBe(reason);
+    await click(segment("terminal"));
+    expect(container.querySelector(".cli-term")).toBeNull();
+  });
 });
 
 describe("new session", () => {
@@ -3026,5 +3297,27 @@ describe("side chats from Core", () => {
 
     await mount({ devices: [device()], sessions: [session()] }, undefined, { canViewTimeline: true });
     expect(container.querySelector(".na-timeline-entry")?.textContent).toContain("时间线");
+  });
+
+  it("shows the top pause banner when automation is paused via summary push and resumes on click", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
+
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "summary", waiting: 0, running: 0, paused: true });
+    });
+    await flush();
+
+    const banner = container.querySelector(".cli-pause-banner");
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain("已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。");
+    const resumeBtn = button("恢复", banner!);
+    expect(resumeBtn).not.toBeNull();
+
+    await click(resumeBtn);
+    await flush();
+    expect(fixture.setAutomationPause).toHaveBeenCalledWith(false);
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
   });
 });

@@ -5,6 +5,7 @@ import {
   CLI_ERROR_TEXT,
   isCliErrorCode,
   summarizeUserMessage,
+  type CliDispatchLink,
   type CliEngine,
   type CliRequestView,
   type CliSessionKey,
@@ -25,8 +26,10 @@ import {
   type CliBoardTaskStatus,
   type CliBoardWaitingItem,
 } from "../../../shared/cli-board.ts";
+import { parseDispatchChecks } from "../../../shared/cli-dispatch.ts";
 import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import type { CoreStore, Row } from "../store.ts";
+import { teamDispatchLink, UNCLAIMED_TEAM_RUN } from "./team-links.ts";
 import type { CliAttention } from "./attention.ts";
 import { CORE_REQUEST_PREFIX, type CliAgentHub } from "./hub.ts";
 
@@ -220,14 +223,16 @@ function blockedTaskNote(
 
 function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
   const rows = store.all(
-    `SELECT d.id, d.bot_id, b.name AS bot_name, d.session_key, d.title, d.done_when_json,
+    `SELECT d.id, d.bot_id, b.name AS bot_name, d.session_key, d.title, d.done_when_json, d.checks_json,
             d.status, d.rework_count, d.question, d.created_at, d.updated_at,
-            (SELECT r.id FROM cli_team_runs r
+            (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(d.team_runs_json)) AS team_ids,
+            CASE WHEN d.team_runs_json IS NULL THEN (SELECT r.id FROM cli_team_runs r
              WHERE r.lead_key = d.session_key
+               AND ${UNCLAIMED_TEAM_RUN}
                AND (r.status IN ('active','paused') OR COALESCE(r.finished_at, r.updated_at) >= d.created_at)
                AND (d.status IN ('running','reviewing','needs_user') OR r.created_at <= d.updated_at)
              ORDER BY r.created_at DESC, r.rowid DESC
-             LIMIT 1) AS team_run_id
+             LIMIT 1) END AS legacy_run_id
      FROM bot_cli_dispatches d
      JOIN bots b ON b.id = d.bot_id
      WHERE b.workspace_id = ? AND b.owner_user_id = ?
@@ -254,7 +259,8 @@ function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
     const question = status === "needs_user" && typeof row.question === "string" && row.question.trim().length > 0
       ? row.question
       : undefined;
-    const teamRunId = typeof row.team_run_id === "string" && row.team_run_id ? row.team_run_id : undefined;
+    const teamRunIds = parseStringArray(row.team_ids);
+    const teamRunId = teamRunIds.at(-1) ?? (typeof row.legacy_run_id === "string" ? row.legacy_run_id : undefined);
     return {
       id: String(row.id),
       botId: String(row.bot_id),
@@ -264,6 +270,8 @@ function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
       status,
       reworkCount: Number(row.rework_count ?? 0),
       doneWhen: parseStringArray(row.done_when_json),
+      checks: parseDispatchChecks(JSON.parse(String(row.checks_json))),
+      ...(teamRunIds.length ? { teamRunIds } : {}),
       ...(question !== undefined ? { question } : {}),
       ...(teamRunId !== undefined ? { teamRunId } : {}),
       createdAt: Number(row.created_at),
@@ -272,7 +280,7 @@ function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
   });
 }
 
-function readRunTasks(store: CoreStore, runId: string): CliBoardTask[] {
+function readRunTasks(store: CoreStore, runId: string, link: CliDispatchLink): CliBoardTask[] {
   const workerRows = store.all(
     "SELECT id, name, session_key, role FROM cli_team_workers WHERE run_id=? ORDER BY created_at ASC, rowid ASC",
     runId,
@@ -347,6 +355,8 @@ function readRunTasks(store: CoreStore, runId: string): CliBoardTask[] {
 
     return {
       id: meta.id,
+      runId,
+      ...link,
       title: meta.title,
       ...(role ? { role } : {}),
       status,
@@ -378,16 +388,18 @@ function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
 
   return rows.map((row) => {
     const runId = String(row.id);
+    const link = teamDispatchLink(store, runId);
     const heldCount = Number(row.held_count ?? 0);
     const summary = decryptText(store, row.summary);
     return {
       id: runId,
+      ...link,
       leadKey: String(row.lead_key) as CliSessionKey,
       title: String(row.title),
       status: String(row.status) as CliTeamRunStatus,
       ...(summary ? { summary } : {}),
       ...(heldCount > 0 ? { heldCount } : {}),
-      tasks: readRunTasks(store, runId),
+      tasks: readRunTasks(store, runId, link),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       ...(row.finished_at !== null && row.finished_at !== undefined ? { finishedAt: Number(row.finished_at) } : {}),

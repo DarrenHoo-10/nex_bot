@@ -35,13 +35,6 @@
 .na-activity-group[data-compact] li small{flex:none;white-space:nowrap}
 .na-activity-group li[data-state="已完成"] span{color:var(--na-muted);text-decoration:line-through}.na-activity-group li[data-state="进行中"] svg{fill:var(--na-accent);color:var(--na-accent)}
 .na-info-card footer button{display:flex;align-items:center;gap:7px;background:var(--na-inset);color:var(--na-ink);padding:7px 9px;border:0;border-radius:7px}.na-info-card footer button:disabled{opacity:.55;cursor:default}
-.na-stage .cli-app .na-side .cli-term {
-  margin:0; border-radius:0; min-width:0;
-}
-.na-stage .cli-app .na-side .cli-term-host {padding:12px 8px 8px 12px}
-.na-stage .cli-app .na-side .cli-term-scale {width:100%;height:100%}
-.na-stage .cli-app .na-side .cli-term-host[data-mode="observe"] {overflow:auto}
-.na-stage .cli-app .na-side .cli-term-host[data-mode="observe"] .cli-term-scale {width:max-content;min-width:100%}
 @media(prefers-reduced-motion:no-preference){
   .na-stage .na-side {animation:na-side-in 160ms ease-out}
   @keyframes na-side-in {from{transform:translateX(16px);opacity:.65}to{transform:none;opacity:1}}

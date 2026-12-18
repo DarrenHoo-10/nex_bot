@@ -18,9 +18,7 @@ export function turnPlanTitle(turn: ConversationTurn, fallback: string): string 
   const request = turn.blocks.find(block => block.kind === "user");
   const text = request?.kind === "user" ? unwrapPastedContent(request.item.text) : "";
   const line = text.split("\n").map(part => part.trim()).find(Boolean) ?? "";
-  const chars = Array.from(line);
-  if (!chars.length) return fallback;
-  return chars.length > 40 ? chars.slice(0, 39).join("") + "…" : line;
+  return line || fallback;
 }
 
 function taskRows(plan: CliTurnPlan): TaskRowView[] {

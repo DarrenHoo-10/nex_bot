@@ -1,4 +1,5 @@
 import { DictationButton } from "./dictation/DictationButton";
+import { Select } from "./ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, AtSign, Check, Menu, MoreHorizontal, Paperclip, Send, Shield } from "lucide-react";
 import { useTranscriptScroll } from "../lib/bottom-follow";
@@ -846,14 +847,10 @@ function GroupChat({
           {discuss && (
             <label>
               汇总人{" "}
-              <select value={summary} onChange={(e) => setSummary(e.target.value)}>
-                <option value="">选择助手</option>
-                {active.map((b) => (
-                  <option key={b.id} value={str(b.id)}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
+              <Select value={summary} onChange={setSummary} options={[
+                { value: "", label: "选择助手" },
+                ...active.map(bot => ({ value: str(bot.id), label: str(bot.name) })),
+              ]}/>
             </label>
           )}
           {targets.length > 0 && <small>{targets.map((b) => "@" + nameOf(b)).join("　")}</small>}

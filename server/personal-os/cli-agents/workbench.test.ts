@@ -10,6 +10,7 @@ import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { CLI_FEATURES, type CliQueueView } from "../../../shared/cli-agents.ts";
+import { CliAgentWorkbench } from "./workbench.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -127,6 +128,37 @@ async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device,
   await until(() => f.app.cliHub.list().sessions.some((s) => s.key === key), "session listed");
   return key;
 }
+
+it("recovers tracked or handoff claims only and never replays a steer as a normal send", async () => {
+  const { app } = await fixture();
+  const { store, cliHub } = app;
+  app.cliWorkbench.close();
+  const at = Date.now();
+  for (const id of ["untracked", "steer", "tracked", "revision", "compact", "handoff", "handoff-steer"]) {
+    const key = "dev:claude:" + id;
+    store.insert("cli_agent_workbench", {
+      id, session_key: key, created_at: at, updated_at: at,
+      pending_handoff_json: id.startsWith("handoff") ? store.encrypt("{}") : null,
+    });
+    store.insert("cli_agent_outbox", {
+      id, workbench_id: id, session_key: key, seq: id === "compact" ? 0 : 1,
+      delivery: id.endsWith("steer") ? "steer" : "queue", status: "claimed",
+      client_message_id: id, request_id: id, body: store.encrypt(JSON.stringify({ text: "继续" })),
+      op_id: id === "tracked" ? "op1" : null, revises_message_id: id === "revision" ? "old" : null,
+      created_at: at, updated_at: at,
+    });
+  }
+  const restarted = new CliAgentWorkbench(cliHub, store);
+  cleanups.push(() => restarted.close());
+  const status = (id: string) => store.get("SELECT status FROM cli_agent_outbox WHERE id=?", id)?.status;
+  expect(status("untracked")).toBe("claimed");
+  expect(status("steer")).toBe("claimed");
+  expect(status("handoff")).toBe("pending");
+  for (const id of ["tracked", "revision", "compact", "handoff-steer"]) {
+    expect(status(id)).toBe("uncertain");
+    expect(store.get("SELECT pause_reason FROM cli_agent_queue_state WHERE workbench_id=?", id)?.pause_reason).toBe("uncertain");
+  }
+});
 
 describe("regenerate a live prompt", () => {
   it("binds one device operation to the original item and deduplicates a lost HTTP reply", async () => {
@@ -970,5 +1002,27 @@ describe("notes", () => {
     expect(member?.status).toBe(403);
     const write = await f.app.cliRoutes.handle({ method: "POST", pathname: "/api/cli-agents/notes", search: new URLSearchParams(), sessionId: "s", owner: false, data: { key: "d:claude:a", message: "m", quote: "q", body: "b" } });
     expect(write?.status).toBe(403);
+  });
+
+  it("refuses non-human actors attempting to resume a paused queue while allowing the human owner", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "human-only-resume");
+    const key = await sessionOn(f, device, "r1", "running");
+    const queued = await f.call("cli-agents/send", { key, text: "排队消息", delivery: "queue", clientMessageId: "m-resume-1", requestId: ids.request() });
+    expect(queued.status).toBe(200);
+    await f.call("cli-agents/interrupt", { key, requestId: ids.request() });
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "stopped" });
+
+    for (const actor of ["bot:b1", "team:run1:lead", "supervisor", "system", "bot-links", ""]) {
+      expect(() => f.app.cliWorkbench.resume(actor, key)).toThrow("只有用户本人可以恢复暂停的队列");
+    }
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "stopped" });
+
+    device.sessions([runningWire("r1", { state: "idle" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle", "idle");
+    const resumed = await f.call("cli-agents/queue/resume", { key });
+    expect(resumed.status).toBe(200);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
+    await until(() => device.ops("send").some((op) => op.args.text === "排队消息"), "queued message sent after human resume");
   });
 });

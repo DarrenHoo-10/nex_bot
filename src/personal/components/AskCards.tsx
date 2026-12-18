@@ -1,8 +1,8 @@
 import { useState, type CSSProperties } from "react";
 import { Check, ChevronRight, Plug, Sparkles } from "lucide-react";
-import { choiceAnswer, type TaskAsk } from "../../../shared/task-asks";
+import { CARD_GUIDANCE, choiceAnswer, type CardAction, type TaskAsk } from "../../../shared/task-asks";
 
-export interface AskActions { answer(text: string): void; connect(tool: string): void }
+export interface AskActions { answer(text: string, card?: { askId: string; askAction: CardAction }): void; connect(tool: string): void }
 
 /** Cards under a reply that ask the owner something (docs/plans/2026-12-16-tone-ui-redesign.md §11.11–11.12).
  * `answer` is the owner's next message after the reply (null while there is none): once it exists the cards
@@ -21,6 +21,9 @@ function ChoiceCard({ ask, answer, actions, busy }: { ask: Extract<TaskAsk, { ki
   const settled = answer !== null || picked !== undefined;
   const [best, ...others] = ask.options;
   const pick = (label: string) => { if (settled || busy) return; setPicked(label); actions.answer(choiceAnswer(label)); };
+  const exit = (askAction: CardAction) => {
+    if (!settled && !busy) actions.answer(CARD_GUIDANCE[askAction], { askId: ask.id, askAction });
+  };
   return <section className="ask-card ask-choice" data-settled={settled || undefined} aria-label={`推荐：${ask.title}`}>
     <header><Sparkles size={14} aria-hidden="true"/><strong>{ask.title}</strong></header>
     <button type="button" className="ask-option is-best" data-chosen={chosen === best!.label || undefined} disabled={settled || busy} onClick={() => pick(best!.label)}>
@@ -34,6 +37,10 @@ function ChoiceCard({ ask, answer, actions, busy }: { ask: Extract<TaskAsk, { ki
         {chosen === option.label ? <Check size={15} aria-label="已选"/> : settled ? null : <ChevronRight size={15} aria-hidden="true"/>}
       </button>)}
     </div> : null}
+    {!settled && <footer>
+      <button type="button" className="ask-quiet" disabled={busy} onClick={() => exit("discuss")}>先聊两句</button>
+      <button type="button" className="ask-quiet" title="跳过，按你的判断继续" disabled={busy} onClick={() => exit("skip")}>跳过</button>
+    </footer>}
   </section>;
 }
 

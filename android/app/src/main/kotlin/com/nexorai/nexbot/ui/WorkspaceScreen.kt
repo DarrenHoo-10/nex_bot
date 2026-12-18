@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ApplicationInfo
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -37,6 +38,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
@@ -49,8 +52,12 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -134,7 +141,10 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     // Use imeAnimationTarget instead of per-frame animated ime insets: resizing a Chromium WebView
     // on every frame of the keyboard slide animation causes severe layout lag and visual jitter.
     val steadyInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime).union(WindowInsets.imeAnimationTarget)
-    AndroidView(factory = { workspace.web }, modifier = Modifier.fillMaxSize().windowInsetsPadding(steadyInsets))
+    AndroidView(
+        factory = { workspace.web },
+        modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets),
+    )
 }
 
 /** Keep the workspace at its layout scale. Content viewers handle their own zoom. */
@@ -183,7 +193,14 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         if (!closed) web.evaluateJavascript("window.dispatchEvent(new CustomEvent('nex-android-update',{detail:$state}))", null)
     }
 
+    private fun systemDark(): Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    var canvasColor by mutableStateOf(if (systemDark()) Color(0xFF161616) else Color(0xFFFFFFFF))
+        private set
+
     val web = WebView(context).apply {
+        setBackgroundColor(workspaceCanvasColor(systemDark()))
         settings.lockWorkspaceZoom()
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -379,7 +396,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
 
     private fun response(code: Int, mime: String, stream: java.io.InputStream, preview: Boolean = false) = WebResourceResponse(mime, "UTF-8", code, if (code == 200) "OK" else "Blocked", mapOf(
         "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
-        "Content-Security-Policy" to if (preview) "sandbox allow-scripts" else "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
+        "Content-Security-Policy" to if (preview) "sandbox allow-scripts" else "default-src 'self'; script-src 'self' $THEME_BOOT_CSP_HASH; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
     ), stream)
 
     private fun mediaResponse(code: Int, mime: String, headers: Map<String, String>, stream: java.io.InputStream): WebResourceResponse {
@@ -454,6 +471,10 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     "copy" -> (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("NexBot", value))
                     "copySensitive" -> copySensitive(value)
                     "contentProtection" -> setContentProtection(value == "1")
+                    "theme" -> {
+                        require(value == "dark" || value == "light") { "无效的外观模式" }
+                        setTheme(value == "dark")
+                    }
                     "external" -> external(value)
                     "background" -> (context as? ComponentActivity)?.moveTaskToBack(true)
                     "phoneState" -> {
@@ -611,6 +632,12 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         if (on) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
+    private fun setTheme(dark: Boolean) {
+        val color = workspaceCanvasColor(dark)
+        canvasColor = if (dark) Color(0xFF161616) else Color(0xFFFFFFFF)
+        web.setBackgroundColor(color)
+        (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, dark) }
+    }
     private fun external(url: String) {
         openWorkspaceExternal(context, url)
     }
@@ -744,7 +771,28 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         subscriptions.keys.toList().forEach(::startStream)
         web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null)
     }
-    fun close() { closed = true; microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+}
+
+private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()
+private val WORKSPACE_DARK_BG: Int = 0xFF161616.toInt()
+private const val THEME_BOOT_CSP_HASH = "'sha256-sqmx+b1AW17cx2Gmam7NxvAI0F9Aj8v1ZQQXHuQXtPY='"
+
+internal fun workspaceCanvasColor(dark: Boolean): Int =
+    if (dark) WORKSPACE_DARK_BG else WORKSPACE_LIGHT_BG
+
+internal fun applyWorkspaceSystemBars(activity: ComponentActivity, dark: Boolean) {
+    val window = activity.window ?: return
+    val color = workspaceCanvasColor(dark)
+    window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+    @Suppress("DEPRECATION")
+    window.statusBarColor = color
+    @Suppress("DEPRECATION")
+    window.navigationBarColor = color
+    window.decorView.setBackgroundColor(color)
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.isAppearanceLightStatusBars = !dark
+    controller.isAppearanceLightNavigationBars = !dark
 }
 
 internal fun isEligibleWorkspaceUrl(url: String?, origin: String): Boolean {

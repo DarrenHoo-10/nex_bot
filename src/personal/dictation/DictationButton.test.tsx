@@ -32,7 +32,7 @@ function Composer({ initial = "前文后文", canSend = true, disabled = false, 
   const [draft, setDraft] = useState(initial);
   const [dictating, setDictating] = useState(false);
   return <form onSubmit={event => { event.preventDefault(); if (!dictating) sent(draft); }}>
-    <textarea ref={field} value={draft} onChange={event => setDraft(event.currentTarget.value)}/>
+    <textarea ref={field} placeholder="给 小助手 发消息…" value={draft} onChange={event => setDraft(event.currentTarget.value)}/>
     <DictationButton field={field} change={next => { setDraft(next); changed(next); }} error={error} activeChange={setDictating} canSend={canSend} disabled={disabled} floating={floating} holdField={!floating}/>
     <button type="submit">发送</button>
   </form>;
@@ -370,14 +370,16 @@ it("keeps touch taps on the native editor and starts dictation only on hold", as
     (window as unknown as { nex?: { platform: string } }).nex = { platform: "android" };
     await act(async () => root.render(<Composer key="touch-composer" initial=""/>));
     form = container.querySelector("form")!;
+    mic = container.querySelector<HTMLButtonElement>(".dictation-key")!;
     editor = container.querySelector("textarea")!;
-    vi.spyOn(editor, "getBoundingClientRect").mockReturnValue({ top: 10, left: 10, width: 240, height: 44, bottom: 54, right: 250, x: 10, y: 10, toJSON: () => ({}) });
-    vi.spyOn(form, "getBoundingClientRect").mockReturnValue({ top: 0, left: 0, width: 320, height: 96, bottom: 96, right: 320, x: 0, y: 0, toJSON: () => ({}) });
-    await act(async () => { window.dispatchEvent(new Event("resize")); });
 
-    const fieldBar = () => form.querySelector(".dictation-field-bar");
-    expect(fieldBar()?.textContent).toContain("可按住 转文字");
-    expect(fieldBar()?.getAttribute("aria-hidden")).toBe("true");
+    // U1: keep the textarea's native placeholder visible on mobile; press-to-talk hint lives on the mic button.
+    expect(form.querySelector(".dictation-field-bar")).toBeNull();
+    expect(form.dataset.dictationFieldBar).toBeUndefined();
+    expect(editor.getAttribute("placeholder")).toBe("给 小助手 发消息…");
+    expect(editor.dataset.dictationFieldHold).toBe("1");
+    expect(mic.getAttribute("title")).toBe("按住说话");
+    expect(mic.getAttribute("aria-label")).toBe("按住说话");
 
     const down = await pointer("pointerdown", 30, 120, editor);
     await pointer("pointermove", 30, 132);
@@ -393,7 +395,7 @@ it("keeps touch taps on the native editor and starts dictation only on hold", as
     // The fixture cannot open an IME. Simulate the browser focusing the textarea.
     await act(async () => editor.focus());
     expect(document.activeElement).toBe(editor);
-    expect(fieldBar()).toBeNull();
+    expect(editor.dataset.dictationFieldHold).toBeUndefined();
     await act(async () => editor.blur());
 
     // A release just after the hold arms cancels the empty recording and still types.

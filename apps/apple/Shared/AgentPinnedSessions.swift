@@ -202,7 +202,7 @@ struct AgentPinnedSessionsPane: View {
             switch phase {
             case .error: return Theme.danger
             case .needsYou, .decide: return Theme.approval
-            case .done: return Theme.attentionDone
+            case .asked, .done: return Theme.attentionDone
             case .working, .dispatched: return Theme.nexAgentAccent
             case .reviewing, .idle: return nil
             }

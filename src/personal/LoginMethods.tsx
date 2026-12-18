@@ -157,7 +157,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: { passwo
   const [clock, setClock] = useState(() => Date.now());
   const [waiting, setWaiting] = useState<{ provider: Provider; url: string; opened: boolean }>();
   const [choice, setChoice] = useState<AccountChoice>();
-  const phoneInput = useRef<HTMLInputElement>(null), codeInput = useRef<HTMLInputElement>(null);
+  const emailInput = useRef<HTMLInputElement>(null), phoneInput = useRef<HTMLInputElement>(null), codeInput = useRef<HTMLInputElement>(null);
   const attempt = useRef(0), browserTab = useRef<Window | null>(null);
   const codeId = useId();
   useEffect(() => {
@@ -177,10 +177,20 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: { passwo
   }, [wait, clock]);
 
   const methods = passwordOnly ? PASSWORD_ONLY : offered;
+  const forms = methods ? (["sms", "password"] as const).filter((method) => methods.includes(method)) : [];
+  const active = tab && forms.includes(tab) ? tab : forms[0];
+  useEffect(() => {
+    if (!methods || waiting || choice) return;
+    const target = active === "password" ? emailInput.current : phoneInput.current;
+    if (!target) return;
+    const modal = target.closest("dialog");
+    if (modal && !modal.open) return;
+    const focused = document.activeElement;
+    if (focused && modal?.contains(focused) && focused !== modal && !focused.classList.contains("home-close")) return;
+    target.focus({ preventScroll: true });
+  }, [methods, active, waiting, choice]);
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
   if (!methods) return <><p role="status">正在检查登录状态…</p>{errorLine}</>;
-  const forms = (["sms", "password"] as const).filter((method) => methods.includes(method));
-  const active = tab && forms.includes(tab) ? tab : forms[0];
   const providers = (["google", "apple"] as const).filter((provider) => methods.includes(`browser:${provider}`));
 
   function closeTab() { try { browserTab.current?.close(); } catch { /* already gone */ } browserTab.current = null; }
@@ -311,7 +321,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: { passwo
       <button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "登录"}</button>
       {methods.includes("password") && <div className="login-signup"><button type="button" disabled={!!busy} onClick={() => { setTab("password"); setError(""); }}>已有邮箱账号？用邮箱登录</button></div>}
     </form>}
-    {active === "password" && <form className="login-form" onSubmit={submitPassword}><label className="field">邮箱<input name="email" type="email" required maxLength={254} autoComplete="username" disabled={!!busy} placeholder="输入你的邮箱"/></label><label className="field">密码<input name="password" type="password" required maxLength={4096} autoComplete="current-password" disabled={!!busy} placeholder="输入密码"/></label><button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "登录"}</button></form>}
+    {active === "password" && <form className="login-form" onSubmit={submitPassword}><label className="field">邮箱<input ref={emailInput} name="email" type="email" required maxLength={254} autoComplete="username" disabled={!!busy} placeholder="输入你的邮箱"/></label><label className="field">密码<input name="password" type="password" required maxLength={4096} autoComplete="current-password" disabled={!!busy} placeholder="输入密码"/></label><button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "登录"}</button></form>}
     {providers.length > 0 && <>
       {forms.length > 0 && <div className="login-divider">或</div>}
       <div className="login-providers">{providers.map((provider) => <button key={provider} type="button" className="login-provider" disabled={!!busy} onClick={() => void startBrowser(provider)}><ProviderMark provider={provider}/>{PROVIDER_LABELS[provider]}</button>)}</div>

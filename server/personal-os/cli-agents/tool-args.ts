@@ -1,6 +1,7 @@
 // Argument rules for the cli.* broker tools. Kept free of the hub so the policy
 // module can validate a call without pulling the session machinery in.
 import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
+import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX } from "../../../shared/cli-dispatch.ts";
 
 export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
@@ -8,8 +9,7 @@ export const isCliToolAction = (action: string): action is CliToolAction => (CLI
 
 /** Limits of a dispatch: the title of a cli.send that hands work to a session, and its completion criteria. */
 export const DISPATCH_TITLE_MAX = 40;
-export const DISPATCH_DONE_WHEN_MAX = 6;
-export const DISPATCH_DONE_WHEN_ITEM_MAX = 200;
+export { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX };
 export const REVIEW_QUESTION_MAX = 1000;
 export const REVIEW_VERDICTS = ["accepted", "rework", "needs_user", "cancelled"] as const;
 export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
@@ -26,6 +26,10 @@ export function cliToolDevice(args: Record<string, unknown>): string {
 export function validateCliToolArgs(action: CliToolAction, args: Record<string, unknown>) {
   const key = () => { if (!parseCliKey(args.key)) throw new Error("会话 key 无效，请用 cli.list 返回的 key"); };
   const device = () => { if (typeof args.deviceId !== "string" || !args.deviceId.trim() || args.deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效"); };
+  if ((action === "cli.send" || action === "cli.review") && args.dispatchId !== undefined) {
+    if (typeof args.dispatchId !== "string" || !args.dispatchId.trim() || args.dispatchId.length > 128) throw new Error("dispatchId 无效");
+    if (action === "cli.send" && args.title !== undefined) throw new Error("新派活不能指定 dispatchId");
+  }
   if (action === "cli.list") {
     if (args.deviceId !== undefined) device();
   } else if (action === "cli.read") {

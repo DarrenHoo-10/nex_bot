@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { Box, Check, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
 import { api, listConnectionModels, modelName, type Connection, type State } from "./api";
@@ -176,7 +177,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
           placeholder="https://api.example.com/v1"/>
         <FieldNote id={`${fieldId("endpoint")}-note`} note={notes.endpoint}/>
       </div></div>
-      <label className="field">API 格式<select value={provider} onChange={(event) => { setProvider(event.target.value); setSaved(false); }}>{formats.map((format) => <option key={format.value} value={format.value}>{format.label}</option>)}</select></label>
+      <label className="field">API 格式<Select value={provider} options={formats} onChange={value => { setProvider(value); setSaved(false); }}/></label>
       <div className="field"><label htmlFor={fieldId("apiKey")}>API Key</label><div className="field-control"><div className="preferences-secret-input">
         <input ref={inputs.apiKey} id={fieldId("apiKey")} type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!connection?.configured} value={apiKey} {...invalid("apiKey")}
           onChange={(event) => { setApiKey(event.target.value); edited("apiKey"); }} onPaste={paste("apiKey")}

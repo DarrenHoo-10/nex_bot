@@ -3,9 +3,10 @@ import CoreText
 import UniformTypeIdentifiers
 import NexClientKit
 
-private struct MessageSelectionRow: ViewModifier {
+private struct MessageSelectionRow<Actions: View>: ViewModifier {
     let id: String
     @Binding var selection: Set<String>?
+    let actions: (() -> Actions)?
 
     func body(content: Content) -> some View {
         if let selected = selection {
@@ -22,6 +23,13 @@ private struct MessageSelectionRow: ViewModifier {
             }
             .accessibilityAddTraits(.isButton)
             .accessibilityValue(selected.contains(id) ? "已选择" : "未选择")
+        } else if let actions {
+            content.contentShape(Rectangle())
+                .contextMenu {
+                    actions()
+                    Button("多选", systemImage: "checkmark.circle") { selection = [id] }
+                }
+                .accessibilityAction(named: "选择消息") { selection = [id] }
         } else {
             content.contentShape(Rectangle())
                 .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in selection = [id] })
@@ -39,8 +47,15 @@ extension View {
     }
 
     func chatSelectable(_ id: String, selection: Binding<Set<String>?>) -> some View {
-        modifier(MessageSelectionRow(id: id, selection: selection))
+        modifier(MessageSelectionRow<EmptyView>(id: id, selection: selection, actions: nil))
     }
+
+    #if os(iOS)
+    func chatSelectable<Actions: View>(_ id: String, selection: Binding<Set<String>?>,
+                                       @ViewBuilder actions: @escaping () -> Actions) -> some View {
+        modifier(MessageSelectionRow(id: id, selection: selection, actions: actions))
+    }
+    #endif
 }
 
 private struct TranscriptPDF: FileDocument {

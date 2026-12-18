@@ -9,9 +9,11 @@ vi.mock("../api", async original => ({ ...await original<typeof import("../api")
 vi.mock("../auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null }));
 
 it.each([
-  { waiting: 8, expected: 8 },
-  { waiting: 0, expected: 0 },
-])("renders the AgentDesktop tab badge for waiting=$waiting", async ({ waiting, expected }) => {
+  { waiting: 8, needsYou: 3, expected: 3 },
+  { waiting: 8, needsYou: 0, expected: 0 },
+  { waiting: 8, needsYou: undefined, expected: 8 },
+  { waiting: 0, needsYou: undefined, expected: 0 },
+])("renders the AgentDesktop tab badge for needsYou=$needsYou and waiting=$waiting", async ({ waiting, needsYou, expected }) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("EventSource", class extends EventTarget { close() {} });
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -20,7 +22,7 @@ it.each([
   const sync = { cursor: 1, privacyEpoch: 1, coreId: "fixture", bootId: "boot" };
   api.mockImplementation(async (path: string) => {
     if (path.startsWith("state?view=workspace")) return {
-      sync, bots: [{ id: "bot", name: "主理人" }], cliAgents: { waiting, running: 0 },
+      sync, bots: [{ id: "bot", name: "主理人" }], cliAgents: { waiting, needsYou, running: 0 },
       conversations: [], approvals: [], memories: [], delegations: [], devices: [], tasks: [], onlineDevices: [],
       routines: [], occurrences: [], journal: [], dataDir: "", address: "", lanEnabled: false,
       node: { status: "", origin: "", root: "", exec: false, connected: false, unknownCalls: [] },

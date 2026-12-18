@@ -70,6 +70,21 @@ public enum CliBoardTab: String, Sendable, Hashable, CaseIterable {
     }
 }
 
+public struct CliBoardCheck: Sendable, Hashable, Decodable {
+    public let item: String
+    /// nil when the device could not run the check.
+    public let ok: Bool?
+    public let detail: String
+
+    public var label: String {
+        switch ok {
+        case .some(true): "✓ \(item)"
+        case .some(false): "✗ \(item) · \(detail)"
+        case nil: "\(item) · \(detail)"
+        }
+    }
+}
+
 public enum CliBoardWaitingKind: String, Codable, Sendable, Hashable, CaseIterable {
     case request
     case decide
@@ -205,10 +220,12 @@ public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
     public var status: CliBoardDispatchStatus
     public var reworkCount: Int
     public var doneWhen: [String]
+    public var checks: [CliBoardCheck]
     /// What the Bot asked the user while `status == .needsUser`.
     public var question: String?
     /// The newest collaboration run the dispatched session started as lead after this dispatch opened.
     public var teamRunId: String?
+    public var teamRunIds: [String]
     public var createdAt: Int
     public var updatedAt: Int
 
@@ -223,8 +240,10 @@ public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
         status: CliBoardDispatchStatus,
         reworkCount: Int = 0,
         doneWhen: [String] = [],
+        checks: [CliBoardCheck] = [],
         question: String? = nil,
         teamRunId: String? = nil,
+        teamRunIds: [String] = [],
         createdAt: Int = 0,
         updatedAt: Int = 0
     ) {
@@ -236,14 +255,16 @@ public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
         self.status = status
         self.reworkCount = max(0, reworkCount)
         self.doneWhen = doneWhen
+        self.checks = checks
         self.question = question
-        self.teamRunId = teamRunId
+        self.teamRunIds = teamRunIds
+        self.teamRunId = teamRunIds.last ?? teamRunId
         self.createdAt = max(0, createdAt)
         self.updatedAt = max(0, updatedAt)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, botId, botName, sessionKey, title, status, reworkCount, doneWhen, question, teamRunId, createdAt, updatedAt
+        case id, botId, botName, sessionKey, title, status, reworkCount, doneWhen, checks, question, teamRunId, teamRunIds, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -266,18 +287,36 @@ public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
         doneWhen = ((try? c.decodeIfPresent(LossyList<String>.self, forKey: .doneWhen))?.values ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        checks = (try? c.decodeIfPresent(LossyList<CliBoardCheck>.self, forKey: .checks))?.values ?? []
+        teamRunIds = ((try? c.decodeIfPresent(LossyList<String>.self, forKey: .teamRunIds))?.values ?? [])
+            .map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128)) }
+            .filter { !$0.isEmpty }
         let rawQuestion = (try? c.decodeIfPresent(String.self, forKey: .question))?.trimmingCharacters(in: .whitespacesAndNewlines)
         question = rawQuestion?.isEmpty == false ? String(rawQuestion!.prefix(1000)) : nil
         let rawTeamRunId = (try? c.decodeIfPresent(String.self, forKey: .teamRunId))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        teamRunId = rawTeamRunId?.isEmpty == false ? String(rawTeamRunId!.prefix(128)) : nil
+        teamRunId = teamRunIds.last ?? (rawTeamRunId?.isEmpty == false ? String(rawTeamRunId!.prefix(128)) : nil)
         createdAt = max(0, (try? c.decodeIfPresent(Int.self, forKey: .createdAt)) ?? 0)
         updatedAt = max(0, (try? c.decodeIfPresent(Int.self, forKey: .updatedAt)) ?? 0)
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// An absent link denotes an older Core. Invalid links cannot be used for a fallback match.
+    func boardLink(_ key: Key) throws -> String? {
+        guard contains(key) else { return nil }
+        let value = try decode(String.self, forKey: key)
+        guard !value.isEmpty, value.count <= 128, value == value.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: self, debugDescription: "invalid task board link")
+        }
+        return value
     }
 }
 
 /// One task inside a collaboration run on the task board.
 public struct CliBoardTask: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
+    public var runId: String?
+    public var dispatchId: String?
     public var title: String
     public var role: String?
     public var status: CliBoardTaskStatus
@@ -293,6 +332,8 @@ public struct CliBoardTask: Sendable, Hashable, Identifiable, Decodable {
 
     public init(
         id: String,
+        runId: String? = nil,
+        dispatchId: String? = nil,
         title: String,
         role: String? = nil,
         status: CliBoardTaskStatus,
@@ -304,6 +345,8 @@ public struct CliBoardTask: Sendable, Hashable, Identifiable, Decodable {
         updatedAt: Int = 0
     ) {
         self.id = id
+        self.runId = runId
+        self.dispatchId = dispatchId
         self.title = title.isEmpty ? (workerName ?? id) : title
         self.role = role
         self.status = status
@@ -316,7 +359,7 @@ public struct CliBoardTask: Sendable, Hashable, Identifiable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, role, status, workerName, sessionKey, after, note, rounds, updatedAt
+        case id, runId, dispatchId, title, role, status, workerName, sessionKey, after, note, rounds, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -325,6 +368,8 @@ public struct CliBoardTask: Sendable, Hashable, Identifiable, Decodable {
         guard !rawId.isEmpty else {
             throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "empty board task id")
         }
+        runId = try c.boardLink(.runId)
+        dispatchId = try c.boardLink(.dispatchId)
         status = try c.decode(CliBoardTaskStatus.self, forKey: .status)
         id = String(rawId.prefix(128))
         let rawWorkerName = (try? c.decodeIfPresent(String.self, forKey: .workerName))?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -348,6 +393,7 @@ public struct CliBoardTask: Sendable, Hashable, Identifiable, Decodable {
 /// One collaboration run in `GET /api/cli-agents/board`.
 public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
+    public var dispatchId: String?
     public var leadKey: CliSessionKey
     public var title: String
     public var status: CliTeamRunStatus
@@ -364,6 +410,7 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
 
     public init(
         id: String,
+        dispatchId: String? = nil,
         leadKey: CliSessionKey,
         title: String = "协作",
         status: CliTeamRunStatus = .active,
@@ -375,6 +422,7 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
         finishedAt: Int? = nil
     ) {
         self.id = id
+        self.dispatchId = dispatchId
         self.leadKey = leadKey
         self.title = title.isEmpty ? "协作" : title
         self.status = status
@@ -387,7 +435,7 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, leadKey, title, status, summary, heldCount, tasks, createdAt, updatedAt, finishedAt
+        case id, dispatchId, leadKey, title, status, summary, heldCount, tasks, createdAt, updatedAt, finishedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -399,13 +447,17 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
         }
         status = try c.decode(CliTeamRunStatus.self, forKey: .status)
         id = String(rawId.prefix(128))
+        dispatchId = try c.boardLink(.dispatchId)
         leadKey = rawLeadKey
         let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines)
         title = rawTitle?.isEmpty == false ? String(rawTitle!.prefix(200)) : "协作"
         let rawSummary = (try? c.decodeIfPresent(String.self, forKey: .summary))?.trimmingCharacters(in: .whitespacesAndNewlines)
         summary = rawSummary?.isEmpty == false ? String(rawSummary!.prefix(4000)) : nil
         if let n = try? c.decodeIfPresent(Int.self, forKey: .heldCount), n > 0 { heldCount = n } else { heldCount = nil }
-        tasks = (try? c.decodeIfPresent(LossyList<CliBoardTask>.self, forKey: .tasks))?.values ?? []
+        let decoded = (try? c.decodeIfPresent(LossyList<CliBoardTask>.self, forKey: .tasks))?.values ?? []
+        tasks = decoded.filter { [id, dispatchId] task in
+            (task.runId == nil || task.runId == id) && (task.dispatchId == nil || task.dispatchId == dispatchId)
+        }
         createdAt = max(0, (try? c.decodeIfPresent(Int.self, forKey: .createdAt)) ?? 0)
         updatedAt = max(0, (try? c.decodeIfPresent(Int.self, forKey: .updatedAt)) ?? 0)
         if let f = try? c.decodeIfPresent(Int.self, forKey: .finishedAt), f >= 0 { finishedAt = f } else { finishedAt = nil }
@@ -537,34 +589,45 @@ public struct CliBoard: Sendable, Equatable, Decodable {
     }
 
     /// Maps each `teamRunId` to its driving dispatch.
-    /// When multiple dispatches reference the same run, an open dispatch takes precedence over an ended one,
+    /// An explicit link takes priority. For legacy matches an open dispatch takes precedence over an ended one,
     /// then the newest `updatedAt`.
     public func dispatchByTeamRunId() -> [String: CliBoardDispatch] {
         var map: [String: CliBoardDispatch] = [:]
         for dispatch in dispatches {
-            guard let runId = dispatch.teamRunId, !runId.isEmpty else { continue }
-            if let existing = map[runId] {
-                if dispatch.isOpen != existing.isOpen {
-                    if dispatch.isOpen { map[runId] = dispatch }
-                } else if dispatch.updatedAt > existing.updatedAt {
+            let ids = dispatch.teamRunIds.isEmpty ? [dispatch.teamRunId].compactMap { $0 } : dispatch.teamRunIds
+            for runId in ids where !runId.isEmpty {
+                if let existing = map[runId] {
+                    if dispatch.isOpen != existing.isOpen {
+                        if dispatch.isOpen { map[runId] = dispatch }
+                    } else if dispatch.updatedAt > existing.updatedAt {
+                        map[runId] = dispatch
+                    }
+                } else {
                     map[runId] = dispatch
                 }
-            } else {
-                map[runId] = dispatch
+            }
+        }
+        // Never associate a reused session with a different dispatch when the
+        // original one is outside the current board window.
+        for run in runs {
+            if let source = run.dispatchId {
+                map[run.id] = dispatches.first { $0.id == source }
             }
         }
         return map
     }
 
-    /// The Bot dispatch driving `run`, if any (`dispatch.teamRunId == run.id`).
+    /// The Bot dispatch driving this run, if any.
     public func drivingDispatch(for run: CliBoardRun) -> CliBoardDispatch? {
         dispatchByTeamRunId()[run.id]
     }
 
     /// The collaboration run associated with `dispatch.teamRunId`, if present on the board.
     public func linkedRun(for dispatch: CliBoardDispatch) -> CliBoardRun? {
-        guard let runId = dispatch.teamRunId, !runId.isEmpty else { return nil }
-        return runs.first { $0.id == runId }
+        if let runId = dispatch.teamRunId,
+           let run = runs.first(where: { $0.id == runId }),
+           run.dispatchId == nil || run.dispatchId == dispatch.id { return run }
+        return runs.first { $0.dispatchId == dispatch.id }
     }
 
     /// Sidebar badge count for the 「任务」 entry, calculated solely from already-loaded `attention` and `teams`

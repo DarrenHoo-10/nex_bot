@@ -11,9 +11,10 @@ import { ProjectionStore } from "./projection.ts";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./contracts.ts";
 import { actions as policyActions, directory, evaluateTool, isSkillMutation, jobActions } from "./policy.ts";
 import { checkPlanUpdate, planCoverage } from "./task-plans.ts";
+import { CARD_GUIDANCE } from "../../shared/task-asks.ts";
 import { ASK_SHOWN } from "./task-asks.ts";
 import { webFetch } from "./web-fetch.ts";
-import { rememberApproval } from "./approval-rules.ts";
+import { isApprovalRememberDisabled, rememberApproval } from "./approval-rules.ts";
 import { SECRET_FIELD_TYPES, StreamMasker, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry, type MaskOptions, type SecretItemSummary } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
 import { cliToolDevice } from "./cli-agents/tool-args.ts";
@@ -1415,21 +1416,30 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (old && canonical(args) !== canonical(JSON.parse(String(old.arguments_json)))) throw new Error("Immutable proposal argument conflict");
     // A missing receipt can be explained even after the old device grant was revoked.
     if (old?.status === "unknown" && old.target_kind === "device" && action.startsWith("device.")) return old;
-    const { policy, local: localGrant, approvalRequired, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
+    const { policy, local: localGrant, approvalRequired, appliedApprovalRule, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
     if (old) return old;
     // Where no one can approve a plan, it is not offered for approval; execute() explains why.
     // An approved plan that is still running covers the deletions it would otherwise ask about.
     const plan = action === "plan.propose", coveredByPlan = planCoverage(this.store, String(task.id), action, { approvalRequired, secretOriginMismatch });
+    const rememberDisabled = isApprovalRememberDisabled(action, { secretOriginMismatch });
     const ask = approvalRequired && !coveredByPlan && !(plan && !this.planAllowed?.(worker.taskId));
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory" && action !== "device.linux_command") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
     const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" || action.startsWith("plan.") || action.startsWith("ask.") ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "device.linux_command", "skill.list"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
-      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(plan ? { rememberDisabled: true } : {}), ...(coveredByPlan ? { coveredByPlan } : {}), ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length, workspaceMemories: forget.workspaceMemories?.length ?? 0, kbBooks: forget.kbBooks?.length ?? 0 } } : {}) }), created_at: now() });
+      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(rememberDisabled ? { rememberDisabled: true } : {}), ...(appliedApprovalRule ? { appliedApprovalRuleId: appliedApprovalRule.id } : {}), ...(coveredByPlan ? { coveredByPlan } : {}), ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length, workspaceMemories: forget.workspaceMemories?.length ?? 0, kbBooks: forget.kbBooks?.length ?? 0 } } : {}) }), created_at: now() });
       if (ask) {
         this.store.insert("approvals", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: hash(envelope), bot_policy_version: policy.version, status: "pending", created_at: now(), expires_at: now() + 24 * 60 * 60_000 });
         this.store.run("UPDATE tasks SET status='awaiting_approval',version=version+1 WHERE id=?", task.id);
+      } else if (appliedApprovalRule) {
+        this.store.audit("approval.rule_applied", "tool_call", callId, {
+          ruleId: appliedApprovalRule.id,
+          botId: String(task.bot_id),
+          action,
+          ...(appliedApprovalRule.scope.target ? { target: appliedApprovalRule.scope.target } : {}),
+          ...(appliedApprovalRule.scope.operation ? { operation: appliedApprovalRule.scope.operation } : {}),
+        });
       } else if (coveredByPlan) this.store.audit("approval.plan_covered", "tool_call", callId, { plan: coveredByPlan, action });
     });
     if (ask) this.onApproval?.(callId);
@@ -1598,7 +1608,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     worker.timer = undefined;
     this.store.run("UPDATE task_runs SET status='active',wait_started_at=NULL,release_after_at=NULL WHERE id=?", worker.runId);
   }
-  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false) {
+  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false, action?: "discuss") {
+    if (action && allow) throw new Error("先聊两句不能同时授权");
     if (remember && !allow) throw new Error("只有允许操作时才能记住授权");
     const approval = this.store.get("SELECT * FROM approvals WHERE id=?", approvalId);
     if (!approval || approval.status !== "pending" || approval.argument_hash !== digest) throw new Error("审批已失效");
@@ -1618,12 +1629,14 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (remember && (snapshot.secretOriginMismatch || evaluated?.secretOriginMismatch)) {
       throw new Error("目标域名与密钥不符的审批不能记住");
     }
+    const rejection = { error: action === "discuss" ? CARD_GUIDANCE.discuss : "用户拒绝" };
+    const result = allow ? null : JSON.stringify(rejection);
     this.store.transaction(() => {
       if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion, { secretOriginMismatch: Boolean(snapshot.secretOriginMismatch || evaluated.secretOriginMismatch) });
       this.store.run("UPDATE approvals SET status=?,decided_by_session_id=?,decided_at=?,version=version+1 WHERE id=?", allow ? "approved" : "rejected", sessionId, now(), approvalId);
-      this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", allow ? null : JSON.stringify({ error: "用户拒绝" }), allow ? null : hash(JSON.stringify({ error: "用户拒绝" })), call.id);
+      this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", result, result === null ? null : hash(result), call.id);
       this.store.run("UPDATE tasks SET status=?,version=version+1 WHERE id=?", this.workers.get(String(task.id)) && !this.workers.get(String(task.id))!.child.killed ? "running" : "queued", task.id);
-      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest });
+      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest, ...(action ? { action, sessionId } : {}) });
     });
     const pending = this.pendingReplies.get(String(call.id));
     if (pending && !pending.worker.child.killed) {
@@ -1633,7 +1646,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         void this.execute(this.store.get("SELECT * FROM tool_calls WHERE id=?", call.id)!, pending.worker).catch((e: unknown) => this.fail(pending.worker, e));
       } else {
         this.pendingReplies.delete(String(call.id));
-        this.reply(pending.worker, pending.requestId, { error: "用户拒绝" });
+        this.reply(pending.worker, pending.requestId, rejection);
         this.syncWait(pending.worker);
       }
     } else this.kick(String(task.id));

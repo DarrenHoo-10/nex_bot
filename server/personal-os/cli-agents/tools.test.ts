@@ -239,7 +239,7 @@ describe("a background job driving a session", () => {
     expect(read.items.map((entry: any) => entry.kind)).toEqual(["user", "assistant"]);
     expect(JSON.stringify(read)).not.toContain("secret reasoning");
     const sent = f.ops().find((op) => op.op === "send")!;
-    expect(sent.args).toMatchObject({ ref: "claude:s1", text: secret });
+    expect(sent.args).toMatchObject({ ref: "claude:s1", text: `[来自 Bot「合成助手」，不是用户本人]\n${secret}` });
     expect(f.result("send")).toEqual({ sent: true, key: f.key });
     expect(f.app.store.get("SELECT id FROM approvals")).toBeUndefined();
 
@@ -358,5 +358,58 @@ describe("the main chat", () => {
     await until(() => f.call("owner-list")?.status === "succeeded", "owner list succeeded");
     expect(f.result("owner-list").sessions).toHaveLength(1);
     expect(f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)).toBeDefined();
+  }, 60_000);
+
+  it("blocks Bot cli.start, cli.send and cli.review(rework) during workspace-wide pause and resumes afterwards while human sends stay unaffected", async () => {
+    const f = await ready();
+    const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks);
+
+    // Pause workspace automation via HTTP API
+    const pausedRes = await fetch(f.app.origin + "/api/cli-agents/pause", {
+      method: "PUT",
+      headers: { Authorization: "Bearer " + OWNER, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    expect(pausedRes.status).toBe(200);
+    expect(await pausedRes.json()).toEqual({ paused: true });
+
+    const startPaused = await exec(
+      { id: "call-start-paused", bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: f.deviceId, engine: "claude", cwd: "C:/work/proj" },
+    );
+    expect(startPaused).toEqual({ error: "用户已暂停所有自动派活，请等用户恢复", code: "paused" });
+
+    const sendPaused = await exec(
+      { id: "call-send-paused", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: null },
+      { key: f.key, text: "帮我继续做" },
+    );
+    expect(sendPaused).toEqual({ error: "用户已暂停所有自动派活，请等用户恢复", code: "paused" });
+    expect(f.ops().filter((op) => op.op === "start" || op.op === "send")).toHaveLength(0);
+
+    // Human send over HTTP still works without any provenance header.
+    const humanRes = await fetch(f.app.origin + "/api/cli-agents/send", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + OWNER, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: f.key, text: "用户本人消息" }),
+    });
+    expect(humanRes.status).toBe(200);
+    expect(f.ops().filter((op) => op.op === "send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "用户本人消息" });
+
+    // Resume automation -> Bot can send again with first-line Bot provenance header.
+    const resumedRes = await fetch(f.app.origin + "/api/cli-agents/pause", {
+      method: "PUT",
+      headers: { Authorization: "Bearer " + OWNER, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: false }),
+    });
+    expect(resumedRes.status).toBe(200);
+    const sendResumed = await exec(
+      { id: "call-send-resumed", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: null },
+      { key: f.key, text: "恢复后的任务" },
+    );
+    expect(sendResumed).toEqual({ sent: true, key: f.key });
+    expect(f.ops().filter((op) => op.op === "send").at(-1)?.args).toMatchObject({
+      ref: "claude:s1",
+      text: "[来自 Bot「合成助手」，不是用户本人]\n恢复后的任务",
+    });
   }, 60_000);
 });

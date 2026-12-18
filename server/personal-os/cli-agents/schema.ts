@@ -438,7 +438,7 @@ CREATE INDEX cli_agent_conversation_turn ON cli_agent_conversation(session_key, 
 CREATE INDEX cli_agent_conversation_order ON cli_agent_conversation(session_key, seq, ts);
 `;
 
-/** Migration 95: per-device CLI account metadata cache, logical session segments
+/** Migration 101: per-device CLI account metadata cache, logical session segments
  * (for in-place cross-account switching / handoff), and synthetic switch events.
  * Account credentials stay strictly on the device node; never stored here. */
 export const cliAccountsAndSegmentsSchema = `

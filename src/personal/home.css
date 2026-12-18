@@ -15,23 +15,22 @@
   color: var(--home-ink);
   background: var(--home-bg);
 }
-@media (prefers-color-scheme: dark) {
-  .home, .home-splash {
-    color-scheme: dark;
-    --home-bg: #10131b;
-    --home-sky: #12192b;
-    --home-horizon: #1c2c50;
-    --home-surface: #1b2232;
-    --home-ink: #f4f7ff;
-    --home-text: #d9e0f0;
-    --home-muted: #acb9d1;
-    --home-line: #313b51;
-    --home-field: #72829f;
-    --home-blue: #89acff;
-    --home-shadow: #03061694;
-  }
-  .home-login .login-error { color: #ff9898 !important; }
+:root[data-dark="1"] .home,
+:root[data-dark="1"] .home-splash {
+  color-scheme: dark;
+  --home-bg: #10131b;
+  --home-sky: #12192b;
+  --home-horizon: #1c2c50;
+  --home-surface: #1b2232;
+  --home-ink: #f4f7ff;
+  --home-text: #d9e0f0;
+  --home-muted: #acb9d1;
+  --home-line: #313b51;
+  --home-field: #72829f;
+  --home-blue: #89acff;
+  --home-shadow: #03061694;
 }
+:root[data-dark="1"] .home-login .login-error { color: #ff9898 !important; }
 .home {
   --home-nav-height: 80px;
   --home-gutter: clamp(20px, 6.6vw, 112px);
@@ -301,6 +300,7 @@
 
 html:has(.home-auth[open]) { overflow: hidden; }
 .home-auth { position: fixed; inset: 0; width: min(420px, 100% - 32px); max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: none; border-radius: 24px; color: var(--home-ink); background: var(--home-surface); box-shadow: 0 24px 100px #06193d45; }
+.home-auth:focus, .home-auth :is(a, button):focus:not(:focus-visible) { outline: none; }
 .home-auth::backdrop { background: #07133380; backdrop-filter: blur(9px); }
 .home-close { position: absolute; top: 22px; right: 21px; padding: 10px; color: var(--home-muted); background: transparent; border: none; border-radius: 50%; }
 .home-close:hover { color: var(--home-ink); background: var(--home-sky); }
@@ -328,8 +328,8 @@ html:has(.home-auth[open]) { overflow: hidden; }
   border: none;
   box-shadow: none;
 }
-.home-login .login-card > :not(.nex-brand-mark, h1) { grid-column: 1 / -1; }
-.home-login .login-card > .nex-brand-mark { width: 36px; height: 36px; margin-left: -4px; }
+.home-login .login-card > :not(.nex-brand-mark, .nex-brand-icon, h1) { grid-column: 1 / -1; }
+.home-login .login-card > :is(.nex-brand-mark, .nex-brand-icon) { width: 36px !important; height: 36px !important; margin-left: -4px; }
 .home-login .login-card h1 { margin: 0; font-size: 21px; }
 .home-login .login-card h1 + * { margin-top: 24px; }
 .home-login .login-card input:not([type=hidden]) { font-size: 16px; font-weight: 400; }
@@ -421,7 +421,7 @@ html:has(.home-auth[open]) { overflow: hidden; }
 }
 @media (prefers-reduced-motion: no-preference) {
   html:has(.home) { scroll-behavior: smooth; }
-  .home-splash .nex-brand-mark { animation: home-breathe 1.6s ease-in-out infinite; }
+  .home-splash :is(.nex-brand-mark, .nex-brand-icon) { animation: home-breathe 1.6s ease-in-out infinite; }
   .home-command { --drift: 6s ease-in-out infinite alternate; --depth: 32%; }
   .home-prompt { --drift: 4.8s ease-in-out infinite alternate-reverse; --depth: -24%; }
   .home-command, .home-prompt { animation: home-drift var(--drift); }

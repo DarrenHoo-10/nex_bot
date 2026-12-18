@@ -27,7 +27,7 @@ import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, typ
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
-import { botLinkSchema } from "./cli-agents/bot-link-schema.ts";
+import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -35,6 +35,12 @@ import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveRea
 import { groupSchema } from "./group-schema.ts";
 
 export type Row = Record<string, string | number | null>;
+export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
+export interface ModelStatus {
+  ready: boolean;
+  reason?: ModelStatusReason;
+  provider?: string;
+}
 export const id = () => randomUUID();
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 export const now = () => Date.now();
@@ -948,16 +954,26 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliAttentionSchema);
       this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
-      // Real session creation time (reported by device; NULL falls back to first_seen_at) and
-      // optional user-defined sort score (higher = earlier; NULL falls back to created_at).
-      const schema = `ALTER TABLE cli_agent_sessions ADD COLUMN created_at INTEGER;
+    // Published 100/101 are session ordering and multi-account handoffs. Some preview
+    // databases already recorded those numbers for the PR #33 repair and dispatch
+    // checks instead. Preserve their history and fill in missing DDL in 105.
+    // Main reserves 102 for APNs, 103 for the PR #33 repair, and 104 for dispatch evidence.
+    const sortSchema = `ALTER TABLE cli_agent_sessions ADD COLUMN created_at INTEGER;
         ALTER TABLE cli_agent_sessions ADD COLUMN sort_order REAL;`;
-      this.db.exec(schema);
-      this.insert("schema_migrations", { version: 100, checksum: hash(schema), applied_at: now() });
+    // These schemas use one ADD COLUMN per line and IF NOT EXISTS on all other
+    // objects. SQLite has no ADD COLUMN IF NOT EXISTS. Never rebuild populated tables.
+    const applyCliAdditions = (schema: string) => {
+      const sql = schema.replace(/^[ \t]*ALTER TABLE (\w+) ADD COLUMN (\w+) [^;\n]+;/gm,
+        (statement, table: string, column: string) =>
+          this.get("SELECT 1 FROM pragma_table_info(?) WHERE name=?", table, column) ? "" : statement);
+      if (sql.trim()) this.db.exec(sql);
+    };
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
+      applyCliAdditions(sortSchema);
+      this.insert("schema_migrations", { version: 100, checksum: hash(sortSchema), applied_at: now() });
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=101")) this.transaction(() => {
-      this.db.exec(cliAccountsAndSegmentsSchema);
+      applyCliAdditions(cliAccountsAndSegmentsSchema);
       this.insert("schema_migrations", { version: 101, checksum: hash(cliAccountsAndSegmentsSchema), applied_at: now() });
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=102")) this.transaction(() => {
@@ -1032,6 +1048,14 @@ CREATE TABLE personal_connector_deliveries (
         ALTER TABLE bot_cli_dispatches ADD COLUMN git_base TEXT;`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 104, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=105")) this.transaction(() => {
+      applyCliAdditions(sortSchema);
+      applyCliAdditions(cliAccountsAndSegmentsSchema);
+      applyCliAdditions(dispatchChecksSchema);
+      this.insert("schema_migrations", {
+        version: 105, checksum: hash(sortSchema + cliAccountsAndSegmentsSchema + dispatchChecksSchema), applied_at: now(),
+      });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
@@ -1301,19 +1325,36 @@ CREATE TABLE personal_connector_deliveries (
     this.run("INSERT INTO agent_model_settings(bot_id,provider,endpoint,model,reasoning,version) VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,provider,endpoint) DO UPDATE SET model=excluded.model,reasoning=excluded.reasoning,version=excluded.version", botId, connection.provider_id, connection.endpoint, model, reasoning ?? (stored?.reasoning == null ? null : String(stored.reasoning)), version);
     return { model, reasoning };
   }
+  private resolveModel(botId?: string, use: { connectionId?: string; model?: string } = {}):
+    | { ready: false; status: ModelStatus }
+    | { ready: true; status: ModelStatus; usable: Row; secret: Row; selection: Row | undefined; model: string } {
+    const row = use.connectionId ? this.connection(use.connectionId) : botId ? this.botConnection(botId) : this.defaultConnection();
+    const usable = row && row.status === "active" ? row : undefined;
+    if (!usable) return { ready: false, status: { ready: false, reason: "no_provider" } };
+    const provider = String(usable.display_name);
+    const secret = usable.credential_ref ? this.get("SELECT ciphertext FROM secrets WHERE id=?", usable.credential_ref) : undefined;
+    if (!secret) return { ready: false, status: { ready: false, reason: "no_key", provider } };
+    const selection = botId ? this.get("SELECT model,reasoning FROM agent_model_settings WHERE bot_id=? AND provider=? AND endpoint=?", botId, usable.provider_id, usable.endpoint) : undefined;
+    const model = String(use.model || selection?.model || usable.default_model);
+    if (!model) return { ready: false, status: { ready: false, reason: "no_model", provider } };
+    return { ready: true, status: { ready: true, provider }, usable, secret, selection, model };
+  }
+  /** Model readiness for one assistant (or the default provider when botId is omitted), sharing modelConfig's rules. */
+  modelStatus(botId?: string): ModelStatus {
+    return this.resolveModel(botId).status;
+  }
   /**
    * What a request uses: the assistant's provider, its model there (or the provider's default model) and the reasoning
    * level the model offers nearest to the assistant's choice. Without an assistant: the default provider and model.
    * `use` names another provider and/or model, for work that is not the assistant's chat (memory, tidy-up).
    */
   modelConfig(botId?: string, use: { connectionId?: string; model?: string } = {}) {
-    const row = use.connectionId ? this.connection(use.connectionId) : botId ? this.botConnection(botId) : this.defaultConnection();
-    const usable = row && row.status === "active" ? row : undefined;
-    const secret = usable?.credential_ref ? this.get("SELECT ciphertext FROM secrets WHERE id=?", usable.credential_ref) : undefined;
-    if (!usable || !secret) throw new Error("请先在设置中配置 API Key 和模型");
-    const selection = botId ? this.get("SELECT model,reasoning FROM agent_model_settings WHERE bot_id=? AND provider=? AND endpoint=?", botId, usable.provider_id, usable.endpoint) : undefined;
-    const model = String(use.model || selection?.model || usable.default_model);
-    if (!model) throw new Error(`请先为「${usable.display_name}」选择模型`);
+    const resolved = this.resolveModel(botId, use);
+    if (!resolved.ready) {
+      if (resolved.status.reason === "no_model") throw new Error(`请先为「${resolved.status.provider}」选择模型`);
+      throw new Error("请先在设置中配置 API Key 和模型");
+    }
+    const { usable, secret, selection, model } = resolved;
     const scope = modelLimitScope({ provider: usable.provider_id, endpoint: usable.endpoint, model });
     const limits = this.modelLimitSettings(scope);
     validateModelLimits(limits);
@@ -1480,12 +1521,18 @@ CREATE TABLE personal_connector_deliveries (
     this.insert("audit_records", { id: id(), workspace_id: this.workspace, actor_user_id: this.owner, action, entity_type: entityType, entity_id: entityId, details_json: JSON.stringify(details), created_at: now() });
   }
   state(includeMemoryBodies = true) {
+    const bots = this.all("SELECT id,name,instructions,version FROM bots WHERE status='active'");
+    const modelStatus: Record<string, ModelStatus> = Object.fromEntries(
+      bots.map((bot) => [String(bot.id), this.modelStatus(String(bot.id))]),
+    );
     return {
       config: this.config(),
       connections: this.connections(),
+      modelStatus,
+      modelStatusDefault: this.modelStatus(),
       modelVisibility: this.modelVisibility(),
       imageModelSelection: this.imageModelSelection(),
-      bots: this.all("SELECT id,name,instructions,version FROM bots WHERE status='active'"),
+      bots,
       conversations: this.all("SELECT c.id,c.bot_id,c.title,c.created_at,t.id task_id,t.status task_status FROM conversations c LEFT JOIN tasks t ON t.conversation_id=c.id AND t.ended_at IS NULL WHERE c.status='open' AND c.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM tasks g JOIN group_task_origins o ON o.task_id=g.id WHERE g.conversation_id=c.id AND o.execution=1) ORDER BY c.created_at DESC"),
       approvals: this.all("SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,t.task_id,t.id call_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at"),
       delegations: this.all("SELECT * FROM a2a_messages WHERE sender_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND receiver_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100"),

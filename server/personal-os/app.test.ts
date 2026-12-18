@@ -10,7 +10,7 @@ import { startFakeModel, type FakeModel } from "../runtime/pi/p0/fake-model.ts";
 import { hash, id } from "./store.ts";
 import { nextDaily } from "./routines.ts";
 import { evaluateTool } from "./policy.ts";
-import { listSkills, readBotSkill, skillRead } from "./skills.ts";
+import { changeSkill, listSkills, readBotSkill, skillRead } from "./skills.ts";
 import { createClientNode } from "./client-node.ts";
 import { pruneCoreCalls, pruneNodeCalls, retentionKey } from "./call-retention.ts";
 function pdfFixture(content: string) {
@@ -266,6 +266,68 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(reopened.store.get("SELECT status FROM tool_calls WHERE id=?", old.tool_call_id)?.status).toBe("awaiting_approval");
     expect(reopened.node.journal.prepare("SELECT COUNT(*) n FROM node_calls WHERE capability='device.computer'").get()?.n).toBe(0);
   }, 60_000);
+  it("discusses a tool without executing it, preserves the rejection for replay and audits only the accepted decision", async () => {
+    const { app, fake, bots, token } = await fixture(), botId = String(bots[1].id);
+    const skillId = id();
+    changeSkill(app.store, botId, skillId, { action: "skill.create", title: "合成技能", content: "保留" });
+    app.agents.updateApprovalMode({ id: botId, mode: "standard", version: 1 });
+    fake.scripts.push({ kind: "openai-tool", calls: [{ id: "discuss", name: "broker", args: JSON.stringify({ action: "skill.delete", skillId, expectedVersion: 1 }) }] },
+      { kind: "openai-text", text: "等你回复" });
+    const { taskId } = app.agents.send(botId, "清理技能", id());
+    await wait(() => !!approval(app));
+    const pending = approval(app);
+    const decide = (action: string, allow = false, authenticated = true) => fetch(app.origin + "/api/approvals", {
+      method: "POST", headers: { "Content-Type": "application/json", ...(authenticated ? { Authorization: "Bearer " + token } : {}) },
+      body: JSON.stringify({ id: pending.id, hash: pending.argument_hash, allow, action }),
+    });
+    expect((await decide("discuss", false, false)).status).toBe(401);
+    expect((await decide("discuss", true)).status).toBe(400);
+    expect((await decide("skip")).status).toBe(400);
+    expect(approval(app).id).toBe(pending.id);
+    expect((await decide("discuss")).status).toBe(200);
+    await wait(() => app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
+    expect((await decide("discuss")).status).toBe(400);
+    expect(app.store.get("SELECT status FROM approvals WHERE id=?", pending.id)?.status).toBe("rejected");
+    const call = app.store.get("SELECT * FROM tool_calls WHERE id=?", pending.tool_call_id)!;
+    const error = "用户想先讨论，暂不执行，请等待用户的下一条消息。";
+    expect(call.status).toBe("rejected");
+    expect(app.runtime.replayToolResult(call)).toEqual({ error });
+    expect(call.result_hash).toBe(hash(String(call.result_json)));
+    expect(fake.requests.at(-1)?.body).toContain(error);
+    expect(readBotSkill(app.store, botId, skillId).content).toBe("保留");
+    const audits = app.store.all("SELECT details_json FROM audit_records WHERE action='approval.decide' AND entity_id=?", pending.id);
+    expect(audits).toHaveLength(1);
+    expect(JSON.parse(String(audits[0].details_json))).toMatchObject({ action: "discuss", allow: false, remember: false });
+  }, 40_000);
+
+  it.each(["discuss", "skip"] as const)("settles a choice once with %s as the owner's next input", async (askAction) => {
+    const { app, fake, bots, token } = await fixture(), botId = String(bots[1].id);
+    fake.scripts.push({ kind: "openai-tool", calls: [{ id: "choice", name: "broker", args: JSON.stringify({
+      action: "ask.choice", title: "选哪个", fields: [{ label: "甲" }, { label: "乙" }],
+    }) }] }, { kind: "openai-text", text: "等你选择" }, { kind: "openai-text", text: "收到" });
+    const { taskId } = app.agents.send(botId, "给两个选项", id());
+    await wait(() => app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded" && !app.runtime.workers.size);
+    const askId = app.store.get("SELECT id FROM tool_calls WHERE task_id=? AND tool_name='ask.choice' AND status='succeeded'", taskId)!.id;
+    const clientId = id();
+    const answer = (extra = {}) => fetch(app.origin + "/api/agents/input", {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify({ botId, askId, askAction, clientId, text: "不会发送此文本", ...extra }),
+    });
+    expect((await answer({ botId: bots[2].id })).status).toBe(400);
+    const response = await answer();
+    expect(response.status).toBe(202);
+    const sent = await response.json() as { taskId: string; messageId: string };
+    expect((await answer()).status).toBe(202);
+    expect((await answer({ clientId: id() })).status).toBe(400);
+    await wait(() => app.store.get("SELECT status FROM tasks WHERE id=?", sent.taskId)?.status === "succeeded");
+    const text = askAction === "discuss" ? "用户想先讨论，暂不执行，请等待用户的下一条消息。" : "用户跳过了本次提问，请按你的最佳判断继续。";
+    expect(app.store.get("SELECT role,content FROM agent_messages WHERE id=?", sent.messageId)).toMatchObject({ role: "user", content: text });
+    expect(fake.requests.at(-1)?.body).toContain(text);
+    const audits = app.store.all("SELECT details_json FROM audit_records WHERE action='ask.decide' AND entity_id=?", askId);
+    expect(audits).toHaveLength(1);
+    expect(JSON.parse(String(audits[0].details_json))).toMatchObject({ action: askAction, messageId: sent.messageId });
+  }, 60_000);
+
   it("manages private skills through the broker across a Core restart", async () => {
     const f = await fixture(), bot = String(f.bots[1].id), peer = String(f.bots[2].id);
     let app = f.app;

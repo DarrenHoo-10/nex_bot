@@ -111,7 +111,6 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const [drafts,setDrafts]=useState<Draft[]>([]);
   const [active,setActive]=useState<string|null>(null);
   const [closed,setClosed]=useState<string[]>([]);
-  const [terminals,setTerminals]=useState<CliSessionKey[]>([]);
   // per-account pinned sessions, kept across main-session switches and persisted in localStorage
   const sessionKeys=sessions.map(s=>s.key);
   const sessionKeysId=JSON.stringify(sessionKeys);
@@ -156,7 +155,6 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const [promoted,setPromoted]=useState<Array<{key:CliSessionKey;parent:CliSessionKey;title:string;session:CliSessionView}>>([]);
   // file viewer tabs, kept per main session like side chats
   const [files,setFiles]=useState<(FileTabTarget&{parent:CliSessionKey;title?:string})[]>([]);
-  const terminalId="terminal:"+parent;
   // One reusable execution tab per main workspace, never a chat or a draft.
   const executionId="execution:"+parent;
   const [executions,setExecutions]=useState<(ExecutionTarget & {parent:CliSessionKey;source?:string})[]>([]);
@@ -212,12 +210,11 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     ...pendingPromoted.filter(p=>!closed.includes(p.key) && !local.some(d=>d.target===p.key)).map(p=>({id:p.key,title:p.title})),
     ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||d.message.slice(0,24)||"侧边聊天"})),
     ...files.filter(f=>f.parent===parent).map(f=>({id:f.id,title:f.title||fileTabTitle(f),file:true,page:/\.html?$/i.test(f.ref.path)})),
-    ...(parent && terminals.includes(parent)?[{id:terminalId,title:"远程终端"}]:[]),
     ...(target?[{id:executionId,title:"执行详情"}]:[])
   ];
   const selected=tabs.find(t=>t.id===active);
   const file=files.find(f=>f.id===active && f.parent===parent);
-  const isChatTab=(t:SideTab)=>t.id!==terminalId && t.id!==executionId && !t.file && !t.pinned;
+  const isChatTab=(t:SideTab)=>t.id!==executionId && !t.file && !t.pinned;
   const draft=local.find(d=>d.id===active);
   const pinnedSession=selected?.pinned ? byKey.get(selected.pinned) : undefined;
   const draftSession=draft && draft.sent && draft.target
@@ -277,11 +274,6 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
       model:review?record?.model||review.models[source.engine]?.[0]||source.model?.trim()||"":"",effort:review?record?.effort||"标准":""}]);
     setActive(id);
   }
-  function openTerminal() {
-    if(!parent)return;
-    setTerminals(current=>current.includes(parent)?current:[...current,parent]);
-    setActive(terminalId);
-  }
   /** Opens a file `key`'s session named, or shows its tab again at the new line. `base` is the
    * folder a relative link inside a viewed Markdown file is relative to. */
   const openFile = useCallback((key:CliSessionKey,ref:FileRef,base?:string) => {
@@ -324,11 +316,6 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     }
     if(files.some(f=>f.id===id)) {
       setFiles(current=>current.filter(f=>f.id!==id));
-      if(active===id)setActive(tabs.filter(tab=>tab.id!==id).at(-1)?.id??null);
-      return;
-    }
-    if(id===terminalId) {
-      setTerminals(current=>current.filter(key=>key!==parent));
       if(active===id)setActive(tabs.filter(tab=>tab.id!==id).at(-1)?.id??null);
       return;
     }
@@ -435,5 +422,5 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   function titleFile(id:string,title:string) {
     setFiles(current=>current.some(f=>f.id===id && f.title!==title)?current.map(f=>f.id===id?{...f,title}:f):current);
   }
-  return {selected,tabs,draft,session,pinned,pinnedSession,pin,rekeyPinned,file,open,openFile,titleFile,openTerminal,terminalId,execution,executionId,openExecution,close,send,patch,select:setActive,changeSession};
+  return {selected,tabs,draft,session,pinned,pinnedSession,pin,rekeyPinned,file,open,openFile,titleFile,execution,executionId,openExecution,close,send,patch,select:setActive,changeSession};
 }

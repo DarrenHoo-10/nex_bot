@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from './api';
 
@@ -42,7 +43,9 @@ export function FeishuOutboxSettings({revision}:{revision:unknown}) {
       <pre style={{whiteSpace:'pre-wrap',maxHeight:200,overflow:'auto'}}>{preview(part.content)}</pre>
       {part.reconciliation?.map((entry,index)=><p className="muted" key={index}>对账 · {new Date(entry.recorded_at).toLocaleString()} · {entry.action==='delivered'?'已核验送达':'已核实未送达'} · {entry.evidence}{entry.message_id?` · ${entry.message_id}`:''}</p>)}
       {part.state==='needs_reconciliation'&&<form onSubmit={event=>reconcile(event,part)}>
-        <label className="field">核对结果<select name="action"><option value="delivered">已送达，核验并登记</option><option value="not_delivered">已核实未送达，允许重新发送</option></select></label>
+        <label className="field">核对结果<Select name="action" options={[
+          { value: "delivered", label: "已送达，核验并登记" }, { value: "not_delivered", label: "已核实未送达，允许重新发送" },
+        ]}/></label>
         <label className="field">已送达的飞书 message_id<input name="messageId" placeholder="om_…（已送达时必填）"/></label>
         <label className="field">人工核对依据<textarea name="evidence" required placeholder="记录核对的群、时间与结果"/></label>
         <label style={{display:'flex',alignItems:'center',gap:8,margin:'12px 0'}}><input type="checkbox" name="confirmedNotDelivered" style={{width:'auto',flex:'0 0 auto',margin:0}}/>选择重新发送时，我已核实此分段未送达</label>

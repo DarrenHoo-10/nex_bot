@@ -388,12 +388,49 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     state.approvals = [{ id: "approval", bot_id: "agent", argument_hash: "digest", tool_name: "device.exec", arguments_json: '{"action":"device.exec","deviceId":"fixture","command":"fixture"}', authorization_snapshot_json: "{}", remember_label: "执行终端命令 · Fixture device" }];
     await act(async () => { window.dispatchEvent(new Event("focus")); await new Promise((resolve) => setTimeout(resolve, 200)); });
     const buttons = [...container.querySelectorAll<HTMLButtonElement>(".approval .actions button")];
-    expect(buttons.map((button) => button.textContent)).toEqual(["允许一次", "始终允许", "拒绝"]);
+    expect(buttons.map((button) => button.textContent)).toEqual(["先聊两句", "拒绝", "始终允许", "允许一次"]);
     expect(buttons.every((button) => button.classList.contains("conversation-action"))).toBe(true);
-    expect(buttons[1].title).toContain("Fixture device");
-    await act(async () => { buttons[1].click(); });
+    expect(buttons[2].title).toContain("Fixture device");
+    await act(async () => { buttons[2].click(); });
     expect(fixture.api).toHaveBeenCalledWith("approvals", { id: "approval", hash: "digest", allow: true, remember: true });
   });
+  it("hides Always allow when remember_disabled is true", async () => {
+    state.approvals = [{ id: "approval-restricted", bot_id: "agent", argument_hash: "digest-restricted", tool_name: "web.fetch", arguments_json: '{"action":"web.fetch","url":"https://unregistered.example.test"}', authorization_snapshot_json: '{"secretOriginMismatch":true}', remember_label: "使用密钥「API」· 目标域名不一致", remember_disabled: true } as unknown as State["approvals"][number]];
+    await act(async () => { window.dispatchEvent(new Event("focus")); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".approval .actions button")];
+    expect(buttons.map((button) => button.textContent)).toEqual(["先聊两句", "拒绝", "允许一次"]);
+  });
+  it("discusses a tool without a grant or skip button and focuses the existing draft", async () => {
+    state.approvals = [{ id: "p", bot_id: "agent", argument_hash: "digest", tool_name: "device.exec", arguments_json: "{}", authorization_snapshot_json: "{}", remember_disabled: 1 }];
+    await act(async () => { window.dispatchEvent(new Event("focus")); await new Promise(resolve => setTimeout(resolve, 200)); });
+    await type("已有草稿");
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".approval .actions button")];
+    expect(buttons.map(b => b.textContent)).toEqual(["先聊两句", "拒绝", "允许一次"]);
+    await act(async () => { buttons[0].click(); });
+    expect(fixture.api).toHaveBeenCalledWith("approvals", { id: "p", hash: "digest", allow: false, action: "discuss" });
+    expect(document.activeElement).toBe(composer());
+    expect(composer().value).toBe("已有草稿");
+  });
+
+  it.each(["discuss", "skip"])("settles a recommendation with %s without choosing an option", async askAction => {
+    const asks = [{ id: "ask", kind: "choice", title: "选哪个", options: [{ label: "甲" }, { label: "乙" }] }];
+    const history = [{ id: "reply", role: "assistant", kind: "message", content: "请选一个", created_at: 1, seq: 1, asks }];
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: /[?&]after=[1-9]/.test(route) ? [] : history, streaming: [], hasMore: false };
+      return {};
+    });
+    await act(async () => { sources[0].emit("change", { ...sync, reset: true }); await new Promise(resolve => setTimeout(resolve, 200)); });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".ask-choice footer button")];
+    expect(buttons.map(b => b.textContent)).toEqual(["先聊两句", "跳过"]);
+    await act(async () => { buttons[askAction === "discuss" ? 0 : 1].click(); });
+    expect(fixture.api).toHaveBeenCalledWith("agents/input", expect.objectContaining({
+      botId: "agent", askId: "ask", askAction, attachments: [], text: askAction === "discuss" ? expect.stringContaining("暂不执行") : expect.stringContaining("最佳判断"),
+    }));
+    expect(container.querySelector(".ask-choice [data-chosen]")).toBeNull();
+    if (askAction === "discuss") expect(document.activeElement).toBe(composer());
+  });
+
   it("opens a read-only routine and allows only confirmed shutdown or deletion", async () => {
     state.routines = [{ id: "r", bot_id: "agent", name: "例行巡检", prompt: "检查状态", schedule_kind: "interval", task_kind: "monitor", interval_ms: 300000, enabled: 1, next_due_at: 1900000000000 }];
     state.occurrences = [{ id: "occ", bot_id: "agent", name: "例行巡检", status: "skipped", reason: "已过期", scheduled_at: 1800000000000 }];
@@ -447,6 +484,48 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     await act(async () => { toggle.click(); });
     expect(container.querySelector("[data-provider-settings]")).toBeNull();
     expect(composer().value).toBe("保留的草稿");
+  });
+
+  it("shows modelStatus banner copy per reason, disables send until ready, and clears automatically on state push", async () => {
+    await type("准备发送");
+    const sendButton = () => container.querySelector<HTMLButtonElement>('button[aria-label="发送消息"]')!;
+    const noticeDiv = () => container.querySelector<HTMLDivElement>(".model-chooser-notice > div");
+    const noticeButton = () => container.querySelector<HTMLButtonElement>(".model-chooser-notice > div > button");
+
+    // no_provider
+    state = { ...state, config: undefined, modelStatus: { agent: { ready: false, reason: "no_provider" } }, modelStatusDefault: { ready: false, reason: "no_provider" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("连接模型后，Agent 就能开始工作。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+    expect(sendButton().disabled).toBe(true);
+
+    // no_key (even when legacy state.config exists)
+    state = { ...state, config: { id: "default", default_model: "" }, modelStatus: { agent: { ready: false, reason: "no_key", provider: "OpenAI" } }, modelStatusDefault: { ready: false, reason: "no_key", provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("「OpenAI」还没有保存 API Key。");
+    expect(noticeButton()?.textContent).toBe("去填写");
+    expect(sendButton().disabled).toBe(true);
+
+    // no_model (even when legacy state.config exists) and button still opens ProviderSettings
+    state = { ...state, config: { id: "default", default_model: "" }, modelStatus: { agent: { ready: false, reason: "no_model", provider: "OpenAI" } }, modelStatusDefault: { ready: false, reason: "no_model", provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("还差一步：为「OpenAI」选择默认模型。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+    expect(sendButton().disabled).toBe(true);
+    await act(async () => { noticeButton()!.click(); });
+    expect(container.querySelector(".model-chooser-notice [data-provider-settings]")).not.toBeNull();
+
+    // ready via state push hides banner automatically and enables send
+    state = { ...state, config: { id: "default", default_model: "gpt-4o" }, modelStatus: { agent: { ready: true, provider: "OpenAI" } }, modelStatusDefault: { ready: true, provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(container.querySelector(".model-chooser-notice")).toBeNull();
+    expect(sendButton().disabled).toBe(false);
+
+    // Without any bots, falls back to modelStatusDefault
+    state = { ...state, bots: [], modelStatus: {}, modelStatusDefault: { ready: false, reason: "no_model", provider: "默认供应商" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("还差一步：为「默认供应商」选择默认模型。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
   });
 
   it("does not submit an IME confirmation or Shift+Enter, and sends after the 150ms guard", async () => {
@@ -1359,6 +1438,8 @@ describe("Web todo surfaces", () => {
     expect(entry.querySelector(".contact-unread")?.textContent).toBe("3");
     await click(entry);
     const form = container.querySelector<HTMLFormElement>(".todo-quick")!;
+    const quickInput = form.querySelector<HTMLInputElement>('[aria-label="快速添加待办"]')!;
+    expect(quickInput.placeholder).toBe("添加待办");
     const submit = async (title: string) => {
       const input = form.querySelector<HTMLInputElement>('[aria-label="快速添加待办"]')!;
       await act(async () => {

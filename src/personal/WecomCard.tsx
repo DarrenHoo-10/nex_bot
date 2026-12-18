@@ -1,5 +1,6 @@
 import { useEffect, useState, type ClipboardEvent } from "react";
 import { ArrowUpRight, Check, Copy, Plus, RefreshCw } from "lucide-react";
+import { Select } from "./ui";
 import { userErrorText } from "../lib/http-errors";
 import wecomLogo from "./assets/wecom-logo.svg";
 import { wecomApi, type State, type WecomAppView } from "./api";
@@ -54,11 +55,11 @@ function WecomEditor({ base, latest, bots, busy, cancel, reload, save }: {
     </label>
     <label className="field">
       <span>接收助手</span>
-      <select name="botId" value={draft.botId} onChange={event => set('botId', event.target.value)} required>
-        <option value="">请选择助手</option>
-        {bots.map(bot => <option key={String(bot.id)} value={String(bot.id)}>{String(bot.name)}</option>)}
-        {draft.botId && !bots.some(bot => bot.id === draft.botId) && <option disabled value={draft.botId}>助手不可用</option>}
-      </select>
+      <Select name="botId" value={draft.botId} onChange={value => set('botId', value)} required options={[
+        { value: "", label: "请选择助手" },
+        ...bots.map(bot => ({ value: String(bot.id), label: String(bot.name) })),
+        ...(draft.botId && !bots.some(bot => bot.id === draft.botId) ? [{ value: draft.botId, label: "助手不可用", disabled: true }] : []),
+      ]}/>
     </label>
     <div className="actions">
       {!base && <a className="feishu-console" href={WECOM_CONSOLE_URL} target="_blank" rel="noreferrer">打开企微后台<ArrowUpRight size={13} aria-hidden="true"/></a>}

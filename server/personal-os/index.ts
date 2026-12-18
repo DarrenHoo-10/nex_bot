@@ -2,7 +2,10 @@ import { WecomModule, type WecomOptions } from "./wecom/module.ts";
 import { pruneCoreCalls } from "./call-retention.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
 import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-shell.mjs';
+import { THEME_BOOT_SCRIPT } from "../../shared/theme-boot.ts";
+const THEME_BOOT_CSP_HASH = `'sha256-${createHash("sha256").update(THEME_BOOT_SCRIPT, "utf8").digest("base64")}'`;
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
@@ -79,7 +82,7 @@ import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
-import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, revokeApprovalRule } from "./approval-rules.ts";
+import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, isApprovalRememberDisabled, revokeApprovalRule } from "./approval-rules.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
@@ -343,6 +346,7 @@ export async function createPersonalApp(options: AppOptions) {
   // The work Agents hand to Agent sessions (bot-links.ts).
   let notifyAttention: (() => void) | undefined;
   const botLinks = new BotLinks(store, cliHub, {
+    inputGuard: cliInputGuard,
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
@@ -350,6 +354,7 @@ export async function createPersonalApp(options: AppOptions) {
   });
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
+  cliSupervisor.onActionChange = notifyAttention;
   gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
   agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
   runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard);
@@ -595,11 +600,11 @@ export async function createPersonalApp(options: AppOptions) {
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
-        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[] };
+        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[]; rememberDisabled?: boolean };
         const mismatch = snapshot.secretOriginMismatch === true;
         return {
           ...approval,
-          remember_disabled: mismatch || approval.tool_name === "plan.propose",
+          remember_disabled: snapshot.rememberDisabled === true || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
           remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };
@@ -680,7 +685,7 @@ export async function createPersonalApp(options: AppOptions) {
       response.writeHead(410, { "Content-Type": "text/plain; charset=utf-8" });
       response.end("二维码已失效，请回到 NexBot 重新生成。"); return;
     }
-    response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' ${THEME_BOOT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
     if (url.pathname === '/html-preview.html' && request.method === 'GET') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': HTML_PREVIEW_CSP + "; sandbox allow-scripts; frame-ancestors 'self'" });
       response.end(htmlPreviewShell()); return;
@@ -1657,6 +1662,11 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/agents/input") {
         const botId = text(data.botId, 100), clientId = text(data.clientId, 200), attachments = data.attachments ?? [];
         if(data.newConversation!==undefined&&typeof data.newConversation!=='boolean'||data.conversationId!==undefined&&typeof data.conversationId!=='string'||data.sourceContext!==undefined&&(!data.sourceContext||typeof data.sourceContext!=='object'||Array.isArray(data.sourceContext))) throw new Error('话题参数无效');
+        if (data.askAction !== undefined || data.askId !== undefined) {
+          if ((data.askAction !== "discuss" && data.askAction !== "skip") || data.newConversation || data.conversationId !== undefined || !Array.isArray(attachments) || attachments.length) throw new Error("提问选项无效");
+          const result = agents.answerAsk(botId, text(data.askId, 100), data.askAction, clientId, String(session.id));
+          json(response, 202, result); return;
+        }
         const links = files.references(botId, attachments, String(session.id));
         const content = text(`${typeof data.text === "string" ? data.text.trim() : ""}${links ? "\n\n" + links : ""}`);
         const result = store.transaction(() => { const sent = agents.send(botId, content, clientId, String(session.id), { ...(data.newConversation===true ? {newConversation:true} : {}), ...(typeof data.conversationId==="string" ? {conversationId:data.conversationId} : {}), ...(data.sourceContext && typeof data.sourceContext==="object" && !Array.isArray(data.sourceContext) ? {sourceContext:data.sourceContext as Record<string,unknown>} : {}), ...(data.audience ? {audience:data.audience as "private"|"public"} : {}) }); files.bind(attachments as string[], botId, clientId); return sent; });
@@ -1725,9 +1735,11 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
-      if (url.pathname === "/api/bots/dispatches/cancel") {
+      if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        const result = botLinks.cancelDispatch({ id: data.id, key: data.key });
+        const result = url.pathname.endsWith("/accept")
+          ? botLinks.acceptDispatch(text(data.id, 128))
+          : botLinks.cancelDispatch({ id: data.id, key: data.key });
         cliAttention.flush();
         json(response, 200, { ok: true, ...result }); return;
       }
@@ -1746,7 +1758,8 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/resume") { runtime.resume(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/approvals") {
         if (typeof data.allow !== "boolean" || (data.remember !== undefined && typeof data.remember !== "boolean")) throw new Error("审批选项无效");
-        runtime.decide(text(data.id, 100), text(data.hash, 100), data.allow, String(session.id), data.remember === true);
+        if (data.action !== undefined && data.action !== "discuss") throw new Error("审批选项无效");
+        runtime.decide(text(data.id, 100), text(data.hash, 100), data.allow, String(session.id), data.remember === true, data.action);
         json(response, 200, { ok: true }); return;
       }
       if (url.pathname === "/api/approvals/revoke") { revokeApprovalRule(store, text(data.id, 100), text(data.botId, 100)); changed(); json(response, 200, { ok: true }); return; }

@@ -32,7 +32,9 @@
 import { randomUUID } from "node:crypto";
 import type { CliItem, CliRequestQuestion, CliRequestView } from "../../../shared/cli-agents.ts";
 import type { CoreStore, Row } from "../store.ts";
-import { CliOpError, type CliAgentHub, type CliTurnEvent } from "./hub.ts";
+import { isHumanSendActor } from "./attention.ts";
+import { AUTOMATION_PAUSE_SCOPE, CliOpError, type CliAgentHub, type CliTurnEvent } from "./hub.ts";
+import { prependSupervisorSenderHeader } from "./sender-label.ts";
 import { WAKE_MAX_COUNT, answerText, isBlockerKind, wakeDelayMs, wakeText, type TriageHook } from "./triage.ts";
 
 export type { TriageHook } from "./triage.ts";
@@ -253,6 +255,8 @@ export class CliAgentSupervisor {
   private closed = false;
   /** The model classifier (triage.ts); without one triage does nothing. */
   triage: TriageHook | null = null;
+  /** Scheduled retries and wakeups can start or stop without a session event. */
+  onActionChange?: () => void;
 
   constructor(
     private readonly hub: CliAgentHub,
@@ -291,8 +295,14 @@ export class CliAgentSupervisor {
   }
 
   /** Overrides for one workspace folder (or all, without `cwd`); `null` removes a workspace override. */
-  put(cwd: string | undefined, settings: Partial<SupervisionSettings> | null) {
+  put(cwd: string | undefined, settings: Partial<SupervisionSettings> | null, actor?: string) {
+    if (actor !== undefined && !isHumanSendActor(actor)) {
+      throw new CliOpError("invalid", "只有用户本人可以修改自动监督设置");
+    }
     const scope = cwd ? workspaceScope(cwd) : GLOBAL_SCOPE;
+    if (scope === AUTOMATION_PAUSE_SCOPE) {
+      throw new CliOpError("invalid");
+    }
     if (settings === null) {
       if (scope !== GLOBAL_SCOPE) this.store.run("DELETE FROM cli_agent_supervision WHERE scope=?", scope);
       else this.store.run("DELETE FROM cli_agent_supervision WHERE scope=?", GLOBAL_SCOPE);
@@ -303,7 +313,7 @@ export class CliAgentSupervisor {
         scope, JSON.stringify({ ...(cwd ? { cwd } : {}), settings: next }), this.clock.now(),
       );
     }
-    this.store.audit("cli.supervision", "cli_supervision", scope, { settings });
+    this.store.audit("cli.supervision", "cli_supervision", scope, { settings, ...(actor ? { sessionId: actor } : {}) });
     // a switch that was turned off stops what is waiting for it
     for (const row of this.store.all("SELECT id,session_key,kind,reason FROM cli_agent_supervision_actions WHERE status='pending'")) {
       const session = this.hub.session(String(row.session_key));
@@ -314,7 +324,7 @@ export class CliAgentSupervisor {
 
   overview(): { defaults: SupervisionSettings; global: Partial<SupervisionSettings>; workspaces: Array<{ cwd: string; settings: Partial<SupervisionSettings> }>; actions: SupervisionAction[] } {
     const workspaces: Array<{ cwd: string; settings: Partial<SupervisionSettings> }> = [];
-    for (const row of this.store.all("SELECT scope,settings_json FROM cli_agent_supervision WHERE scope!=? ORDER BY scope", GLOBAL_SCOPE)) {
+    for (const row of this.store.all("SELECT scope,settings_json FROM cli_agent_supervision WHERE scope NOT IN (?,?) ORDER BY scope", GLOBAL_SCOPE, AUTOMATION_PAUSE_SCOPE)) {
       const parsed = JSON.parse(String(row.settings_json)) as { cwd?: string; settings?: unknown };
       workspaces.push({ cwd: parsed.cwd ?? String(row.scope), settings: parseSettings(parsed.settings) ?? {} });
     }
@@ -373,6 +383,7 @@ export class CliAgentSupervisor {
       // the turn our earlier "继续" started ended without an error: the run of retries is over
       this.store.run("UPDATE cli_agent_supervision_actions SET status='recovered',finished_at=? WHERE session_key=? AND status='sent'", this.clock.now(), event.key);
     }
+    if (this.hub.automationPaused?.()) return;
     const session = this.hub.session(event.key);
     if (!session) return;
     const settings = this.settings(session.cwd);
@@ -402,7 +413,7 @@ export class CliAgentSupervisor {
   }
 
   private async onEnd(event: CliTurnEvent) {
-    if (this.closed) return;
+    if (this.closed || this.hub.automationPaused?.()) return;
     const session = this.hub.session(event.key);
     if (!session) return;
     const settings = this.settings(session.cwd);
@@ -462,7 +473,7 @@ export class CliAgentSupervisor {
 
   private async runTriage(event: CliTurnEvent, cwd: string, text: string, items: CliItem[]) {
     const triage = this.triage;
-    if (!triage || this.quickGate(event.key, event.turn, event.endedAt)) return;
+    if (!triage || this.hub.automationPaused?.() || this.quickGate(event.key, event.turn, event.endedAt)) return;
     // the row of this turn is claimed first: a repeated turn or a restart cannot classify or act twice
     const claim = this.record(event, "wakeup", 1, this.clock.now(), "skipped", TRIAGE_REASON + "classifying");
     if (!claim) return;
@@ -477,6 +488,7 @@ export class CliAgentSupervisor {
     if (this.closed) return;
     this.store.audit("cli.triage", "cli_session", event.key, { turn: event.turn, state: verdict ? verdict.state : "none", ...(verdict?.state === "blocked" ? { on: verdict.on } : {}) });
     const settings = this.settings(this.hub.session(event.key)?.cwd ?? cwd);
+    if (this.hub.automationPaused?.()) { this.conclude(claim, "paused"); return; }
     if (!verdict) { this.conclude(claim, "none"); return; }
     if (!this.triageOn(settings)) { this.conclude(claim, "disabled"); return; }
     if (verdict.state !== "blocked") { this.conclude(claim, verdict.state); return; }
@@ -563,6 +575,7 @@ export class CliAgentSupervisor {
       this.timers.delete(id);
       void this.run(id).catch(() => undefined);
     }, Math.max(0, dueAt - this.clock.now())));
+    this.onActionChange?.();
   }
 
   private rearm() {
@@ -575,7 +588,8 @@ export class CliAgentSupervisor {
   private finish(id: string, status: ActionStatus, reason?: string) {
     const timer = this.timers.get(id);
     if (timer !== undefined) { this.clock.clearTimeout(timer); this.timers.delete(id); }
-    this.store.run("UPDATE cli_agent_supervision_actions SET status=?,reason=?,finished_at=? WHERE id=? AND status IN ('pending','sent')", status, reason ?? null, this.clock.now(), id);
+    const changed = this.store.run("UPDATE cli_agent_supervision_actions SET status=?,reason=?,finished_at=? WHERE id=? AND status IN ('pending','sent')", status, reason ?? null, this.clock.now(), id);
+    if (changed.changes) this.onActionChange?.();
   }
 
   // -------------------------------------------------------------------------
@@ -616,11 +630,13 @@ export class CliAgentSupervisor {
     this.running.add(id);
     try {
       const key = String(row.session_key);
+      if (this.hub.automationPaused?.()) { this.finish(id, "skipped", "paused"); return; }
       const session = this.hub.session(key);
       if (!session) { this.finish(id, "skipped", "gone"); return; }
       if (!this.rowEnabled(row, this.settings(session.cwd))) { this.finish(id, "cancelled", "disabled"); return; }
       const reason = await this.reread(row);
       if (this.closed) return;
+      if (this.hub.automationPaused?.()) { this.finish(id, "skipped", "paused"); return; }
       // the row may have been cancelled while the device was being read
       if (!this.store.get("SELECT id FROM cli_agent_supervision_actions WHERE id=? AND status='pending'", id)) return;
       if (reason) { this.finish(id, "skipped", reason); return; }
@@ -630,10 +646,11 @@ export class CliAgentSupervisor {
       try {
         // a triage wakeup asks whether the awaited thing is ready; everything else is the fixed continue
         const blocker = this.isTriageRow(row) ? String(row.reason).slice(TRIAGE_REASON.length) : "";
-        await this.hub.send(SUPERVISOR_ACTOR, key, isBlockerKind(blocker) ? wakeText(blocker) : CONTINUE_TEXT);
+        const rawText = isBlockerKind(blocker) ? wakeText(blocker) : CONTINUE_TEXT;
+        await this.hub.send(SUPERVISOR_ACTOR, key, prependSupervisorSenderHeader(rawText));
       } catch (error) {
         if (error instanceof CliOpError && error.code !== "unknown") {
-          this.store.run("UPDATE cli_agent_supervision_actions SET status='failed',reason=?,finished_at=? WHERE id=?", error.code, this.clock.now(), id);
+          this.finish(id, "failed", error.code);
         } else {
           // the device may have acted: stays `sent`, and is never repeated
           this.store.run("UPDATE cli_agent_supervision_actions SET reason=CASE WHEN reason LIKE 'triage:%' THEN reason ELSE 'unknown' END WHERE id=?", id);

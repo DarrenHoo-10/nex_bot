@@ -1,4 +1,53 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+/// Keep SwiftUI's native field, undo stack, selection and marked text. Only consult
+/// the active input before interpreting a draft change as a paste or command.
+@MainActor final class ComposerInput {
+    #if os(iOS)
+    fileprivate weak var responder: UIResponder?
+    var composing: Bool {
+        guard let responder, responder.isFirstResponder else { return false }
+        return (responder as? any UITextInput)?.markedTextRange != nil
+    }
+    #else
+    var composing: Bool { false }
+    #endif
+}
+
+struct ChatComposerField: View {
+    let prompt: String
+    @Binding var text: String
+    let focus: FocusState<Bool>.Binding
+    let input: ComposerInput
+
+    var body: some View {
+        TextField(prompt, text: $text, axis: .vertical)
+            .textFieldStyle(.plain)
+            .font(Theme.font(14))
+            .focused(focus)
+            #if os(iOS)
+            // The vertical field scrolls its own text past line six. Keep room
+            // for the idle dictation overlay without forcing two lines of text.
+            .lineLimit(1...6)
+            .frame(minHeight: 24, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .layoutPriority(1)
+            .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidBeginEditingNotification)) { note in
+                input.responder = note.object as? UITextView
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { note in
+                input.responder = note.object as? UITextField
+            }
+            #else
+            .lineLimit(2...6)
+            .frame(minHeight: 34, alignment: .topLeading)
+            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+            #endif
+    }
+}
 
 extension View {
     func messageComposerSurface(focused: Bool, dictation: DictationController) -> some View {
@@ -101,6 +150,7 @@ struct ComposerSendButton: View {
             .frame(width: dimension, height: dimension)
             .shadow(color: active ? Theme.shadowInk.opacity(scheme == .dark ? 0.32 : 0.12) : .clear, radius: 1.5, y: 1)
             .contentShape(shape)
+            .chatHitTarget()
             .animation(reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.22, 1.08, 0.36, 1, duration: 0.26), value: mode)
         }
         .buttonStyle(TonePressStyle(.icon))

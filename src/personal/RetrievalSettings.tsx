@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useEffect, useId, useState } from "react";
 import { Check, Eye, EyeOff } from "lucide-react";
 import { api } from "./api";
@@ -46,7 +47,8 @@ function ModelForm({ kind, item, onSaved }: { kind: Kind; item: Item; onSaved: (
         <label className="field">模型<input name="model" spellCheck={false} defaultValue={custom?.model ?? ""}/></label>
         {kind === "embedding"
           ? <label className="field">维度<input name="dimensions" type="number" min="1" max="8192" step="1" defaultValue={custom?.dimensions ?? ""}/></label>
-          : <label className="field">格式<select name="format" defaultValue={custom?.format ?? "cohere"}><option value="cohere">Cohere</option><option value="tei">TEI</option></select></label>}
+          : <label className="field">格式<Select name="format" defaultValue={custom?.format ?? "cohere"}
+              options={[{ value: "cohere", label: "Cohere" }, { value: "tei", label: "TEI" }]}/></label>}
         <div className="field"><label htmlFor={keyId}>API Key</label><div className="preferences-secret-input"><input id={keyId} name="apiKey" type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} placeholder={custom?.hasKey ? "留空保留已保存的 Key" : ""}/><button type="button" aria-label={showKey ? "隐藏 API Key" : "显示 API Key"} aria-pressed={showKey} onClick={() => setShowKey((value) => !value)}>{showKey ? <EyeOff size={18}/> : <Eye size={18}/>}</button></div></div>
       </div>
       <label className="preferences-toggle"><strong>启用</strong><input type="checkbox" role="switch" name="enabled" defaultChecked={custom ? custom.enabled : true}/></label>

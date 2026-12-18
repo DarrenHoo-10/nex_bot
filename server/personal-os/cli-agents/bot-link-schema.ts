@@ -1,5 +1,5 @@
-// Migration 98: which Agent looks after which project directories and Agent sessions, and the work an Agent
-// handed to a session (bot-links.ts).
+// Migration 98 is preserved for compatibility. Only dispatches remain active.
+// The legacy project and session tables are never used to route work.
 export const botLinkSchema = `
 CREATE TABLE IF NOT EXISTS bot_projects (
   id TEXT PRIMARY KEY,
@@ -51,4 +51,18 @@ CREATE TABLE IF NOT EXISTS bot_cli_dispatches (
 CREATE UNIQUE INDEX IF NOT EXISTS bot_cli_dispatches_active ON bot_cli_dispatches(session_key) WHERE status IN ('running','reviewing');
 CREATE INDEX IF NOT EXISTS bot_cli_dispatches_bot ON bot_cli_dispatches(bot_id,status);
 CREATE INDEX IF NOT EXISTS bot_cli_dispatches_session ON bot_cli_dispatches(session_key,created_at);
+`;
+
+// Migration 105 (101 on the preview branch). NULL means the dispatch predates explicit links. A new dispatch
+// starts with [], so even a live run inherited from the same session is unrelated.
+// Bind at insertion, atomically with the run, before any team events can fire.
+export const dispatchChecksSchema = `
+ALTER TABLE bot_cli_dispatches ADD COLUMN checks_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks_json));
+ALTER TABLE bot_cli_dispatches ADD COLUMN team_runs_json TEXT CHECK (team_runs_json IS NULL OR json_valid(team_runs_json));
+CREATE TRIGGER IF NOT EXISTS bot_dispatch_team_run AFTER INSERT ON cli_team_runs
+BEGIN
+  UPDATE bot_cli_dispatches
+     SET team_runs_json=json_insert(COALESCE(team_runs_json,'[]'), '$[#]', json_object('id', NEW.id, 'round', rework_count))
+   WHERE session_key=NEW.lead_key AND status='running';
+END;
 `;

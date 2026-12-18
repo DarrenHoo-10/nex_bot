@@ -163,7 +163,7 @@ describe("guideTimeline", () => {
     expect(turn.legacyDetails?.map(item => item.id)).toEqual(["op"]);
   });
 
-  it("captures a live projected preview but never a previous answer or raw commentary", () => {
+  it("captures only the current visible preview or live legacy segment", () => {
     const turnInfo = { state: "running" as const, startedAt: 3, hasDetails: true, revision: "1", preview: "正在查看文件" };
     const items = [assistantItem("old", 1), { ...userItem("u", 3), turnId: "t", turnInfo }];
     const tail = guideTail(items, "1", 4, []);
@@ -171,7 +171,10 @@ describe("guideTimeline", () => {
     expect(ids(guideTimeline(items, [guide]))).toEqual(["old", "u", "guide-preview:1", "guide:1"]);
     expect(guideTail(items, "2", 5, [guide])).toBeUndefined();
     const commentary: CliItem = { kind: "assistant", id: "a", ts: 4, text: "过程", replyPhase: "commentary" };
-    expect(guideTail([userItem("u", 3), commentary], "1", 5, [])).toBeUndefined();
+    expect(guideTail([userItem("u", 3), commentary], "1", 5, [])).toMatchObject({ id: "a", text: "过程", replyPhase: undefined });
+    // A raw comment hidden by a projected turn must not be copied into a guide.
+    const projected = { ...items[1], turnInfo: { ...turnInfo, preview: "" } };
+    expect(guideTail([projected, { ...commentary, turnId: "t" }], "1", 5, [])).toBeUndefined();
   });
 
   it("preserves the earlier segment when a resumed stream replaces text under the same ID", () => {

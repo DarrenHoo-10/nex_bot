@@ -138,7 +138,7 @@ button:disabled { opacity: 0.42; cursor: default; }
   -webkit-tap-highlight-color: transparent;
 }
 button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-input, textarea, select {
+input, textarea, select, .nb-select-trigger {
   border: 1px solid var(--bt-border-strong);
   border-radius: 10px;
   background: var(--bt-card);
@@ -147,7 +147,7 @@ input, textarea, select {
   width: 100%;
   outline: none;
 }
-input:focus, textarea:focus, select:focus {
+input:focus, textarea:focus, select:focus, .nb-select-trigger:focus-visible {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
@@ -1832,4 +1832,3 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .job-chat-step-list li { display: flex; justify-content: space-between; gap: 12px; }
 .job-chat-step-status.failed { color: var(--danger, #c43c3c); }
 .job-chat-notice { margin: 6px auto 10px; padding: 4px 10px; border-radius: 999px; background: var(--wash, rgba(110, 128, 152, .09)); font-size: 11.5px; color: var(--muted-foreground, #647287); text-align: center; width: fit-content; max-width: 85%; }
-

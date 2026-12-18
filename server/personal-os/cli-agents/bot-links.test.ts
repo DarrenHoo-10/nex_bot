@@ -14,11 +14,12 @@ import { DeviceGateway } from "../devices.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
 import type { CliAgentsCapability, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
-import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, TRANSCRIPT_VERIFY_MAX_PAGES, WAITING_SESSION_ERROR } from "./bot-links.ts";
+import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, REWORK_MAX, TRANSCRIPT_VERIFY_MAX_PAGES, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { CliAgentHub, CliOpError } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
+import { dispatchChecksSchema } from "./bot-link-schema.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -53,6 +54,7 @@ interface Device {
   git?: CliGitInfo;
   /** Optional error returned for a read op on the given ref. */
   readError: Record<string, { code: string; message?: string }>;
+  checkFailures: Record<string, string>;
   send(message: unknown): void;
   /** Drops the device's link to Core. */
   close(): void;
@@ -82,12 +84,12 @@ async function fixture() {
     return { status: response.status, data: await response.json() as Record<string, any> };
   };
 
-  const connect = async (name: string, sessions: unknown[]): Promise<Device> => {
+  const connect = async (name: string, sessions: unknown[], capability = CAP): Promise<Device> => {
     const pair = (await http("devices", { name })).data as { deviceId: string; token: string };
     const ws = new WebSocket(app.origin.replace("http:", "ws:") + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
     cleanups.push(() => { ws.terminate(); });
     const device: Device = {
-      id: String(pair.deviceId), msgs: [], prompts: {}, replies: {}, readItems: {}, readError: {},
+      id: String(pair.deviceId), msgs: [], prompts: {}, replies: {}, readItems: {}, readError: {}, checkFailures: {},
       send: (message) => ws.send(JSON.stringify(message)),
       close: () => ws.terminate(),
       ops: (op) => device.msgs.filter((m) => m.type === "cli.op" && (!op || m.op === op)),
@@ -105,6 +107,13 @@ async function fixture() {
       }
       if (message.op === "read" && device.readError[ref]) {
         device.send({ type: "cli.reply", opId: message.opId, ok: false, error: device.readError[ref] });
+        return;
+      }
+      if (message.op === "dispatch_checks") {
+        const checks = message.args.items.map((item: string) => ({
+          item, ok: !device.checkFailures[item], detail: device.checkFailures[item] ?? "",
+        }));
+        device.send({ type: "cli.reply", opId: message.opId, ok: true, result: { checks } });
         return;
       }
       const customItems = device.readItems[ref];
@@ -136,7 +145,7 @@ async function fixture() {
     const failed = new Promise<never>((_, reject) => ws.on("error", reject));
     ws.on("open", () => ws.send(JSON.stringify({
       type: "hello", policyVersion: 1, read: true, exec: true, computer: false, platform: "macos",
-      identity: { hostname: name, supported: ["device.info"] }, cliAgents: CAP,
+      identity: { hostname: name, supported: ["device.info"] }, cliAgents: capability,
     })));
     await Promise.race([until(() => device.msgs.find((m) => m.type === "bound"), "bound"), failed]);
     device.send({ type: "cli.sessions", full: true, removes: [], seq: ++seq, upserts: sessions });
@@ -211,6 +220,9 @@ describe("paths, arguments and the wake-up text", () => {
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: Array(7).fill("a") })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: ["x".repeat(201)] })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: [" "] })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", dispatchId: "d1" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "新单", dispatchId: "d1" })).toThrow();
+    expect(() => validateCliToolArgs("cli.review", { key, verdict: "accepted", dispatchId: "" })).toThrow();
     expect(() => validateCliToolArgs("cli.review", { key, verdict: "accepted" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.review", { key, verdict: "cancelled" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.review", { key, verdict: "rework" })).toThrow();
@@ -325,7 +337,7 @@ describe("any Agent drives any session", () => {
     expect(f.result("b-list").total).toBe(2);
     expect(listed.every((session) => !("owner" in session))).toBe(true);
     expect(listed.find((session) => session.key === k1)).not.toHaveProperty("dispatch");
-    expect(listed.find((session) => session.key === k2)?.dispatch).toEqual({ by: { botId: a, name: "甲" }, title: "修接口", status: "running", reworks: 0 });
+    expect(listed.find((session) => session.key === k2)?.dispatch).toEqual({ dispatchId: f.result("a-dispatch").dispatchId, by: { botId: a, name: "甲" }, title: "修接口", status: "running", reworks: 0 });
 
     for (const id of ["a-send", "b-send"]) expect(f.result(id)).toEqual({ sent: true, key: k1 });
     for (const id of ["a-stop", "b-stop"]) expect(f.result(id)).toEqual({ interrupted: true, key: k1 });
@@ -341,7 +353,10 @@ describe("any Agent drives any session", () => {
     expect(f.result("b-dispatch").error).toContain("该会话已有进行中的派活「修接口」");
     expect(f.result("b-review").error).toBe("这一单由 甲 派出，只有它能验收");
     expect(f.app.store.all("SELECT id FROM bot_cli_dispatches WHERE session_key=?", k2)).toHaveLength(1);
-    expect(d1.ops("send").map((op) => op.args.text)).toEqual(["甲说", "修接口", "乙说", "乙补一句"]);
+    expect(d1.ops("send").map((op) => op.args.text)).toEqual([
+      "[来自 Bot「甲」，不是用户本人]\n甲说", "[来自 Bot「甲」，不是用户本人]\n修接口",
+      "[来自 Bot「乙」，不是用户本人]\n乙说", "[来自 Bot「乙」，不是用户本人]\n乙补一句",
+    ]);
   }, 90_000);
 });
 
@@ -359,7 +374,7 @@ describe("dispatches", () => {
     expect(f.dispatch(String(first.dispatchId))).toMatchObject({ status: "running", bot_id: a, after_turn: 0, rework_count: 0, done_when_json: '["好了"]' });
     await expect(L.send(caller(a), k1, { text: "又一单", title: "二单" }, deliver)).rejects.toThrow("该会话已有进行中的派活「一单」");
     expect(await L.send(caller(a), k1, { text: "补充" }, deliver)).toEqual({ sent: true, key: k1, dispatchId: first.dispatchId });
-    expect(L.listFor(f.app.cliHub.list().sessions).find((entry) => entry.session.key === k1)?.dispatch).toEqual({ by: { botId: a, name: "甲" }, title: "一单", status: "running", reworks: 0 });
+    expect(L.listFor(f.app.cliHub.list().sessions).find((entry) => entry.session.key === k1)?.dispatch).toEqual({ dispatchId: first.dispatchId, by: { botId: a, name: "甲" }, title: "一单", status: "running", reworks: 0 });
 
     // a definite failure removes the dispatch; an unknown outcome keeps it
     await expect(L.send(caller(a), k2, { text: "x", title: "失败单" }, async () => { throw new CliOpError("not_found"); })).rejects.toThrow();
@@ -394,7 +409,7 @@ describe("dispatches", () => {
     expect(f.result("d-send")).toEqual({ sent: true, key: k1, dispatchId });
     const conversationId = f.app.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId)?.conversation_id;
     expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", conversation_id: conversationId, title: "修解析器", after_turn: 0 });
-    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "修复解析器的空行问题" });
+    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "[来自 Bot「甲」，不是用户本人]\n修复解析器的空行问题" });
 
     // the conversation is busy when the session's turn ends: the result waits
     let release!: () => void;
@@ -405,7 +420,7 @@ describe("dispatches", () => {
     await until(() => f.fake.requests.length > requests, "busy request");
     const end = Date.now();
     d1.readItems["claude:s1"] = [
-      { kind: "user", id: "u1", ts: end - 12_000, text: "修复解析器的空行问题" },
+      { kind: "user", id: "u1", ts: end - 12_000, text: d1.prompts["claude:s1"]! },
       { kind: "assistant", id: "a1", ts: end, text: "已修复空行问题，单测全部通过" },
     ];
     expect(f.dispatch(dispatchId)?.git_base).toBe("abc1234");
@@ -419,7 +434,7 @@ describe("dispatches", () => {
     await wait(200);
     expect(wakes()).toHaveLength(0);
 
-    f.fake.scripts.push(f.tool("d-review", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("验收通过"));
+    f.fake.scripts.push(f.tool("d-review", { action: "cli.review", key: k1, dispatchId, verdict: "accepted" }), f.say("验收通过"));
     release();
     await until(() => f.app.store.get("SELECT id FROM tasks WHERE id=? AND ended_at IS NOT NULL", busy), "busy task end");
     expect(await f.settled("d-review")).toBe("succeeded");
@@ -433,6 +448,7 @@ describe("dispatches", () => {
     expect(wakes()[0]).toMatchObject({ bot_id: a, conversation_id: conversationId, source_key: `cli-dispatch:${dispatchId}:${String(f.dispatch(dispatchId)?.sent_at)}`, content: "Agent 会话「修解析器」这一轮已结束，结果待验收" });
     expect(f.app.store.all("SELECT id FROM conversation_inputs WHERE client_message_id LIKE 'cli-dispatch:%'")).toHaveLength(1);
     const woken = f.fake.requests.find((request) => request.body.includes("Agent 会话「修解析器」这一轮已结束（完成）。"));
+    expect(woken?.body).toContain("验收时传 dispatchId：" + dispatchId);
     expect(woken?.body).toContain("已修复空行问题，单测全部通过");
     expect(d1.ops("git").at(-1)?.args.base).toBe("abc1234");
     expect(woken?.body).toContain("Core 记录：本轮用时 12 秒 · 会话工作目录（分支 fix/parser）（自派活基线 abc1234 起）已提交 2 文件 +9/-4 · 未提交 0 文件 +0/-0 · 未跟踪 1 文件（不计行数）");
@@ -460,7 +476,7 @@ describe("dispatches", () => {
     d1.turn("s1", 1);
     expect(await f.settled("r-rework-1")).toBe("succeeded");
     expect(f.result("r-rework-1")).toEqual({ reviewed: true, key: k1, dispatchId, status: "running", reworks: 1 });
-    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "补一组压测" });
+    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "[来自 Bot「甲」，不是用户本人]\n补一组压测" });
     expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", rework_count: 1, after_turn: 1 });
     await f.idle(a);
 
@@ -927,6 +943,136 @@ describe("review fixes", () => {
 });
 
 describe("scheduling fixes and directory isolation", () => {
+  it("runs only automatic criteria before review, reworks failed items and wakes once at the shared limit", async () => {
+    const f = await fixture();
+    f.links.close();
+    const device = await f.connect("检查设备", [wire("s1", "/w/check")], { ...CAP, features: ["dispatchChecks"] });
+    const key = device.key("s1"), botId = f.bot("检查助手");
+    const wakes: string[] = [];
+    const links = new BotLinks(f.app.store, f.app.cliHub, {
+      systemInput: (_botId, conversationId, content) => {
+        wakes.push(content);
+        return { taskId: randomUUID(), conversationId: conversationId! };
+      },
+      mainConversation: (botId) => f.app.agents.mainConversation(botId),
+      publish: () => {}, changed: () => {}, inputGuard: f.app.cliInputGuard,
+    }, 20);
+    cleanups.push(() => links.close());
+    const items = ["git:clean", "git:pushed", "file:docs/结果.md"];
+    const text = "提交并交付";
+    const sent = await links.send({ bot_id: botId, task_id: null }, key, {
+      text, title: "检查", doneWhen: ["回归通过", " git:clean ", "git:pushed", "file:docs/结果.md", "git:status", "file:../escape"],
+    }, async () => { device.prompts["claude:s1"] = text; }, "abc1234");
+    const id = String(sent.dispatchId);
+    device.checkFailures = { "git:pushed": "当前分支没有上游分支", "file:docs/结果.md": "文件不存在" };
+    const message = "自动检查未通过：\ngit:pushed · 当前分支没有上游分支\nfile:docs/结果.md · 文件不存在\n请处理后继续。";
+    for (let turn = 1; turn <= REWORK_MAX; turn++) {
+      device.replies["claude:s1"] = "处理了 " + turn;
+      device.turn("s1", turn);
+      await until(() => device.ops("send").length === turn, "automatic rework");
+      expect(device.ops("dispatch_checks").at(-1)?.args).toEqual({ ref: "claude:s1", items });
+      expect(device.ops("send").at(-1)?.args).toEqual({ ref: "claude:s1", text: message });
+      expect(f.dispatch(id)).toMatchObject({ status: "running", after_turn: turn, rework_count: turn, prompt_hash: dispatchPromptHash(message) });
+      expect(wakes).toHaveLength(0);
+      await until(() => f.app.store.get("SELECT 1 FROM cli_agent_ops WHERE id=? AND status='succeeded'", device.ops("send").at(-1)?.opId));
+    }
+    device.git = { source: "worktree", files: [], fileCount: 0, added: 0, removed: 0,
+      committed: { files: 1, added: 5, removed: 2 } };
+    device.replies["claude:s1"] = "已到返工上限";
+    device.turn("s1", REWORK_MAX + 1);
+    await until(() => wakes.length > 0, "exhausted rework budget");
+    expect(device.ops("send")).toHaveLength(REWORK_MAX);
+    expect(device.ops("dispatch_checks")).toHaveLength(REWORK_MAX + 1);
+    expect(f.dispatch(id)).toMatchObject({ status: "reviewing", rework_count: REWORK_MAX, result_text: "已到返工上限" });
+    expect(wakes).toHaveLength(1);
+    expect(device.ops("git").at(-1)?.args.base).toBe("abc1234");
+    expect(wakes[0]).toContain("验收时传 dispatchId：" + id);
+    expect(wakes[0]).toContain("自派活基线 abc1234 起）已提交 1 文件 +5/-2");
+    expect(wakes[0]).toContain("✓ git:clean\n✗ git:pushed · 当前分支没有上游分支\n✗ file:docs/结果.md · 文件不存在");
+    expect(wakes[0]).toContain("还可返工 0 次");
+    expect((await f.http("cli-agents/board")).data.dispatches[0].checks).toEqual([
+      { item: items[0], ok: true, detail: "" },
+      { item: items[1], ok: false, detail: "当前分支没有上游分支" },
+      { item: items[2], ok: false, detail: "文件不存在" },
+    ]);
+  }, 30_000);
+
+  it("skips offline and old devices after confirmed output, and checks on transcript-only recovery", async () => {
+    const f = await fixture();
+    f.links.close();
+    const botId = f.bot("验收助手"), checks = { ...CAP, features: ["dispatchChecks"] } satisfies CliAgentsCapability;
+    const offline = await f.connect("离线设备", [wire("off", "/w/off")], checks);
+    const legacy = await f.connect("旧设备", [wire("old", "/w/old")]);
+    const modern = await f.connect("新设备", [wire("new", "/w/new")], checks);
+    const wakes: string[] = [];
+    const links = new BotLinks(f.app.store, f.app.cliHub, {
+      systemInput: (_botId, conversationId, content) => {
+        wakes.push(content);
+        return { taskId: randomUUID(), conversationId: conversationId! };
+      },
+      mainConversation: (id) => f.app.agents.mainConversation(id),
+      publish: () => {}, changed: () => {},
+    }, 100);
+    cleanups.push(() => links.close());
+    const open = async (device: Device, name: string) => {
+      const text = "做 " + name;
+      device.prompts["claude:" + name] = text;
+      device.replies["claude:" + name] = "已做";
+      const result = await links.send({ bot_id: botId, task_id: null }, device.key(name), {
+        title: name, text, doneWhen: ["git:clean"],
+      }, async () => {});
+      return String(result.dispatchId);
+    };
+    const offId = await open(offline, "off");
+    await f.app.cliHub.items("bot-links", offline.key("off"));
+    offline.turn("off", 1);
+    await until(() => f.app.cliHub.lastTurn(offline.key("off")));
+    offline.close();
+    await until(() => f.app.cliHub.session(offline.key("off"))?.online === false);
+    await until(() => f.dispatch(offId)?.status === "reviewing");
+    const oldId = await open(legacy, "old");
+    legacy.turn("old", 1);
+    await until(() => f.dispatch(oldId)?.status === "reviewing");
+    const newId = await open(modern, "new");
+    links.recover();
+    await until(() => f.dispatch(newId)?.status === "reviewing");
+    expect(wakes[0]).toContain("设备离线，未检查");
+    expect(wakes[1]).toContain("设备版本不支持自动检查");
+    expect(wakes[2]).toContain("自动检查：全部通过");
+    expect(legacy.ops("dispatch_checks")).toHaveLength(0);
+    expect(offline.ops("dispatch_checks")).toHaveLength(0);
+    expect(modern.ops("dispatch_checks")).toHaveLength(1);
+    for (const id of [offId, oldId, newId]) expect(f.dispatch(id)?.rework_count).toBe(0);
+  }, 30_000);
+
+  it("settles needs_user by id with 算完成 or 取消这一单 and notifies the dispatching Bot once", async () => {
+    const f = await fixture();
+    const device = await f.connect("用户设备", [wire("s1", "/w/owner")]);
+    const key = device.key("s1"), botId = f.bot("原派活助手");
+    const ask = async () => {
+      const caller = { bot_id: botId, task_id: null };
+      const { dispatchId } = await f.links.send(caller, key, { title: "待定", text: "检查" }, async () => {});
+      const id = String(dispatchId);
+      expect((await f.http("bots/dispatches/accept", { id })).data.accepted).toBe(false);
+      f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), id);
+      await f.links.review(caller, { key, verdict: "needs_user", text: "可以吗？" }, async () => {});
+      return id;
+    };
+    const id = await ask();
+    expect((await f.http("bots/dispatches/accept", { id }, "not-owner")).status).toBe(401);
+    expect(f.dispatch(id)?.status).toBe("needs_user");
+    expect((await f.http("bots/dispatches/accept", { id })).data).toMatchObject({ ok: true, accepted: true, id });
+    expect(f.dispatch(id)).toMatchObject({ status: "accepted", question: null });
+    const second = await ask();
+    expect((await f.http("bots/dispatches/accept", { id })).data.accepted).toBe(false);
+    expect(f.dispatch(second)?.status).toBe("needs_user");
+    expect((await f.http("bots/dispatches/cancel", { id: second })).data.cancelled).toBe(true);
+    expect(f.dispatch(second)?.status).toBe("cancelled");
+    const notices = (prefix: string) => f.app.store.all("SELECT content FROM agent_messages WHERE bot_id=? AND source_key LIKE ?", botId, prefix + "%");
+    expect(notices("cli-dispatch-accepted:" + id)).toEqual([{ content: "派活「待定」用户已确认完成" }]);
+    expect(notices("cli-dispatch-cancelled:" + second)).toHaveLength(1);
+  });
+
   it("defers dispatch collection during active/paused team runs, guards collect race, skips in recover, and collects on team finish/cancel", async () => {
     const f = await fixture();
     f.app.botLinks.close();
@@ -970,7 +1116,12 @@ describe("scheduling fixes and directory isolation", () => {
     const k1 = d1.key("s1");
     const d1Res = await fast.send(caller(a), k1, { text: "并行重构", title: "重构一" }, deliver);
     const id1 = String(d1Res.dispatchId);
-    insertRun("run-1", k1, "active");
+    // Both launches belong to this dispatch, even with a skewed device clock.
+    insertRun("run-0", k1, "finished", { createdAt: 1, finishedAt: 2 });
+    insertRun("run-1", k1, "active", { createdAt: 3 });
+    expect((await f.http("cli-agents/board")).data.dispatches[0]).toMatchObject({
+      id: id1, teamRunId: "run-1", teamRunIds: ["run-0", "run-1"],
+    });
     d1.prompts["claude:s1"] = "并行重构";
     d1.replies["claude:s1"] = "主会话最后回复";
     d1.turn("s1", 1);
@@ -983,7 +1134,7 @@ describe("scheduling fixes and directory isolation", () => {
     expect(f.dispatch(id1)?.status).toBe("running");
 
     f.fake.scripts.push(f.say("收到一"));
-    const finAt = Date.now();
+    const finAt = 4;
     f.app.store.run("UPDATE cli_team_runs SET status='finished',summary=?,updated_at=?,finished_at=? WHERE id=?", f.app.store.encrypt("三个模块都已完成"), finAt, finAt, "run-1");
     f.app.cliHub.notifyTeam(teamEvent("run-1", k1, "finished", "三个模块都已完成"));
     await until(() => f.dispatch(id1)?.status === "reviewing", "s1 reviewing after team finish");
@@ -995,6 +1146,8 @@ describe("scheduling fixes and directory isolation", () => {
     const d2Res = await fast.send(caller(a), k2, { text: "继续", title: "运行中单" }, deliver);
     const id2 = String(d2Res.dispatchId);
     insertRun("run-2", k2, "active");
+    // A dispatch already present before migration 105 must still wait for the lead's live run.
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=NULL WHERE id=?", id2);
     d1.prompts["claude:s2"] = "继续";
     d1.replies["claude:s2"] = "已启动协作";
     d1.turn("s2", 1);
@@ -1074,7 +1227,8 @@ describe("scheduling fixes and directory isolation", () => {
     await f.idle(a);
 
     const k6 = d1.key("s6");
-    insertRun("run-old", k6, "finished", { summary: "旧协作总结", createdAt: Date.now() - 10_000, finishedAt: Date.now() - 5_000 });
+    insertRun("run-old", k6, "finished", { summary: "旧协作总结", createdAt: Date.now() - 10_000, finishedAt: Date.now() + 10_000 });
+    insertRun("run-inherited", k6, "active");
     const d6Res = await fast.send(caller(a), k6, { text: "普通活", title: "无协作单" }, deliver);
     const id6 = String(d6Res.dispatchId);
     f.fake.scripts.push(f.say("收到六"));
@@ -1379,6 +1533,28 @@ describe("scheduling fixes and directory isolation", () => {
       { key: k2, text: "不应发出", title: "已停任务单" },
     )).rejects.toThrow(INPUT_GUARD_ABORTED_MESSAGE);
     expect(d1.ops("send")).toHaveLength(0);
+
+    // Typing begins during Git collection, then automation is paused while waiting again.
+    guard.draft(k2, false);
+    const baseline = vi.spyOn(f.links, "gitBaseline").mockImplementationOnce(async () => {
+      guard.draft(k2, true);
+      return "abc1234";
+    });
+    onSleep = () => {
+      guard.draft(k2, false);
+      f.app.cliHub.setAutomationPaused(f.app.store.session, true);
+    };
+    try {
+      await expect(exec(
+        { id: "call-paused", bot_id: a, tool_name: "cli.send", task_id: null, conversation_id: null },
+        { key: k2, text: "不应发出", title: "暂停期间" },
+      )).resolves.toMatchObject({ code: "paused" });
+      expect(baseline).toHaveBeenCalledOnce();
+      expect(f.links.hasRunningDispatch(k2)).toBe(false);
+      expect(d1.ops("send")).toHaveLength(0);
+    } finally {
+      baseline.mockRestore();
+    }
   }, 60_000);
 });
 
@@ -1667,6 +1843,12 @@ describe("PR #33 residual fixes", () => {
 
     deliver.mockClear();
     const callFromA = { bot_id: a, task_id: taskA, conversation_id: convA };
+    const unbound = { bot_id: a, task_id: null, conversation_id: convA };
+    await expect(f.links.send(callFromA, k1, { text: "旧任务补充" }, deliver)).rejects.toThrow("派活已变更");
+    await expect(f.links.send(callFromA, k1, { text: "旧任务补充", dispatchId: idB }, deliver)).rejects.toThrow("派活已变更");
+    await expect(f.links.send(unbound, k1, { text: "旧单补充", dispatchId: idA }, deliver)).rejects.toThrow("派活已变更");
+    await expect(f.links.review(unbound, { key: k1, verdict: "cancelled", dispatchId: idA }, deliver)).rejects.toThrow("派活已变更");
+    expect(f.dispatch(idB)?.status).toBe("running");
     for (const args of [
       { key: k1, verdict: "cancelled" },
       { key: k1, verdict: "accepted" },
@@ -1696,7 +1878,7 @@ describe("PR #33 residual fixes", () => {
     expect(deliver).not.toHaveBeenCalled();
 
     // B's own delivery task can still review B normally.
-    expect(await f.links.review({ bot_id: a, task_id: taskB, conversation_id: convA }, { key: k1, verdict: "accepted" }, deliver))
+    expect(await f.links.review({ bot_id: a, task_id: taskB, conversation_id: convA }, { key: k1, verdict: "accepted", dispatchId: idB }, deliver))
       .toEqual({ reviewed: true, key: k1, dispatchId: idB, status: "accepted" });
     expect(f.dispatch(idB)?.status).toBe("accepted");
 
@@ -1734,6 +1916,88 @@ describe("PR #33 residual fixes", () => {
       .toEqual({ reviewed: true, key: k2, dispatchId: idB2, status: "cancelled" });
     expect(f.dispatch(idB2)?.status).toBe("cancelled");
   }, 60_000);
+
+  it.each(["main", "preview", "partial", "merged"])("upgrades %s migrations 100/101 without losing dispatches or account handoffs", (source) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-dispatch-upgrade-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const key = randomBytes(32);
+    let store = new CoreStore(dir, key, "synthetic");
+    cleanups.push(() => store.close());
+    const at = Date.now();
+    const objects = () => store.all(`SELECT type,name FROM sqlite_master
+      WHERE name LIKE 'cli_agent_%' OR name LIKE 'bot_%' OR name LIKE 'apns_%' ORDER BY type,name`);
+    const columns = () => ["cli_agent_sessions", "cli_agent_workbench", "bot_cli_dispatches", "cli_team_dispatches"].map(table =>
+      store.all("SELECT name,type,[notnull],dflt_value FROM pragma_table_info(?) ORDER BY name", table));
+    const fresh = { objects: objects(), columns: columns() };
+    store.insert("bot_cli_dispatches", {
+      id: "prior", bot_id: store.createBot("旧助手"), session_key: "dev:claude:s1", status: "running",
+      title: "旧单", sent_at: at, created_at: at, updated_at: at, prompt_hash: "saved",
+    });
+    store.insert("cli_agent_workbench", {
+      id: "prior", session_key: "dev:claude:s1", created_at: at, updated_at: at,
+      active_account_id: "acc_1", pending_handoff_json: "pending",
+    });
+    // The previous merged branch already applied 103 and 105, but not APNs or Git evidence.
+    const hasAccounts = source === "main" || source === "merged";
+    const hasResults = source === "preview" || source === "merged";
+    if (source !== "main") {
+      store.db.exec(`
+        DROP TRIGGER apns_revoke;
+        DROP TABLE apns_devices;
+        ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
+        ALTER TABLE bot_cli_dispatches DROP COLUMN git_base;
+        DELETE FROM schema_migrations WHERE version IN (102,104);
+      `);
+    }
+    if (source !== "merged") store.run("DELETE FROM schema_migrations WHERE version=105");
+    if (!hasResults) store.db.exec("DROP TRIGGER bot_dispatch_team_run;");
+    if (source === "main") {
+      store.db.exec(`
+        ALTER TABLE bot_cli_dispatches DROP COLUMN team_runs_json;
+        ALTER TABLE bot_cli_dispatches DROP COLUMN checks_json;
+      `);
+    } else if (!hasAccounts) {
+      store.run("DELETE FROM schema_migrations WHERE version=103");
+      store.run("UPDATE schema_migrations SET checksum=? WHERE version=100", hash("v100-reconcile-pr33-migrations"));
+      store.run("UPDATE schema_migrations SET checksum=? WHERE version=101", hash(dispatchChecksSchema));
+      store.db.exec(`
+        DROP TABLE cli_agent_accounts;
+        DROP TABLE cli_agent_workbench_segments;
+        DROP TABLE cli_agent_workbench_events;
+        DROP TABLE cli_agent_abandoned_starts;
+        ALTER TABLE cli_agent_sessions DROP COLUMN sort_order;
+        ALTER TABLE cli_agent_sessions DROP COLUMN account_id;
+        ALTER TABLE cli_agent_workbench DROP COLUMN active_account_id;
+        ALTER TABLE cli_agent_workbench DROP COLUMN pending_handoff_json;
+      `);
+      if (source === "preview") {
+        store.db.exec("ALTER TABLE cli_agent_sessions DROP COLUMN created_at;");
+      } else {
+        store.db.exec("ALTER TABLE bot_cli_dispatches DROP COLUMN team_runs_json;");
+      }
+    }
+    if (hasResults) {
+      store.run("UPDATE bot_cli_dispatches SET team_runs_json=?,checks_json=?", '[{"id":"r1","round":0}]', '[{"item":"git:clean","ok":true,"detail":""}]');
+    }
+    const history = () => store.all("SELECT * FROM schema_migrations WHERE version IN (100,101) ORDER BY version");
+    const before = history();
+    store.close();
+    store = new CoreStore(dir, key, "synthetic");
+    expect(history()).toEqual(before);
+    expect(store.all("SELECT version FROM schema_migrations WHERE version BETWEEN 102 AND 105 ORDER BY version"))
+      .toEqual([{ version: 102 }, { version: 103 }, { version: 104 }, { version: 105 }]);
+    expect({ objects: objects(), columns: columns() }).toEqual(fresh);
+    expect(store.get("SELECT prompt_hash,checks_json,team_runs_json FROM bot_cli_dispatches WHERE id='prior'")).toEqual({
+      prompt_hash: "saved",
+      checks_json: hasResults ? '[{"item":"git:clean","ok":true,"detail":""}]' : "[]",
+      team_runs_json: hasResults ? '[{"id":"r1","round":0}]' : null,
+    });
+    expect(store.get("SELECT active_account_id,pending_handoff_json FROM cli_agent_workbench WHERE id='prior'")).toEqual({
+      active_account_id: hasAccounts ? "acc_1" : null,
+      pending_handoff_json: hasAccounts ? "pending" : null,
+    });
+    expect(store.all("PRAGMA foreign_key_check")).toEqual([]);
+  });
 
   it("reconciles pre-merge PR #33 databases (97=BotLink, 98=Attention) via migration 103 without affecting normal DBs (R7)", async () => {
     // Exact pre-merge schemas from 0f02582f4 (97=BotLink without 3 columns, 98=Attention without cli_agent_ops_session).
@@ -1813,6 +2077,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     preStore.transaction(() => {
       preStore.db.exec(`
         DROP TABLE IF EXISTS todo_attachments;
+        DROP TRIGGER IF EXISTS bot_dispatch_team_run;
         DROP TABLE IF EXISTS bot_cli_dispatches;
         DROP TABLE IF EXISTS bot_cli_sessions;
         DROP TABLE IF EXISTS bot_projects;
@@ -1820,7 +2085,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
         DROP INDEX IF EXISTS cli_agent_ops_session;
         -- Retain 100–102 and their unrelated tables and columns from the fixture.
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
-        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104);
+        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105);
       `);
       preStore.db.exec(preMergeBotLinkSchema);
       preStore.insert("schema_migrations", { version: 97, checksum: hash(preMergeBotLinkSchema), applied_at: at });
@@ -1837,7 +2102,14 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     preStore = new CoreStore(preDir, key, "synthetic");
     cleanups.push(() => preStore.close());
     expect(preStore.get("SELECT version FROM schema_migrations WHERE version=99")?.version).toBe(99);
-    expect(preStore.get("SELECT version FROM schema_migrations WHERE version=103")?.version).toBe(103);
+    expect(preStore.all("SELECT version FROM schema_migrations WHERE version BETWEEN 100 AND 105 ORDER BY version"))
+      .toEqual([100, 101, 102, 103, 104, 105].map(version => ({ version })));
+    expect(preStore.get("SELECT 1 FROM pragma_table_info('cli_team_dispatches') WHERE name='followup_spec'")).toBeDefined();
+    for (const trigger of ["apns_revoke", "bot_dispatch_team_run"]) {
+      expect(preStore.get("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", trigger)).toBeDefined();
+    }
+    expect(preStore.get("SELECT git_base,checks_json,team_runs_json FROM bot_cli_dispatches WHERE id='legacy-disp-1'"))
+      .toEqual({ git_base: null, checks_json: "[]", team_runs_json: null });
 
     // todo_attachments table, index, and 3 sync triggers exist and work.
     expect(preStore.get("SELECT name FROM sqlite_master WHERE type='table' AND name='todo_attachments'")?.name).toBe("todo_attachments");
@@ -1900,8 +2172,14 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     normalStore.run("DELETE FROM schema_migrations WHERE version=103");
     normalStore.close();
     normalStore = new CoreStore(normalDir, key, "synthetic");
-    cleanups.push(() => normalStore.close());
     expect(normalStore.all("SELECT version FROM schema_migrations WHERE version=103")).toHaveLength(1);
+    // Replaying the idempotent additions must preserve populated tables and triggers too.
+    normalStore.run("DELETE FROM schema_migrations WHERE version IN (100,101,105)");
+    normalStore.close();
+    normalStore = new CoreStore(normalDir, key, "synthetic");
+    cleanups.push(() => normalStore.close());
+    expect(normalStore.all("SELECT version FROM schema_migrations WHERE version BETWEEN 100 AND 105 ORDER BY version"))
+      .toEqual([100, 101, 102, 103, 104, 105].map(version => ({ version })));
     const schemaAfter = normalStore.all("SELECT type,name,sql FROM sqlite_master WHERE name IN ('todo_attachments','todo_attachments_attachment','sync_todo_attachments_INSERT','sync_todo_attachments_UPDATE','sync_todo_attachments_DELETE','bot_cli_dispatches','cli_session_attention','cli_agent_ops_session') ORDER BY type,name");
     expect(schemaAfter).toEqual(schemaBefore);
     expect(normalStore.get("SELECT attachment_id FROM todo_attachments WHERE todo_id='todo-normal'")?.attachment_id).toBe("att-normal");

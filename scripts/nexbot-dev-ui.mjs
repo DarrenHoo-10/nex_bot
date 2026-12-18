@@ -1,6 +1,7 @@
 import { createServer } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { themeBootPlugin } from "../shared/theme-boot.ts";
 
 // Keep one origin for cookies, Core's origin checks and Agent mode sockets.
 export async function mountDevUi(core, designToken) {
@@ -12,7 +13,7 @@ export async function mountDevUi(core, designToken) {
   const ui = await createServer({
     configFile: false,
     appType: "mpa",
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), themeBootPlugin()],
     optimizeDeps: { entries: ["index.html"] },
     server: {
       middlewareMode: true,

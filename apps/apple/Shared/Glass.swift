@@ -17,6 +17,18 @@ enum ToneRadius {
 }
 
 enum ToneAnimation {
+    static func press(_ pressed: Bool, reduceMotion: Bool) -> Animation {
+        #if os(iOS)
+        if reduceMotion { return .easeOut(duration: 0.16) }
+        return pressed ? .easeOut(duration: 0.09) : .spring(response: 0.22, dampingFraction: 0.76)
+        #else
+        if reduceMotion { return .linear(duration: 0.10) }
+        return pressed
+            ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.09)
+            : .timingCurve(0.22, 1.04, 0.36, 1, duration: 0.20)
+        #endif
+    }
+
     static func standard(reduceMotion: Bool) -> Animation {
         reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.20)
     }
@@ -44,29 +56,73 @@ enum TonePressTarget {
     }
 }
 
-/// Quick press-down (90ms) and damped release (200ms); collapses to an opacity fade under Reduce Motion.
+enum ChatFeedback {
+    case send, selection, confirmation
+
+    #if os(iOS)
+    var sensory: SensoryFeedback {
+        switch self {
+        case .send: .impact(weight: .light)
+        case .selection: .selection
+        case .confirmation: .impact(weight: .medium)
+        }
+    }
+    #endif
+}
+
+extension View {
+    /// Apply outside painted backgrounds, inside the button's label.
+    @ViewBuilder func chatHitTarget() -> some View {
+        #if os(iOS)
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        #else
+        self
+        #endif
+    }
+
+    func chatPress(_ target: TonePressTarget = .button) -> some View {
+        #if os(iOS)
+        buttonStyle(TonePressStyle(target, expandTarget: true))
+        #else
+        buttonStyle(.plain)
+        #endif
+    }
+
+    func chatFeedback<Value: Equatable>(
+        _ feedback: ChatFeedback, trigger: Value,
+        when: @escaping (Value, Value) -> Bool = { _, _ in true }
+    ) -> some View {
+        #if os(iOS)
+        sensoryFeedback(feedback.sensory, trigger: trigger, condition: when)
+        #else
+        self
+        #endif
+    }
+}
+
 struct TonePressStyle: ButtonStyle {
     let target: TonePressTarget
+    let expandTarget: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ target: TonePressTarget = .button) {
+    init(_ target: TonePressTarget = .button, expandTarget: Bool = false) {
         self.target = target
+        self.expandTarget = expandTarget
     }
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed && isEnabled
-        configuration.label
-            .scaleEffect(!reduceMotion && pressed ? target.scale : 1)
-            .opacity(reduceMotion && pressed ? 0.82 : 1)
-            .animation(
-                reduceMotion
-                    ? .linear(duration: 0.10)
-                    : (pressed
-                        ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.09)
-                        : .timingCurve(0.22, 1.04, 0.36, 1, duration: 0.20)),
-                value: pressed
-            )
+        Group {
+            if expandTarget { configuration.label.chatHitTarget() } else { configuration.label }
+        }
+        .scaleEffect(!reduceMotion && pressed ? target.scale : 1)
+        #if os(iOS)
+        .opacity(reduceMotion && pressed ? 0.72 : 1)
+        #else
+        .opacity(reduceMotion && pressed ? 0.82 : 1)
+        #endif
+        .animation(ToneAnimation.press(pressed, reduceMotion: reduceMotion), value: pressed)
     }
 }
 
@@ -237,11 +293,12 @@ struct ToneSegmentedControl<Option: Hashable, Label: View>: View {
                         }
                         .contentShape(Capsule())
                 }
-                .buttonStyle(TonePressStyle(.button))
+                .buttonStyle(TonePressStyle(.button, expandTarget: true))
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .id(vertical)
+        .chatFeedback(.selection, trigger: selection)
         .padding(3)
         .recessedSurface(Capsule())
     }

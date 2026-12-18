@@ -1,13 +1,14 @@
 // State machine for one terminal stream in the browser. Pure: the view owns the
 // sockets, ids and xterm; it feeds events in and acts on `needsOpen`.
 //
-//   idle ──start──▶ (needsOpen) ──requested──▶ (req pending) ──opened──▶ observing | controlling
+//   idle ──start──▶ (needsOpen) ──requested──▶ (req pending) ──opened──▶ (sid pending first output) ──frame──▶ observing | controlling
 //   observing | controlling ──disconnected | overflow──▶ reconnecting (needsOpen) ──▶ opened
 //   observing | controlling ──closed(exited, device_offline, ...)──▶ closed
 import { CREDIT_CHUNK, type CliErrorCode } from "../../../shared/cli-agents";
 
 export type TermMode = "observe" | "control";
 export type TermPhase = "idle" | "observing" | "controlling" | "reconnecting" | "closed";
+export const TERM_TIMEOUT_SECONDS = 10;
 
 export interface TermState {
   phase: TermPhase;
@@ -15,6 +16,9 @@ export interface TermState {
   want: TermMode;
   /** the view should send term.open as soon as the socket is up */
   needsOpen: boolean;
+  /** A manual retry restarts the clock even if the previous attempt was still pending. */
+  attempt: number;
+  waitSeconds: number | null;
   /** id of the term.open waiting for its term.opened */
   req: string | null;
   sid: number | null;
@@ -29,6 +33,8 @@ export type TermEvent =
   | { type: "start"; want?: TermMode }
   | { type: "requested"; req: string }
   | { type: "opened"; req: string; sid: number; cols: number; rows: number; observe: boolean }
+  | { type: "frame"; sid: number }
+  | { type: "tick"; attempt: number; seconds: number }
   | { type: "size"; sid: number; cols: number; rows: number }
   | { type: "closed"; sid: number; reason: string }
   | { type: "error"; code: CliErrorCode; req?: string }
@@ -37,16 +43,26 @@ export type TermEvent =
   | { type: "stop" };
 
 export function initialTermState(want: TermMode = "control"): TermState {
-  return { phase: "idle", want, needsOpen: false, req: null, sid: null, mode: null, cols: 0, rows: 0, reason: null, error: null };
+  return { phase: "idle", want, needsOpen: false, attempt: 0, waitSeconds: null, req: null, sid: null, mode: null, cols: 0, rows: 0, reason: null, error: null };
 }
 
 /** Reasons after which Core wants the browser to open the stream again. */
 const REOPEN_REASONS = new Set(["overflow"]);
 
+function reconnecting(state: TermState): TermState {
+  return { ...state, phase: "reconnecting", needsOpen: true, req: null, sid: null, mode: null, reason: null,
+    waitSeconds: state.waitSeconds ?? 0, attempt: state.waitSeconds === null ? state.attempt + 1 : state.attempt };
+}
+
+export function termWaitStatus(state: TermState) {
+  if (state.reason === "timeout") return "timeout";
+  return state.waitSeconds !== null && state.waitSeconds >= 4 ? "slow" : null;
+}
+
 export function termReducer(state: TermState, event: TermEvent): TermState {
   switch (event.type) {
     case "start":
-      return { ...initialTermState(event.want ?? state.want), needsOpen: true };
+      return { ...initialTermState(event.want ?? state.want), needsOpen: true, attempt: state.attempt + 1, waitSeconds: 0 };
     case "stop":
       return initialTermState(state.want);
     case "requested":
@@ -54,19 +70,26 @@ export function termReducer(state: TermState, event: TermEvent): TermState {
     case "opened": {
       if (event.req !== state.req) return state;
       const mode: TermMode = event.observe ? "observe" : "control";
-      return { ...state, phase: mode === "observe" ? "observing" : "controlling", want: mode, needsOpen: false, req: null, sid: event.sid, mode, cols: event.cols, rows: event.rows, reason: null, error: null };
+      return { ...state, want: mode, needsOpen: false, req: null, sid: event.sid, mode, cols: event.cols, rows: event.rows, reason: null, error: null };
     }
+    case "frame":
+      if (event.sid !== state.sid || state.waitSeconds === null) return state;
+      return { ...state, waitSeconds: null, phase: state.mode === "observe" ? "observing" : "controlling" };
+    case "tick":
+      if (event.attempt !== state.attempt || state.waitSeconds === null) return state;
+      if (event.seconds < TERM_TIMEOUT_SECONDS) return { ...state, waitSeconds: event.seconds };
+      return { ...state, phase: "closed", needsOpen: false, waitSeconds: null, req: null, sid: null, mode: null, reason: "timeout" };
     case "size":
       return event.sid === state.sid ? { ...state, cols: event.cols, rows: event.rows } : state;
     case "closed": {
       if (event.sid !== state.sid) return state;
-      if (REOPEN_REASONS.has(event.reason)) return { ...state, phase: "reconnecting", needsOpen: true, req: null, sid: null, mode: null, reason: null };
-      return { ...state, phase: "closed", needsOpen: false, req: null, sid: null, mode: null, reason: event.reason };
+      if (REOPEN_REASONS.has(event.reason)) return reconnecting(state);
+      return { ...state, phase: "closed", needsOpen: false, waitSeconds: null, req: null, sid: null, mode: null, reason: event.reason };
     }
     case "error": {
       if (event.req !== undefined) {
         if (event.req !== state.req) return state;
-        return { ...state, phase: "closed", needsOpen: false, req: null, error: event.code };
+        return { ...state, phase: "closed", needsOpen: false, waitSeconds: null, req: null, error: event.code };
       }
       return { ...state, error: event.code };
     }
@@ -74,11 +97,11 @@ export function termReducer(state: TermState, event: TermEvent): TermState {
       // only a stream that was live or being opened has anything to recover
       const live = state.sid !== null || state.req !== null;
       if (!live && state.phase !== "reconnecting") return state;
-      return { ...state, phase: "reconnecting", needsOpen: true, req: null, sid: null, mode: null };
+      return reconnecting(state);
     }
     case "mode": {
       if (event.want === state.want && state.sid !== null) return state;
-      return { ...state, phase: "idle", want: event.want, needsOpen: true, req: null, sid: null, mode: null, error: null };
+      return { ...initialTermState(event.want), needsOpen: true, attempt: state.attempt + 1, waitSeconds: 0 };
     }
   }
 }
@@ -135,8 +158,8 @@ export function createCreditMeter(send: (bytes: number) => void, chunk: number =
   };
 }
 
-/** Scale that makes a terminal of `natural` px fit a container, never above 1. */
-export function fitScale(container: number, natural: number): number {
-  if (!(container > 0) || !(natural > 0)) return 1;
-  return Math.min(1, container / natural);
+/** Fit the remote grid without enlarging it or shrinking text below 9px. */
+export function fitScale(container: number, natural: number, fontSize: number): number {
+  if (!(container > 0) || !(natural > 0) || !(fontSize > 0)) return 1;
+  return Math.min(1, Math.max(9 / fontSize, container / natural));
 }

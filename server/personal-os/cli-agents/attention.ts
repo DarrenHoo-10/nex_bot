@@ -6,12 +6,15 @@ import {
   type CliAttentionPhase,
   type CliAttentionView,
 } from "../../../shared/cli-agents.ts";
+import type { TurnDigest } from "../../../shared/cli-timeline.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
 import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
 
 export const ATTENTION_DEBOUNCE_MS = 300;
 export const ATTENTION_MAX_WAIT_MS = 1_500;
+/** Unread results and failures must survive this long before interrupting a person. */
+export const ATTENTION_GRACE_MS = 20_000;
 export const DRAFT_TTL_MS = 20_000;
 export const HUMAN_SEND_COOLDOWN_MS = 30_000;
 export const INPUT_GUARD_MAX_MS = 90_000;
@@ -20,11 +23,15 @@ export const INPUT_GUARD_TIMEOUT_MESSAGE = "用户正在这个会话里输入，
 export const INPUT_GUARD_ABORTED_MESSAGE = "任务已停止，已取消发送";
 
 const SQL_IN_CHUNK = 500;
+// Stop hooks and the idle fallback can trail the last transcript item. Without
+// a previous turn boundary, don't borrow a reply from an old cached session.
+const FIRST_TURN_TAIL_MS = 30_000;
 
 const PHASE_RANK: Record<CliAttentionPhase, number> = {
   error: 0,
   needs_you: 10,
   decide: 11,
+  asked: 15,
   done: 20,
   working: 30,
   dispatched: 31,
@@ -33,6 +40,29 @@ const PHASE_RANK: Record<CliAttentionPhase, number> = {
 };
 
 const COUNTED_PHASES = new Set<CliAttentionPhase>(["error", "needs_you", "decide"]);
+
+const QUESTION_PHRASE = /(要不要|是否需要|需要你|请确认|请你确认|你希望|你想要|选哪|哪个方案|可以吗|行吗|好吗|should I|do you want|would you like|which (one|option)|let me know)/i;
+
+/** Match only the final prose paragraph. A fenced block may contain blank
+ * lines or sit directly next to prose, and can still be streaming. */
+export function isCliReplyQuestion(text: string): boolean {
+  const paragraph: string[] = [];
+  let fence = "";
+  for (const line of text.trimEnd().split(/\r\n?|\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+    } else if (marker || !line.trim()) {
+      fence = marker ?? "";
+      paragraph.length = 0;
+    } else {
+      paragraph.push(line);
+    }
+  }
+  if (!paragraph.length || paragraph.every(line => /^(?: {4}|\t)/.test(line))) return false;
+  const tail = Array.from(paragraph.join("\n").trim().slice(-800)).slice(-400).join("");
+  return /[？?]$/.test(tail) || QUESTION_PHRASE.test(tail);
+}
 
 export interface CliAttentionSnapshot {
   sessions: CliAttentionView[];
@@ -53,12 +83,19 @@ export class CliAttention {
   private readonly maxWaitMs: number;
   private readonly clock: () => number;
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
+  private readonly running = new Set<string>();
   private readonly idleSince = new Map<string, number>();
+  private readonly questions = new Map<string, { previousEnd?: number; asked?: boolean }>();
   private readonly offTurnEnd: () => void;
+  private readonly offQueue: () => void;
+  private readonly offTeam: () => void;
+  private readonly offTranscript: () => void;
   private readonly offList: () => void;
   private readonly offRequests: () => void;
   private readonly offSummary: () => void;
+  private readonly offWatch: () => void;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private graceAt: number | null = null;
   private firstDirtyAt: number | null = null;
   private cached: CliAttentionSnapshot | null = null;
   private dirty = true;
@@ -82,10 +119,24 @@ export class CliAttention {
       this.store.workspace,
       this.store.owner,
     );
+    for (const row of this.store.all("SELECT key FROM cli_agent_sessions WHERE state='running'")) {
+      this.running.add(String(row.key));
+    }
     this.offTurnEnd = hub.onTurnEnd((event) => this.onTurnEnd(event));
+    this.offQueue = hub.onQueue(() => this.schedule());
+    this.offTeam = hub.onTeam(() => this.schedule());
+    this.offTranscript = hub.onTranscriptChange(key => {
+      const cached = this.questions.get(key);
+      if (cached?.asked === undefined) return;
+      delete cached.asked;
+      this.schedule();
+    });
     this.offList = hub.onList((delta) => this.onList(delta));
     this.offRequests = hub.onRequests(() => this.schedule());
     this.offSummary = hub.onSummary(() => this.schedule());
+    this.offWatch = hub.onWatchChange(() => {
+      if (this.graceAt !== null) this.schedule();
+    });
   }
 
   close(): void {
@@ -95,12 +146,19 @@ export class CliAttention {
       this.timer = null;
     }
     this.firstDirtyAt = null;
+    this.graceAt = null;
     this.offTurnEnd();
+    this.offQueue();
+    this.offTeam();
+    this.offTranscript();
     this.offList();
     this.offRequests();
     this.offSummary();
+    this.offWatch();
     this.listeners.clear();
+    this.running.clear();
     this.idleSince.clear();
+    this.questions.clear();
   }
 
   /** Called when BotLinks dispatch state changes. */
@@ -110,6 +168,8 @@ export class CliAttention {
 
   /** Current attention snapshot. */
   snapshot(): CliAttentionSnapshot {
+    // A read can race the timer (or an injected clock can advance independently).
+    if (this.graceAt !== null && this.clock() >= this.graceAt) this.flush();
     if (!this.cached || this.dirty) {
       const next = this.compute();
       this.cached = next;
@@ -148,6 +208,7 @@ export class CliAttention {
       this.store.owner,
       at,
     );
+    this.questions.delete(key);
     this.flush();
   }
 
@@ -161,11 +222,33 @@ export class CliAttention {
       this.store.workspace,
       this.store.owner,
     );
+    this.questions.clear();
     this.flush();
   }
 
   private onList(delta: ListDelta): void {
     if (this.closed) return;
+    // Consume an old result on the actual transition, even if another idle
+    // update arrives within the same debounce. A turn can end before discovery
+    // stops reporting "running", so repeated running upserts do not qualify.
+    const resumed: string[] = [];
+    for (const { key, state } of delta.upserts) {
+      if (state !== "running") {
+        this.running.delete(key);
+      } else if (!this.running.has(key)) {
+        this.running.add(key);
+        this.questions.delete(key);
+        resumed.push(key);
+      }
+    }
+    if (resumed.length) {
+      this.store.run(
+        `UPDATE cli_session_attention SET seen_at=turn_ended_at
+         WHERE workspace_id=? AND owner_user_id=? AND turn_ended_at>seen_at
+         AND session_key IN (SELECT value FROM json_each(?))`,
+        this.store.workspace, this.store.owner, JSON.stringify(resumed),
+      );
+    }
     if (delta.removes.length) {
       this.store.transaction(() => {
         for (let offset = 0; offset < delta.removes.length; offset += SQL_IN_CHUNK) {
@@ -180,7 +263,9 @@ export class CliAttention {
         }
       });
       for (const key of delta.removes) {
+        this.running.delete(key);
         this.idleSince.delete(key);
+        this.questions.delete(key);
       }
     }
     this.schedule();
@@ -241,22 +326,35 @@ export class CliAttention {
       turnError,
       byBot,
     );
+    this.questions.delete(event.key);
+    if (typeof existing?.turn_device_ended_at === "number") {
+      this.questions.set(event.key, { previousEnd: existing.turn_device_ended_at });
+    }
     this.schedule();
   }
 
   private schedule(): void {
     if (this.closed) return;
     this.dirty = true;
-    const t = this.clock();
-    if (this.firstDirtyAt === null) this.firstDirtyAt = t;
-    const remainingMax = Math.max(0, this.maxWaitMs - (t - this.firstDirtyAt));
-    const delay = Math.min(this.debounceMs, remainingMax);
+    this.firstDirtyAt ??= this.clock();
+    this.armTimer();
+  }
+
+  /** One timer for the snapshot. Busy sessions cannot postpone a quiet
+   * session's deadline, and expiry needs no further device event. */
+  private armTimer(): void {
     if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
+    if (this.closed || (this.firstDirtyAt === null && this.graceAt === null)) return;
+    const at = this.clock();
+    const debounceAt = this.firstDirtyAt === null ? Infinity
+      : Math.min(at + this.debounceMs, this.firstDirtyAt + this.maxWaitMs);
+    const due = Math.min(debounceAt, this.graceAt ?? Infinity);
     this.timer = setTimeout(() => {
       this.timer = null;
       this.firstDirtyAt = null;
       this.recompute();
-    }, delay);
+    }, Math.max(0, due - at));
     this.timer.unref?.();
   }
 
@@ -310,18 +408,99 @@ export class CliAttention {
     return existingRows;
   }
 
+  /** Only unread turns need routing. Keep historical worker identity separate
+   * from a live lead, and never let a retry for an older turn hide a new error. */
+  private turnRouting(keys: string[]): Map<string, Row> {
+    const result = new Map<string, Row>();
+    if (!keys.length) return result;
+    for (const row of this.store.all(
+      `SELECT a.session_key,
+         (SELECT CASE WHEN r.status='active' THEN r.lead_key ELSE '' END
+            FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+           WHERE w.session_key=a.session_key
+           ORDER BY (r.status IN ('active','paused')) DESC,w.created_at DESC LIMIT 1) AS worker_lead,
+         (SELECT d.status FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
+           WHERE d.session_key=a.session_key AND b.workspace_id=a.workspace_id AND b.owner_user_id=a.owner_user_id
+             AND d.created_at<=a.turn_ended_at AND d.updated_at>=a.turn_ended_at
+           ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1) AS dispatch_status,
+         EXISTS (SELECT 1 FROM cli_agent_supervision_actions s WHERE s.session_key=a.session_key
+                  AND s.ended_at=a.turn_device_ended_at AND s.status IN ('pending','sent')) AS supervised
+       FROM cli_session_attention a WHERE a.workspace_id=? AND a.owner_user_id=?
+         AND a.session_key IN (SELECT value FROM json_each(?))`,
+      this.store.workspace, this.store.owner, JSON.stringify(keys),
+    )) result.set(String(row.session_key), row);
+    return result;
+  }
+
+  private cachedTurnReply(key: string, row: Row, previousEnd?: number): string {
+    const end = Number(row.turn_device_ended_at);
+    const after = previousEnd ?? end - FIRST_TURN_TAIL_MS;
+    // The ledger covers unwatched sessions and keeps the real tail of long
+    // replies. Its SQL timestamps are adjusted to Core time, the digest and
+    // cli.turn timestamps are both on the device clock.
+    const latest = this.store.get(
+      "SELECT digest_json,updated_at FROM cli_agent_turns WHERE session_key=? ORDER BY started_at DESC,rowid DESC LIMIT 1",
+      key,
+    );
+    let fallback: TurnDigest | undefined;
+    if (latest) {
+      const digest = JSON.parse(this.store.decrypt(String(latest.digest_json))) as TurnDigest;
+      // Some harnesses don't close a ledger turn until the next prompt.
+      const matches = digest.endedAt === null
+        ? digest.startedAt > (previousEnd ?? 0) && digest.startedAt <= end
+          && Number(latest.updated_at) >= Number(row.turn_ended_at) - FIRST_TURN_TAIL_MS
+        : digest.endedAt > after && digest.endedAt <= end;
+      if (matches && digest.endedAt === end && digest.reply) return digest.reply;
+      if (matches) fallback = digest;
+    }
+    // A newer cached reply or prompt supersedes a lagging ledger. Never
+    // search through another prompt or a native turn start for a question.
+    for (const item of this.hub.recentItems(key)) {
+      if (item.ts > end) continue;
+      if (item.ts <= after || (fallback && item.ts < fallback.startedAt)) break;
+      if (fallback?.endedAt && item.ts <= fallback.endedAt && fallback.reply) return fallback.reply;
+      if ((item.kind === "user" && !item.queued) || (item.kind === "turn" && item.phase === "started")) {
+        if (fallback && item.ts > fallback.startedAt) return "";
+        break;
+      }
+      if (item.kind === "assistant" && item.replyPhase !== "commentary" && item.replyPhase !== "artifact") return item.text;
+    }
+    return fallback?.reply ?? "";
+  }
+
+  private turnAsked(key: string, row: Row): boolean {
+    const cached = this.questions.get(key) ?? {};
+    if (cached.asked === undefined) {
+      try {
+        cached.asked = isCliReplyQuestion(this.cachedTurnReply(key, row, cached.previousEnd));
+      } catch {
+        // An unreadable cached transcript must not break the attention list.
+        cached.asked = false;
+      }
+      this.questions.set(key, cached);
+    }
+    return cached.asked;
+  }
+
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
     const visible = this.hub.visibleSessions();
     const { dispatches } = this.botLinks.attentionData();
-    const asked = new Set(
-      this.store
-        .all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'")
-        .map((row) => String(row.session_key)),
-    );
-    for (const card of this.hub.secretRequestsProvider?.() ?? []) asked.add(card.key);
+    const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 
     const existingRows = this.loadRows(visible.map((session) => session.key));
+    const unseenKeys: string[] = [];
+    for (const [key, row] of existingRows) {
+      if (typeof row.turn_ended_at === "number" && row.turn_ended_at > Number(row.seen_at)) {
+        unseenKeys.push(key);
+      }
+    }
+    const routing = this.turnRouting(unseenKeys);
+    const autoSending = this.hub.workbench?.autoSendingKeys(unseenKeys);
+    const runningLeads = new Set<string>(visible
+      .filter(s => s.online && s.state === "running" && !pendingRequests.has(s.key))
+      .map(s => s.key));
+    const paused = this.hub.automationPaused();
     const visibleKeys = new Set<string>(visible.map((session) => session.key));
     for (const key of this.idleSince.keys()) {
       if (!visibleKeys.has(key)) this.idleSince.delete(key);
@@ -331,42 +510,74 @@ export class CliAttention {
     const updates: Array<{ key: string; phase: CliAttentionPhase; since: number }> = [];
     let needsYou = 0;
     let unread = 0;
+    let nextGraceAt: number | null = null;
 
     for (const session of visible) {
       const row = existingRows.get(session.key);
       const dispatch = dispatches.get(session.key);
-      const turnEndedAt = typeof row?.turn_ended_at === "number" ? row.turn_ended_at : null;
-      const seenAt = typeof row?.seen_at === "number" ? row.seen_at : 0;
-      const turnByBot = Number(row?.turn_by_bot ?? 0) === 1;
       const turnReason = typeof row?.turn_reason === "string" ? row.turn_reason : null;
       const turnError = typeof row?.turn_error === "string" && row.turn_error.length > 0 ? row.turn_error : undefined;
-      const unseenHumanTurn = turnEndedAt !== null && turnEndedAt > seenAt && !turnByBot;
+      const route = routing.get(session.key);
+      // Workers can still fail or ask for help even when launched automatically.
+      const child = typeof route?.worker_lead === "string"
+        || dispatch !== undefined || typeof route?.dispatch_status === "string";
+      const hasResult = route !== undefined && (!row?.turn_by_bot || child);
+      const handling = route?.dispatch_status === "accepted"
+        || (!paused && (route?.supervised === 1
+          || (typeof route?.worker_lead === "string" && runningLeads.has(route.worker_lead))));
+      const draining = session.online && session.state !== "stopped" && autoSending?.has(session.key);
+      const asked = hasResult && row && turnReason !== "error" && !draining && session.state !== "running"
+        && this.turnAsked(session.key, row);
 
       let phase: CliAttentionPhase;
-      if (session.online && (session.state === "waiting" || asked.has(session.key))) {
+      if (session.online && (pendingRequests.has(session.key) || (session.state === "waiting" && !held.has(session.key)))) {
         phase = "needs_you";
       } else if (dispatch?.status === "needs_user" && session.state !== "running") {
         phase = "decide";
-      } else if (turnReason === "error" && unseenHumanTurn && session.state !== "running") {
-        phase = "error";
+      } else if (asked) {
+        // Migration 99 stores asked as done. The question is actionable even
+        // when the worker's ordinary result would go only to its coordinator.
+        phase = "done";
       } else if (dispatch?.status === "running") {
         phase = "dispatched";
       } else if (session.state === "running") {
         phase = "working";
       } else if (dispatch?.status === "reviewing") {
         phase = "reviewing";
-      } else if (unseenHumanTurn) {
+      } else if (hasResult && draining) {
+        phase = "working";
+      } else if (hasResult && turnReason === "error" && !handling) {
+        phase = "error";
+      } else if (hasResult && !child && !handling && turnReason !== "error") {
         phase = "done";
       } else {
         phase = "idle";
       }
 
-      const inSnapshot = phase !== "idle" || dispatch !== undefined;
+      let displayPhase: CliAttentionPhase = phase === "done" && asked ? "asked" : phase;
+      let pendingResult = false;
+      if (displayPhase === "done" || displayPhase === "error") {
+        const due = Number(row?.turn_ended_at) + ATTENTION_GRACE_MS;
+        if (at < due) {
+          nextGraceAt = Math.min(nextGraceAt ?? due, due);
+          displayPhase = "idle";
+          // A subscription alone doesn't prove the user saw it. Only a
+          // focused pane should acknowledge the result during the grace period.
+          pendingResult = true;
+        }
+      }
+      const inSnapshot = displayPhase !== "idle" || dispatch !== undefined
+        || (pendingResult && this.hub.isWatched(session.key));
 
       const prevPhase = typeof row?.phase === "string" ? row.phase : null;
       const prevSince = typeof row?.phase_since === "number" ? row.phase_since : null;
       let since: number;
-      if (prevPhase === phase && prevSince !== null) {
+      if (phase === "done" || phase === "error") {
+        // A second turn can finish with the same phase before the timer fires.
+        since = Number(row?.turn_ended_at);
+        if (prevPhase !== phase || prevSince !== since) updates.push({ key: session.key, phase, since });
+        this.idleSince.delete(session.key);
+      } else if (prevPhase === phase && prevSince !== null) {
         since = prevSince;
       } else if (phase === "idle" && row === undefined) {
         const cachedIdle = this.idleSince.get(session.key);
@@ -385,17 +596,18 @@ export class CliAttention {
       }
 
       if (!inSnapshot) continue;
-      const counted = COUNTED_PHASES.has(phase);
+      const counted = COUNTED_PHASES.has(displayPhase);
       if (counted) needsYou++;
-      if (phase === "done") unread++;
+      if (displayPhase === "done" || displayPhase === "asked") unread++;
       views.push({
         key: session.key,
-        phase,
-        rank: PHASE_RANK[phase],
+        phase: displayPhase,
+        rank: PHASE_RANK[displayPhase],
         counted,
         since,
         ...(dispatch ? { dispatch } : {}),
-        ...(phase === "error" && turnError !== undefined ? { error: turnError } : {}),
+        ...(pendingResult ? { pendingResult: true } : {}),
+        ...(displayPhase === "error" && turnError !== undefined ? { error: turnError } : {}),
       });
     }
 
@@ -416,6 +628,8 @@ export class CliAttention {
       });
     }
 
+    this.graceAt = nextGraceAt;
+    this.armTimer();
     views.sort((a, b) => a.rank - b.rank || b.since - a.since || a.key.localeCompare(b.key));
     return { sessions: views, needsYou, unread };
   }

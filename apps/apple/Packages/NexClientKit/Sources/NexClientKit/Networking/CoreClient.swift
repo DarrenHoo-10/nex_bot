@@ -203,15 +203,20 @@ struct EmptyBody: Encodable {}
 struct BotSeq: Encodable { let botId: String; let seq: Int }
 struct InputBody: Encodable {
     let botId: String; let text: String; let clientId: String; let attachments: [String]
+    var ask: TaskAskReply? = nil
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
         try c.encode(botId, forKey: .init("botId")); try c.encode(text, forKey: .init("text")); try c.encode(clientId, forKey: .init("clientId"))
         if !attachments.isEmpty { try c.encode(attachments, forKey: .init("attachments")) }
+        if let ask {
+            try c.encode(ask.id, forKey: .init("askId"))
+            try c.encode(ask.action, forKey: .init("askAction"))
+        }
     }
 }
 struct DeleteMessageImageBody: Encodable { let botId: String; let messageId: String; let attachmentId: String }
 struct TaskBody: Encodable { let taskId: String }
-struct ApprovalBody: Encodable { let id: String; let hash: String; let allow: Bool; let remember: Bool }
+struct ApprovalBody: Encodable { let id: String; let hash: String; let allow: Bool; let remember: Bool; var action: String? = nil }
 struct RevokeApprovalRuleBody: Encodable { let id: String; let botId: String }
 struct SessionBody: Encodable { let token: String }
 struct StartBody: Encodable { let account: String; let name: String; let clientInstanceId: String? }
@@ -265,8 +270,8 @@ extension CoreClient {
     }
     /// `POST /api/agents/input`. `attachments` are ids from ``uploadAttachment(botID:name:data:)``; text may be empty
     /// when at least one is given. The same `clientID` is idempotent.
-    public func sendInput(bot: String, text: String, clientID: String, attachments: [String] = []) async throws {
-        try await post("/api/agents/input", body: InputBody(botId: bot, text: text, clientId: clientID, attachments: attachments))
+    public func sendInput(bot: String, text: String, clientID: String, attachments: [String] = [], ask: TaskAskReply? = nil) async throws {
+        try await post("/api/agents/input", body: InputBody(botId: bot, text: ask?.text ?? text, clientId: clientID, attachments: ask == nil ? attachments : [], ask: ask))
     }
     /// `POST /api/agents/messages/image/delete`: removes one image from a sent message. Text and other attachments stay;
     /// when the image was the whole message, Core removes the message too.
@@ -280,6 +285,12 @@ extension CoreClient {
     public func cancel(task: String) async throws { try await post("/api/cancel", body: TaskBody(taskId: task)) }
     public func decide(approval id: String, hash: String, allow: Bool, remember: Bool = false) async throws {
         try await post("/api/approvals", body: ApprovalBody(id: id, hash: hash, allow: allow, remember: remember))
+    }
+
+    public func decide(approval id: String, hash: String, decision: ToolApprovalDecision) async throws {
+        let body = ApprovalBody(id: id, hash: hash, allow: decision == .allowOnce || decision == .allowAlways,
+                                remember: decision == .allowAlways, action: decision == .discuss ? "discuss" : nil)
+        try await post("/api/approvals", body: body)
     }
     public func revokeApprovalRule(id: String, botID: String) async throws {
         try await post("/api/approvals/revoke", body: RevokeApprovalRuleBody(id: id, botId: botID))

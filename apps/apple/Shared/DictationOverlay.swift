@@ -60,7 +60,7 @@ extension View {
         modifier(DictationComposerChrome(controller: controller, accent: accent, cornerRadius: cornerRadius))
     }
 
-    /// On iOS, turns an empty unfocused text field into a press-to-talk bar ("可按住 转文字")
+    /// On iOS, turns an empty unfocused text field into a press-to-talk bar ("输入消息，或按住说话")
     /// where a quick tap focuses the field for typing and a short hold launches full-screen dictation.
     func dictationHoldField(
         controller: DictationController,
@@ -124,7 +124,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                             .font(.system(size: 12, weight: .semibold))
                             .frame(width: 24, height: 24)
                             .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
-                        Text("可按住 转文字")
+                        Text("输入消息，或按住说话")
                             .font(Theme.font(15))
                             .lineLimit(1)
                         Spacer(minLength: 0)

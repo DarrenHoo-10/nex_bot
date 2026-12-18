@@ -3,7 +3,7 @@
    Cascade order: theme < base (Preflight) < legacy < components < utilities
    ============================================================================ */
 
-@layer theme, base, legacy, components, tone, utilities;
+@layer theme, base, legacy, components, tone, plush, utilities;
 
 @import "tailwindcss" source(".");
 @import "./agent.css" layer(legacy);
@@ -55,6 +55,7 @@
 @import "./tool-steps.css" layer(tone);
 @import "./credentials.css" layer(tone);
 @import "./cli-agents/insights.css" layer(tone);
+@import "./plush.css" layer(plush);
 
 @custom-variant dark (&:where([data-dark="1"], [data-dark="1"] *));
 
@@ -74,6 +75,7 @@
 /* ---------- 1. Tone tokens: warm sand canvas, ink actions, NexBot blue as the 1% accent (Light & Dark) ---------- */
 @layer components {
   :root,
+  :root[data-dark="0"],
   :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="0"] {
     color-scheme: light;
 
@@ -123,6 +125,7 @@
     --accent-foreground: #1a1a17;
     --primary: #1a1a17;
     --primary-foreground: #fdfdfc;
+    --on-solid: #fdfdfc;
     --link: var(--brand-ink);
     --ring: var(--brand);
 
@@ -223,6 +226,7 @@
     --accent-foreground: #f0f0ec;
     --primary: #f0f0ec;
     --primary-foreground: #111110;
+    --on-solid: #111110;
     --link: var(--brand-ink);
     --ring: var(--brand);
 
@@ -617,7 +621,7 @@
   .rk-workspace .message.user .bubble {
     border: 0;
     border-radius: 18px 18px 6px 18px;
-    color: #ffffff;
+    color: var(--on-solid);
     background: linear-gradient(155deg, var(--me-a) 0%, var(--me-b) 100%);
     box-shadow: 0 5px 16px rgba(45, 96, 229, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.22);
   }
@@ -894,13 +898,13 @@
   }
   .rk-workspace .message.user .markdown :not(pre) > code {
     background: rgba(255, 255, 255, 0.22);
-    color: #ffffff;
+    color: var(--on-solid);
   }
   .rk-workspace .message.user .markdown li::marker {
     color: rgba(255, 255, 255, 0.80);
   }
   .rk-workspace .message.user .markdown a:not(.file-chip) {
-    color: #ffffff;
+    color: var(--on-solid);
   }
   .rk-workspace .message.user .markdown blockquote {
     border-left-color: rgba(255, 255, 255, 0.55);
@@ -1403,6 +1407,7 @@
   }
   .rk-workspace .preferences-page .field input,
   .rk-workspace .preferences-page .field select,
+  .rk-workspace .preferences-page .field .nb-select-trigger,
   .rk-workspace .core-memory textarea {
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
@@ -1412,12 +1417,14 @@
     transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
   .rk-workspace .preferences-page .field input,
-  .rk-workspace .preferences-page .field select {
+  .rk-workspace .preferences-page .field select,
+  .rk-workspace .preferences-page .field .nb-select-trigger {
     height: 40px;
     padding: 8px 12px;
   }
   .rk-workspace .preferences-page .field input:focus,
   .rk-workspace .preferences-page .field select:focus,
+  .rk-workspace .preferences-page .field .nb-select-trigger:focus-visible,
   .rk-workspace .core-memory textarea:focus {
     border-color: var(--brand);
     box-shadow: 0 0 0 3px var(--brand-soft);
@@ -2356,6 +2363,7 @@
   }
   .rk-workspace .modal .field input,
   .rk-workspace .modal .field select,
+  .rk-workspace .modal .field .nb-select-trigger,
   .rk-workspace .modal .field textarea {
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
@@ -2364,6 +2372,7 @@
   }
   .rk-workspace .modal .field input:focus,
   .rk-workspace .modal .field select:focus,
+  .rk-workspace .modal .field .nb-select-trigger:focus-visible,
   .rk-workspace .modal .field textarea:focus {
     border-color: var(--brand);
     box-shadow: 0 0 0 3px var(--brand-soft);
@@ -2628,22 +2637,27 @@
     .rk-workspace .transcript::-webkit-scrollbar {
       display: none;
     }
-    .rk-workspace .scroll-pill {
-      right: 12px;
-      bottom: calc(100% + 8px);
-      height: 34px;
-      padding: 0 12px 0 10px;
-      font-size: 12px;
-    }
     .rk-workspace[data-page="settings"] > main {
       border-radius: 0;
       border-width: 0;
+    }
+  }
+  @media (max-width: 767px) {
+    .rk-workspace .scroll-pill {
+      left: 50%;
+      right: auto;
+      bottom: calc(100% + 12px);
+      translate: -50% 0;
+      height: 34px;
+      padding: 0 12px 0 10px;
+      font-size: 12px;
     }
   }
 
   /* ==========================================================================
      10. NexAgent Workbench — Minimalist Warm-Neutral Coding Studio (Claude / Linear)
      ========================================================================== */
+  :root[data-dark="0"],
   .workspace-stage.na-stage,
   .workspace-stage.na-stage[data-dark="0"],
   .na-stage .app.rk-workspace.cli-app,
@@ -2685,7 +2699,12 @@
     --na-shadow-float: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 12px 32px -10px rgba(26, 26, 23, 0.18), 0 2px 6px rgba(26, 26, 23, 0.06);
     --na-shadow-card: 0 1px 2px rgba(26, 26, 23, 0.04), 0 8px 24px -10px rgba(26, 26, 23, 0.10);
     --na-card-shadow: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 1px 2px rgba(26, 26, 23, 0.04);
+  }
 
+  .workspace-stage.na-stage,
+  .workspace-stage.na-stage[data-dark="0"],
+  .na-stage .app.rk-workspace.cli-app,
+  .na-stage .app.rk-workspace.cli-app[data-dark="0"] {
     /* Shared tokens inside NexAgent follow the same Tone palette */
     --brand: var(--na-accent);
     --brand-hover: var(--na-accent-hover);
@@ -2706,6 +2725,7 @@
     --link: #2859dc;
   }
 
+  :root[data-dark="1"],
   :root[data-dark="1"] .workspace-stage.na-stage,
   .workspace-stage.na-stage[data-dark="1"],
   :root[data-dark="1"] .na-stage .app.rk-workspace.cli-app,
@@ -2747,7 +2767,12 @@
     --na-shadow-float: 0 0 0 0.5px rgba(255, 255, 255, 0.13), 0 16px 38px -10px rgba(0, 0, 0, 0.65), 0 2px 6px rgba(0, 0, 0, 0.3);
     --na-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.36), 0 8px 24px -10px rgba(0, 0, 0, 0.5);
     --na-card-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.3);
+  }
 
+  :root[data-dark="1"] .workspace-stage.na-stage,
+  .workspace-stage.na-stage[data-dark="1"],
+  :root[data-dark="1"] .na-stage .app.rk-workspace.cli-app,
+  .na-stage .app.rk-workspace.cli-app[data-dark="1"] {
     --brand: var(--na-accent);
     --brand-hover: var(--na-accent-hover);
     --brand-active: var(--na-accent-active);
@@ -2934,8 +2959,10 @@
   }
   .na-stage .cli-app .na-row-context {
     flex: 0 1 auto;
+    min-width: 48px;
     max-width: 34%;
     margin-inline-start: 6px;
+    text-align: right;
   }
   .na-stage .cli-app .na-older {
     min-height: 32px;
@@ -3002,6 +3029,12 @@
   }
   .na-menu .na-danger {
     color: var(--destructive);
+  }
+  .modal.na-dialog {
+    background: var(--na-paper, var(--card));
+    color: var(--na-ink, var(--foreground));
+    border: 1px solid var(--na-line-strong, var(--border-strong));
+    box-shadow: var(--na-shadow-float, var(--shadow-float));
   }
   .na-dialog input,
   .na-note-editor textarea {
@@ -4067,7 +4100,7 @@
     --action-surface: var(--na-accent-solid);
     --action-hover: var(--na-accent-solid-hover);
     --action-pressed: var(--na-accent-solid-active);
-    --action-ink: #ffffff;
+    --action-ink: var(--on-solid);
     --action-border: transparent;
     background: var(--action-surface);
   }
@@ -4322,13 +4355,13 @@
     border: 1.5px solid var(--na-line-strong);
     background: transparent;
     font-size: 11px;
-    color: #ffffff;
+    color: var(--on-solid);
   }
   .na-stage .cli-app .na-island-opt[data-checked="1"] .na-island-mark,
   .na-stage .cli-app .na-island-other-box[data-checked="1"] .na-island-mark {
     background: var(--na-accent-solid);
     border-color: var(--na-accent-solid);
-    color: #ffffff;
+    color: var(--on-solid);
   }
 
   .na-stage .cli-app .na-island-opt-copy {
@@ -4509,14 +4542,14 @@
     height: 34px;
     border-radius: 9999px;
     background: var(--na-send-bg, var(--na-accent-solid, var(--brand)));
-    color: var(--na-send-fg, #ffffff);
+    color: var(--na-send-fg, var(--on-solid));
     box-shadow: none;
     transition: background-color 140ms var(--na-ease, ease), color 140ms var(--na-ease, ease), transform 110ms var(--na-ease, ease);
   }
   .na-stage .cli-app .na-message-box .cli-composer-actions .primary:hover:enabled,
   .rk-workspace .conversation-input .send:not(.stop):hover:enabled {
     background: var(--na-send-hover, var(--na-accent, var(--brand-hover)));
-    color: #ffffff;
+    color: var(--on-solid);
   }
   .na-stage .cli-app .na-message-box .cli-composer-actions .primary:disabled,
   .rk-workspace .conversation-input .send:not(.stop):disabled {
@@ -4550,6 +4583,24 @@
     z-index: 2;
     pointer-events: none;
     user-select: none;
+    transition: opacity 160ms ease;
+  }
+  .rk-workspace .composer-dock:has(> .scroll-pill) .na-pets,
+  .na-stage .cli-app .cli-pane:has(.na-scroll-pill, .na-request-minimized-pill) .na-pets {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .rk-workspace .composer-dock:has(> .scroll-pill) .na-pets .na-pet,
+  .na-stage .cli-app .cli-pane:has(.na-scroll-pill, .na-request-minimized-pill) .na-pets .na-pet {
+    pointer-events: none;
+  }
+  @media (max-width: 1023px) {
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets {
+      display: none;
+    }
+    .rk-workspace .conversation-input:has(> .na-pets) {
+      margin-top: 0;
+    }
   }
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet {
     position: relative;
@@ -5348,12 +5399,6 @@
     .na-stage .cli-app .na-tel-pills {
       display: none;
     }
-    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets {
-      transform: scale(0.84);
-      transform-origin: right bottom;
-      right: 14px;
-      top: -21px;
-    }
   }
   @media (max-width: 460px) {
     .na-stage .cli-app .na-context-detail.na-ctx-card {
@@ -6068,7 +6113,7 @@
     border: 0;
     border-radius: 10px;
     background: var(--mm-solid);
-    color: #ffffff;
+    color: var(--on-solid);
     font-size: 13px;
     font-weight: 600;
     box-shadow: 0 2px 8px color-mix(in srgb, var(--mm-solid) 28%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.16);
@@ -7406,7 +7451,7 @@
     border: 1px solid transparent;
     padding: 0 18px;
     background: var(--fk-solid);
-    color: #ffffff;
+    color: var(--on-solid);
     font-weight: 600;
     box-shadow: 0 2px 8px rgba(14, 122, 95, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   }

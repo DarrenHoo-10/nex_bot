@@ -123,12 +123,12 @@ struct PastedTextCardStrip: View {
                             }
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .chatPress()
                         .help("点击查看全文")
                         .accessibilityLabel("查看粘贴文本：\(card.previewLine)")
 
                         Button("在文本框中显示") { onShowInInput(card) }
-                            .buttonStyle(.plain)
+                            .chatPress()
                             .font(Theme.font(11.5, weight: .medium))
                             .foregroundStyle(accent)
                             .fixedSize()
@@ -141,7 +141,7 @@ struct PastedTextCardStrip: View {
                                 .frame(width: 22, height: 22)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .chatPress()
                         .disabled(disabled)
                         .help("移除")
                         .accessibilityLabel("移除粘贴文本")
@@ -192,7 +192,7 @@ struct PastedTextPreviewPane: View {
                 Spacer(minLength: 4)
                 if let onShowInInput {
                     Button("在文本框中显示") { onShowInInput() }
-                        .buttonStyle(.plain)
+                        .chatPress()
                         .font(Theme.font(11.5, weight: .medium))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 8).padding(.vertical, 4)
@@ -212,7 +212,7 @@ struct PastedTextPreviewPane: View {
                         .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .chatPress()
                 .help(copied ? "已复制" : "复制全文")
                 .accessibilityLabel("复制全文")
 
@@ -223,7 +223,7 @@ struct PastedTextPreviewPane: View {
                         .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .chatPress()
                 .help("关闭预览")
                 .accessibilityLabel("关闭预览")
             }

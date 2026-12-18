@@ -29,7 +29,7 @@ function positionFullContent(el: HTMLElement, anchor: DOMRect, align: "start" | 
  * Shows one anchored popover per document, next to its anchor and within the viewport.
  * Opening another popover or activating something outside the panel and its triggers calls `close`.
  */
-export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement | null>, anchor: () => HTMLElement | null | undefined, inside: () => readonly (Node | null | undefined)[], close: () => void, width: number | "content" = 320, align: "start" | "end" = "start", focusPanel = false, layout: "anchored" | "sheet" | "full-content" = "anchored"): void {
+export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement | null>, anchor: () => HTMLElement | null | undefined, inside: () => readonly (Node | null | undefined)[], close: () => void, width: number | "content" | { minWidth: "anchor"; maxHeight: number } = 320, align: "start" | "end" = "start", focusPanel = false, layout: "anchored" | "sheet" | "full-content" = "anchored"): void {
   const latest = useRef({ anchor, inside, close });
   latest.current = { anchor, inside, close };
   useLayoutEffect(() => {
@@ -38,7 +38,10 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
     const dismiss = () => latest.current.close();
     activePopover.get(doc)?.();
     activePopover.set(doc, dismiss);
-    const clearInline = () => { el.style.width = ""; el.style.maxHeight = ""; el.style.left = ""; el.style.top = ""; };
+    const clearInline = () => {
+      if (typeof width === "object") el.style.minWidth = "";
+      el.style.width = ""; el.style.maxHeight = ""; el.style.left = ""; el.style.top = "";
+    };
     el.showPopover();
     if (focusPanel) el.focus({ preventScroll: true });
     let observer: ResizeObserver | null = null;
@@ -48,13 +51,15 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
     } else {
       const position = () => {
         const box = latest.current.anchor()?.getBoundingClientRect(); if (!box) return;
-        if (width !== "content") el.style.width = `${Math.min(width, innerWidth - 24)}px`;
+        if (typeof width === "number") el.style.width = `${Math.min(width, innerWidth - 24)}px`;
+        if (typeof width === "object") el.style.minWidth = `${Math.min(box.width, innerWidth - 24)}px`;
         if (layout === "full-content") {
           positionFullContent(el, box, align);
           return;
         }
-        const below = innerHeight - box.bottom - 12, above = box.top - 12, down = below >= Math.min(el.scrollHeight, 420) || below >= above;
-        el.style.maxHeight = `${Math.max(120, down ? below : above)}px`;
+        const cap = typeof width === "object" ? width.maxHeight : Infinity;
+        const below = innerHeight - box.bottom - 12, above = box.top - 12, down = below >= Math.min(el.scrollHeight, 420, cap) || below >= above;
+        el.style.maxHeight = `${Math.min(cap, Math.max(120, down ? below : above))}px`;
         const left = align === "end" ? box.right - el.offsetWidth : box.left;
         el.style.left = `${Math.max(12, Math.min(left, innerWidth - el.offsetWidth - 12))}px`;
         el.style.top = `${down ? box.bottom + 6 : Math.max(8, box.top - el.offsetHeight - 6)}px`;
@@ -62,9 +67,11 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       position();
       observer = new ResizeObserver(position);
       observer.observe(el);
-      if (layout === "full-content") {
+      if (layout === "full-content" || typeof width === "object") {
         const trigger = latest.current.anchor();
         if (trigger) observer.observe(trigger);
+      }
+      if (layout === "full-content") {
         window.visualViewport?.addEventListener("resize", position);
         window.visualViewport?.addEventListener("scroll", position);
       }

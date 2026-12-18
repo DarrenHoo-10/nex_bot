@@ -28,7 +28,7 @@
 .rk-workspace .preferences-page .model-entry-toggle { width: fit-content; padding: 0; background: transparent; border: 0; color: light-dark(#285cce, #91b3ff); }
 .rk-workspace .preferences-page .field .model-error { color: var(--destructive); }
 .rk-workspace .preferences-page .field { display: flex; flex-direction: column; gap: 9px; margin: 0 0 22px; font-size: 13px; font-weight: 500; color: var(--foreground); }
-.rk-workspace .preferences-page .field input, .rk-workspace .preferences-page .field select { width: 100%; min-width: 0; height: 42px; padding: 10px 12px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font-size: 13px; font-weight: 400; box-shadow: none; }
+.rk-workspace .preferences-page .field input, .rk-workspace .preferences-page .field select, .rk-workspace .preferences-page .field .nb-select-trigger { width: 100%; min-width: 0; height: 42px; padding: 10px 12px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font-size: 13px; font-weight: 400; box-shadow: none; }
 .rk-workspace .preferences-page .field small { color: var(--muted-foreground); font-size: 11px; font-weight: 400; line-height: 1.6; }
 .rk-workspace .preferences-page input::placeholder { color: var(--muted-foreground); opacity: .85; }
 .rk-workspace .preferences-page :is(button, input, select, summary):focus-visible { outline: 2px solid #5086ff; outline-offset: 3px; }

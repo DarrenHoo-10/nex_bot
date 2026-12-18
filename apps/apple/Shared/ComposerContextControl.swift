@@ -197,7 +197,7 @@ struct ComposerContextControl: View {
             ComposerContextIndicator(fraction: fraction, tint: tint, open: details)
                 .frame(minWidth: 34, minHeight: 34).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .chatPress(.icon)
         .accessibilityLabel("上下文窗口")
         .accessibilityValue("\(current?.usedTokens?.formatted() ?? "—") / \(current?.contextWindow?.formatted() ?? "—") tokens")
         .popover(isPresented: $details, arrowEdge: .bottom) {

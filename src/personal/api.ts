@@ -115,10 +115,42 @@ export interface NexBotPlanView {
   startedAt: number;
   endedAt?: number;
 }
+export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
+export interface ModelStatus {
+  ready: boolean;
+  reason?: ModelStatusReason;
+  provider?: string;
+}
+export interface ModelStatusBanner {
+  message: string;
+  actionLabel: string;
+}
+/** Resolves model readiness for the active assistant, falling back to default status (and legacy config on older Cores). */
+export function resolveModelStatus(state: Pick<State, "config" | "modelStatus" | "modelStatusDefault">, botId?: string): ModelStatus {
+  const status = (botId ? state.modelStatus?.[botId] : undefined) ?? state.modelStatusDefault;
+  if (status) return status;
+  return state.config ? { ready: true } : { ready: false, reason: "no_provider" };
+}
+/** Banner text and action label for an unready model status; null when ready. */
+export function modelStatusBanner(status: ModelStatus): ModelStatusBanner | null {
+  if (status.ready) return null;
+  const provider = status.provider?.trim() || "当前供应商";
+  switch (status.reason) {
+    case "no_key":
+      return { message: `「${provider}」还没有保存 API Key。`, actionLabel: "去填写" };
+    case "no_model":
+      return { message: `还差一步：为「${provider}」选择默认模型。`, actionLabel: "选择模型" };
+    case "no_provider":
+    default:
+      return { message: "连接模型后，Agent 就能开始工作。", actionLabel: "选择模型" };
+  }
+}
 export interface State {
   todoSummary?: TodoSummary;
   historySeq?: number;
   connections?: Connection[];
+  modelStatus?: Record<string, ModelStatus>;
+  modelStatusDefault?: ModelStatus;
   imageModelSelection?: { models: string[]; version: number };
   modelVisibility?: { models: string[] | null; version: number };
   connectors?: ConnectorView[];
@@ -139,7 +171,7 @@ export interface State {
   memoryPlugin?: MemoryPluginState;
   hostDeviceId?: string;
   /** Agent mode summary; absent from a Core that predates it. */
-  cliAgents?: { waiting: number; running: number };
+  cliAgents?: { waiting: number; running: number; needsYou?: number; paused?: boolean };
   /** True for the Core's primary/admin workspace; false for isolated non-admin account workspaces. */
   workspaceAdmin?: boolean;
   node: { hosted?: boolean; status: string; origin: string; root: string; exec: boolean; computer?: boolean; computerSupported?: boolean; deviceId?: string; connected: boolean; unknownCalls: RecordRow[] };
@@ -184,6 +216,7 @@ type Bridge = {
   copySensitive?(text: string): Promise<void>;
   showLinkContextMenu?(target: string): Promise<void>;
   setContentProtection?(on: boolean): Promise<void>;
+  setTheme?(theme: "light" | "dark"): Promise<void>;
   /** NexAgent, on the computer that runs the session: open a file with its default app, or show it in its folder. */
   openPath?(path: string): Promise<{ ok: boolean; error?: string }>;
   revealPath?(path: string): Promise<{ ok: boolean; error?: string }>;

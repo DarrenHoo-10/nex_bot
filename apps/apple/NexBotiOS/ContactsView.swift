@@ -23,7 +23,7 @@ struct ContactsView: View {
     private var groups: (pinned: [Bot], rest: [Bot]) { preferences.groups(of: workspace.bots) }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searching: Bool { !trimmedQuery.isEmpty }
-    /// iPhone always keeps the bottom 3-tab bar (including landscape); iPad uses the sidebar layout in regular width.
+    /// Keep the phone header in landscape. Only regular-width tablets use the sidebar.
     private var isWide: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone }
     // The library supplies its own shelf navigation / outline, including on iPad.
     private var isSplit: Bool { isWide && !nav.path.contains(.library) }
@@ -57,32 +57,44 @@ struct ContactsView: View {
                     }
                 }
             } else {
-                NavigationStack(path: $nav.path) {
-                    sidebarColumn
-                        .background(Theme.canvas.ignoresSafeArea())
-                        .toolbar(.hidden, for: .navigationBar)
-                        .navigationDestination(for: Navigation.Route.self) { route in
-                            nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+                // Use separate stacks so switching tabs does not lay out a long
+                // chat again. Drop hidden Agent views to release PTYs and observers.
+                TabView(selection: Binding(get: { nav.rootTab }, set: { tab in
+                    if tab != nav.rootTab { nav.selectTab(tab) }
+                })) {
+                    phoneStack(.bot).tag(Navigation.RootTab.bot)
+                    ForEach([Navigation.RootTab.agent, .me], id: \.self) { tab in
+                        Group {
+                            if nav.rootTab == tab {
+                                phoneStack(tab).id(nav.stackID)
+                            } else {
+                                Color.clear.toolbar(.hidden, for: .tabBar)
+                            }
                         }
-                        .safeAreaInset(edge: .top, spacing: 0) {
-                            if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
-                        }
-                        .safeAreaInset(edge: .bottom, spacing: 0) {
-                            RootBottomTabBar(
-                                active: nav.rootTab,
-                                botUnread: totalBotUnread,
-                                agentWaiting: agentWaitingCount,
-                                onSelect: { nav.selectTab($0) }
-                            )
-                        }
+                        .tag(tab)
+                    }
                 }
+                .tabViewStyle(.automatic)
             }
         }
-        .onChange(of: isSplit, initial: true) { _, split in
-            nav.isSplit = split
+        .onChange(of: nav.missingConversation) { _, missing in
+            if missing { nav.selectTab(nav.rootTab) }
         }
-        .onChange(of: isWide, initial: true) { _, wide in
+        .onChange(of: isWide, initial: true) { wasWide, wide in
+            nav.regularWidth = wide
             if wide && nav.rootTab == .me { nav.rootTab = .bot }
+            // The same chat is a pushed page on compact widths and the root
+            // of the detail column on iPad. Keep one copy when resizing.
+            if nav.rootTab == .bot, !nav.path.contains(.library) {
+                if wide, case .chat(let id)? = nav.path.first {
+                    preferences.selectedAgentID = id
+                    workspace.select(id)
+                    nav.path.removeFirst()
+                } else if wasWide && !wide, let id = workspace.selectedBotID,
+                          workspace.bot(id) != nil, !nav.path.contains(.chat(id)) {
+                    nav.path.insert(.chat(id), at: 0)
+                }
+            }
         }
         .onChange(of: agents.pendingNavigationKey) { _, pending in
             guard isWide, let pending else { return }
@@ -265,31 +277,66 @@ struct ContactsView: View {
         content
     }
 
-    /// Keep all three compact root tabs mounted so switching preserves scroll position and never shifts the bottom bar.
-    private var sidebarColumn: some View {
-        ZStack {
+    private func phoneStack(_ tab: Navigation.RootTab) -> some View {
+        NavigationStack(path: nav.phonePath(tab)) {
             VStack(spacing: 0) {
-                header(isAgent: false)
-                botDirectoryBody
+                phoneHeader(tab)
+                sidebarColumn(for: tab)
             }
-            .rootTabPane(active: nav.rootTab == .bot)
+            .background(Theme.canvas.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: Navigation.Route.self) { route in
+                nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+            }
+        }
+        .toolbar(.hidden, for: .tabBar)
+    }
 
+    @ViewBuilder private func sidebarColumn(for tab: Navigation.RootTab) -> some View {
+        switch tab {
+        case .me:
+            MeView(model: model, workspace: workspace)
+        case .agent:
             VStack(spacing: 0) {
-                header(isAgent: true)
-                AgentSessionsView(model: agents, workspace: workspace, isActive: nav.rootTab == .agent, openModelSettings: { nav.openSettings(.model) }) { id in
-                    nav.rootTab = .bot
+                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
                     workspace.select(id)
                     preferences.selectedAgentID = id
-                    if !isSplit { nav.openChat(id) }
+                    nav.openChat(id)
                 }
             }
-            .rootTabPane(active: nav.rootTab == .agent)
-
-            MeView(model: model, workspace: workspace)
-                .rootTabPane(active: nav.rootTab == .me)
+        case .bot:
+            VStack(spacing: 0) {
+                searchField
+                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+                    .disabled(workspace.state == nil)
+                if !searching {
+                    HStack(spacing: 10) {
+                        Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                            HStack(spacing: 6) {
+                                Label("待办", systemImage: "checklist")
+                                if let summary = workspace.state?.todoSummary, summary.total > 0 {
+                                    TodoCountBadge(count: summary.total, attention: summary.attention)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 15))
+                        }
+                        Button { nav.push(.library) } label: {
+                            Label("知识库", systemImage: "books.vertical")
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 15))
+                        }
+                    }
+                    .iosTonePress(.row).font(Theme.font(14, weight: .medium)).foregroundStyle(Theme.foreground)
+                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, 12)
+                    .disabled(workspace.state == nil)
+                }
+                content
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(nil, value: nav.rootTab)
     }
 
     @ViewBuilder private var splitDetailRoot: some View {
@@ -297,7 +344,7 @@ struct ContactsView: View {
             splitAgentDetail
         } else {
             let targetID = preferences.selectedAgentID.flatMap { id in workspace.bots.contains(where: { $0.id == id }) ? id : nil }
-                ?? workspace.selectedBotID
+                ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
                 ?? workspace.bots.first?.id
             if let id = targetID {
                 if id == workspace.financeBotID {
@@ -361,7 +408,8 @@ struct ContactsView: View {
                     Text("NexAgent").font(Theme.font(18, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                     Text("选择一个会话或新建会话").font(Theme.font(13.5)).foregroundStyle(Theme.nexAgentMuted)
                     Button {
-                        agentComposing = AgentNewTarget(deviceId: agents.devices.first(where: \.online)?.id ?? agents.devices.first?.id, cwd: nil)
+                        guard let device = agents.devices.first(where: \.online) else { return }
+                        agentComposing = AgentNewTarget(deviceId: device.id, cwd: nil)
                     } label: {
                         Label("新建会话", systemImage: "plus")
                             .font(Theme.font(13, weight: .semibold))
@@ -370,7 +418,7 @@ struct ContactsView: View {
                             .foregroundStyle(Theme.onInk)
                     }
                     .buttonStyle(.plain)
-                    .disabled(agents.devices.isEmpty)
+                    .disabled(!agents.devices.contains(where: \.online))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -484,23 +532,46 @@ struct ContactsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func header(isAgent: Bool) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                BrandMark(size: 28, agent: isAgent)
-                Text(isAgent ? "NexAgent" : "NexBot")
-                    .font(Theme.font(17, weight: .semibold))
-                    .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
-                    .lineLimit(1)
+    private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
+        HStack(spacing: 4) {
+            Button { nav.selectTab(tab == .me ? nav.lastWorkspace : .me) } label: {
+                Group {
+                    if tab == .me {
+                        Image(systemName: "chevron.left").font(.system(size: 17, weight: .medium))
+                    } else {
+                        AccountAvatar(size: 30, initial: accountInitial(workspace), connected: workspace.connection == .connected)
+                    }
+                }
+                .frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            .padding(.vertical, 3)
-            Spacer(minLength: 4)
-            if !isAgent {
-                createButton
+            .iosTonePress(.icon)
+            .accessibilityLabel(tab == .me ? "返回工作区" : "我的")
+            Spacer(minLength: 0)
+            PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+                if $0 != tab { nav.selectTab($0) }
             }
+            Spacer(minLength: 0)
+            Group {
+                if tab == .bot {
+                    Button { showCreateHub = true } label: {
+                        Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+                    }.accessibilityLabel("新建")
+                } else if tab == .agent && agents.devices.contains(where: \.online) {
+                    Button { nav.newSessionRequest += 1 } label: {
+                        Image(systemName: "plus").frame(width: 44, height: 44)
+                    }.accessibilityLabel("新建会话")
+                } else if tab == .agent {
+                    Button { nav.openDevices() } label: {
+                        Image(systemName: "desktopcomputer").frame(width: 44, height: 44)
+                    }.accessibilityLabel("设备")
+                } else {
+                    Color.clear.frame(width: 44, height: 44)
+                }
+            }
+            .font(.system(size: 19, weight: .medium)).iosTonePress(.icon)
         }
-        .frame(minHeight: 44)
-        .padding(.horizontal, WorkspaceDirectory.inset).padding(.vertical, WorkspaceDirectory.gap)
+        .foregroundStyle(Theme.foreground)
+        .padding(.horizontal, 10).padding(.vertical, 5)
     }
 
     private var createButton: some View {
@@ -516,7 +587,9 @@ struct ContactsView: View {
     }
 
     private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
+        let summary = workspace.state?.cliAgents
+        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
     private var searchField: some View {
@@ -566,15 +639,6 @@ private struct SearchIdentity: Hashable {
 extension View {
     /// A list row without separator, background or default chrome.
     func plainRow() -> some View { listRowSeparator(.hidden).listRowBackground(Color.clear) }
-
-    /// Keeps a compact root tab mounted without participating in layout/hit-testing/accessibility when inactive.
-    func rootTabPane(active: Bool) -> some View {
-        frame(maxWidth: .infinity, maxHeight: .infinity)
-            .opacity(active ? 1 : 0)
-            .allowsHitTesting(active)
-            .accessibilityHidden(!active)
-            .zIndex(active ? 1 : 0)
-    }
 }
 
 struct ContactRow: View {
@@ -585,10 +649,10 @@ struct ContactRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            workspace.avatar(of: bot, size: 40)
+            workspace.avatar(of: bot, size: 46)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 6) {
-                    Text(bot.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Text(bot.name).font(Theme.font(16, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 4)
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }
@@ -608,8 +672,8 @@ struct ContactRow: View {
                 }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .cardStyle(radius: IOSToneRadius.lg)
+        .padding(.horizontal, 8).padding(.vertical, 10)
+        .overlay(alignment: .bottom) { Divider().padding(.leading, 66) }
         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 

@@ -1274,7 +1274,7 @@ function TodoCalendar({
                 </button>
                 <input
                   ref={inputRef}
-                  placeholder="添加待办，回车保存"
+                  placeholder="添加待办"
                   aria-label="快速添加待办"
                   value={quick}
                   onChange={(e) => setQuick(e.target.value)}

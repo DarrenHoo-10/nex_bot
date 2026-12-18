@@ -7,6 +7,9 @@ const { createCanvas, loadImage } = require("@napi-rs/canvas");
 const source = "src/personal/assets/nexbot-mark.svg";
 const iosOnly = process.argv.includes("--ios-only");
 const mark = await loadImage(readFileSync(source));
+// iOS uses the plush app icon (light and dark appearance); the vector mark stays for small sizes and other platforms.
+const appIcon = await loadImage(readFileSync("src/personal/assets/nexbot-app-icon.png"));
+const appIconDark = await loadImage(readFileSync("src/personal/assets/nexbot-app-icon-dark.png"));
 const render = (size) => { const canvas = createCanvas(size, size); canvas.getContext("2d").drawImage(mark, 0, 0, size, size); return canvas.toBuffer("image/png"); };
 
 // App Store Connect rejects iOS AppIcon PNGs that contain an alpha channel (ITMS-90717).
@@ -28,12 +31,12 @@ function pngChunk(type, data) {
   const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([tag, data])), 0);
   return Buffer.concat([len, tag, data, crc]);
 }
-function renderOpaqueRgbPng(size, background = "#FFFFFF") {
+function renderOpaqueRgbPng(size, background = "#FFFFFF", image = mark) {
   const canvas = createCanvas(size, size);
   const ctx = canvas.getContext("2d");
   ctx.fillStyle = background;
   ctx.fillRect(0, 0, size, size);
-  ctx.drawImage(mark, 0, 0, size, size);
+  ctx.drawImage(image, 0, 0, size, size);
   const rgba = ctx.getImageData(0, 0, size, size).data;
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4); ihdr[8] = 8; ihdr[9] = 2;
@@ -50,7 +53,8 @@ function renderOpaqueRgbPng(size, background = "#FFFFFF") {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw, { level: 9 })), pngChunk("IEND", Buffer.alloc(0))]);
 }
 
-writeFileSync("apps/apple/NexBotiOS/AppIcon.xcassets/AppIcon.appiconset/AppIcon.png", renderOpaqueRgbPng(1024));
+writeFileSync("apps/apple/NexBotiOS/AppIcon.xcassets/AppIcon.appiconset/AppIcon.png", renderOpaqueRgbPng(1024, "#F6F6F3", appIcon));
+writeFileSync("apps/apple/NexBotiOS/AppIcon.xcassets/AppIcon.appiconset/AppIcon-Dark.png", renderOpaqueRgbPng(1024, "#0B0C10", appIconDark));
 if (iosOnly) {
   console.log("Generated opaque RGB iOS AppIcon (1024x1024).");
   process.exit(0);

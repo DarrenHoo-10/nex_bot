@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Select } from "../ui";
 import { ChevronLeft, ChevronRight, Minus, Plus } from "lucide-react";
 import type { PDFDocumentProxy, PDFDocumentLoadingTask, RenderTask } from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
@@ -99,9 +100,8 @@ export default function DocumentPreview({ url, name, pdf, fallback }: { url: str
   return <section className="document-preview" data-kind={office?.kind ?? "pdf"} aria-label={name}>
     {(pdf || count > 1 || sheet || office?.truncated) && <div className="document-nav">
       {count > 1 && <button type="button" aria-label="上一页" disabled={!index} onClick={() => setIndex(index - 1)}><ChevronLeft size={16}/></button>}
-      {sheet ? <select aria-label="工作表" value={index} onChange={e => setIndex(Number(e.target.value))}>
-        {office.pages.map((page, i) => <option value={i} key={i}>{page.title}</option>)}
-      </select> : (pdf || count > 1) && <span aria-live="polite">{index + 1} / {count}</span>}
+      {sheet ? <Select aria-label="工作表" value={String(index)} onChange={value => setIndex(Number(value))}
+        options={office.pages.map((page, i) => ({ value: String(i), label: page.title }))}/> : (pdf || count > 1) && <span aria-live="polite">{index + 1} / {count}</span>}
       {count > 1 && <button type="button" aria-label="下一页" disabled={index + 1 >= count} onClick={() => setIndex(index + 1)}><ChevronRight size={16}/></button>}
       {pdf && <><button type="button" aria-label="缩小" disabled={zoom <= 50} onClick={() => setZoom(zoom - 25)}><Minus size={15}/></button>
         <span>{zoom}%</span><button type="button" aria-label="放大" disabled={zoom >= 300} onClick={() => setZoom(zoom + 25)}><Plus size={15}/></button></>}

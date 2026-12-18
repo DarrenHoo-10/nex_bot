@@ -219,11 +219,25 @@ describe("Feishu outbound: delegated sub-assistant output", () => {
     expect(JSON.stringify(f.fake.sent)).not.toContain("child-img-1");
 
     // The task mapped to the Feishu message still delivers its own progress and replies.
+    // The same provider id in a different app/chat is not this card's final reply.
+    f.app.store.run(
+      "INSERT INTO feishu_delivery_parts(id,source_key,app_id,chat_id,conversation_id,content,part,operation,target_id,state,uuid,actor_open_id,audience,created_at,post_tracking_version,inline) VALUES(?,?,?,?,?,?,0,'patch','om_placeholder_sub','sent',?,'ou_owner','private',?,1,0)",
+      randomUUID(), "reply:other", "other_app", "oc_other", parentConv, "{}", randomUUID().replace(/-/g, ""), now(),
+    );
+    f.app.feishu.onTaskProgress(parentTask, "过时进度");
+    f.app.feishu.onTaskProgress(parentTask, "主助手进度");
     f.app.feishu.onTaskProgress(parentTask, "主助手进度");
     await until(() => f.fake.sent.slice(before).some((entry) => entry.path === "patch" && entry.targetId === "om_placeholder_sub" && JSON.stringify(entry.body).includes("主助手进度")), 10_000, "parent progress");
     const parentReply = f.app.agents.publish(f.botId, "assistant", "message", "主助手最终回复", "reply:parent-final", parentTask)!;
     f.app.feishu.onPublished(f.botId, { messageId: parentReply });
     await until(() => f.fake.sent.some((entry) => JSON.stringify(entry.body).includes("主助手最终回复")), 10_000, "parent reply");
+    f.app.feishu.onPublished(f.botId, { messageId: parentReply });
+    f.app.feishu.onTaskProgress(parentTask, "迟到的进度");
+    await f.app.feishu.flushOutbox();
+    const edits = f.fake.sent.slice(before).filter(entry => entry.targetId === "om_placeholder_sub");
+    expect(edits.map(entry => entry.path)).toEqual(["patch", "patch"]);
+    expect(JSON.stringify(edits[0].body)).toContain("主助手进度");
+    expect(JSON.stringify(edits[1].body)).toContain("主助手最终回复");
     expect(JSON.stringify(f.fake.sent)).not.toContain("child-img-1");
   }, 60_000);
 });

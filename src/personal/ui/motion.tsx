@@ -14,6 +14,7 @@ export interface SegmentOption<T extends string> {
   /** Accessible name when the label is an icon or carries a count. */
   ariaLabel?: string;
   title?: string;
+  disabled?: boolean;
   /** Extra attributes for the option's button, e.g. `data-tab` for existing hooks. */
   data?: Record<`data-${string}`, string>;
 }
@@ -61,7 +62,7 @@ export function SegmentedControl<T extends string>({ options, value, onChange, l
       <span ref={thumb} className="seg-thumb" aria-hidden="true"/>
       {options.map(option => (
         <button key={option.value} type="button" data-value={option.value} aria-pressed={option.value === value}
-          aria-label={option.ariaLabel} title={option.title} {...option.data} onClick={event => onChange(option.value, event)}>
+          aria-label={option.ariaLabel} title={option.title} disabled={option.disabled} {...option.data} onClick={event => onChange(option.value, event)}>
           {option.label}
         </button>
       ))}

@@ -636,6 +636,7 @@ private struct AgentSideChatBody: View {
     let sending: Bool
     let onSend: () -> Void
     @State private var following = true
+    @FocusState private var composerFocused: Bool
 
     private var isActiveTurn: Bool {
         side.online && (side.state == .running || side.state == .waiting)
@@ -819,6 +820,8 @@ private struct AgentSideChatBody: View {
                                 model: model,
                                 record: record,
                                 queueCount: model.cardState(record) == .pending ? pendingCards.count : 1,
+                                onDiscuss: { composerFocused = true },
+                                onGuidanceError: { error = $0 },
                                 onRetry: {
                                     dismissLapsed()
                                     let retryText = "刚才的请求过期了，我没来得及处理。请重新发起。"
@@ -855,6 +858,7 @@ private struct AgentSideChatBody: View {
             if let issue, !sending, !model.hasCompact(side.key) { Text(issue).font(.caption).foregroundStyle(Theme.danger) }
             HStack(spacing: 6) {
                 TextField(side.state == .stopped ? "输入消息以继续侧聊…" : "在侧聊中提问…", text: $draft, axis: .vertical)
+                    .focused($composerFocused)
                     .textFieldStyle(.plain)
                     .font(Theme.font(12.5))
                     .lineLimit(1...4)

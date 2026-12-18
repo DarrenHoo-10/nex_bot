@@ -439,6 +439,7 @@ struct DictationButton: View {
         .foregroundStyle(controller.isActive ? Theme.brand : Theme.muted)
         #endif
         .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+        .chatHitTarget()
         .modifier(pointerInput)
         .focused($focused)
         .onChange(of: focused) { _, value in

@@ -455,7 +455,7 @@ public enum CliRequestKind: String, Sendable, Hashable, Decodable {
 }
 /// Who closed a request: the CLI in the terminal, the CLI's own timeout, nex_bot's answer, or the session went away.
 public enum CliResolvedBy: String, Sendable, Hashable, Decodable { case terminal, timeout, nexbot, gone }
-public enum CliDecision: String, Sendable, Hashable, Codable { case allow, deny }
+public enum CliDecision: String, Sendable, Hashable, Codable { case allow, deny, discuss, skip }
 
 public struct CliQuestionOption: Sendable, Hashable, Decodable {
     public var label: String
@@ -556,11 +556,13 @@ public struct CliSnapshot: Sendable, Decodable {
     public var deletedKeys: [CliSessionKey]
     /// Older Cores may serve teams only on the separate endpoint.
     public var teams: [CliTeamRunView]?
-    public init(devices: [CliDevice] = [], sessions: [CliSession] = [], requests: [CliRequest] = [], workbench: [CliWorkbenchSession] = [], deletedKeys: [CliSessionKey] = [], teams: [CliTeamRunView]? = nil) {
+    /// Workspace-wide automation pause toggle; nil from older Cores.
+    public var paused: Bool?
+    public init(devices: [CliDevice] = [], sessions: [CliSession] = [], requests: [CliRequest] = [], workbench: [CliWorkbenchSession] = [], deletedKeys: [CliSessionKey] = [], teams: [CliTeamRunView]? = nil, paused: Bool? = nil) {
         self.devices = devices; self.sessions = sessions; self.requests = requests; self.workbench = workbench; self.deletedKeys = deletedKeys
-        self.teams = teams
+        self.teams = teams; self.paused = paused
     }
-    enum CodingKeys: String, CodingKey { case devices, sessions, requests, workbench, deletedKeys, teams }
+    enum CodingKeys: String, CodingKey { case devices, sessions, requests, workbench, deletedKeys, teams, paused }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         devices = (try? c.decodeIfPresent(LossyList<CliDevice>.self, forKey: .devices))?.values ?? []
@@ -569,6 +571,7 @@ public struct CliSnapshot: Sendable, Decodable {
         workbench = (try? c.decodeIfPresent(LossyList<CliWorkbenchSession>.self, forKey: .workbench))?.values ?? []
         deletedKeys = (try? c.decodeIfPresent(LossyList<String>.self, forKey: .deletedKeys))?.values ?? []
         teams = (try? c.decodeIfPresent(LossyList<CliTeamRunView>.self, forKey: .teams))?.values
+        paused = try? c.decodeIfPresent(Bool.self, forKey: .paused)
     }
 }
 
@@ -903,7 +906,7 @@ public enum CliServerMessage: Sendable {
     case termSize(sid: UInt32, cols: Int, rows: Int)
     case termClosed(sid: UInt32, reason: String)
     case error(code: String, req: String?, message: String?)
-    case summary(waiting: Int, running: Int)
+    case summary(waiting: Int, running: Int, paused: Bool? = nil)
     case requests(key: CliSessionKey, requests: [CliRequest])
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
     case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
@@ -918,7 +921,7 @@ public enum CliServerMessage: Sendable {
     private struct SizeBody: Decodable { let sid: UInt32; let cols: Int; let rows: Int }
     private struct ClosedBody: Decodable { let sid: UInt32; let reason: String }
     private struct ErrorBody: Decodable { let code: String; let req: String?; let message: String? }
-    private struct SummaryBody: Decodable { let waiting: Int; let running: Int }
+    private struct SummaryBody: Decodable { let waiting: Int; let running: Int; let paused: Bool? }
     private struct RequestsBody: Decodable { let key: String; let requests: LossyList<CliRequest> }
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
@@ -965,7 +968,7 @@ public enum CliServerMessage: Sendable {
         case "term.size": return body(SizeBody.self).map { .termSize(sid: $0.sid, cols: $0.cols, rows: $0.rows) }
         case "term.closed": return body(ClosedBody.self).map { .termClosed(sid: $0.sid, reason: $0.reason) }
         case "error": return body(ErrorBody.self).map { .error(code: $0.code, req: $0.req, message: $0.message) }
-        case "summary": return body(SummaryBody.self).map { .summary(waiting: $0.waiting, running: $0.running) }
+        case "summary": return body(SummaryBody.self).map { .summary(waiting: $0.waiting, running: $0.running, paused: $0.paused) }
         case "requests": return body(RequestsBody.self).map { b in .requests(key: b.key, requests: b.requests.values.filter { $0.key == b.key }) }
         case "request.resolved": return body(ResolvedBody.self).map { .requestResolved(key: $0.key, id: $0.id, by: $0.by) }
         case "telemetry": return body(TelemetryBody.self).map { .telemetry(key: $0.key, telemetry: $0.telemetry) }

@@ -13,6 +13,20 @@ struct AgentTimelineTurn: Identifiable, Equatable, Sendable {
     let ts: Int
 }
 
+/// A single transcript window. Changes to replies and scroll position leave user anchors intact.
+/// This is deliberately not observable: computing a cached value never invalidates the view.
+@MainActor final class AgentTimelineCache {
+    private var users: [CliBlock] = []
+    private var anchors: [AgentTimelineTurn] = []
+
+    func turns(from blocks: [CliBlock]) -> [AgentTimelineTurn] {
+        guard blocks != users else { return anchors }
+        users = blocks
+        anchors = AgentTimelineBuilder.turns(from: blocks)
+        return anchors
+    }
+}
+
 /// Extracts clean user-only message anchors (skipping interrupts and internal team cards).
 enum AgentTimelineBuilder {
     private static let imageMarkdownRegex = try! NSRegularExpression(pattern: #"!\[[^\]]*\]\([^)]*\)"#)

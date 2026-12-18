@@ -72,7 +72,7 @@ export function StatsFilterSelect({
     const btn = triggerRef.current;
     if (!btn) return;
     const vars = readSkinVars(btn);
-    const dark = btn.closest<HTMLElement>("[data-dark]")?.dataset.dark ?? document.documentElement.dataset.dark ?? "0";
+    const dark = document.documentElement.dataset.dark ?? btn.closest<HTMLElement>("[data-dark]")?.dataset.dark ?? "0";
     setDarkMode(dark);
     setQuery("");
 

@@ -1,5 +1,7 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
+import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
 import { saveTurns } from "./timeline.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
@@ -43,6 +45,7 @@ import {
   parseCoreCliMessage,
   parseDeviceCliMessage,
   type CliAgentsCapability,
+  type CliAnswerDecision,
   type CliAccountEngine,
   type CliAccountUpsertInput,
   type CliAccountView,
@@ -190,6 +193,8 @@ interface Pending {
   op: CliOp;
   sessionKey: string | null;
   lock?: Set<string>;
+  /** Terminal menu replies may have to wait for the input they just unblocked. */
+  afterRelease?: Array<() => void>;
   permissions?: CliPermissionMode;
   resolve(value: unknown): void;
   reject(error: CliOpError): void;
@@ -275,6 +280,7 @@ type KbCallMessage = Extract<DeviceCliMessage, { type: "cli.kb.call" }>;
  * native session key, so a browser that just subscribed gets the queue too. */
 export interface WorkbenchSink {
   queueForSessionKey(key: string): CliQueueView | null;
+  autoSendingKeys(keys: readonly string[]): Set<string>;
   list?(): CliWorkbenchSessionView[];
   foldedSessionKeys?(): Set<string>;
   hasOlderSegments?(key: string): boolean;
@@ -299,6 +305,10 @@ function privateImageItem(item: CliItem): CliItem {
   };
   return item;
 }
+
+/** Scope row in `cli_agent_supervision` holding the workspace-wide automation pause toggle (no schema migration). */
+export const AUTOMATION_PAUSE_SCOPE = "__pause__";
+export const AUTOMATION_PAUSED_ERROR = "用户已暂停所有自动派活，请等用户恢复";
 
 export class CliAgentHub {
   readonly tuning: CliHubTuning;
@@ -350,10 +360,13 @@ export class CliAgentHub {
   private readonly watchers = new Map<string, Map<(message: ServerMessage) => void, "conversation" | "raw">>();
   private readonly conversation: ConversationCache;
   private readonly listListeners = new Set<(delta: ListDelta) => void>();
-  private readonly summaryListeners = new Set<(summary: { waiting: number; running: number }) => void>();
-  private lastSummary = { waiting: 0, running: 0 };
+  private readonly summaryListeners = new Set<(summary: { waiting: number; running: number; paused: boolean }) => void>();
+  private readonly automationPauseListeners = new Set<(paused: boolean) => void>();
+  private paused = false;
+  private lastSummary = { waiting: 0, running: 0, paused: false };
   private readonly requestListeners = new Set<(message: ServerMessage) => void>();
   private readonly turnListeners = new Set<(event: CliTurnEvent) => void>();
+  private readonly transcriptListeners = new Set<(key: string) => void>();
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
@@ -420,6 +433,8 @@ export class CliAgentHub {
       FROM cli_agent_sessions WHERE key=session_key))) WHERE ended_at IS NULL`, now());
     this.prune();
     this.hydrateSessionPermissions();
+    this.paused = this.loadAutomationPaused();
+    this.lastSummary = { waiting: 0, running: 0, paused: this.paused };
     this.pruneTimer = setInterval(() => this.prune(), 3_600_000);
     this.pruneTimer.unref();
     this.sweepTimer = setInterval(() => this.expireRequests(), this.tuning.requestSweepMs);
@@ -453,8 +468,10 @@ export class CliAgentHub {
     this.tailRefreshAt.clear();
     this.listListeners.clear();
     this.summaryListeners.clear();
+    this.automationPauseListeners.clear();
     this.requestListeners.clear();
     this.turnListeners.clear();
+    this.transcriptListeners.clear();
     this.teamListeners.clear();
     this.opSettledListeners.clear();
     this.startRequests.clear();
@@ -610,6 +627,7 @@ export class CliAgentHub {
             const endedAt = message.turns.reduce((end, turn) => Math.max(end, turn.endedAt ?? 0), 0);
             this.refreshTurnTail(key, endedAt);
           })) {
+            this.emitTranscriptChange(key);
             const view = this.viewOf(key);
             if (view) this.emitList({ upserts: [view], removes: [] });
           }
@@ -1281,6 +1299,7 @@ export class CliAgentHub {
       }
     });
     if (epoch > prevEpoch) this.itemEpochs.set(key, epoch);
+    if (!message.continues) this.emitTranscriptChange(key);
     this.notify(key, {
       type: "items",
       key: asKey(key),
@@ -1532,6 +1551,16 @@ export class CliAgentHub {
     return [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
+  /** A worker waiting only on its lead has no user action yet. A simultaneous visible card still wins. */
+  pendingRequestKeys() {
+    const visible = new Set<string>(), held = new Set<string>();
+    for (const card of this.requests(undefined, { includeHidden: true })) {
+      const keys = card.kind === "permission" && this.requestHiddenFromUser?.(card) ? held : visible;
+      keys.add(card.key);
+    }
+    return { visible, held };
+  }
+
   /** Pending requests grouped by session, for a browser that just subscribed to the list. */
   requestsByKey(): Map<CliSessionKey, CliRequestView[]> {
     const groups = new Map<CliSessionKey, CliRequestView[]>();
@@ -1546,7 +1575,7 @@ export class CliAgentHub {
   /** Answers a pending request on the device. The request is claimed first, so
    * two answers cannot both reach the device; a definite failure gives it back,
    * an unknown outcome keeps it closed (the device may have acted). */
-  async answer(actor: string, requestId: string, decision: "allow" | "deny", answers?: Record<string, string>, message?: string, always?: boolean): Promise<{ outcome: string }> {
+  async answer(actor: string, requestId: string, decision: CliAnswerDecision, answers?: Record<string, string>, message?: string, always?: boolean): Promise<{ outcome: string }> {
     const row = this.store.get("SELECT * FROM cli_agent_requests WHERE id=?", requestId);
     if (!row) throw new CliOpError("not_found");
     const key = String(row.session_key);
@@ -1554,6 +1583,12 @@ export class CliAgentHub {
     if (row.status !== "pending") throw new CliOpError("not_found", "request is closed");
     if (Number(row.expires_at) <= now()) { this.expireRequests(); throw new CliOpError("not_found", "request expired"); }
     const view = this.requestView(row);
+    const guidance = decision === "discuss" || decision === "skip" ? CARD_GUIDANCE[decision] : undefined;
+    if (guidance) {
+      const validCard = view.kind === "question" || (decision === "discuss" && view.kind === "permission");
+      if (!validCard || !isHumanSendActor(actor) || always || answers !== undefined || message !== undefined) throw new CliOpError("invalid");
+    }
+    const nativeDecision = decision === "allow" ? "allow" : "deny";
     const core = view.tool.startsWith(CORE_REQUEST_PREFIX);
     const coreHandler = core ? this.resolveCoreAnswerHandler(view.tool) : undefined;
     if (core && !coreHandler) throw new CliOpError("not_found", "nothing handles this request");
@@ -1576,15 +1611,15 @@ export class CliAgentHub {
       this.store.encrypt(JSON.stringify({ decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}) })), requestId,
     ).changes);
     if (!claimed) throw new CliOpError("not_found", "request is closed");
+    let result: { outcome: string };
     try {
-      const result = core
-        ? await coreHandler!(view, decision, chosen, actor)
+      if (guidance) this.store.audit("cli.answer", "cli_request", requestId, { sessionId: actor, decision });
+      const reason = guidance ?? message;
+      result = core
+        ? await coreHandler!(view, nativeDecision, chosen, actor)
         : await this.beginOp(actor, parsed.deviceId, key, "answer", {
-          id: requestId, decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}),
+          id: requestId, decision: nativeDecision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(reason ? { message: reason } : {}),
         }, undefined, view).promise;
-      this.emitRequestResolved(asKey(key), requestId, "nexbot");
-      this.refreshSummary();
-      return result;
     } catch (error) {
       if (error instanceof CliOpError && error.code !== "unknown") {
         this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", requestId);
@@ -1597,6 +1632,45 @@ export class CliAgentHub {
       }
       throw error;
     }
+    // Once declined, even a failed follow-up must never make this grant available again.
+    this.emitRequestResolved(asKey(key), requestId, "nexbot");
+    this.refreshSummary();
+    const needsMessage = core || parsed.engine === "codex" || parsed.engine === "agy" || view.tool === "TerminalPrompt" || result.outcome === "denied_without_reason";
+    if (guidance && needsMessage) {
+      try {
+        // A Codex startup menu can be answered in the middle of a guarded send. The
+        // follow-up must wait for that operation to release the terminal like any other input.
+        if (view.tool === "TerminalPrompt" && this.codexInputKeys.has(key)) {
+          const input = [...this.pending.values()].find(op => op.sessionKey === key && op.lock === this.codexInputKeys);
+          if (input) await new Promise<void>(resolve => { (input.afterRelease ??= []).push(resolve); });
+        }
+        await this.sendCardGuidance(actor, key, guidance);
+      } catch (error) {
+        this.store.audit("cli.answer.guidance_failed", "cli_request", requestId, {
+          sessionId: actor, decision, code: error instanceof CliOpError ? error.code : "unknown",
+        });
+        throw new CliOpError("unknown", "请求已拒绝，说明消息未确认送达");
+      }
+      return { outcome: "ok" };
+    }
+    return result.outcome === "denied_without_reason" ? { outcome: "ok" } : result;
+  }
+
+  private async sendCardGuidance(actor: string, key: string, text: string) {
+    const { deviceId, ref, engine } = this.requireKey(key);
+    const state = this.session(key)?.state;
+    if (engine === "agy" || state === "waiting" || state === "running") {
+      try {
+        const result = await this.op(actor, deviceId, key, "steer", { ref, text });
+        if (result.delivery === "unconfirmed") throw new CliOpError("unknown");
+        if (result.accepted) return;
+      } catch (error) {
+        // Only a definite refusal to steer is safe to retry as a new turn.
+        if (!(error instanceof CliOpError) || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
+      }
+    }
+    const sent = await this.send(actor, key, text);
+    if (sent.delivery === "unconfirmed" || sent.held) throw new CliOpError("unknown");
   }
 
   /** Raises a request of Core's own for a known session; null when the session is unknown or has too many pending. */
@@ -1814,6 +1888,18 @@ export class CliAgentHub {
     return this.lastTurns.get(key);
   }
 
+  /** Cached bodies and the device ledger can both arrive after cli.turn. */
+  onTranscriptChange(listener: (key: string) => void): () => void {
+    this.transcriptListeners.add(listener);
+    return () => { this.transcriptListeners.delete(listener); };
+  }
+
+  private emitTranscriptChange(key: string) {
+    for (const listener of [...this.transcriptListeners]) {
+      try { listener(key); } catch { /* a broken listener must not stop the others */ }
+    }
+  }
+
   /** Newest first. Reads the encrypted cache only; the device is not asked. */
   recentItems(key: string, limit = PAGE_SIZE): CliItem[] {
     const rows = this.store.all(`SELECT body FROM (
@@ -1927,6 +2013,7 @@ export class CliAgentHub {
   private release(pending: Pending) {
     this.pending.delete(pending.opId);
     if (pending.sessionKey) pending.lock?.delete(pending.sessionKey);
+    for (const resume of pending.afterRelease ?? []) resume();
   }
 
   private settleUnknown(pending: Pending, code: CliErrorCode, message?: string) {
@@ -2148,6 +2235,9 @@ export class CliAgentHub {
    * engine in `forkEngines` would ignore the field and open a blank session, so it is refused here. */
   async start(actor: string, deviceId: string, engine: CliEngine, cwd: string, forkFrom?: CliSessionRef, launch: CliLaunchOptions = {}, createDir = false, branch?: string, team?: CliTeamStartMeta, onOpId?: (opId: string) => void, branchDirty?: "discard" | "keep", branchCreate = false, accountId?: string, handoffContext?: string, forkAt?: CliForkPoint): Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }> {
     if (forkFrom) {
+      if (launch.permissions === "full" && !isHumanSendActor(actor)) {
+        throw new CliOpError("invalid", "只有用户本人可以把会话权限改成完全访问");
+      }
       const caps = this.caps.get(deviceId);
       if (caps && !caps.forkEngines?.includes(engine)) throw new CliOpError("invalid", FORK_UNSUPPORTED);
     }
@@ -2463,6 +2553,9 @@ export class CliAgentHub {
   }
 
   async continueSession(actor: string, key: string, launch: CliLaunchOptions = {}, accountId?: string): Promise<{ key: CliSessionKey; terminal?: string }> {
+    if (launch.permissions === "full" && !isHumanSendActor(actor)) {
+      throw new CliOpError("invalid", "只有用户本人可以把会话权限改成完全访问");
+    }
     const parsed = this.requireKey(key);
     if (accountId !== undefined) this.requireFeature(parsed.deviceId, "accounts");
     const remembered = launch.permissions ?? this.sessionPermissions.get(key);
@@ -2470,6 +2563,12 @@ export class CliAgentHub {
     const options = this.launchOptions(parsed.deviceId, effectiveLaunch);
     const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...(accountId ? { accountId } : {}), ...options });
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };
+  }
+
+  dispatchChecks(actor: string, key: string, items: string[]) {
+    const { deviceId, ref } = this.requireKey(key);
+    this.requireFeature(deviceId, "dispatchChecks");
+    return this.op(actor, deviceId, key, "dispatch_checks", { ref, items });
   }
 
   send(actor: string, key: string, text: string) {
@@ -2545,6 +2644,7 @@ export class CliAgentHub {
           } else this.cacheItems(key, items, { epoch });
         });
         if (advanced) this.itemEpochs.set(key, epoch);
+        if (!before) this.emitTranscriptChange(key);
         return page;
       } catch (error) {
         if (!(error instanceof CliOpError)) throw error;
@@ -3008,20 +3108,64 @@ export class CliAgentHub {
     return updated.map((view) => view.key);
   }
 
+  private loadAutomationPaused(): boolean {
+    const row = this.store.get("SELECT settings_json FROM cli_agent_supervision WHERE scope=?", AUTOMATION_PAUSE_SCOPE);
+    if (!row) return false;
+    try {
+      return (JSON.parse(String(row.settings_json)) as { paused?: unknown }).paused === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Workspace-wide kill switch for Bot dispatches, Team deliveries and automatic supervision. */
+  automationPaused(): boolean {
+    return this.paused;
+  }
+
+  /** Toggles the workspace-wide automation pause switch (human-only), persists it, audits it and pushes the update. */
+  setAutomationPaused(actor: string, paused: boolean): boolean {
+    if (!isHumanSendActor(actor)) {
+      throw new CliOpError("invalid", "只有用户本人可以切换全部暂停");
+    }
+    const ts = now();
+    this.store.run(
+      "INSERT INTO cli_agent_supervision(scope,settings_json,updated_at) VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at",
+      AUTOMATION_PAUSE_SCOPE,
+      JSON.stringify({ paused }),
+      ts,
+    );
+    this.store.audit(paused ? "cli.pause" : "cli.resume", "cli_agents", this.store.workspace, { sessionId: actor, paused });
+    const prev = this.paused;
+    this.paused = paused;
+    this.refreshSummary();
+    if (prev !== paused) {
+      for (const listener of [...this.automationPauseListeners]) {
+        try { listener(paused); } catch { /* ignore a broken listener */ }
+      }
+    }
+    return this.paused;
+  }
+
+  onAutomationPauseChange(listener: (paused: boolean) => void): () => void {
+    this.automationPauseListeners.add(listener);
+    return () => { this.automationPauseListeners.delete(listener); };
+  }
+
   /** Sessions waiting for the user or running, on devices that are online and
    * not hidden. Counts only: the sidebar badge needs nothing else. */
-  summary(): { waiting: number; running: number } {
+  summary(): { waiting: number; running: number; paused: boolean } {
     let waiting = 0, running = 0;
     // A session with a visible pending permission, question, or secret card is waiting for the user whatever state the file says.
-    const asked = new Set(this.requests().map((card) => String(card.key)));
+    const { visible: asked, held } = this.pendingRequestKeys();
     const folded = this.foldedKeys();
     for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0")) {
       const k = String(row.key);
       if (!this.caps.has(String(row.device_id)) || this.archivedKeys.has(k) || folded.has(k)) continue;
-      if (row.state === "waiting" || asked.has(k)) waiting++;
+      if (asked.has(k) || (row.state === "waiting" && !held.has(k))) waiting++;
       else if (row.state === "running") running++;
     }
-    return { waiting, running };
+    return { waiting, running, paused: this.paused };
   }
 
   /** Active CLI agent session counts and available engines per online device. */
@@ -3045,11 +3189,11 @@ export class CliAgentHub {
     return out;
   }
 
-  /** `changed()` fires only when a count moves, so a busy session does not wake every client. */
+  /** `changed()` fires only when a count or pause state moves, so a busy session does not wake every client. */
   private refreshSummary() {
     if (this.closed) return;
     const next = this.summary();
-    if (next.waiting === this.lastSummary.waiting && next.running === this.lastSummary.running) return;
+    if (next.waiting === this.lastSummary.waiting && next.running === this.lastSummary.running && next.paused === this.lastSummary.paused) return;
     this.lastSummary = next;
     for (const listener of [...this.summaryListeners]) {
       try { listener(next); } catch { /* ignore a broken listener */ }
@@ -3062,7 +3206,7 @@ export class CliAgentHub {
     return () => { this.listListeners.delete(listener); };
   }
 
-  onSummary(listener: (summary: { waiting: number; running: number }) => void): () => void {
+  onSummary(listener: (summary: { waiting: number; running: number; paused: boolean }) => void): () => void {
     this.summaryListeners.add(listener);
     return () => { this.summaryListeners.delete(listener); };
   }

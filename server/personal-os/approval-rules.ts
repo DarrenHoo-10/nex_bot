@@ -63,6 +63,27 @@ export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof app
   return [labels[scope.action] ?? scope.action, name, scope.operation].filter(Boolean).join(" · ");
 }
 
+export function isApprovalRememberDisabled(action: string, options?: { secretOriginMismatch?: boolean }): boolean {
+  return action === "plan.propose" || options?.secretOriginMismatch === true;
+}
+
+export function matchApprovalRule(
+  store: CoreStore,
+  botId: string,
+  args: Record<string, unknown>,
+  policyVersion: number,
+  resourceVersion: number,
+  options?: { secretOriginMismatch?: boolean },
+): { id: string; scope: ReturnType<typeof approvalRuleScope> } | undefined {
+  const scope = approvalRuleScope(args);
+  if (isApprovalRememberDisabled(scope.action, options)) return undefined;
+  const row = store.get(
+    "SELECT id FROM agent_approval_rules WHERE bot_id=? AND action=? AND target_id=? AND operation=? AND policy_version=? AND resource_version=?",
+    botId, scope.action, scope.target, scope.operation, policyVersion, resourceVersion,
+  );
+  return row ? { id: String(row.id), scope } : undefined;
+}
+
 export function rememberApproval(
   store: CoreStore,
   botId: string,
@@ -75,6 +96,9 @@ export function rememberApproval(
     throw new Error("目标域名与密钥不符的审批不能记住");
   }
   const { action, target, operation } = approvalRuleScope(args);
+  if (action === "plan.propose") {
+    throw new Error("计划每次单独确认，不能记住授权");
+  }
   store.run(`INSERT INTO agent_approval_rules(id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot_id,action,target_id,operation) DO UPDATE SET
     policy_version=excluded.policy_version,resource_version=excluded.resource_version,created_at=excluded.created_at`,
@@ -84,7 +108,8 @@ export function rememberApproval(
 export function approvalRules(store: CoreStore) {
   return store.all("SELECT r.* FROM agent_approval_rules r JOIN bots b ON b.id=r.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' ORDER BY r.created_at", store.workspace, store.owner)
     .map((row) => {
-      let active = store.get("SELECT version FROM bot_policies WHERE bot_id=?", row.bot_id)?.version === row.policy_version;
+      let active = !isApprovalRememberDisabled(String(row.action))
+        && store.get("SELECT version FROM bot_policies WHERE bot_id=?", row.bot_id)?.version === row.policy_version;
       if (String(row.action).startsWith("device.")) {
         const grant = store.get("SELECT g.policy_version FROM device_local_grants g JOIN devices d ON d.id=g.device_id WHERE g.device_id=? AND g.local_grant_id='shared' AND g.status='active' AND d.status='bound'", row.target_id);
         active = active && grant?.policy_version === row.resource_version;

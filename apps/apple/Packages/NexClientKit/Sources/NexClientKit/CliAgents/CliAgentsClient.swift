@@ -738,12 +738,15 @@ extension CoreClient {
         try await post(Self.cliBase + "/notes/delete", body: Req(id: id, expectedVersion: expectedVersion))
     }
 
-    /// Allow or deny a pending request. A question answer maps the question text to the chosen labels joined by ", ".
+    /// Discuss and skip decline without sending any partial answers. Core may also have to send a message.
+    /// A question answer maps the question text to the chosen labels joined by ", ".
     /// A request that was answered elsewhere or expired fails with code `not_found`.
     /// `always` (with allow) also allows such calls for the rest of the session, for a request that offers it.
     public func cliAnswer(id: String, decision: CliDecision, answers: [String: String]? = nil, always: Bool = false) async throws {
-        let r: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: CliAnswerBody(id: id, decision: decision, answers: answers, always: always && decision == .allow ? true : nil))
-        _ = r
+        let body = CliAnswerBody(id: id, decision: decision, answers: decision == .allow ? answers : nil,
+                                 always: always && decision == .allow ? true : nil)
+        let timeout: TimeInterval = decision == .discuss || decision == .skip ? 90 : 15
+        let _: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: body, timeout: timeout)
     }
 
     /// Hands the session's record over to an assistant. Returns where it landed.
@@ -761,6 +764,22 @@ extension CoreClient {
         var put = try request(Self.cliBase + "/supervision", query: [], body: body)
         put.httpMethod = "PUT"
         return try await send(put, as: CliSupervision.self)
+    }
+
+    public func cliPauseState() async throws -> Bool {
+        struct Res: Decodable, Sendable { let paused: Bool }
+        let res: Res = try await get(Self.cliBase + "/pause")
+        return res.paused
+    }
+
+    public func cliSetPaused(_ paused: Bool) async throws -> Bool {
+        struct Req: Encodable { let paused: Bool }
+        struct Res: Decodable, Sendable { let paused: Bool }
+        let body = try JSONEncoder().encode(Req(paused: paused))
+        var put = try request(Self.cliBase + "/pause", query: [], body: body)
+        put.httpMethod = "PUT"
+        let res: Res = try await send(put, as: Res.self)
+        return res.paused
     }
 
     // MARK: Multi-agent collaboration ("协作")

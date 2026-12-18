@@ -2,7 +2,7 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
+import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, Plus, X, FileText, CodeXml } from "lucide-react";
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
@@ -12,7 +12,7 @@ import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
-import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, materializeHandoff, switchSessionAccount } from "./api";
+import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
@@ -22,7 +22,7 @@ import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates 
 import { cardState, pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
 import { localCacheScope } from "../local-content-cache";
-import { useWorkbench } from "./use-workbench";
+import { useSeen, useWorkbench } from "./use-workbench";
 import { prefetchHotSession, selectHotSessions } from "./transcript-cache";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
@@ -33,7 +33,6 @@ import { Composer, transferComposerDraft, type ComposerProps } from "./Composer"
 import type { AttachmentPreview } from "./composer-additions";
 import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
-import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
 import { SessionPeek } from "./SessionPeek";
 import { CliSessionActionsContext, type CliSessionActions } from "./session-actions";
@@ -120,6 +119,8 @@ export interface CliAgentsWorkspaceProps {
   /** Optional legacy callback; top-level switching now lives in WorkspaceTabs. */
   onSwitchMode?(): void;
   onModelSettings?(): void;
+  /** Opens Settings › Devices; shown on the empty state when no computer is connected. */
+  onDeviceSettings?(): void;
   /** Opens usage statistics focused on a specific calendar date (YYYY-MM-DD). */
   onOpenStatsDate?(date: string): void;
   /** the user's assistants, for "交给助手" */
@@ -127,7 +128,7 @@ export interface CliAgentsWorkspaceProps {
   onOpenBot?(botId: string): void;
   /** after a fork: open the assistant's new topic */
   onOpenTopic?(botId: string, conversationId: string): void;
-  /** Timeline view is temporarily visible only to admin accounts. */
+  /** The app keeps the timeline entry off. Only an explicit preview can enable it. */
   canViewTimeline?: boolean;
   /** Settings content shown in the main pane while keeping the NexAgent sidebar mounted. */
   settingsView?: ReactNode;
@@ -154,8 +155,8 @@ function SideDraftComposer(props: ComposerProps) {
 
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
-}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch);
-function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, onMobileViewChange, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope);
+function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, onMobileViewChange, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -166,17 +167,19 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
   const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
-    pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, prefetch);
+    paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, prefetch);
   const attention = review ? undefined : snapshot;
-  const [dispatchCancel, setDispatchCancel] = useState<{ key: CliSessionKey; title: string } | null>(null);
+  const [dispatchCancel, setDispatchCancel] = useState<{ id: string; title: string } | null>(null);
   const confirmCancelDispatch = (key: CliSessionKey, title: string) => {
-    setDispatchCancel({ key, title });
+    // The same session can get a different dispatch while the dialog is open.
+    const dispatch = attention?.byKey.get(key)?.dispatch;
+    if (dispatch) setDispatchCancel({ id: dispatch.id, title });
   };
-  const runCancelDispatch = async (key: CliSessionKey) => {
+  const runCancelDispatch = async (id: string) => {
     setDispatchCancel(null);
     setActionError("");
     try {
-      await cancelDispatch({ key });
+      await cancelDispatch({ id });
     } catch (cause) { setActionError(cliErrorText(cause)); }
   };
   /** What SessionList reads: display title, tree parent and the mutation handles. */
@@ -536,8 +539,6 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     setSideWidth(Math.round(Math.max(SIDE_MIN,Math.min(box.right-clientX,box.width-CONVERSATION_MIN))));
   },[]);
   const saveSideWidth=useCallback(()=>{setSideWidth(width=>{try{if(width)localStorage.setItem(SIDE_WIDTH_KEY,String(width))}catch{}return width})},[]);
-  const terminalActive=sideChats.selected?.id===sideChats.terminalId;
-  const terminalMounted=sideChats.tabs.some(t=>t.id===sideChats.terminalId);
   useEffect(()=>{
     if (!review||!loaded||didSelect.current)return;
     const target=selected || sessions.find(s=>s.key===review.initial);
@@ -634,6 +635,10 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     if (peek && (!active || showingSettings || !peekSession)) setPeek(null);
   }, [peek, active, showingSettings, peekSession]);
   const paneAttention = paneSession ? attention?.byKey.get(paneSession.key) : undefined;
+  const paneVisible = active && !showingSettings && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected && !pastePreview));
+  useSeen(paneVisible ? paneAttention : undefined);
+  useSeen(active && !showingSettings && !creating && !pastePreview && sideChats.selected?.pinned && side && (sidebarList || mobileView === "pane")
+    ? attention?.byKey.get(side.key) : undefined);
   useEffect(() => {
     if (!active || desktop?.platform !== "android") return;
     // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture;
@@ -656,13 +661,14 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
 
   if (!active) return null;
 
-  const reading = !loaded && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
+  const reading = !loaded && !groups.length && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
       <SessionList
         back={listBack}
         groups={groups}
         attention={attention}
         onCancelDispatch={confirmCancelDispatch}
+        onReadAll={() => { void markSeen({ all: true }).catch(() => undefined); }}
         onVisibleOrder={keys => { visibleOrder.current = keys; }}
         emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
         selectedKey={showingSettings || creating ? null : selectedKey}
@@ -714,6 +720,10 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
             <div className="na-directory-brand"><BrandMark agent size={26}/><strong>NexAgent</strong></div>
           </header>}
+          {!review && paused && <div role="status" className="cli-banner cli-pause-banner">
+            <span>已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。</span>
+            <button type="button" className="text-button" disabled={pauseBusy} onClick={() => void togglePause(false)}>恢复</button>
+          </div>}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
@@ -744,6 +754,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
               ) : !review && selection === "tasks" ? (
                 <TaskBoard stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={select}
                   onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>}
+                  paused={paused} pauseBusy={pauseBusy} onTogglePause={togglePause}
                   storageScope={accountScope} permissionDetail={permissionDetail} onAnswerRequest={answer} />
               ) : canViewTimeline && selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
@@ -771,27 +782,22 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   onManageAccounts={!review && selectedDevice?.cliAgents?.features?.includes("accounts")
                     ? () => setManagingAccounts({ deviceId: selectedDevice.id }) : undefined}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
+                  terminal={{ connected: status === "open", dark, visible: paneVisible }}
                   onTerminalOpen={async (launchOptions) => {
-                    if (listMeta.get(paneSession.key)?.hasPendingHandoff) {
-                      if (paneSession.engine === "agy" || paneSession.engine === "zcode") {
-                        setActionError("该引擎不支持远程终端");
-                        return;
+                    try {
+                      const res = await materializeHandoff(paneSession.key, launchOptions);
+                      if (res.key !== paneSession.key) {
+                        transferComposerDraft(paneSession.key, res.key);
+                        replaceSelection(paneSession.key, res.key);
                       }
-                      try {
-                        const res = await materializeHandoff(paneSession.key, launchOptions);
-                        if (res.key !== paneSession.key) replaceSelection(paneSession.key, res.key);
-                        sideChats.openTerminal();
-                        return res;
-                      } catch (cause) {
-                        setActionError(cliErrorText(cause, "启动新账号终端失败"));
-                        return;
-                      }
+                      return res;
+                    } catch (cause) {
+                      setActionError(cliErrorText(cause, "启动新账号终端失败"));
                     }
-                    sideChats.openTerminal();
                   }}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
                   onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
-                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId && !t.pinned).length}
+                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.executionId && !t.pinned).length}
                   stream={stream}
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onOpenFloat={openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived
@@ -836,7 +842,14 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                 />
                 );
               })() : (
-                <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
+                !reading && !error && !groups.length ? <div className="cli-connect-empty" role="status">
+                  <h2>把电脑接进来</h2>
+                  <p>在电脑上安装 NexBot 客户端并登录同一个账号，电脑上的 Claude Code、Codex 会话会出现在这里。</p>
+                  <div className="cli-connect-actions">
+                    <a className="cli-connect-primary" href="https://bot.nexorai.com.cn/#platforms" target="_blank" rel="noreferrer">下载客户端</a>
+                    {onDeviceSettings ? <button type="button" className="cli-connect-link" onClick={onDeviceSettings}>去设置里接入</button> : null}
+                  </div>
+                </div> : <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
               )}
             </div>
             {sideOpen && <aside className="na-side" data-execution={!showPastePreview && mobileExecution ? "page" : !showPastePreview && sideChats.execution ? "tab" : undefined} aria-label={showPastePreview ? "粘贴文本全文" : mobileExecution ? "执行详情" : "右侧工作区"}>
@@ -873,23 +886,21 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
               }}>
                 {sideChats.tabs.map(t => {
                   const active = t.id === sideChats.selected?.id;
-                  const terminal = t.id === sideChats.terminalId;
                   return <div key={t.id} ref={active ? activeTab : undefined} className="na-chat-tab" data-active={active} data-pinned={t.pinned ? "1" : undefined}>
                     <button role="tab" tabIndex={active ? 0 : -1} aria-selected={active} onClick={() => sideChats.select(t.id)} title={t.title}>
-                      {terminal ? <SquareTerminal size={14}/> : t.id === sideChats.executionId ? <ListTree size={14}/> : t.pinned ? <Pin size={13}/> : t.page ? <CodeXml size={13}/> : t.file ? <FileText size={13}/> : <MessageSquare size={13}/>}
+                      {t.id === sideChats.executionId ? <ListTree size={14}/> : t.pinned ? <Pin size={13}/> : t.page ? <CodeXml size={13}/> : t.file ? <FileText size={13}/> : <MessageSquare size={13}/>}
                       <span>{t.title}</span>
                     </button>
-                    <button aria-label={terminal ? "关闭远程终端" : t.pinned ? "取消固定：" + t.title : "关闭标签：" + t.title} title={t.pinned ? "取消固定" : undefined} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
+                    <button aria-label={t.pinned ? "取消固定：" + t.title : "关闭标签：" + t.title} title={t.pinned ? "取消固定" : undefined} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
                   </div>;
                 })}
               </div>{selected && canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
-              <button type="button" className="na-side-hide" aria-label={windowsChrome || terminalActive || sideChats.execution ? "收起侧边栏" : "关闭侧边会话"}
+              <button type="button" className="na-side-hide" aria-label={windowsChrome || sideChats.execution ? "收起侧边栏" : "关闭侧边会话"}
                 title="收起侧边栏" aria-expanded={windowsChrome || undefined} onClick={collapseSide}>
                 {windowsChrome ? <PanelRightClose size={17}/> : <PanelLeftOpen size={15}/>}
               </button></header>}
               {sideChats.execution && <div className="na-execution-host" ref={setExecutionHost} />}
-              {selected && terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
-              {!terminalActive && (sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
+              {sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
                   deviceName={devices.find(d=>d.id===sessions.find(s=>s.key===sideFile.key)?.deviceId)?.name}
                   local={!!localDeviceId && sessions.find(s=>s.key===sideFile.key)?.deviceId===localDeviceId}
                   onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
@@ -932,7 +943,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                 })()
                 : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/>)}
+                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/>}
               </> : null}
             </aside>}
           </div>
@@ -965,7 +976,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
       {dispatchCancel && <ConfirmDialog open
         title="取消派活"
         description={dispatchCancel.title ? `取消派活「${dispatchCancel.title}」？` : "取消当前派活？"}
-        onClose={() => setDispatchCancel(null)} onConfirm={() => runCancelDispatch(dispatchCancel.key)}/>}
+        onClose={() => setDispatchCancel(null)} onConfirm={() => runCancelDispatch(dispatchCancel.id)}/>}
       {!showingSettings && peek && peekSession ? (() => {
         const peekRun = teams.index.activeRunByLead.get(peekSession.key);
         const peekTeamCounts = peekRun && isRunLive(peekRun.status)

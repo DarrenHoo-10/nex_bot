@@ -3,6 +3,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, Maximize2, Minimize2, Minus, Pi
 import { isCliKey, type CliSessionKey } from "../../../shared/cli-agents";
 import { BrandMark } from "../components/BrandMark";
 import { answerRequest } from "./api";
+import { isUnreadResult } from "./attention";
 import { transferComposerDraft } from "./Composer";
 import type { FloatBridge, FloatEvent, FloatRect } from "./float-bridge";
 import { floatRows, requestPreview, type FloatRow } from "./float-sessions";
@@ -11,7 +12,7 @@ import { ENGINE_LABEL } from "./session-model";
 import { CliStream } from "./stream";
 import { useFloatNotices } from "./use-float-notices";
 import { useFloatWindow } from "./use-float-window";
-import { useWorkbench } from "./use-workbench";
+import { useSeen, useWorkbench } from "./use-workbench";
 import "./floating.css";
 
 const rectStyle = ({ x, y, width, height }: FloatRect): CSSProperties => ({ left: x, top: y, width, height });
@@ -41,9 +42,9 @@ function SessionGroup({ title, rows, unread, select }: {
 
 export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const [stream] = useState(() => new CliStream());
-  const { sessions, tree, requests, devices, teams, loaded, status, error, reload } = useWorkbench(stream, true);
-  const rows = useMemo(() => floatRows(sessions, tree, requests.store, requests.now, key => teams.index.workerBySession.get(key)?.worker.title),
-    [sessions, tree, requests.store, requests.now, teams.index]);
+  const { sessions, tree, requests, devices, teams, loaded, status, error, reload, attention } = useWorkbench(stream, true);
+  const rows = useMemo(() => floatRows(sessions, tree, requests.store, requests.now, key => teams.index.workerBySession.get(key)?.worker.title, attention),
+    [sessions, tree, requests.store, requests.now, teams.index, attention]);
   const [panel, setPanel] = useState<"compact" | "list" | "chat">("compact");
   const [selected, setSelected] = useState<CliSessionKey | undefined>(mainSelection);
   const [pinned, setPinned] = useState(false);
@@ -53,13 +54,14 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   pin.current = pinned;
   const selectedRow = rows.find(row => row.key === selected);
   const active = panel === "chat" ? selectedRow : undefined;
+  useSeen(active?.attention ?? undefined);
   const device = active && devices.find(entry => entry.id === active.session.deviceId);
   const { unread, peek, dismiss } = useFloatNotices(rows, loaded && !error, active?.key);
   const notification = peek && rows.find(row => row.key === peek.key);
   const waiting = rows.filter(row => row.tone === "waiting");
   const running = rows.filter(row => row.tone === "running");
   const recent = rows.filter(row => row.tone !== "waiting" && row.tone !== "running");
-  const extra = rows.filter(row => row.tone !== "waiting" && unread.has(row.key));
+  const extra = rows.filter(row => row.tone !== "waiting" && (attention ? isUnreadResult(row.attention?.phase) : unread.has(row.key)));
   const badge = waiting.length + extra.length;
   const disconnected = Boolean(error) || status === "reconnecting" || status === "closed";
   const barWidth = disconnected ? 178 : 164 + (waiting.length ? 84 : 0) + (extra.length ? 68 : 0);

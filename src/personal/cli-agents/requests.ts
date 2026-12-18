@@ -1,7 +1,7 @@
 // Pending permission and question requests of Agent sessions (design section
 // 8), kept as plain data: what Core sent, what this page did with it, and how a
 // card reads at a given moment. No React, no network.
-import type { CliRequestQuestion, CliRequestResolvedBy, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
+import type { CliAnswerDecision, CliRequestQuestion, CliRequestResolvedBy, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
 
 /** Core closes a request at its own expiry; a card only reads "expired" a little after, so clock skew does not lock a live one. */
 export const EXPIRY_GRACE_MS = 5000;
@@ -19,7 +19,7 @@ export interface RequestRecord {
   view: CliRequestView;
   closed: boolean;
   /** what this page answered, when it was this page */
-  decision?: "allow" | "deny";
+  decision?: CliAnswerDecision;
   /** allowed for the rest of the session */
   always?: boolean;
   by?: CliRequestResolvedBy;
@@ -113,7 +113,7 @@ export function resolveRequest(store: RequestStore, key: CliSessionKey, id: stri
   return close(store, key, id, { by });
 }
 
-export function markAnswered(store: RequestStore, key: CliSessionKey, id: string, decision: "allow" | "deny", always?: boolean): RequestStore {
+export function markAnswered(store: RequestStore, key: CliSessionKey, id: string, decision: CliAnswerDecision, always?: boolean): RequestStore {
   return close(store, key, id, { by: "nexbot", decision, ...(always && decision === "allow" ? { always: true } : {}) });
 }
 

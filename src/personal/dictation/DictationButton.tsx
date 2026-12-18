@@ -104,8 +104,6 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const [sendTick, setSendTick] = useState(0);
   const [touchPrimary] = useState(isTouchPrimary);
   const [fieldIdle, setFieldIdle] = useState(false);
-  const [composerHost, setComposerHost] = useState<HTMLElement | null>(null);
-  const [fieldBox, setFieldBox] = useState<{ top: number; left: number; width: number; height: number } | null>(null);
   const callbacks = useRef({ change, error, activeChange, send, canSend });
   useLayoutEffect(() => { callbacks.current = { change, error, activeChange, send, canSend }; });
 
@@ -262,17 +260,13 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   useEffect(() => {
     if (!touchPrimary || !holdField) {
       setFieldIdle(false);
-      setComposerHost(null);
       return;
     }
     const editor = field.current;
     if (!editor) {
       setFieldIdle(false);
-      setComposerHost(null);
       return;
     }
-    const host = editor.closest<HTMLElement>("form, .group-compose");
-    setComposerHost(host);
     const sync = () => {
       const empty = !editor.value.length;
       const focused = document.activeElement === editor;
@@ -310,40 +304,20 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     setFieldIdle(!disabled && !editor.disabled && !editor.readOnly && empty && !focused);
   });
 
-  // Mark composer host when idle press-to-talk bar is active and mirror the textarea bounds.
+  // Mark the empty unfocused textarea while touch press-to-talk is armed without hiding its placeholder.
   useLayoutEffect(() => {
-    if (!composerHost) { setFieldBox(null); return; }
     const editor = field.current;
-    const showFieldBar = touchPrimary && holdField && fieldIdle && phase === "idle" && !disabled && Boolean(editor);
-    if (!showFieldBar || !editor) {
-      delete composerHost.dataset.dictationFieldBar;
-      setFieldBox(null);
+    if (!editor) return;
+    const armed = touchPrimary && holdField && fieldIdle && phase === "idle" && !disabled;
+    if (!armed) {
+      delete editor.dataset.dictationFieldHold;
       return;
     }
-    composerHost.dataset.dictationFieldBar = "1";
-    const measure = () => {
-      const hostRect = composerHost.getBoundingClientRect();
-      const editorRect = editor.getBoundingClientRect();
-      if (editorRect.width > 0 && editorRect.height > 0) {
-        setFieldBox({
-          top: editorRect.top - hostRect.top,
-          left: editorRect.left - hostRect.left,
-          width: editorRect.width,
-          height: editorRect.height,
-        });
-      }
-    };
-    measure();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    observer?.observe(editor);
-    observer?.observe(composerHost);
-    window.addEventListener("resize", measure);
+    editor.dataset.dictationFieldHold = "1";
     return () => {
-      delete composerHost.dataset.dictationFieldBar;
-      observer?.disconnect();
-      window.removeEventListener("resize", measure);
+      delete editor.dataset.dictationFieldHold;
     };
-  }, [composerHost, touchPrimary, holdField, fieldIdle, phase, disabled, field]);
+  }, [touchPrimary, holdField, fieldIdle, phase, disabled, field]);
 
   // Elapsed recording clock while listening.
   useEffect(() => {
@@ -782,18 +756,6 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     </div>
   ) : null;
 
-  const showFieldBar = touchPrimary && holdField && fieldIdle && !active && !disabled && Boolean(composerHost) && Boolean(fieldBox);
-  const fieldBar = showFieldBar && fieldBox ? (
-    <span
-      className="dictation-field-bar"
-      aria-hidden="true"
-      style={{ top: `${fieldBox.top}px`, left: `${fieldBox.left}px`, width: `${fieldBox.width}px`, height: `${fieldBox.height}px` }}
-    >
-      <span className="dictation-field-icon"><AudioLines size={15}/></span>
-      <span className="dictation-field-label">可按住 转文字</span>
-    </span>
-  ) : null;
-
   return <span className="dictation-control">
     <button
       type="button"
@@ -816,7 +778,6 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     >
       <Mic size={17} aria-hidden="true"/>
     </button>
-    {fieldBar && composerHost && createPortal(fieldBar, composerHost)}
     {overlay && (typeof document !== "undefined" ? createPortal(overlay, document.body) : overlay)}
   </span>;
 }

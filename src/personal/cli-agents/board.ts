@@ -18,6 +18,7 @@ import {
   type CliBoardWaitingItem,
   type CliBoardWaitingKind,
 } from "../../../shared/cli-board";
+import { parseDispatchChecks } from "../../../shared/cli-dispatch";
 import { CLI_TEAM_RUN_STATUSES, isRunLive, type CliTeamRunStatus } from "../../../shared/cli-team";
 
 export const BOARD_WAITING_KINDS: readonly CliBoardWaitingKind[] = ["request", "decide", "error"];
@@ -76,6 +77,10 @@ function nonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed ? trimmed : null;
+}
+
+function validLinkId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value;
 }
 
 function nonNegativeNumber(value: unknown): number | null {
@@ -171,7 +176,9 @@ export function parseBoardDispatch(value: unknown): CliBoardDispatch | null {
     ? row.doneWhen.map(nonEmptyString).filter((item): item is string => item !== null)
     : [];
   const question = nonEmptyString(row.question);
-  const teamRunId = nonEmptyString(row.teamRunId);
+  const teamRunIds = Array.isArray(row.teamRunIds)
+    ? row.teamRunIds.map(nonEmptyString).filter((id): id is string => id !== null) : [];
+  const teamRunId = teamRunIds.at(-1) ?? nonEmptyString(row.teamRunId);
   return {
     id,
     botId,
@@ -181,6 +188,8 @@ export function parseBoardDispatch(value: unknown): CliBoardDispatch | null {
     status: row.status,
     reworkCount,
     doneWhen,
+    checks: parseDispatchChecks(row.checks),
+    ...(teamRunIds.length ? { teamRunIds } : {}),
     ...(question ? { question } : {}),
     ...(teamRunId ? { teamRunId } : {}),
     createdAt,
@@ -195,6 +204,8 @@ export function parseBoardTask(value: unknown): CliBoardTask | null {
   const id = nonEmptyString(row.id);
   const title = nonEmptyString(row.title);
   if (!id || !title || !isTaskStatus(row.status)) return null;
+  if (row.runId !== undefined && !validLinkId(row.runId)) return null;
+  if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
   let sessionKey: CliSessionKey | null;
   if (row.sessionKey === null || row.sessionKey === undefined) {
     sessionKey = null;
@@ -216,6 +227,8 @@ export function parseBoardTask(value: unknown): CliBoardTask | null {
   const note = rawNote ? rawNote.slice(0, BOARD_NOTE_MAX) : null;
   return {
     id,
+    ...(row.runId ? { runId: row.runId } : {}),
+    ...(row.dispatchId ? { dispatchId: row.dispatchId } : {}),
     title,
     ...(role ? { role } : {}),
     status: row.status,
@@ -239,12 +252,16 @@ export function parseBoardRun(value: unknown): CliBoardRun | null {
   const createdAt = nonNegativeNumber(row.createdAt);
   const updatedAt = nonNegativeNumber(row.updatedAt);
   if (createdAt === null || updatedAt === null) return null;
-  const tasks = row.tasks.map(parseBoardTask).filter((task): task is CliBoardTask => task !== null);
+  const dispatchId = row.dispatchId;
+  if (dispatchId !== undefined && !validLinkId(dispatchId)) return null;
+  const tasks = row.tasks.map(parseBoardTask).filter((task): task is CliBoardTask =>
+    !!task && (!task.runId || task.runId === id) && (!task.dispatchId || task.dispatchId === dispatchId));
   const summary = nonEmptyString(row.summary);
   const heldCount = nonNegativeInt(row.heldCount);
   const finishedAt = nonNegativeNumber(row.finishedAt);
   return {
     id,
+    ...(dispatchId ? { dispatchId } : {}),
     leadKey: row.leadKey,
     title,
     status: row.status,
@@ -342,30 +359,38 @@ export function formatWaitingDependencies(
 }
 
 /** Indexes dispatches by their linked `teamRunId` so a collaboration card can name the driving dispatch. */
-export function dispatchByTeamRun(dispatches: readonly CliBoardDispatch[]): Map<string, CliBoardDispatch> {
+export function dispatchByTeamRun(dispatches: readonly CliBoardDispatch[], runs: readonly CliBoardRun[] = []): Map<string, CliBoardDispatch> {
   const byRun = new Map<string, CliBoardDispatch>();
   for (const dispatch of dispatches) {
-    if (!dispatch.teamRunId) continue;
-    const existing = byRun.get(dispatch.teamRunId);
-    if (!existing) {
-      byRun.set(dispatch.teamRunId, dispatch);
-      continue;
+    const ids = dispatch.teamRunIds ?? (dispatch.teamRunId ? [dispatch.teamRunId] : []);
+    for (const id of ids) {
+      const existing = byRun.get(id);
+      if (!existing || (isDispatchOpen(dispatch.status) && !isDispatchOpen(existing.status)) ||
+          (isDispatchOpen(dispatch.status) === isDispatchOpen(existing.status) && dispatch.updatedAt > existing.updatedAt)) {
+        byRun.set(id, dispatch);
+      }
     }
-    const preferNext =
-      (isDispatchOpen(dispatch.status) && !isDispatchOpen(existing.status)) ||
-      (isDispatchOpen(dispatch.status) === isDispatchOpen(existing.status) && dispatch.updatedAt > existing.updatedAt);
-    if (preferNext) byRun.set(dispatch.teamRunId, dispatch);
+  }
+  // An explicit run link takes precedence over a legacy association by time.
+  // A dispatch outside the board window must not be replaced with another one.
+  const byId = new Map(dispatches.map(dispatch => [dispatch.id, dispatch]));
+  for (const run of runs) {
+    if (!run.dispatchId) continue;
+    const source = byId.get(run.dispatchId);
+    if (source) byRun.set(run.id, source);
+    else byRun.delete(run.id);
   }
   return byRun;
 }
 
 /** Finds the collaboration run linked to a dispatch via `teamRunId`, if present on the board. */
 export function teamRunForDispatch(
-  dispatch: Pick<CliBoardDispatch, "teamRunId">,
+  dispatch: Pick<CliBoardDispatch, "teamRunId"> & Partial<Pick<CliBoardDispatch, "id">>,
   runs: readonly CliBoardRun[],
 ): CliBoardRun | undefined {
-  if (!dispatch.teamRunId) return undefined;
-  return runs.find((run) => run.id === dispatch.teamRunId);
+  const latest = runs.find(run => run.id === dispatch.teamRunId);
+  if (latest && (!latest.dispatchId || latest.dispatchId === dispatch.id)) return latest;
+  return dispatch.id ? runs.find(run => run.dispatchId === dispatch.id) : undefined;
 }
 
 /** Concise Chinese relative time label for a millisecond timestamp. */

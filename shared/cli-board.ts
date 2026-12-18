@@ -2,7 +2,8 @@
 // `GET /api/cli-agents/board` answers a `CliBoard`; owner-only like the other cli-agents routes.
 // Pure TypeScript with no Node or DOM APIs so Core and the Web UI share it.
 import type { CliRequestKind, CliSessionKey } from "./cli-agents.ts";
-import type { CliTeamRunStatus } from "./cli-team.ts";
+import type { DispatchCheck } from "./cli-dispatch.ts";
+import type { CliDispatchLink, CliTeamRunStatus } from "./cli-team.ts";
 
 export type CliBoardDispatchStatus = "running" | "reviewing" | "needs_user" | "accepted" | "cancelled";
 export type CliBoardTaskStatus = "waiting" | "ready" | "running" | "succeeded" | "failed" | "blocked" | "cancelled";
@@ -45,15 +46,19 @@ export interface CliBoardDispatch {
   status: CliBoardDispatchStatus;
   reworkCount: number;
   doneWhen: string[];
+  checks: DispatchCheck[];
   /** what the Bot asked the user, while `needs_user` */
   question?: string;
-  /** the newest collaboration run the dispatched session leads whose lifetime overlaps this dispatch (an open dispatch has no end) */
+  /** All explicitly linked runs, in launch order. Older snapshots supplied just teamRunId. */
+  teamRunIds?: string[];
+  /** The latest linked run, or the overlapping run inferred for pre-101 dispatches. */
   teamRunId?: string;
   createdAt: number;
   updatedAt: number;
 }
 
-export interface CliBoardTask {
+export interface CliBoardTask extends CliDispatchLink {
+  runId?: string;
   id: string;
   title: string;
   role?: string;
@@ -70,7 +75,7 @@ export interface CliBoardTask {
 }
 
 /** Live runs always; finished and cancelled ones while they ended within `BOARD_RECENT_MS`. */
-export interface CliBoardRun {
+export interface CliBoardRun extends CliDispatchLink {
   id: string;
   leadKey: CliSessionKey;
   title: string;

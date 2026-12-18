@@ -193,10 +193,16 @@ function ProductFeatures() {
   </section>;
 }
 
+function focusLoginField(dialog: HTMLDialogElement) {
+  // Prefer the email field when visible, otherwise the first text field; never leave focus on the close button.
+  const field = dialog.querySelector<HTMLInputElement>('input[name="email"], input:not([type="hidden"])');
+  if (field) field.focus({ preventScroll: true });
+  else dialog.focus({ preventScroll: true });
+}
+
 function showLogin(dialog: HTMLDialogElement) {
   if (!dialog.open) dialog.showModal();
-  // The first field is the phone number when phone login is offered, else the email.
-  dialog.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+  focusLoginField(dialog);
 }
 
 type HomePageProps = { login: ReactNode; signedIn?: false } | { login?: never; signedIn: true };
@@ -271,7 +277,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
       <span><BrandMark size={26}/>NexBot · NexorAI</span>
       <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={repo} {...external(repo)}>GitHub</a></nav>
     </footer>
-    {!signedIn && <dialog id="login" className="home-auth" ref={dialog} aria-label="登录 NexBot"
+    {!signedIn && <dialog id="login" className="home-auth" ref={dialog} tabIndex={-1} aria-label="登录 NexBot"
       onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}
       onClose={() => { if (location.hash === "#login") history.replaceState(history.state, "", "#home"); }}>
       <div className="home-login login-screen">{login}</div>

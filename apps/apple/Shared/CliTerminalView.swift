@@ -115,18 +115,25 @@ final class CliTerminalActions {
         view?.selectNone()
     }
 
+    #if os(iOS)
+    // Read the mounted view again after an async paste or upload. The pane may
+    // have closed without a controller change since the operation started.
+    var inputEnabled: Bool { view?.canBecomeFirstResponder == true }
+    #endif
+
     func focus() {
         guard let view else { return }
         #if os(macOS)
         view.window?.makeFirstResponder(view)
         #else
+        guard view.canBecomeFirstResponder else { return }
         _ = view.becomeFirstResponder()
         #endif
     }
 
     func toggleKeyboard() {
         #if os(iOS)
-        guard let view else { return }
+        guard let view, view.canBecomeFirstResponder else { return }
         if view.isFirstResponder {
             _ = view.resignFirstResponder()
         } else {
@@ -198,7 +205,9 @@ final class CliTerminalBridge: NSObject, TerminalViewDelegate {
         self.control = control
         applyStyle(style, force: modeChanged)
         fit()
+        #if os(macOS)
         if control, modeChanged { actions.focus() }
+        #endif
     }
 
     private static func mono(_ size: CGFloat) -> CliPlatformFont {
@@ -315,6 +324,9 @@ final class CliTerminalBridge: NSObject, TerminalViewDelegate {
     nonisolated func send(source: TerminalView, data: ArraySlice<UInt8>) {
         let raw = Data(data)
         MainActor.assumeIsolated {
+            #if os(iOS)
+            guard source.canBecomeFirstResponder, controller.status == .controlling else { return }
+            #endif
             let appCursor = source.getTerminal().applicationCursor
             let outgoing = transformInput?(raw, appCursor) ?? raw
             controller.sendInput(outgoing)
@@ -494,11 +506,26 @@ struct CliTerminalView: NSViewRepresentable {
     }
 }
 #else
+/// SwiftTerm also requests focus from its own tap gestures. Leave the scroll view
+/// interactive for scrollback and selection while denying keyboard ownership.
+final class NexIOSTerminalView: TerminalView {
+    var inputEnabled = false {
+        didSet {
+            if !inputEnabled && isFirstResponder { _ = resignFirstResponder() }
+        }
+    }
+
+    override var canBecomeFirstResponder: Bool { inputEnabled && super.canBecomeFirstResponder }
+    override var canBecomeFocused: Bool { inputEnabled && super.canBecomeFocused }
+    override func becomeFirstResponder() -> Bool { inputEnabled && super.becomeFirstResponder() }
+}
+
 struct CliTerminalView: UIViewRepresentable {
     let controller: CliTerminalController
     let actions: CliTerminalActions
     let width: CGFloat
     let control: Bool
+    let inputEnabled: Bool
     let style: CliTerminalStyle
     var transformInput: (@MainActor (Data, Bool) -> Data)? = nil
     var onPinchFontSize: (@MainActor (CGFloat) -> Void)? = nil
@@ -506,8 +533,8 @@ struct CliTerminalView: UIViewRepresentable {
 
     func makeCoordinator() -> CliTerminalBridge { CliTerminalBridge(controller: controller, actions: actions) }
 
-    func makeUIView(context: Context) -> TerminalView {
-        let view = TerminalView(frame: .zero)
+    func makeUIView(context: Context) -> NexIOSTerminalView {
+        let view = NexIOSTerminalView(frame: .zero)
         context.coordinator.transformInput = transformInput
         context.coordinator.onPinchFontSize = onPinchFontSize
         context.coordinator.onClipboardCopy = onClipboardCopy
@@ -515,14 +542,16 @@ struct CliTerminalView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: TerminalView, context: Context) {
+    func updateUIView(_ view: NexIOSTerminalView, context: Context) {
+        view.inputEnabled = inputEnabled
         context.coordinator.transformInput = transformInput
         context.coordinator.onPinchFontSize = onPinchFontSize
         context.coordinator.onClipboardCopy = onClipboardCopy
         context.coordinator.update(width: width, control: control, style: style)
     }
 
-    static func dismantleUIView(_ view: TerminalView, coordinator: CliTerminalBridge) {
+    static func dismantleUIView(_ view: NexIOSTerminalView, coordinator: CliTerminalBridge) {
+        view.inputEnabled = false
         coordinator.detach()
     }
 }

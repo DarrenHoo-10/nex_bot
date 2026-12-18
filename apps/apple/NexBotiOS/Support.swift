@@ -93,11 +93,9 @@ struct PillButtonStyle: ButtonStyle {
                         .allowsHitTesting(false)
                 }
             }
-            .scaleEffect(reduceMotion || !pressed ? 1 : 0.96)
+            .chatHitTarget()
+            .scaleEffect(reduceMotion || !pressed ? 1 : TonePressTarget.button.scale)
             .opacity(isEnabled ? (reduceMotion && pressed ? 0.72 : 1) : 0.45)
-            .animation(
-                reduceMotion ? IOSToneMotion.fade : (pressed ? IOSToneMotion.pressIn : IOSToneMotion.pressOut),
-                value: pressed
-            )
+            .animation(ToneAnimation.press(pressed, reduceMotion: reduceMotion), value: pressed)
     }
 }

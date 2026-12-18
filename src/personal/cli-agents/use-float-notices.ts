@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { fetchItems } from "./api";
+import { isUnreadResult } from "./attention";
 import { FloatTracker, replyPreview, type FloatRow, type FloatSignal } from "./float-sessions";
 
 interface Notice { key: CliSessionKey; text: string; waiting: boolean }
@@ -47,10 +48,14 @@ export function useFloatNotices(rows: readonly FloatRow[], loaded: boolean, chat
 
   useEffect(() => {
     if (!loaded) return;
-    const visible = new Map(rows.map(row => [row.key, row.tone]));
+    const visible = new Map(rows.map(row => [row.key, row]));
+    const currentNotice = (key: CliSessionKey, waiting: boolean) => {
+      const row = visible.get(key);
+      return row && (waiting ? row.tone === "waiting" : row.attention === undefined || isUnreadResult(row.attention?.phase));
+    };
     for (const key of pending.current.keys()) {
-      const tone = visible.get(key);
-      if (!tone || tone === "running" || tone === "waiting" || tone === "offline") {
+      const tone = visible.get(key)?.tone;
+      if (!currentNotice(key, false) || tone === "running" || tone === "waiting" || tone === "offline") {
         pending.current.delete(key);
         queue.current.delete(key);
       }
@@ -59,14 +64,14 @@ export function useFloatNotices(rows: readonly FloatRow[], loaded: boolean, chat
     setUnread(previous => {
       let next = previous;
       for (const [key, notice] of previous) {
-        if (!visible.has(key) || (notice.waiting && visible.get(key) !== "waiting")) {
+        if (!currentNotice(key, notice.waiting)) {
           if (next === previous) next = new Map(previous);
           next.delete(key);
         }
       }
       return next;
     });
-    setPeek(value => value && (!visible.has(value.key) || (value.waiting && visible.get(value.key) !== "waiting")) ? undefined : value);
+    setPeek(value => value && !currentNotice(value.key, value.waiting) ? undefined : value);
 
     function announce(key: CliSessionKey, text: string, waiting = false) {
       if (current.current === key && document.hasFocus()) return;

@@ -3,6 +3,7 @@
 // file-drop path escaping, context menu items, and find-bar state.
 // Zero DOM dependencies so every decision is directly unit-testable.
 import { CLI_ATTACH_MAX_BYTES } from "../../../shared/cli-agents";
+import type { TermMode } from "./terminal-session";
 
 // ---------------------------------------------------------------------------
 // Themes & appearance
@@ -265,6 +266,8 @@ export interface TerminalPrefs {
 }
 
 export const PREF_KEYS = {
+  mode: "nexbot.cli.termMode",
+  scrollHint: "nexbot.cli.termScrollHint",
   theme: "nexagent.terminal.theme",
   fontSize: "nexagent.terminal.fontSize",
   cursorStyle: "nexagent.terminal.cursorStyle",
@@ -272,6 +275,28 @@ export const PREF_KEYS = {
   keyBar: "nexagent.terminal.keyBar",
   shortcuts: "nexagent.terminal.shortcuts",
 } as const;
+
+export function readTermMode(): TermMode {
+  try { return localStorage.getItem(PREF_KEYS.mode) === "observe" ? "observe" : "control"; }
+  catch { return "control"; }
+}
+
+export function saveTermMode(mode: TermMode): void {
+  try { localStorage.setItem(PREF_KEYS.mode, mode); }
+  catch { /* storage unavailable */ }
+}
+
+let hintedWithoutStorage = false;
+export function claimScrollHint(): boolean {
+  try {
+    if (localStorage.getItem(PREF_KEYS.scrollHint) === "1") return false;
+    localStorage.setItem(PREF_KEYS.scrollHint, "1");
+  } catch {
+    if (hintedWithoutStorage) return false;
+    hintedWithoutStorage = true;
+  }
+  return true;
+}
 
 export function defaultKeyBarVisible(): boolean {
   if (typeof window === "undefined") return false;

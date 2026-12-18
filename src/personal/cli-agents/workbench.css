@@ -48,7 +48,7 @@
 .na-stage .cli-app .na-sort-menu button[aria-checked="true"]{background:var(--na-soft);color:var(--na-accent);font-weight:550}
 .na-stage .cli-app .na-sort-menu button:focus-visible{outline:1px solid var(--na-accent);outline-offset:-1px}
 @media(pointer:coarse){.na-stage .cli-app .na-sort-menu button{min-height:42px}}
-.na-stage .cli-app:not([data-page="settings"]) select{background:var(--na-paper);border:1px solid var(--na-line);border-radius:5px;color:var(--na-ink);font-size:12px;padding:3px}
+.na-stage .cli-app:not([data-page="settings"]) :is(select,.nb-select-trigger){background:var(--na-paper);border:1px solid var(--na-line);border-radius:5px;color:var(--na-ink);font-size:12px;padding:3px}
 .na-stage .cli-app .cli-device>header{min-height:32px;padding:2px 3px;gap:6px}
 .na-stage .cli-app .cli-device>header strong{font-size:13px;font-weight:640}
 .na-stage .cli-app .cli-device>header small{font-size:11px;display:flex;align-items:center;gap:4px}
@@ -140,8 +140,8 @@
 .na-project-manager .na-pm-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:36px;padding:0 12px;border-radius:10px;border:1px solid var(--pm-line-strong);background:var(--pm-inset);color:var(--pm-ink);font-size:13px;font-weight:550;line-height:1;white-space:nowrap;cursor:pointer}
 .na-project-manager .na-pm-btn:hover:not(:disabled){background:var(--pm-hover);border-color:color-mix(in srgb,var(--pm-accent) 35%,var(--pm-line-strong))}
 .na-project-manager .na-pm-btn:disabled{opacity:.42;cursor:not-allowed}
-.na-project-manager .na-pm-done{padding:0 16px;border-color:transparent;background:var(--pm-solid);color:#ffffff;font-weight:600}
-.na-project-manager .na-pm-done:hover:not(:disabled){background:var(--pm-solid-hover);border-color:transparent;color:#ffffff}
+.na-project-manager .na-pm-done{padding:0 16px;border-color:transparent;background:var(--pm-solid);color:var(--on-solid);font-weight:600}
+.na-project-manager .na-pm-done:hover:not(:disabled){background:var(--pm-solid-hover);border-color:transparent;color:var(--on-solid)}
 @media(max-width:420px){
   .modal.na-project-manager{padding:16px 12px 12px;border-radius:16px}
   .na-pm-row{min-height:44px}
@@ -157,7 +157,7 @@
 .na-stage .cli-app .cli-row.is-selected .cli-row-title{font-weight:600}
 .na-stage .cli-app .na-editing-name input{flex:1;min-width:0;width:0;border:1px solid var(--na-accent);border-radius:5px;padding:2px 4px;font:inherit;color:var(--na-ink);background:var(--na-paper);outline:none}
 /* the app-wide `button` rule centres its content: rows start at the left edge whatever the title length */
-.na-stage .cli-app .cli-row .cli-row-main{flex:1;display:flex;align-items:center;justify-content:flex-start;gap:6px;padding:4px 0;min-width:0;text-align:left}
+.na-stage .cli-app .cli-row .cli-row-main{flex:1;display:flex;align-items:center;justify-content:flex-start;gap:6px;padding:4px 0;min-width:0;text-align:left;container:session-row / inline-size}
 /* The components layer resets the title minimum and context cap after this legacy sheet. */
 .na-stage .cli-app .cli-row-title{font-size:13px;flex:1 1 4em;min-width:4em!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-twist,.na-more{width:16px;min-width:16px;height:24px;display:inline-grid;place-items:center;padding:0!important;border:0;background:transparent;color:var(--na-muted)}
@@ -418,14 +418,31 @@
 @keyframes na-cmd-enter{from{opacity:0;transform:translate3d(0,5px,0)}to{opacity:1;transform:translate3d(0,0,0)}}
 @media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"] .na-companion-eyes{animation:none!important;transform:none!important;opacity:.88}.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo,.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo-inner{opacity:.35}.na-stage .cli-app .na-working-cmd{animation:none!important;background:none!important;-webkit-background-clip:initial!important;background-clip:initial!important;-webkit-text-fill-color:initial!important;color:var(--na-muted)!important;transition:none!important;transform:none!important;opacity:1!important}}
 
-/* Session list: a new-session button on top, what is running pinned above the projects, projects as headings. */
+/* Status filters share the search area; there is only one copy of each row. */
+.na-attention-filters{display:flex;gap:4px;flex-wrap:wrap;margin:0 2px 8px}
+.na-stage .cli-app .na-attention-filters button{display:flex;gap:4px;align-items:center;border:0;border-radius:6px;background:var(--na-inset);color:var(--na-muted);padding:3px 6px;font-size:12px}
+.na-stage .cli-app .na-attention-filters button[aria-pressed="true"]{background:var(--na-selected);color:var(--na-ink)}
 .na-stage .cli-app .na-new-session{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:36px;margin:2px 0 6px;padding:0 12px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-paper);color:var(--na-ink);font-size:13px;font-weight:600;box-shadow:0 1px 2px #17271b0d;cursor:pointer}
 .na-stage .cli-app .na-new-session svg{color:var(--na-accent)}
 .na-stage .cli-app .na-new-session:hover{background:color-mix(in srgb,var(--na-soft) 45%,var(--na-paper));border-color:color-mix(in srgb,var(--na-accent) 35%,var(--na-line))}
-.na-row-context{flex-shrink:1;min-width:0;max-width:35%!important;margin-inline-start:auto;overflow:hidden;color:var(--na-muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
+.na-row-context{flex-shrink:1;min-width:48px;max-width:35%!important;margin-inline-start:auto;overflow:hidden;color:var(--na-muted);font-size:11px;text-align:right;text-overflow:ellipsis;white-space:nowrap}
 .na-stage .cli-app .cli-row-main .na-worker-role{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .na-stage .cli-app .cli-waiting-tag{flex:none;margin-inline-start:auto}
 .na-stage .cli-app .na-row-context + .cli-waiting-tag{margin-inline-start:0}
+/* Keep at least 48px for project context; hide it when title and status leave less, keeping it in row aria-label. */
+@container session-row (max-width:224px){
+  .na-row-context:has(+ .cli-waiting-tag){display:none}
+  .na-stage .cli-app .na-row-context + .cli-waiting-tag{margin-inline-start:auto}
+}
+@container session-row (max-width:244px){
+  .na-worker-role:has(~ .cli-waiting-tag){display:none}
+}
+@container session-row (max-width:190px){
+  .na-stage .cli-app .cli-row-main .cli-waiting-tag{display:block;max-width:42%;overflow:hidden;text-overflow:ellipsis;line-height:20px}
+}
+@container session-row (max-width:148px){
+  .na-row-context{display:none}
+}
 .na-sr{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 
 /* the dot on the CLI mark carries the state */

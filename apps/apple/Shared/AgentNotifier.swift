@@ -19,6 +19,7 @@ final class AgentNotifier: NSObject, CliNotifying {
     var activeBotID: (@MainActor () -> String?)?
 
     #if os(iOS)
+    weak var connectedWorkspace: WorkspaceStore?
     var remoteRegistered = false
     private var sessionID: String?
     private var pending: (session: String, cliKey: String?, botID: String?)?
@@ -33,6 +34,7 @@ final class AgentNotifier: NSObject, CliNotifying {
     }
 
     func disconnect() {
+        connectedWorkspace = nil
         sessionID = nil
         pending = nil
         remoteRegistered = false
@@ -86,6 +88,9 @@ final class AgentNotifier: NSObject, CliNotifying {
         content.body = body
         content.sound = .default
         content.userInfo = ["cliSessionKey": key]
+        #if os(iOS)
+        if let sessionID { content.userInfo["pushSession"] = sessionID }
+        #endif
         let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in }
     }
@@ -101,6 +106,9 @@ final class AgentNotifier: NSObject, CliNotifying {
         content.body = body
         content.sound = .default
         content.userInfo = ["botID": botID, "kind": kind]
+        #if os(iOS)
+        if let sessionID { content.userInfo["pushSession"] = sessionID }
+        #endif
         let id = kind == "approval" ? "nexbot-approval-\(botID)-\(Int(Date().timeIntervalSince1970))" : "nexbot-reply-\(botID)"
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in }
