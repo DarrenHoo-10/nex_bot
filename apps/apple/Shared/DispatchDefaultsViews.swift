@@ -78,7 +78,7 @@ private struct DispatchTargetEditor: View {
     }
     private var modelIDs: [String] { catalog.map(\.id) }
     private var modelNames: [String: String] {
-        Dictionary(catalog.map { ($0.id, CliLaunches.displayLabel(id: $0.id, models: catalog)) }, uniquingKeysWith: { first, _ in first })
+        Dictionary(catalog.map { ($0.id, $0.label.isEmpty ? $0.id : $0.label) }, uniquingKeysWith: { first, _ in first })
     }
     private var efforts: [String] {
         guard let engine = target.engine else { return [] }

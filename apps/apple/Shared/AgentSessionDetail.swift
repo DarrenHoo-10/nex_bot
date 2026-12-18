@@ -408,7 +408,7 @@ struct AgentSessionDetail: View {
         }
     }
 
-    var body: some View {
+    private var detailBodyWithLifecycle: some View {
         Group {
             if let session {
                 content(session)
@@ -491,6 +491,10 @@ struct AgentSessionDetail: View {
         .onChange(of: model.pendingTerminalKey) { _, _ in
             consumePendingTerminal()
         }
+    }
+
+    var body: some View {
+        detailBodyWithLifecycle
         .alert(
             "取消派活",
             isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
@@ -6203,14 +6207,7 @@ private struct AgentComposer: View {
         }
     }
 
-    var body: some View {
-        let draftPresence = DraftPresenceState(
-            key: session.key,
-            nonempty: !draft.isEmpty,
-            ready: model.attention != nil && model.connected && !CliLaunches.isLaunchKey(session.key),
-            visible: composerVisible,
-            editNonce: draftEditNonce
-        )
+    private var composerMainStack: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(spacing: 0) {
                 if hasQueueTray {
@@ -6291,6 +6288,10 @@ private struct AgentComposer: View {
         #else
         .padding(.horizontal, 16).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
         #endif
+    }
+
+    private var composerWithDraftObservers: some View {
+        composerMainStack
         .onAppear {
             AgentDrafts.adopt(from: model.launchedFrom[session.key], to: session.key)
             setDraftProgrammatically(AgentDrafts.texts[session.key] ?? "")
@@ -6353,6 +6354,17 @@ private struct AgentComposer: View {
             }
         }
         .onChange(of: textCards) { _, value in AgentDrafts.textCards[session.key] = value.isEmpty ? nil : value }
+    }
+
+    var body: some View {
+        let draftPresence = DraftPresenceState(
+            key: session.key,
+            nonempty: !draft.isEmpty,
+            ready: model.attention != nil && model.connected && !CliLaunches.isLaunchKey(session.key),
+            visible: composerVisible,
+            editNonce: draftEditNonce
+        )
+        composerWithDraftObservers
         .onChange(of: images) { _, value in AgentDrafts.images[session.key] = value.isEmpty ? nil : value }
         .onChange(of: files) { _, value in AgentDrafts.files[session.key] = value.isEmpty ? nil : value }
         .onChange(of: goal) { _, value in AgentDrafts.goals[session.key] = value }
