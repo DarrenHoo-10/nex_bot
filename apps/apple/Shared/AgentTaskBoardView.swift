@@ -5,6 +5,7 @@ import NexClientKit
 /// shared between macOS and iOS.
 struct AgentTaskBoardView: View {
     let model: CliAgentsModel
+    var storageScope: String? = nil
     let onOpenSession: (CliSessionKey) -> Void
     var onPeekSession: ((CliSessionKey) -> Void)? = nil
     var onOpenSideSession: ((CliSessionKey) -> Void)? = nil
@@ -17,22 +18,31 @@ struct AgentTaskBoardView: View {
     @State private var tab: CliBoardTab = .open
     @State private var supervisionOpen = false
     @State private var expandedDispatches: Set<String> = []
+    @State private var expandedWaiting: Set<String> = []
+    @State private var snoozedWaiting: [String: CliBoardWaitingSnooze.Entry] = [:]
+    @State private var busyWaiting: [String: String] = [:]
+    @State private var waitingErrors: [String: String] = [:]
     @State private var confirmingCancelDispatch: CliBoardDispatch?
     @State private var cancelError: String?
     #if os(macOS)
     private enum BoardFocusRow: Hashable {
+        case waiting(String, CliSessionKey)
         case dispatch(String, CliSessionKey)
         case run(String, CliSessionKey)
         case task(String, String, CliSessionKey)
 
         var sessionKey: CliSessionKey {
             switch self {
-            case .dispatch(_, let key), .run(_, let key), .task(_, _, let key): key
+            case .waiting(_, let key), .dispatch(_, let key), .run(_, let key), .task(_, _, let key): key
             }
         }
     }
     @FocusState private var focusedRow: BoardFocusRow?
     #endif
+
+    private func currentLocalMs() -> Int {
+        Int(Date().timeIntervalSince1970 * 1000)
+    }
 
     private var nowMs: Int {
         if let at = model.board?.at, at > 0 { return at }
@@ -98,7 +108,13 @@ struct AgentTaskBoardView: View {
             let title = target.title.isEmpty ? (sessionTitle(for: target.sessionKey) ?? "当前派活") : target.title
             Text("取消派活「\(title)」？")
         }
-        .onAppear { model.boardVisible = true }
+        .onAppear {
+            model.boardVisible = true
+            snoozedWaiting = CliBoardWaitingSnooze.load(scope: storageScope, now: currentLocalMs())
+        }
+        .onChange(of: storageScope) { _, nextScope in
+            snoozedWaiting = CliBoardWaitingSnooze.load(scope: nextScope, now: currentLocalMs())
+        }
         .onDisappear { model.boardVisible = false }
     }
 
@@ -199,7 +215,10 @@ struct AgentTaskBoardView: View {
     private var content: some View {
         if let board = model.board {
             let section = board.section(for: tab)
-            if section.isEmpty {
+            let visibleWaiting = tab == .open
+                ? CliBoardWaitingSnooze.visible(board.waiting, snoozed: snoozedWaiting, now: currentLocalMs())
+                : []
+            if section.isEmpty && visibleWaiting.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "checklist")
                         .font(.system(size: 24))
@@ -214,6 +233,9 @@ struct AgentTaskBoardView: View {
                 let dispatchByRunId = board.dispatchByTeamRunId()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
+                        if !visibleWaiting.isEmpty {
+                            waitingSection(visibleWaiting)
+                        }
                         if !section.dispatches.isEmpty {
                             dispatchesSection(section.dispatches)
                         }
@@ -234,6 +256,238 @@ struct AgentTaskBoardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: - Waiting ("等你处理")
+
+    private enum WaitingButtonTone {
+        case primary
+        case danger
+        case neutral
+        case muted
+    }
+
+    private func waitingSection(_ items: [CliBoardWaitingItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("等你处理", count: items.count)
+            VStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    waitingRow(item)
+                    if index < items.count - 1 {
+                        Divider().overlay(Theme.nexAgentBorder)
+                    }
+                }
+            }
+            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+        }
+    }
+
+    private func waitingRow(_ item: CliBoardWaitingItem) -> some View {
+        let expanded = expandedWaiting.contains(item.id)
+        let titleText = waitingTitle(for: item)
+        let relative = CliBoard.relativeTime(item.since, now: nowMs)
+        let busyKey = busyWaiting[item.id]
+        let isBusy = busyKey != nil
+        let errorText = waitingErrors[item.id]
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Button { onOpenSession(item.sessionKey) } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle()
+                            .fill(item.kind == .error ? Theme.danger : Theme.approval)
+                            .frame(width: 8, height: 8)
+                            .padding(.top, 5)
+                            .accessibilityLabel(item.kindLabel)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(titleText)
+                                    .font(Theme.font(13.5, weight: .semibold))
+                                    .foregroundStyle(Theme.nexAgentInk)
+                                    .lineLimit(1)
+                                Text(item.kindLabel)
+                                    .font(Theme.font(10.5, weight: .semibold))
+                                    .foregroundStyle(item.kind == .error ? Theme.danger : Theme.approval)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        (item.kind == .error ? Theme.danger.opacity(0.12) : Theme.approvalSoft),
+                                        in: Capsule()
+                                    )
+                                Spacer(minLength: 4)
+                                if !relative.isEmpty {
+                                    Text(relative)
+                                        .font(Theme.font(11.5))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .monospacedDigit()
+                                }
+                            }
+                            Text(item.text)
+                                .font(Theme.font(12.5))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .lineLimit(expanded ? nil : 1)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                #if os(macOS)
+                .focusable()
+                .focusEffectDisabled()
+                .focused($focusedRow, equals: .waiting(item.id, item.sessionKey))
+                #endif
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        if expanded { expandedWaiting.remove(item.id) }
+                        else { expandedWaiting.insert(item.id) }
+                    }
+                } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "收起内容" : "展开内容")
+            }
+
+            HStack(spacing: 6) {
+                if item.isPermissionRequest {
+                    waitingActionButton(busyKey == "allow" ? "允许中…" : "允许", tone: .primary, disabled: isBusy) {
+                        answerWaiting(item, decision: .allow, busyKey: "allow")
+                    }
+                    waitingActionButton(busyKey == "deny" ? "拒绝中…" : "拒绝", tone: .danger, disabled: isBusy) {
+                        answerWaiting(item, decision: .deny, busyKey: "deny")
+                    }
+                } else if item.isSingleChoiceQuestion, let question = item.question {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(item.options.enumerated()), id: \.offset) { _, option in
+                                waitingActionButton(busyKey == option ? "提交中…" : option, tone: .neutral, disabled: isBusy) {
+                                    answerWaiting(item, decision: .allow, answers: [question: option], busyKey: option)
+                                }
+                            }
+                        }
+                    }
+                } else if item.kind == .error {
+                    waitingActionButton("打开", tone: .neutral) {
+                        onOpenSession(item.sessionKey)
+                    }
+                } else {
+                    waitingActionButton(item.isSecretRequest ? "去处理" : "去回复", tone: .neutral) {
+                        onOpenSession(item.sessionKey)
+                    }
+                }
+
+                waitingActionButton("稍后", tone: .muted, disabled: isBusy) {
+                    snoozeWaiting(item)
+                }
+            }
+            .padding(.leading, 18)
+
+            if let errorText, !errorText.isEmpty {
+                Text(errorText)
+                    .font(Theme.font(11.5))
+                    .foregroundStyle(Theme.danger)
+                    .padding(.leading, 18)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .modifier(SessionContextMenu(
+            sessionKey: item.sessionKey,
+            enabled: hasSessionMenuActions,
+            onPeekSession: peekAction,
+            onOpenSideSession: pinAction,
+            onCancelDispatch: nil
+        ))
+    }
+
+    private func waitingActionButton(
+        _ title: String,
+        tone: WaitingButtonTone = .neutral,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let fg: Color = switch tone {
+        case .primary: Theme.nexAgentAccent
+        case .danger: Theme.danger
+        case .neutral: Theme.nexAgentInk
+        case .muted: Theme.nexAgentMuted
+        }
+        let bg: Color = switch tone {
+        case .primary: Theme.nexAgentSoft
+        case .danger: Theme.nexAgentSurface
+        case .neutral: Theme.nexAgentInset
+        case .muted: Color.clear
+        }
+        let stroke: Color = switch tone {
+        case .primary: Theme.nexAgentAccent.opacity(0.45)
+        case .danger: Theme.danger.opacity(0.4)
+        case .neutral: Theme.nexAgentBorder
+        case .muted: Color.clear
+        }
+        return Button(action: action) {
+            Text(title)
+                .font(Theme.font(11.5, weight: tone == .primary ? .semibold : .medium))
+                .foregroundStyle(fg)
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(bg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(stroke))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+    }
+
+    private func waitingTitle(for item: CliBoardWaitingItem) -> String {
+        if let title = sessionTitle(for: item.sessionKey), !title.isEmpty {
+            return title
+        }
+        let fallback = item.sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? "会话" : fallback
+    }
+
+    private func snoozeWaiting(_ item: CliBoardWaitingItem) {
+        let now = currentLocalMs()
+        let next = CliBoardWaitingSnooze.snooze(item, in: snoozedWaiting, now: now)
+        snoozedWaiting = next
+        CliBoardWaitingSnooze.save(next, scope: storageScope, now: now)
+    }
+
+    private func answerWaiting(
+        _ item: CliBoardWaitingItem,
+        decision: CliDecision,
+        answers: [String: String]? = nil,
+        busyKey: String
+    ) {
+        guard let requestId = item.requestId, busyWaiting[item.id] == nil else { return }
+        busyWaiting[item.id] = busyKey
+        waitingErrors[item.id] = nil
+        Task {
+            do {
+                try await model.answerBoardRequest(
+                    sessionKey: item.sessionKey,
+                    requestId: requestId,
+                    decision: decision,
+                    answers: answers
+                )
+            } catch {
+                waitingErrors[item.id] = CliAgentsModel.answerErrorText(error)
+                if CoreError.wrap(error).code == "not_found" {
+                    await model.refreshBoard()
+                }
+            }
+            busyWaiting[item.id] = nil
         }
     }
 

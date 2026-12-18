@@ -69,6 +69,131 @@ public enum CliBoardTab: String, Sendable, Hashable, CaseIterable {
     }
 }
 
+public enum CliBoardWaitingKind: String, Codable, Sendable, Hashable, CaseIterable {
+    case request
+    case decide
+    case error
+}
+
+/// One online, visible session waiting on the user in `GET /api/cli-agents/board`.
+public struct CliBoardWaitingItem: Sendable, Hashable, Identifiable, Decodable {
+    public var id: String
+    public var sessionKey: CliSessionKey
+    public var sessionTitle: String
+    public var kind: CliBoardWaitingKind
+    /// Verbatim prompt/summary shown to the user: tool + summary, first question, dispatch question, or error summary.
+    public var text: String
+    /// Core epoch ms when the item started waiting.
+    public var since: Int
+    /// Present when `kind == .request` is backed by a pending request in `hub.requests`.
+    public var requestId: String?
+    public var requestKind: CliRequestKind?
+    public var tool: String?
+    /// Untruncated first question text (used as the key for `POST /api/cli-agents/answer`).
+    public var question: String?
+    /// Preset option labels of the first question when `requestKind == .question`.
+    public var options: [String]
+    /// True when a `question` request has exactly one single-select question with preset options.
+    public var singleChoice: Bool
+    /// Bot dispatch id when `kind == .decide`.
+    public var dispatchId: String?
+
+    public var kindLabel: String {
+        switch kind {
+        case .decide: "待你决定"
+        case .error: "出错"
+        case .request:
+            switch requestKind {
+            case .permission: "待审批"
+            case .question: "提问"
+            case .secretFill, .secretReveal: "密钥"
+            case nil: "等你处理"
+            }
+        }
+    }
+
+    public var isPermissionRequest: Bool {
+        kind == .request && requestKind == .permission && !(requestId?.isEmpty ?? true)
+    }
+
+    public var isSingleChoiceQuestion: Bool {
+        kind == .request && requestKind == .question && singleChoice
+            && !(requestId?.isEmpty ?? true) && !(question?.isEmpty ?? true) && !options.isEmpty
+    }
+
+    public var isSecretRequest: Bool {
+        kind == .request && (requestKind == .secretFill || requestKind == .secretReveal)
+    }
+
+    public init(
+        id: String,
+        sessionKey: CliSessionKey,
+        sessionTitle: String = "",
+        kind: CliBoardWaitingKind,
+        text: String,
+        since: Int = 0,
+        requestId: String? = nil,
+        requestKind: CliRequestKind? = nil,
+        tool: String? = nil,
+        question: String? = nil,
+        options: [String] = [],
+        singleChoice: Bool = false,
+        dispatchId: String? = nil
+    ) {
+        self.id = id
+        self.sessionKey = sessionKey
+        self.sessionTitle = sessionTitle
+        self.kind = kind
+        self.text = text
+        self.since = max(0, since)
+        self.requestId = requestId
+        self.requestKind = requestKind
+        self.tool = tool
+        self.question = question
+        self.options = options
+        self.singleChoice = singleChoice && requestKind == .question && !(question?.isEmpty ?? true) && !options.isEmpty
+        self.dispatchId = dispatchId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, sessionKey, sessionTitle, kind, text, since, requestId, requestKind, tool, question, options, singleChoice, dispatchId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = (try c.decode(String.self, forKey: .id)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawKey = (try c.decode(String.self, forKey: .sessionKey)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = (try c.decode(String.self, forKey: .text)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawId.isEmpty, rawKey.split(separator: ":").count == 3, !rawText.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "invalid board waiting item")
+        }
+        kind = try c.decode(CliBoardWaitingKind.self, forKey: .kind)
+        id = String(rawId.prefix(200))
+        sessionKey = rawKey
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .sessionTitle))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessionTitle = rawTitle.map { String($0.prefix(200)) } ?? ""
+        text = String(rawText.prefix(CliBoard.waitingTextMax))
+        since = max(0, (try? c.decodeIfPresent(Int.self, forKey: .since)) ?? 0)
+        let rawReqId = (try? c.decodeIfPresent(String.self, forKey: .requestId))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        requestId = rawReqId?.isEmpty == false ? String(rawReqId!.prefix(128)) : nil
+        requestKind = try? c.decodeIfPresent(CliRequestKind.self, forKey: .requestKind)
+        let rawTool = (try? c.decodeIfPresent(String.self, forKey: .tool))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        tool = rawTool?.isEmpty == false ? String(rawTool!.prefix(200)) : nil
+        let rawQuestion = try? c.decodeIfPresent(String.self, forKey: .question)
+        if let rawQuestion, !rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            question = rawQuestion
+        } else {
+            question = nil
+        }
+        options = ((try? c.decodeIfPresent(LossyList<String>.self, forKey: .options))?.values ?? [])
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let rawSingle = (try? c.decodeIfPresent(Bool.self, forKey: .singleChoice)) ?? false
+        singleChoice = rawSingle && requestKind == .question && question != nil && !options.isEmpty
+        let rawDispatchId = (try? c.decodeIfPresent(String.self, forKey: .dispatchId))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        dispatchId = rawDispatchId?.isEmpty == false ? String(rawDispatchId!.prefix(128)) : nil
+    }
+}
+
 /// One Bot dispatch entry in `GET /api/cli-agents/board`.
 public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
@@ -333,28 +458,39 @@ public struct CliBoard: Sendable, Equatable, Decodable {
     public static let recentMs = 24 * 60 * 60 * 1000
     public static let maxDispatches = 50
     public static let maxRuns = 20
+    public static let maxWaiting = 30
     public static let noteMax = 200
-    public static let empty = CliBoard(dispatches: [], runs: [], at: 0)
+    public static let waitingTextMax = 1000
+    public static let empty = CliBoard(dispatches: [], runs: [], waiting: [], at: 0)
 
     public var dispatches: [CliBoardDispatch]
     public var runs: [CliBoardRun]
+    /// Online, visible sessions currently waiting on the user; newest `since` first.
+    public var waiting: [CliBoardWaitingItem]
     /// Core's clock (epoch ms) when the board was read.
     public var at: Int
 
-    public init(dispatches: [CliBoardDispatch] = [], runs: [CliBoardRun] = [], at: Int = 0) {
+    public init(
+        dispatches: [CliBoardDispatch] = [],
+        runs: [CliBoardRun] = [],
+        waiting: [CliBoardWaitingItem] = [],
+        at: Int = 0
+    ) {
         self.dispatches = dispatches
         self.runs = runs
+        self.waiting = waiting
         self.at = max(0, at)
     }
 
     enum CodingKeys: String, CodingKey {
-        case dispatches, runs, at
+        case dispatches, runs, waiting, at
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         dispatches = (try? c.decodeIfPresent(LossyList<CliBoardDispatch>.self, forKey: .dispatches))?.values ?? []
         runs = (try? c.decodeIfPresent(LossyList<CliBoardRun>.self, forKey: .runs))?.values ?? []
+        waiting = Array(((try? c.decodeIfPresent(LossyList<CliBoardWaitingItem>.self, forKey: .waiting))?.values ?? []).prefix(Self.maxWaiting))
         at = max(0, (try? c.decodeIfPresent(Int.self, forKey: .at)) ?? 0)
     }
 
@@ -456,5 +592,118 @@ public struct CliBoard: Sendable, Equatable, Decodable {
         if diff < 3_600_000 { return "\(diff / 60_000) 分钟前" }
         if diff < 86_400_000 { return "\(diff / 3_600_000) 小时前" }
         return "\(diff / 86_400_000) 天前"
+    }
+}
+
+/// Pure state & UserDefaults persistence for 1-hour "稍后" snoozing of waiting items,
+/// isolated per account scope (`nexbot.cliBoardSnooze:<coreId>`).
+public enum CliBoardWaitingSnooze {
+    public static let storageKey = "nexbot.cliBoardSnooze"
+    public static let durationMs = 60 * 60 * 1000
+    public static let maxEntries = 200
+
+    public struct Entry: Codable, Sendable, Equatable {
+        public var until: Int
+        public var sig: String
+
+        public init(until: Int, sig: String) {
+            self.until = until
+            self.sig = sig
+        }
+    }
+
+    public static func storageKey(scope: String?) -> String {
+        let trimmed = scope?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? storageKey : "\(storageKey):\(trimmed)"
+    }
+
+    public static func signature(for item: CliBoardWaitingItem) -> String {
+        let parts: [String] = [
+            item.id,
+            item.sessionKey,
+            item.kind.rawValue,
+            item.requestId ?? "",
+            item.requestKind?.rawValue ?? "",
+            item.tool ?? "",
+            item.dispatchId ?? "",
+            item.question ?? "",
+            item.options.joined(separator: "\u{1F}"),
+            item.singleChoice ? "1" : "0",
+            item.text,
+            String(item.since),
+        ]
+        return parts.joined(separator: "\u{1E}")
+    }
+
+    public static func prune(_ entries: [String: Entry], now nowMs: Int) -> [String: Entry] {
+        var live = entries.filter { !$0.key.isEmpty && $0.value.until > nowMs }
+        if live.count > maxEntries {
+            let kept = live.sorted { $0.value.until > $1.value.until }.prefix(maxEntries)
+            live = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        return live
+    }
+
+    public static func isSnoozed(_ item: CliBoardWaitingItem, in entries: [String: Entry], now nowMs: Int) -> Bool {
+        guard let entry = entries[item.id], entry.until > nowMs else { return false }
+        return entry.sig == signature(for: item)
+    }
+
+    public static func snooze(
+        _ item: CliBoardWaitingItem,
+        in entries: [String: Entry],
+        now nowMs: Int,
+        durationMs: Int = Self.durationMs
+    ) -> [String: Entry] {
+        var next = prune(entries, now: nowMs)
+        next[item.id] = Entry(until: nowMs + durationMs, sig: signature(for: item))
+        return prune(next, now: nowMs)
+    }
+
+    public static func visible(
+        _ items: [CliBoardWaitingItem],
+        snoozed entries: [String: Entry],
+        now nowMs: Int
+    ) -> [CliBoardWaitingItem] {
+        items.filter { !isSnoozed($0, in: entries, now: nowMs) }
+    }
+
+    public static func load(
+        from defaults: UserDefaults = .standard,
+        scope: String? = nil,
+        now nowMs: Int
+    ) -> [String: Entry] {
+        let key = storageKey(scope: scope)
+        let decoded: [String: Entry]
+        if let data = defaults.data(forKey: key),
+           let parsed = try? JSONDecoder().decode([String: Entry].self, from: data) {
+            decoded = parsed
+        } else if let text = defaults.string(forKey: key),
+                  let data = text.data(using: .utf8),
+                  let parsed = try? JSONDecoder().decode([String: Entry].self, from: data) {
+            decoded = parsed
+        } else {
+            return [:]
+        }
+        let cleaned = prune(decoded, now: nowMs)
+        if cleaned.count != decoded.count {
+            save(cleaned, to: defaults, scope: scope, now: nowMs)
+        }
+        return cleaned
+    }
+
+    public static func save(
+        _ entries: [String: Entry],
+        to defaults: UserDefaults = .standard,
+        scope: String? = nil,
+        now nowMs: Int
+    ) {
+        let key = storageKey(scope: scope)
+        let cleaned = prune(entries, now: nowMs)
+        if cleaned.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(cleaned) {
+            defaults.set(data, forKey: key)
+        }
     }
 }

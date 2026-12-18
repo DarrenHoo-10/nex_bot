@@ -170,7 +170,10 @@ export class CliAgentRoutes {
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
           case "/api/cli-agents/supervision": return this.supervision();
-          case "/api/cli-agents/board": return { status: 200, body: readBoard(this.store) };
+          case "/api/cli-agents/board": return {
+            status: 200,
+            body: readBoard(this.store, Date.now(), { hub: this.hub, attention: this.extras.attention }),
+          };
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);

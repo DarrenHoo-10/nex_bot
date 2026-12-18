@@ -739,7 +739,8 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                 />
               ) : !review && selection === "tasks" ? (
                 <TaskBoard stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={select}
-                  onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>} />
+                  onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>}
+                  storageScope={accountScope} onAnswerRequest={answer} />
               ) : canViewTimeline && selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : paneSession ? (() => {

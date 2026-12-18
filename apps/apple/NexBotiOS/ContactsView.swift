@@ -333,7 +333,7 @@ struct ContactsView: View {
                 .navigationTitle("时间线")
                 .navigationBarTitleDisplayMode(.inline)
             } else if agentBoard {
-                AgentTaskBoardView(model: agents) { key in
+                AgentTaskBoardView(model: agents, storageScope: workspace.sync?.coreId) { key in
                     agentBoard = false
                     agents.select(key)
                 }

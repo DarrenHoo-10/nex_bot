@@ -1,11 +1,39 @@
 // Task overview ("任务") of the Agent area: Bot dispatches and collaboration runs in one list.
 // `GET /api/cli-agents/board` answers a `CliBoard`; owner-only like the other cli-agents routes.
 // Pure TypeScript with no Node or DOM APIs so Core and the Web UI share it.
-import type { CliSessionKey } from "./cli-agents.ts";
+import type { CliRequestKind, CliSessionKey } from "./cli-agents.ts";
 import type { CliTeamRunStatus } from "./cli-team.ts";
 
 export type CliBoardDispatchStatus = "running" | "reviewing" | "needs_user" | "accepted" | "cancelled";
 export type CliBoardTaskStatus = "waiting" | "ready" | "running" | "succeeded" | "failed" | "blocked" | "cancelled";
+export type CliBoardWaitingKind = "request" | "decide" | "error";
+
+/** One online, visible session waiting on the user: pending request card, dispatch decision, or unseen turn error. */
+export interface CliBoardWaitingItem {
+  /** Stable id for this waiting item; changes when a new request or dispatch replaces it. */
+  id: string;
+  sessionKey: CliSessionKey;
+  sessionTitle: string;
+  kind: CliBoardWaitingKind;
+  /** Verbatim summary/prompt for the user: tool + summary, first question, dispatch question, or error summary. */
+  text: string;
+  /** Core epoch ms when the item started waiting. */
+  since: number;
+  /** Present when `kind === "request"` is backed by a pending request in `hub.requests`. */
+  requestId?: string;
+  /** Pending request kind (`permission`, `question`, `secret-fill`, `secret-reveal`). */
+  requestKind?: CliRequestKind;
+  /** Tool name of a pending request. */
+  tool?: string;
+  /** Untruncated first question text (used as the key when answering a single-choice question inline). */
+  question?: string;
+  /** Preset option labels of the first question when `requestKind === "question"`. */
+  options?: string[];
+  /** True when a `question` request has exactly one single-select question with preset options. */
+  singleChoice?: boolean;
+  /** Bot dispatch id when `kind === "decide"`. */
+  dispatchId?: string;
+}
 
 /** Open dispatches always; accepted and cancelled ones while they ended within `BOARD_RECENT_MS`. */
 export interface CliBoardDispatch {
@@ -62,6 +90,8 @@ export interface CliBoard {
   dispatches: CliBoardDispatch[];
   /** live first, then ended; newest first within each */
   runs: CliBoardRun[];
+  /** online, visible sessions currently waiting on the user; newest `since` first, capped at `BOARD_MAX_WAITING` */
+  waiting?: CliBoardWaitingItem[];
   /** Core's clock when the board was read */
   at: number;
 }
@@ -69,4 +99,6 @@ export interface CliBoard {
 export const BOARD_RECENT_MS = 24 * 60 * 60 * 1000;
 export const BOARD_MAX_DISPATCHES = 50;
 export const BOARD_MAX_RUNS = 20;
+export const BOARD_MAX_WAITING = 30;
 export const BOARD_NOTE_MAX = 200;
+export const BOARD_WAITING_TEXT_MAX = 1000;

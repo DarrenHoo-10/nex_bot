@@ -3,9 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CliAttentionView, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents.ts";
 import {
   BOARD_MAX_DISPATCHES,
   BOARD_MAX_RUNS,
+  BOARD_MAX_WAITING,
   BOARD_NOTE_MAX,
   BOARD_RECENT_MS,
   type CliBoard,
@@ -16,7 +18,7 @@ import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import { ClientIdentity } from "../clients.ts";
 import { createPersonalApp } from "../index.ts";
 import { CoreStore, hash } from "../store.ts";
-import { readBoard } from "./board.ts";
+import { readBoard, type BoardWaitingSources } from "./board.ts";
 import type { CliAgentHub } from "./hub.ts";
 import { CliAgentRoutes } from "./routes.ts";
 
@@ -843,6 +845,300 @@ describe("readBoard", () => {
     expect("note" in byId.get("t10")!).toBe(false);
     expect(byId.get("t11")?.after).toEqual(["t10"]);
     expect(byId.get("t11")?.note).toBe("前置任务「已取消前置」已取消");
+  });
+
+  it("aggregates waiting items from requests, decide dispatches, and unseen errors while filtering offline/hidden/archived/deleted sessions", () => {
+    const store = createStore();
+    const makeSession = (key: CliSessionKey, overrides: Partial<CliSessionView> = {}): CliSessionView => {
+      const [deviceId, engine, nativeId] = key.split(":") as [string, CliSessionView["engine"], string];
+      return {
+        key,
+        deviceId,
+        engine,
+        nativeId,
+        configDir: "/cfg",
+        cwd: "/repo",
+        title: `会话 ${nativeId}`,
+        state: "idle",
+        lastActivityAt: NOW - 1_000,
+        hidden: false,
+        online: true,
+        ...overrides,
+      };
+    };
+
+    const kPerm: CliSessionKey = "dev-1:claude:perm";
+    const kSingleQ: CliSessionKey = "dev-1:claude:single-q";
+    const kMultiQ: CliSessionKey = "dev-1:claude:multi-q";
+    const kSecret: CliSessionKey = "dev-1:claude:secret";
+    const kBareWait: CliSessionKey = "dev-1:codex:bare-wait";
+    const kDecide: CliSessionKey = "dev-1:claude:decide";
+    const kError: CliSessionKey = "dev-1:agy:error";
+    const kOffline: CliSessionKey = "dev-2:claude:offline";
+    const kHidden: CliSessionKey = "dev-1:claude:hidden";
+    const kNativeArchived: CliSessionKey = "dev-1:claude:native-archived";
+    const kWbArchived: CliSessionKey = "dev-1:claude:wb-archived";
+    const kWbDeleted: CliSessionKey = "dev-1:claude:wb-deleted";
+    const kLeadHeld: CliSessionKey = "dev-1:claude:lead-held";
+
+    // Workbench rename on kPerm, archived on kWbArchived, soft-deleted on kWbDeleted.
+    store.insert("cli_agent_workbench", {
+      id: "wb-perm",
+      session_key: kPerm,
+      device_id: "dev-1",
+      engine: "claude",
+      cwd: "/repo",
+      parent_id: null,
+      kind: "main",
+      title: "生产发布脚本",
+      archived: 0,
+      deleted_at: null,
+      version: 1,
+      created_at: NOW - 10_000,
+      updated_at: NOW - 5_000,
+    });
+    store.insert("cli_agent_workbench", {
+      id: "wb-arch",
+      session_key: kWbArchived,
+      device_id: "dev-1",
+      engine: "claude",
+      cwd: "/repo",
+      parent_id: null,
+      kind: "main",
+      title: "已归档",
+      archived: 1,
+      deleted_at: null,
+      version: 1,
+      created_at: NOW - 10_000,
+      updated_at: NOW - 5_000,
+    });
+    store.insert("cli_agent_workbench", {
+      id: "wb-del",
+      session_key: kWbDeleted,
+      device_id: "dev-1",
+      engine: "claude",
+      cwd: "/repo",
+      parent_id: null,
+      kind: "main",
+      title: "已删除",
+      archived: 0,
+      deleted_at: NOW - 2_000,
+      version: 1,
+      created_at: NOW - 10_000,
+      updated_at: NOW - 2_000,
+    });
+
+    const sessions: CliSessionView[] = [
+      makeSession(kPerm, { state: "waiting" }),
+      makeSession(kSingleQ, { state: "waiting" }),
+      makeSession(kMultiQ, { state: "waiting" }),
+      makeSession(kSecret, { state: "waiting" }),
+      makeSession(kBareWait, { state: "waiting", waitingFor: "等待终端输入确认" }),
+      makeSession(kDecide, { state: "idle" }),
+      makeSession(kError, { state: "idle" }),
+      makeSession(kOffline, { online: false, state: "waiting" }),
+      makeSession(kHidden, { hidden: true, state: "waiting" }),
+      makeSession(kNativeArchived, { archived: true, state: "waiting" }),
+      makeSession(kWbArchived, { state: "waiting" }),
+      makeSession(kWbDeleted, { state: "waiting" }),
+      makeSession(kLeadHeld, { state: "idle" }),
+    ];
+
+    const requests: CliRequestView[] = [
+      {
+        id: "req-perm",
+        key: kPerm,
+        kind: "permission",
+        tool: "Bash",
+        summary: "git push origin main",
+        createdAt: NOW - 1_000,
+        expiresAt: NOW + 60_000,
+      },
+      {
+        id: "req-expired",
+        key: kPerm,
+        kind: "permission",
+        tool: "Bash",
+        summary: "stale command",
+        createdAt: NOW - 2_000,
+        expiresAt: NOW - 1,
+      },
+      {
+        id: "req-single-q",
+        key: kSingleQ,
+        kind: "question",
+        tool: "AskUserQuestion",
+        summary: "选择部署方式",
+        questions: [{
+          question: "选择哪个环境部署？",
+          options: [{ label: "灰度" }, { label: "生产" }],
+        }],
+        createdAt: NOW - 2_000,
+        expiresAt: NOW + 60_000,
+      },
+      {
+        id: "req-multi-q",
+        key: kMultiQ,
+        kind: "question",
+        tool: "AskUserQuestion",
+        summary: "多个配置问题",
+        questions: [
+          { question: "要启用哪些特性？", options: [{ label: "缓存" }, { label: "压缩" }], multiSelect: true },
+          { question: "超时时间？", options: [{ label: "30s" }] },
+        ],
+        createdAt: NOW - 3_000,
+        expiresAt: NOW + 60_000,
+      },
+      {
+        id: "req-secret",
+        key: kSecret,
+        kind: "secret-fill",
+        tool: "nexbot:secret:fill",
+        summary: "需要填写 NPM_TOKEN",
+        createdAt: NOW - 4_000,
+        expiresAt: NOW + 60_000,
+      },
+      {
+        id: "req-offline",
+        key: kOffline,
+        kind: "permission",
+        tool: "Bash",
+        summary: "ls",
+        createdAt: NOW - 500,
+        expiresAt: NOW + 60_000,
+      },
+      {
+        id: "req-wb-archived",
+        key: kWbArchived,
+        kind: "permission",
+        tool: "Bash",
+        summary: "ls",
+        createdAt: NOW - 500,
+        expiresAt: NOW + 60_000,
+      },
+    ];
+
+    const attentionViews: CliAttentionView[] = [
+      { key: kPerm, phase: "needs_you", rank: 10, counted: true, since: NOW - 1_500 },
+      { key: kBareWait, phase: "needs_you", rank: 10, counted: true, since: NOW - 5_000 },
+      {
+        key: kDecide,
+        phase: "decide",
+        rank: 11,
+        counted: true,
+        since: NOW - 6_000,
+        dispatch: { id: "d-decide-1", botId: "b1", title: "重构权限", status: "needs_user", reworkCount: 0, question: "是否兼容旧 token？", doneWhen: [] },
+      },
+      { key: kError, phase: "error", rank: 0, counted: true, since: NOW - 7_000, error: "API usage limit reached" },
+      { key: kOffline, phase: "error", rank: 0, counted: true, since: NOW - 100, error: "offline error" },
+      { key: kWbDeleted, phase: "error", rank: 0, counted: true, since: NOW - 100, error: "deleted error" },
+      { key: kLeadHeld, phase: "needs_you", rank: 10, counted: true, since: NOW - 100 },
+    ];
+
+    const sources: BoardWaitingSources = {
+      hub: {
+        visibleSessions: () => sessions,
+        requests: () => requests,
+      },
+      attention: {
+        snapshot: () => ({ sessions: attentionViews, needsYou: attentionViews.length, unread: 0 }),
+      },
+    };
+
+    const board = readBoard(store, NOW, sources);
+    expect(board.waiting?.map((item) => item.id)).toEqual([
+      "request:req-perm",
+      "request:req-single-q",
+      "request:req-multi-q",
+      "request:req-secret",
+      `waiting:${kBareWait}`,
+      "decide:d-decide-1",
+      `error:${kError}`,
+    ]);
+
+    const byId = new Map(board.waiting!.map((item) => [item.id, item]));
+    expect(byId.get("request:req-perm")).toMatchObject({
+      sessionKey: kPerm,
+      sessionTitle: "生产发布脚本",
+      kind: "request",
+      requestId: "req-perm",
+      requestKind: "permission",
+      tool: "Bash",
+      text: "Bash：git push origin main",
+      since: NOW - 1_000,
+    });
+    expect(byId.get("request:req-single-q")).toMatchObject({
+      kind: "request",
+      requestKind: "question",
+      question: "选择哪个环境部署？",
+      options: ["灰度", "生产"],
+      singleChoice: true,
+      text: "选择哪个环境部署？",
+    });
+    expect(byId.get("request:req-multi-q")).toMatchObject({
+      kind: "request",
+      requestKind: "question",
+      question: "要启用哪些特性？",
+      options: ["缓存", "压缩"],
+      text: "要启用哪些特性？",
+    });
+    expect(byId.get("request:req-multi-q")?.singleChoice).toBeUndefined();
+    expect(byId.get("request:req-secret")).toMatchObject({
+      kind: "request",
+      requestKind: "secret-fill",
+      text: "需要填写 NPM_TOKEN",
+    });
+    expect(byId.get(`waiting:${kBareWait}`)).toMatchObject({
+      kind: "request",
+      text: "等待终端输入确认",
+      since: NOW - 5_000,
+    });
+    expect(byId.get("decide:d-decide-1")).toMatchObject({
+      kind: "decide",
+      dispatchId: "d-decide-1",
+      text: "是否兼容旧 token？",
+      since: NOW - 6_000,
+    });
+    expect(byId.get(`error:${kError}`)).toMatchObject({
+      kind: "error",
+      text: "API usage limit reached",
+      since: NOW - 7_000,
+    });
+  });
+
+  it("sorts waiting items by since descending and caps at BOARD_MAX_WAITING", () => {
+    const store = createStore();
+    const total = BOARD_MAX_WAITING + 8;
+    const sessions: CliSessionView[] = Array.from({ length: total }, (_, idx) => ({
+      key: `dev-1:claude:s-${idx}` as CliSessionKey,
+      deviceId: "dev-1",
+      engine: "claude",
+      nativeId: `s-${idx}`,
+      configDir: "/cfg",
+      cwd: "/repo",
+      title: `会话 ${idx}`,
+      state: "idle",
+      lastActivityAt: NOW - idx * 100,
+      hidden: false,
+      online: true,
+    }));
+    const attentionViews: CliAttentionView[] = sessions.map((s, idx) => ({
+      key: s.key,
+      phase: "error",
+      rank: 0,
+      counted: true,
+      since: NOW - (total - idx) * 1_000,
+      error: `错误 ${idx}`,
+    }));
+
+    const board = readBoard(store, NOW, {
+      hub: { visibleSessions: () => sessions, requests: () => [] },
+      attention: { snapshot: () => ({ sessions: attentionViews, needsYou: total, unread: 0 }) },
+    });
+
+    expect(board.waiting).toHaveLength(BOARD_MAX_WAITING);
+    expect(board.waiting![0]?.id).toBe(`error:dev-1:claude:s-${total - 1}`);
+    expect(board.waiting![BOARD_MAX_WAITING - 1]?.id).toBe(`error:dev-1:claude:s-${total - BOARD_MAX_WAITING}`);
   });
 });
 
