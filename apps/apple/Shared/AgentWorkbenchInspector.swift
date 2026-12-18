@@ -4,47 +4,35 @@ import AppKit
 import SwiftUI
 import NexClientKit
 
-/// Right-hand inspector tabs of the NexAgent workbench: Git workspace info, side chats and execution details.
+/// Right-hand inspector modes of the NexAgent workbench on iPad/Mac: side chats and execution details.
+/// Workspace info (`Git 工作区`) uses `AgentSessionInfoCard` as a top-right floating card matching Android/Web.
 enum AgentWorkbenchTab: String, CaseIterable, Identifiable {
-    case git = "信息"
     case sideChats = "侧聊"
     case execution = "执行详情"
     var id: String { rawValue }
     var icon: String {
         switch self {
-        case .git: "arrow.triangle.branch"
         case .sideChats: "bubble.left.and.bubble.right"
         case .execution: "clock.arrow.circlepath"
         }
     }
 }
 
-/// Collapsible right-hand inspector for a NexAgent session (Git status & live activity, side chats, execution details).
+/// Right-hand side pane for execution details or existing side chats on iPad/Mac (no notes, no standalone workspace tabs).
 struct AgentWorkbenchInspector: View {
     let model: CliAgentsModel
     let session: CliSession
     @Binding var tab: AgentWorkbenchTab
     @Binding var sideChatPrefill: String?
     var executionTarget: CliAgentsModel.ExecutionTarget? = nil
-    var onOpenTerminal: (() -> Void)? = nil
     let onClose: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                ForEach(AgentWorkbenchTab.allCases.filter { $0 != .execution || executionTarget != nil }) { item in
-                    Button { tab = item } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: item.icon).font(.system(size: 11))
-                            Text(item.rawValue).font(Theme.font(12, weight: tab == item ? .semibold : .regular))
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 5)
-                        .foregroundStyle(tab == item ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                        .background(tab == item ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                Label(tab.rawValue, systemImage: tab.icon)
+                    .font(Theme.font(13, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
@@ -59,8 +47,6 @@ struct AgentWorkbenchInspector: View {
 
             Group {
                 switch tab {
-                case .git:
-                    AgentGitInfoPane(model: model, session: session, onOpenTerminal: onOpenTerminal)
                 case .sideChats:
                     AgentSideChatsPane(model: model, session: session, prefill: $sideChatPrefill)
                 case .execution:
@@ -77,19 +63,25 @@ struct AgentWorkbenchInspector: View {
     }
 }
 
-// MARK: - Git Info & Live Activity Pane
+// MARK: - Top-Right Floating Session Info Card (aligned with Android/Web SessionInfoCard)
 
-private struct AgentGitInfoPane: View {
+struct AgentSessionInfoCard: View {
     let model: CliAgentsModel
     let session: CliSession
+    var canOpenTerminal = false
     var onOpenTerminal: (() -> Void)? = nil
+    var onAfterOpenFile: (() -> Void)? = nil
+
     @State private var summary: CliSessionSummary?
     private struct SummaryQuery: Equatable { let key: String; let revision: Int }
     @State private var summaryKey: String?
     @State private var git: CliGitInfo?
     @State private var loading = false
     @State private var error = ""
-    @State private var filesExpanded = true
+    @State private var filesExpanded = false
+    @State private var todosExpanded = true
+    @State private var agentsExpanded = false
+    @State private var jobsExpanded = false
     @Environment(\.agentOpenFile) private var openFile
 
     private struct ActivityScope: Equatable {
@@ -183,165 +175,19 @@ private struct AgentGitInfoPane: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if let summary, summaryKey == session.key {
-                    VStack(alignment:.leading,spacing:5) {
-                        Text("会话摘要").font(.subheadline.bold())
-                        Text(summary.lines.joined(separator:"\n")).font(.caption)
-                    }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
-                        .background(Theme.nexAgentSurface, in:RoundedRectangle(cornerRadius:10))
-                }
-                if let onOpenTerminal, CliSessions.canAttach(session) || model.workbenchMeta[session.key]?.hasPendingHandoff == true {
-                    Button(action: onOpenTerminal) {
-                        HStack(spacing: 7) {
-                            Image(systemName: "terminal").font(.system(size: 13, weight: .semibold))
-                            Text("打开远程终端").font(Theme.font(13, weight: .semibold))
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).opacity(0.7)
-                        }
-                        .foregroundStyle(Theme.nexAgentAccent)
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentAccent.opacity(0.32)))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                HStack {
-                    Label("Git 工作区", systemImage: "arrow.triangle.branch")
-                        .font(Theme.font(13, weight: .semibold))
-                        .foregroundStyle(Theme.nexAgentInk)
-                    Spacer()
-                    Button { Task { await load() } } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.nexAgentMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(loading)
-                    .help("刷新 Git 状态")
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Text("设备").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-                        Circle()
-                            .fill(deviceOnline ? Theme.success : Theme.offline)
-                            .frame(width: 7, height: 7)
-                        Text(deviceName.isEmpty ? "—" : deviceName)
-                            .font(Theme.font(12.5, weight: .medium))
-                            .foregroundStyle(Theme.nexAgentInk)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(deviceName)
-                        if !deviceOnline {
-                            Text("离线")
-                                .font(.caption)
-                                .foregroundStyle(Theme.nexAgentMuted)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    infoRow(label: "运行工具", value: agentName(session.engine))
-                    AgentInspectorAccountRow(model: model, session: session)
-                    infoRow(label: "目录", value: CliSessions.folderLabel(session.cwd), help: session.cwd)
-                    HStack(spacing: 6) {
-                        Text("分支").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-                        Text(branchName).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                        if let head = git?.head, !head.isEmpty {
-                            Text(head).font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4))
-                        }
-                    }
-                    infoRow(label: "工作树", value: worktreeLabel, help: git?.worktree ?? session.cwd)
-                }
-                .padding(10)
-                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.nexAgentBorder))
-
-                if loading {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("正在读取 Git 状态…").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    }
-                } else if !error.isEmpty {
-                    Text(error).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                } else if let git {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Button { filesExpanded.toggle() } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: filesExpanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                Text("更改").font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                                Text("\(git.files.count) 个文件").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                                Spacer()
-                                if let added = git.added { Text("+\(added)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.success) }
-                                if let removed = git.removed { Text("−\(removed)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.danger) }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if filesExpanded {
-                            if git.files.isEmpty {
-                                Text("工作树干净").font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 2)
-                            } else {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(git.files, id: \.self) { file in
-                                        // Git lists paths from the top of the working tree
-                                        let resolvedPath = CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file)
-                                        Button { openFile?.open(CliFileRef(path: resolvedPath)) } label: {
-                                            Text(file)
-                                                .font(.system(size: 11.5, design: .monospaced))
-                                                .foregroundStyle(Theme.nexAgentInk)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(openFile == nil)
-                                        .help(file)
-                                        #if os(macOS)
-                                        .contextMenu {
-                                            Button {
-                                                NSPasteboard.general.clearContents()
-                                                NSPasteboard.general.setString(resolvedPath, forType: .string)
-                                            } label: {
-                                                Label("复制链接", systemImage: "link")
-                                            }
-                                        }
-                                        #endif
-                                    }
-                                }
-                                .padding(.top, 4)
-                            }
-                        }
-                    }
-                    .padding(10)
-                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.nexAgentBorder))
-                }
-
-                let visibleActivity = activity
-                if !visibleActivity.todos.isEmpty {
-                    activityCard(title: "待办", symbol: "checklist", entries: visibleActivity.todos)
-                }
-                if !visibleActivity.agents.isEmpty {
-                    activityCard(title: "子代理", symbol: "person.2", entries: visibleActivity.agents)
-                }
-                if !visibleActivity.jobs.isEmpty {
-                    activityCard(title: "后台任务", symbol: "bolt.horizontal", entries: visibleActivity.jobs)
-                }
+        ViewThatFits(in: .vertical) {
+            cardContent
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                cardContent
             }
-            .padding(12)
         }
+        .background(Theme.nexAgentSurface)
+        .agentFileLinks(model: model, key: session.key)
         .task(id: session.key) { await load() }
         .onChange(of: latestActivity, initial: true) { _, query in watchActivity(query) }
         .onDisappear { watchActivity(nil) }
-        .task(id: SummaryQuery(key:session.key, revision:model.summarySettingsRevision)) {
+        .task(id: SummaryQuery(key: session.key, revision: model.summarySettingsRevision)) {
             var enabled = false
             while !Task.isCancelled {
                 do {
@@ -365,48 +211,355 @@ private struct AgentGitInfoPane: View {
         }
     }
 
-    private func activityCard(title: String, symbol: String, entries: [CliSessionActivity.Entry]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("\(title) (\(entries.count))", systemImage: symbol)
-                .font(Theme.font(12.5, weight: .semibold))
-                .foregroundStyle(Theme.nexAgentInk)
-            ForEach(entries) { entry in
-                HStack(alignment: .top, spacing: 6) {
-                    if entry.state == "已完成" {
-                        ZStack {
-                            Circle().fill(Theme.done)
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(Theme.onDone)
-                        }
-                        .frame(width: 14, height: 14)
-                        .padding(.top, 1)
-                    }
-                    Text(entry.title)
-                        .font(.caption)
-                        .foregroundStyle(entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentInk)
-                        .strikethrough(entry.state == "已完成")
-                        .lineLimit(2)
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let summary, summaryKey == session.key {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("会话摘要")
+                        .font(Theme.font(14, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentInk)
+                    Text(summary.lines.joined(separator: "\n"))
+                        .font(Theme.font(12.5))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(15)
+                Divider().overlay(Theme.nexAgentBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 16, alignment: .center)
+                    Text("Git 工作区")
+                        .font(Theme.font(14, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentInk)
                     Spacer(minLength: 4)
-                    Text(entry.state)
-                        .font(Theme.font(10, weight: .medium))
-                        .foregroundStyle(entry.state == "失败" ? Theme.danger : entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentAccent)
-                        .padding(.horizontal, 6).padding(.vertical, 1.5)
-                        .background((entry.state == "失败" ? Theme.danger : entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentAccent).opacity(0.12), in: Capsule())
+                    Text(agentName(session.engine))
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                    Button { Task { await load() } } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .rotationEffect(.degrees(loading ? 360 : 0))
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(loading)
+                    .help(loading ? "正在读取…" : "刷新 Git 状态")
+                    .accessibilityLabel("刷新 Git 状态")
+                }
+                .padding(.bottom, 10)
+
+                // 设备
+                HStack(spacing: 8) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 16, alignment: .center)
+                    Text("设备")
+                        .font(Theme.font(13))
+                        .foregroundStyle(Theme.nexAgentInk)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(deviceOnline ? Theme.success : Theme.nexAgentMuted.opacity(0.65))
+                            .frame(width: 7, height: 7)
+                        Text(deviceName.isEmpty ? "—" : deviceName)
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(deviceName)
+                    }
+                    if !deviceOnline {
+                        Text("离线")
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                    }
+                }
+                .frame(minHeight: 31)
+
+                // 账号 (only shown when > 1 accounts exist for this engine)
+                AgentInspectorAccountRow(model: model, session: session, cardStyle: true)
+
+                // 分支
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 16, alignment: .center)
+                    Text("分支")
+                        .font(Theme.font(13))
+                        .foregroundStyle(Theme.nexAgentInk)
+                    Spacer(minLength: 8)
+                    Text(branchName)
+                        .font(Theme.font(13, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let head = git?.head, !head.isEmpty {
+                        Text(head)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                    }
+                }
+                .frame(minHeight: 31)
+
+                // 工作树
+                HStack(spacing: 8) {
+                    Image(systemName: "square.3.layers.3d")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 16, alignment: .center)
+                    Text("工作树")
+                        .font(Theme.font(13))
+                        .foregroundStyle(Theme.nexAgentInk)
+                    Spacer(minLength: 8)
+                    Text(worktreeLabel)
+                        .font(Theme.font(13, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(git?.worktree ?? session.cwd)
+                }
+                .frame(minHeight: 31)
+
+                // 更改 (collapsible, default collapsed — matches Android/Web `<details className="na-diff">`)
+                if let git {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) { filesExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.text")
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .frame(width: 16, alignment: .center)
+                                Text("更改")
+                                    .font(Theme.font(13))
+                                    .foregroundStyle(Theme.nexAgentInk)
+                                Spacer(minLength: 8)
+                                Text("\(git.files.count) 个文件")
+                                    .font(Theme.font(13, weight: .medium))
+                                    .foregroundStyle(Theme.nexAgentInk)
+                                if let added = git.added {
+                                    Text("+\(added)")
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(Theme.success)
+                                }
+                                if let removed = git.removed {
+                                    Text("−\(removed)")
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(Theme.danger)
+                                }
+                            }
+                            .frame(minHeight: 31)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if filesExpanded {
+                            if git.files.isEmpty {
+                                Text("工作树干净")
+                                    .font(Theme.font(12))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .padding(.leading, 24)
+                                    .padding(.top, 2)
+                                    .padding(.bottom, 6)
+                            } else {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(git.files, id: \.self) { file in
+                                        let resolvedPath = CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file)
+                                        Button {
+                                            openFile?.open(CliFileRef(path: resolvedPath))
+                                            onAfterOpenFile?()
+                                        } label: {
+                                            Text(file)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundStyle(openFile != nil ? Theme.nexAgentAccent : Theme.nexAgentInk)
+                                                .lineLimit(2)
+                                                .truncationMode(.middle)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .padding(.vertical, 3)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(openFile == nil)
+                                        .help(file)
+                                        #if os(macOS)
+                                        .contextMenu {
+                                            Button {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(resolvedPath, forType: .string)
+                                            } label: {
+                                                Label("复制链接", systemImage: "link")
+                                            }
+                                        }
+                                        #endif
+                                    }
+                                }
+                                .padding(.leading, 22)
+                                .padding(.vertical, 4)
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .frame(width: 16, alignment: .center)
+                        Text("更改")
+                            .font(Theme.font(13))
+                            .foregroundStyle(Theme.nexAgentInk)
+                        Spacer(minLength: 8)
+                        Text(loading ? "正在读取…" : (error.isEmpty ? "—" : error))
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(minHeight: 31)
+                }
+
+                // Live activity groups (collapsible, matching Android/Web `ActivityGroup`)
+                let visibleActivity = activity
+                if !visibleActivity.todos.isEmpty || !visibleActivity.agents.isEmpty || !visibleActivity.jobs.isEmpty {
+                    Divider().overlay(Theme.nexAgentBorder)
+                        .padding(.top, 8)
+                        .padding(.bottom, 7)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        if !visibleActivity.todos.isEmpty {
+                            activityGroup(
+                                title: "待办",
+                                symbol: "checklist",
+                                entries: visibleActivity.todos,
+                                expanded: $todosExpanded,
+                                showDoneRatio: true,
+                                compact: false
+                            )
+                        }
+                        if !visibleActivity.agents.isEmpty {
+                            activityGroup(
+                                title: "子代理",
+                                symbol: "person.2",
+                                entries: visibleActivity.agents,
+                                expanded: $agentsExpanded,
+                                showDoneRatio: false,
+                                compact: false
+                            )
+                        }
+                        if !visibleActivity.jobs.isEmpty {
+                            activityGroup(
+                                title: "后台任务",
+                                symbol: "bolt.horizontal",
+                                entries: visibleActivity.jobs,
+                                expanded: $jobsExpanded,
+                                showDoneRatio: false,
+                                compact: true
+                            )
+                        }
+                    }
+                }
+
+                // Footer: 打开远程终端 (matches Android/Web `.na-info-card footer`)
+                if let onOpenTerminal {
+                    Divider().overlay(Theme.nexAgentBorder)
+                        .padding(.top, 8)
+                        .padding(.bottom, 7)
+
+                    Button(action: onOpenTerminal) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 13.5))
+                            Text("打开远程终端")
+                                .font(Theme.font(13, weight: .medium))
+                        }
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canOpenTerminal)
+                    .opacity(canOpenTerminal ? 1 : 0.55)
+                    .help(canOpenTerminal ? "连接当前会话的终端" : "当前会话没有可连接的终端")
                 }
             }
+            .padding(15)
         }
-        .padding(10)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.nexAgentBorder))
     }
 
-    private func infoRow(label: String, value: String, help: String? = nil) -> some View {
-        HStack(spacing: 6) {
-            Text(label).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-            Text(value).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
-                .help(help ?? value)
-            Spacer(minLength: 0)
+    private func activityGroup(
+        title: String,
+        symbol: String,
+        entries: [CliSessionActivity.Entry],
+        expanded: Binding<Bool>,
+        showDoneRatio: Bool,
+        compact: Bool
+    ) -> some View {
+        let doneCount = entries.filter { $0.state == "已完成" }.count
+        let countLabel = showDoneRatio ? "\(doneCount)/\(entries.count)" : "\(entries.count)"
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) { expanded.wrappedValue.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 16, alignment: .center)
+                    Text(title)
+                        .font(Theme.font(13, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentInk)
+                    Spacer(minLength: 8)
+                    Text(countLabel)
+                        .font(Theme.font(12).monospacedDigit())
+                        .foregroundStyle(Theme.nexAgentMuted)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .rotationEffect(.degrees(expanded.wrappedValue ? 180 : 0))
+                }
+                .frame(minHeight: 31)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded.wrappedValue {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(entries) { entry in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: entry.state == "已完成" ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(entry.state == "已完成" ? Theme.done : Theme.nexAgentMuted)
+                                .padding(.top, 2)
+                            Text(entry.title)
+                                .font(Theme.font(12))
+                                .foregroundStyle(entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentInk)
+                                .strikethrough(entry.state == "已完成")
+                                .lineLimit(compact ? 1 : 2)
+                                .truncationMode(.tail)
+                                .help(compact ? entry.title : "")
+                            Spacer(minLength: 6)
+                            Text(entry.state)
+                                .font(Theme.font(11))
+                                .foregroundStyle(entry.state == "失败" ? Theme.danger : entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentAccent)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .padding(.leading, 22)
+                .padding(.bottom, 6)
+            }
         }
     }
 

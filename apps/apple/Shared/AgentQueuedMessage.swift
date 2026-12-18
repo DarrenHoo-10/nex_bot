@@ -207,6 +207,7 @@ struct AgentQueueTray: View {
         let current = entry.flatMap { row in queue?.entries.first { $0.id == row.id } }
         let editingThis = entry != nil && editing?.id == entry?.id
         let writable = current.map { ["pending", "failed"].contains($0.status) && (!editingThis || editing?.version == $0.version) } ?? false
+        let withdrawable = current.map { ["pending", "failed", "uncertain"].contains($0.status) } ?? false
         let stale = editingThis && !writable && !sending
         let status = current?.status ?? (entry == nil ? "pending" : entry?.status)
 
@@ -308,9 +309,9 @@ struct AgentQueueTray: View {
                         .lineLimit(1)
                 }
 
-                if writable && !revisionActive, let current {
+                if (writable || withdrawable) && !revisionActive, let current {
                     HStack(spacing: 2) {
-                        if current.status == "pending", let steerLabel {
+                        if writable && current.status == "pending", let steerLabel {
                             Button {
                                 onSteer(current)
                             } label: {
@@ -344,39 +345,41 @@ struct AgentQueueTray: View {
                         .accessibilityLabel("撤销排队")
                         .help("撤销排队")
 
-                        Menu {
-                            Button {
-                                editing = current
-                                editedText = AgentQueuedMessage.splitAttachments(message.text).body
-                                queueError = ""
-                            } label: {
-                                Label("编辑消息", systemImage: "pencil")
-                            }
-                            if let onOpenInSide {
+                        if writable {
+                            Menu {
                                 Button {
-                                    onOpenInSide(current)
+                                    editing = current
+                                    editedText = AgentQueuedMessage.splitAttachments(message.text).body
+                                    queueError = ""
                                 } label: {
-                                    Label("在侧边聊天中打开", systemImage: "plus.bubble")
+                                    Label("编辑消息", systemImage: "pencil")
                                 }
-                            }
-                            Button(role: .destructive) {
-                                onWithdraw(current)
+                                if let onOpenInSide {
+                                    Button {
+                                        onOpenInSide(current)
+                                    } label: {
+                                        Label("在侧边聊天中打开", systemImage: "plus.bubble")
+                                    }
+                                }
+                                Button(role: .destructive) {
+                                    onWithdraw(current)
+                                } label: {
+                                    Label("关闭排队", systemImage: "text.insert")
+                                }
                             } label: {
-                                Label("关闭排队", systemImage: "text.insert")
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .frame(width: 28, height: 28)
+                                    .background(Theme.nexAgentInset.opacity(0.85), in: Circle())
                             }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 28, height: 28)
-                                .background(Theme.nexAgentInset.opacity(0.85), in: Circle())
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .disabled(sending)
+                            .accessibilityLabel("更多操作")
+                            .help("更多操作")
                         }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .disabled(sending)
-                        .accessibilityLabel("更多操作")
-                        .help("更多操作")
                     }
                 }
             }
@@ -390,7 +393,7 @@ struct AgentQueueTray: View {
         case "claimed":
             return ("投递中", false)
         case "uncertain":
-            return (codex ? "Codex 投递待确认" : "待确认", true)
+            return ("待确认", true)
         case "failed":
             if codex && entry?.errorCode == "read_only" {
                 return (entry?.errorMessage ?? "Codex 未就绪", true)

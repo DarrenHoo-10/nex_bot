@@ -6,6 +6,7 @@ import type { CodexInputBlock } from "../codex-delivery.ts";
 // generic chevron, banner, status, or previously painted prompt in scrollback.
 const EMPTY_COMPOSER = /^›(?:\s+(?:Explain this codebase|Summarize recent commits|Implement \{feature\}|Find and fix a bug in @filename|Improve documentation in @filename|Write tests for @filename|Run \/review on my current changes|Use \/skills to list available skills|Ask Codex to do anything|Ask a follow-up question|Message Codex))?$/i;
 const IDLE_STATUS = /^(?:\d{1,3}% (?:context )?left\b|(?:gpt-|o[1-9]\b|codex-)[\w.:-]*(?:\s+[^·]*)?\s+·\s+\S)/i;
+const SESSION_FOOTER = /^  NexAgent .+ · [0-9a-f]{8}$/i;
 const SHORTCUTS = /^(?:← for agents\s*·\s*)?\? for shortcuts$/i;
 const WARNING_BADGE = /(?:^|\s+)⚠\s*\d+ warnings?\s*·\s*f2 to view$/i;
 // A numbered list in the last answer is not a picker. A focused option,
@@ -14,6 +15,7 @@ const DIALOG = /^\s*›\s*\d+[.)]\s|press enter to (?:continue|confirm)|enter to
 const SELECTION = /^\s*(?:text selection|selection mode|selecting text)\b|esc to (?:exit|clear) selection|(?:ctrl\+c|enter) to copy\b/im;
 
 function idleStatus(rows: string[], cols: number): boolean {
+  if (rows.length > 1 && SESSION_FOOTER.test(rows[rows.length - 1])) rows = rows.slice(0, -1);
   if (!rows.length || rows.length > 4) return false;
   for (let i = 1; i < rows.length; i++) {
     const previous = rows[i - 1];
@@ -57,6 +59,61 @@ export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | 
   return inspectCodexComposer(screen, cols, mode).frame;
 }
 
+/** Confirms that the live Codex composer still holds the exact prompt we just pasted
+ * (e.g. when Windows ConPTY + Codex PasteBurst turns the trailing Enter into a newline),
+ * with no dialog, selection mode, or foreign draft present. */
+export function codexComposerContainsDraft(screen: string, cols: number, text: string, mode: "idle" | "working" = "idle"): boolean {
+  const lines = screen.split(/\r?\n/).map((line) => line.trimEnd());
+  while (lines.at(-1) === "") lines.pop();
+  const box = lines.findLastIndex((line) => line.startsWith("›"));
+  const bottom = lines.slice(-12).join("\n");
+  if (SELECTION.test(bottom)) return false;
+  if (DIALOG.test(bottom)) return false;
+  if (mode === "idle" && /esc to interrupt/i.test(bottom)) return false;
+  if (box < 0 || EMPTY_COMPOSER.test(lines[box])) return false;
+
+  const isShortcuts = (line: string) => SHORTCUTS.test(line.replace(WARNING_BADGE, "").trimStart());
+  const isStatusHeader = (line: string) => IDLE_STATUS.test(line.replace(WARNING_BADGE, "").trimStart());
+
+  const tailStart = Math.max(box + 1, lines.length - 5);
+  let footerAnchor = -1;
+  for (let i = lines.length - 1; i >= tailStart; i--) {
+    if (isShortcuts(lines[i]) || isStatusHeader(lines[i])) {
+      footerAnchor = i;
+      break;
+    }
+  }
+  if (footerAnchor < 0) return false;
+
+  let footerStart = footerAnchor;
+  if (isShortcuts(lines[footerAnchor])) {
+    const statusLimit = Math.max(box + 1, footerAnchor - 4);
+    for (let start = footerAnchor - 1; start >= statusLimit; start--) {
+      if (isStatusHeader(lines[start])) {
+        footerStart = start;
+        break;
+      }
+    }
+  }
+
+  // A status-like line inside a longer draft must not hide the rest of the input.
+  const footer = lines.slice(footerStart).map(line => line.replace(WARNING_BADGE, "")).filter(Boolean);
+  if (isShortcuts(footer.at(-1) ?? "")) footer.pop();
+  if (footer.length && !idleStatus(footer, cols)) return false;
+  const draftLines = lines.slice(box, footerStart);
+  const target = text.replace(/\r\n?/g, "\n").trimEnd();
+  if (!target.trim()) return false;
+  let draft = draftLines[0].replace(/^› ?/, "");
+  for (let i = 1; i < draftLines.length; i++) {
+    const line = draftLines[i];
+    if (line && !line.startsWith("  ")) return false;
+    // Only a continuation at the right margin can stand for a soft wrap.
+    const wrap = cols > 0 && draftLines[i - 1].length === cols && target[draft.length] !== "\n";
+    draft += (wrap ? "" : "\n") + line.slice(2);
+  }
+  return draft.trimEnd() === target;
+}
+
 /** A read-only receipt on the exact rollout discovered for the native id. Hold
  * the same file open across submission: old records, a replacement file, an
  * assistant echo and a terminal draft are not evidence of this send. */
@@ -67,31 +124,44 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
     handle = await open(file, "r");
     const start = (await handle.stat()).size;
     const rollout = handle;
+    let pos = start;
+    let partial: Buffer = Buffer.alloc(0);
+    let settled: "confirmed" | "turn_changed" | null = null;
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const poll = async (text: string, until: number, activeThread?: string): Promise<"confirmed" | "turn_changed" | "timeout"> => {
+      if (settled) return settled;
+      // This is a receipt, not another history reader. An unexpectedly large
+      // or unrecognised record yields unconfirmed; never send a second time.
+      for (;;) {
+        if (pos - start >= 4 * 1024 * 1024) return "turn_changed";
+        const { bytesRead } = await rollout.read(chunk, 0, chunk.length, pos);
+        if (!bytesRead) {
+          if (Date.now() >= until) return "timeout";
+          await delay(Math.min(150, Math.max(1, until - Date.now())));
+          continue;
+        }
+        pos += bytesRead;
+        const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
+        const end = data.lastIndexOf(10);
+        if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
+          const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
+          if (match === "turn_changed") {
+            settled = "turn_changed";
+            return "turn_changed";
+          }
+          if (match) {
+            settled = "confirmed";
+            return "confirmed";
+          }
+        }
+        partial = data.subarray(end + 1);
+      }
+    };
     return {
       close: () => rollout.close(),
+      poll,
       async confirmed(text: string, until: number, activeThread?: string): Promise<boolean> {
-        let pos = start;
-        let partial: Buffer = Buffer.alloc(0);
-        const chunk = Buffer.allocUnsafe(64 * 1024);
-        // This is a receipt, not another history reader. An unexpectedly large
-        // or unrecognised record yields unconfirmed; never send a second time.
-        while (Date.now() < until && pos - start < 4 * 1024 * 1024) {
-          const { bytesRead } = await rollout.read(chunk, 0, chunk.length, pos);
-          if (!bytesRead) {
-            await delay(Math.min(150, Math.max(1, until - Date.now())));
-            continue;
-          }
-          pos += bytesRead;
-          const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
-          const end = data.lastIndexOf(10);
-          if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
-            const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
-            if (match === "turn_changed") return false;
-            if (match) return true;
-          }
-          partial = data.subarray(end + 1);
-        }
-        return false;
+        return (await poll(text, until, activeThread)) === "confirmed";
       },
     };
   } catch {
@@ -122,7 +192,7 @@ function matchesCodexInput(line: string, text: string, thread: string | undefine
       content = parts.join("\n");
     }
     if (typeof content !== "string") return "turn_changed";
-    return content.replace(/\r\n/g, "\n") === text.replace(/\r\n/g, "\n") ? true : "turn_changed";
+    return content.replace(/\r\n/g, "\n").trimEnd() === text.replace(/\r\n/g, "\n").trimEnd() ? true : "turn_changed";
   } catch {
     return false;
   }

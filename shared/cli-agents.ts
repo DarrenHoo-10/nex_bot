@@ -1402,7 +1402,7 @@ export interface CliOpResult {
   steer: { accepted: boolean; started?: boolean; delivery?: CliDelivery };
   interrupt: { outcome: string };
   answer: { outcome: string };
-  dispatch_checks: { checks: (DispatchCheck & { ok: boolean })[] };
+  dispatch_checks: { checks: DispatchCheck[] };
   git: CliGitInfo;
   search: { hits: CliSearchHit[] };
   history_image: { data: string };
@@ -2519,7 +2519,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   dispatch_checks: (o) => ({
     checks: arr(o.checks, DISPATCH_DONE_WHEN_MAX).map((raw) => {
       const { item, ok, detail } = rec(raw);
-      if (typeof item !== "string" || !isDispatchCheckItem(item) || typeof ok !== "boolean"
+      if (typeof item !== "string" || !isDispatchCheckItem(item) || (ok !== null && typeof ok !== "boolean")
         || typeof detail !== "string" || detail.length > CLI_LIMITS.reason || (!ok && !detail.trim())
         || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(detail)) fail();
       return { item, ok, detail };

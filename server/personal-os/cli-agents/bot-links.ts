@@ -25,7 +25,7 @@ import { id, now, type CoreStore, type Row } from "../store.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { isHumanSendActor, type CliInputGuard } from "./attention.ts";
 import { CliOpError, gitChanges, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
-import { LEADING_BOT_SENDER_HEADER } from "./sender-label.ts";
+import { LEADING_BOT_SENDER_HEADER, prependBotSenderHeader } from "./sender-label.ts";
 import { UNCLAIMED_TEAM_RUN } from "./team-links.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
@@ -1211,14 +1211,19 @@ export class BotLinks {
     ]);
     if (!current()) return;
     const failures = checks.filter((check) => check.ok === false);
-    let rework = failures.length && !this.hub.automationPaused() && Number(row.rework_count) < REWORK_MAX
+    // Only a normal turn end authorizes another automatic round. Recovery may have
+    // lost the end reason, and interruption or team cancellation must stay stopped.
+    const canRework = () => event?.reason === "end" && !this.hub.automationPaused()
+      && this.latestEndedTeamRun(dispatchId)?.status !== "cancelled"
+      && this.hub.session(key)?.state === "idle";
+    let rework = failures.length && canRework() && Number(row.rework_count) < REWORK_MAX
       ? ["自动检查未通过：", ...failures.map(({ item, detail }) => `${item} · ${detail}`), "请处理后继续。"].join("\n")
       : "";
     if (rework) {
       try {
         await this.hooks.inputGuard?.wait(key, { shouldAbort: () => !current() || this.hub.automationPaused() });
         if (!current()) return;
-        if (this.hub.automationPaused()) rework = "";
+        if (!canRework()) rework = "";
         this.assertNotWaiting(key);
       } catch {
         // Never send over a user's input or into a pending permission prompt.
@@ -1249,7 +1254,7 @@ export class BotLinks {
     }
     if (prepared.kind === "rework") {
       try {
-        await this.hub.send(ACTOR, key, rework);
+        await this.hub.send(ACTOR, key, prependBotSenderHeader(this.name(String(row.bot_id)), rework));
       } catch (error) {
         // Unknown means the prompt may have arrived. A definite failure gives the result
         // back to the Bot without consuming a rework attempt.

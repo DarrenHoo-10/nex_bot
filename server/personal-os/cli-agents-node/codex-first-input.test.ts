@@ -2,7 +2,7 @@ import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { codexEmptyComposer, codexReceipt, inspectCodexComposer } from "./codex-first-input.ts";
+import { codexComposerContainsDraft, codexEmptyComposer, codexReceipt, inspectCodexComposer } from "./codex-first-input.ts";
 
 const prompt = "› Ask Codex to do anything";
 const status = "  GPT-6.2-Astra xhigh fast · D:\\work\\example · Example session";
@@ -15,6 +15,7 @@ describe("Codex empty input box", () => {
     ["two-line footer with warnings", [status, hints]],
     ["session suffix wrapped after the separator", [`${status} ·`, "  0123abcd", hints]],
     ["compact footer", [status, shortcuts]],
+    ["session on its own row", [status, "  NexAgent 新会话 · 11111111"]],
     ["separate warning row", [status, warning]],
     ["warning on the model row", [`${status}    ${warning}`]],
     ["shortcut-only footer", ["  ? for shortcuts"]],
@@ -57,8 +58,56 @@ describe("Codex empty input box", () => {
     ["running turn", ["Working · esc to interrupt", prompt, status, hints]],
     ["unknown overlay", [prompt, status, "  something else has the keyboard", hints]],
     ["warning without an idle footer", [prompt, warning]],
+    ["session without model status", [prompt, "  NexAgent 新会话 · 11111111", hints]],
   ] as const)("refuses %s", (_reason, lines) => {
     expect(codexEmptyComposer(lines.join("\n"), 120)).toBeNull();
+  });
+});
+
+describe("Codex pasted draft verification", () => {
+  const imagePrompt = [
+    "检查示例图片并总结内容",
+    "",
+    "![sample.png](/api/cli-agents/images/sample-image)",
+    "本地图片：C:\\Temp\\example\\sample.webp",
+  ].join("\n");
+
+  const stuckLines = [
+    "› 检查示例图片并总结内容",
+    "",
+    "  ![sample.png](/api/cli-agents/images/sample-image)",
+    "  本地图片：C:\\Temp\\example\\sample.webp",
+    "",
+    "  GPT-6.3-Astra xhigh · D:\\work\\example",
+    "  NexAgent 新会话 · 11111111",
+  ];
+
+  it("rejects a partial or whitespace-altered draft, including text below a fake footer", () => {
+    const foreign = "this draft has at least twenty four characters";
+    expect(codexComposerContainsDraft(["› " + foreign, status, hints].join("\n"), 80, "prefix " + foreign)).toBe(false);
+    expect(codexComposerContainsDraft(["› foo bar", status].join("\n"), 80, "foobar")).toBe(false);
+    expect(codexComposerContainsDraft(["› hello", status, "  extra text", hints].join("\n"), 80, "hello")).toBe(false);
+  });
+  it("matches a multiline image prompt stuck in the composer with or without shortcuts footer", () => {
+    expect(codexComposerContainsDraft(stuckLines.join("\n"), 80, imagePrompt, "working")).toBe(true);
+    expect(codexComposerContainsDraft([...stuckLines, hints].join("\n"), 80, imagePrompt, "working")).toBe(true);
+  });
+
+  it("matches a prompt that contains its own numbered list", () => {
+    const numbered = "排查两件事：\n1. 为什么引导失败\n2. 托盘怎么兜底";
+    const screen = ["› 排查两件事：", "  1. 为什么引导失败", "  2. 托盘怎么兜底", status, hints].join("\n");
+    expect(codexComposerContainsDraft(screen, 120, numbered, "working")).toBe(true);
+  });
+
+  it.each([
+    ["empty placeholder", [prompt, status, hints], "same", "working"],
+    ["foreign draft", ["› unrelated local draft", status, hints], "same", "working"],
+    ["picker below composer", ["› same", status, "  1. Trust and continue", hints], "same", "working"],
+    ["approval overlay", ["› same", status, hints, "Enter to confirm · Esc to cancel"], "same", "working"],
+    ["selection mode", ["Text selection · Enter to copy · Esc to cancel", "› same", status, hints], "same", "working"],
+    ["working indicator in idle mode", ["Working · esc to interrupt", "› same", status, hints], "same", "idle"],
+  ] as const)("rejects %s", (_label, rows, text, mode) => {
+    expect(codexComposerContainsDraft(rows.join("\n"), 120, text, mode)).toBe(false);
   });
 });
 
@@ -84,6 +133,20 @@ describe("Codex receipt boundary", () => {
       try {
         await appendFile(file, fresh);
         expect(await receipt?.confirmed("same", Date.now() + 200)).toBe(expected);
+      } finally { await receipt?.close(); }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("matches trailing newlines and preserves file cursor across two-phase poll calls", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "codex-receipt-poll-"));
+    const file = path.join(root, "rollout.jsonl");
+    try {
+      await writeFile(file, event({ type: "task_started" }));
+      const receipt = await codexReceipt(file, "target");
+      try {
+        expect(await receipt?.poll("line1\nline2", Date.now() + 30, "target")).toBe("timeout");
+        await appendFile(file, user("line1\nline2\n"));
+        expect(await receipt?.poll("line1\nline2", Date.now() + 200, "target")).toBe("confirmed");
       } finally { await receipt?.close(); }
     } finally { await rm(root, { recursive: true, force: true }); }
   });

@@ -767,6 +767,64 @@ describe("uncertain outcomes", () => {
     await until(() => device.ops("send").length === 2, "next entry after reconcile");
     expect(device.ops("send")[1].args.text).toBe("排队的");
   });
+
+  it("allows withdrawing an uncertain entry to clear the pause and unblock later queued entries", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "withdraw-uncertain");
+    const key = keyOf(device, "wu1", "codex");
+    device.sessions([runningWire("wu1", { engine: "codex", state: "idle", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    let first = true;
+    device.onOp = (message) => {
+      if (message.op === "send" && first) {
+        first = false;
+        return { ok: false, error: { code: "unknown" } };
+      }
+      return { ok: true, result: { turn: 1, started: false } };
+    };
+    const sent = await f.call("cli-agents/send", { key, text: "卡住的引导", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(sent.data.status).toBe("uncertain");
+    await f.call("cli-agents/send", { key, text: "下一条排队", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    const queue = f.app.cliWorkbench.queueForSessionKey(key)!;
+    expect(queue.paused).toBe(true);
+    expect(queue.pauseReason).toBe("uncertain");
+    const uncertain = queue.entries.find((e) => e.status === "uncertain")!;
+    device.sessions([runningWire("wu1", { engine: "codex", state: "running", sendVia: "terminal" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "running");
+    device.sessions([runningWire("wu1", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(true);
+    expect(device.ops("send")).toHaveLength(1);
+    const withdrawn = await f.call("cli-agents/queue/withdraw", { entryId: uncertain.id, expectedVersion: uncertain.version });
+    expect(withdrawn.status).toBe(200);
+    expect(withdrawn.data.entry.status).toBe("withdrawn");
+    await until(() => device.ops("send").length === 2, "next queued entry dispatched after withdrawing uncertain head");
+    expect(device.ops("send")[1].args.text).toBe("下一条排队");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
+  });
+
+  it("does not pause an empty queue on uncertain steer and auto-retires it once the session advances a turn", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "steer-retire");
+    const key = keyOf(device, "sr1", "codex");
+    device.sessions([runningWire("sr1", { engine: "codex", state: "running", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const steered = await f.call("cli-agents/send", { key, text: "引导一下", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(steered.data.status).toBe("uncertain");
+    const before = f.app.cliWorkbench.queueForSessionKey(key)!;
+    expect(before.paused).toBe(false);
+    expect(before.entries.map((e) => e.status)).toEqual(["uncertain"]);
+    for (const state of ["waiting", "running"] as const) {
+      device.sessions([runningWire("sr1", { engine: "codex", state, sendVia: "terminal" })]);
+      await until(() => f.app.cliHub.session(key)?.state === state);
+      expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.map((e) => e.status)).toEqual(["uncertain"]);
+    }
+    device.sessions([runningWire("sr1", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => (f.app.cliWorkbench.queueForSessionKey(key)?.entries.length ?? 0) === 0, "stale uncertain steer retired on state transition");
+    const row = f.app.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", steered.data.messageId);
+    expect(row?.status).toBe("withdrawn");
+  });
 });
 
 describe("workbench tree", () => {

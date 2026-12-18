@@ -2157,6 +2157,12 @@ export class CliAgentHub {
     onOpId?: (opId: string) => void,
     answering?: CliRequestView,
   ): { opId: string; promise: Promise<CliOpResult[K]> } {
+    // Recheck after any asynchronous context lookup. Reports to the lead and
+    // human sends remain available while automated assignments are paused.
+    if (this.paused && (op === "send" || op === "steer") &&
+        (actor.startsWith("bot:") || actor === "bot-links" || actor === "supervisor" || /^team:.*:worker$/.test(actor))) {
+      return { opId: "", promise: Promise.reject(new CliOpError("paused", AUTOMATION_PAUSED_ERROR)) };
+    }
     const mutating = CLI_OP_MUTATING.has(op);
     if (this.closed || !this.caps.has(deviceId)) return { opId: "", promise: Promise.reject(new CliOpError("device_offline")) };
     const parsed = parseCliOpArgs(op, args) as CliOpArgs[K] | null;

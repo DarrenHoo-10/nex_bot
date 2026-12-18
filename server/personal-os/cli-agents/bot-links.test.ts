@@ -943,6 +943,27 @@ describe("review fixes", () => {
 });
 
 describe("scheduling fixes and directory isolation", () => {
+  it.each(["interrupted", "error"] as const)("does not restart a %s turn when checks fail", async reason => {
+    const f = await fixture();
+    f.links.close();
+    const device = await f.connect("检查设备", [wire("s1", "/w/check")], { ...CAP, features: ["dispatchChecks"] });
+    const key = device.key("s1"), botId = f.bot("检查助手");
+    const links = new BotLinks(f.app.store, f.app.cliHub, {
+      systemInput: () => ({ taskId: randomUUID(), conversationId: f.app.agents.mainConversation(botId) }),
+      mainConversation: bot => f.app.agents.mainConversation(bot), publish: () => {}, changed: () => {},
+    }, 20);
+    cleanups.push(() => links.close());
+    const task = await links.send({ bot_id: botId, task_id: null }, key,
+      { text: "检查", title: "自动验收", doneWhen: ["git:clean"] },
+      async () => { device.prompts["claude:s1"] = "检查"; });
+    device.checkFailures = { "git:clean": "仍有改动" };
+    device.replies["claude:s1"] = "已停止";
+    device.turn("s1", 1, reason);
+    await until(() => f.dispatch(String(task.dispatchId))?.status === "reviewing", "stopped turn review");
+    expect(device.ops("send")).toHaveLength(0);
+    expect(f.dispatch(String(task.dispatchId))?.rework_count).toBe(0);
+  });
+
   it("runs only automatic criteria before review, reworks failed items and wakes once at the shared limit", async () => {
     const f = await fixture();
     f.links.close();
@@ -971,7 +992,7 @@ describe("scheduling fixes and directory isolation", () => {
       device.turn("s1", turn);
       await until(() => device.ops("send").length === turn, "automatic rework");
       expect(device.ops("dispatch_checks").at(-1)?.args).toEqual({ ref: "claude:s1", items });
-      expect(device.ops("send").at(-1)?.args).toEqual({ ref: "claude:s1", text: message });
+      expect(device.ops("send").at(-1)?.args).toEqual({ ref: "claude:s1", text: `[来自 Bot「检查助手」，不是用户本人]\n${message}` });
       expect(f.dispatch(id)).toMatchObject({ status: "running", after_turn: turn, rework_count: turn, prompt_hash: dispatchPromptHash(message) });
       expect(wakes).toHaveLength(0);
       await until(() => f.app.store.get("SELECT 1 FROM cli_agent_ops WHERE id=? AND status='succeeded'", device.ops("send").at(-1)?.opId));

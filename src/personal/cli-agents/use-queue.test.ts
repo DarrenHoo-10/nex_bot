@@ -104,20 +104,34 @@ describe("a queued message in the docked tray", () => {
     expect(queueBox()).toBeNull();
   });
 
-  it.each([["claimed", "投递中"], ["uncertain", "待确认"]] as const)("marks %s entries without offering mutations", async (status, label) => {
-    await showQueued({ ...actions(), entry: entry({ status }) });
-    expect(container.textContent).toContain(label);
+  it("marks claimed entries without offering mutations", async () => {
+    await showQueued({ ...actions(), entry: entry({ status: "claimed" }) });
+    expect(container.textContent).toContain("投递中");
     expect(container.querySelector("button")).toBeNull();
   });
 
-  it("distinguishes a blocked Codex composer from an uncertain receipt", async () => {
+  it("marks uncertain entries concisely while still offering fallback withdraw", async () => {
+    const props = actions();
+    await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
+    expect(container.querySelector("output")?.textContent).toBe("待确认");
+    expect(buttons("更多操作")).toHaveLength(0);
+    expect(buttons(props.steerLabel)).toHaveLength(0);
+    expect(buttons("撤销排队")).toHaveLength(1);
+    await clickAction("撤销排队");
+    expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
+  });
+
+  it("distinguishes a blocked Codex composer from an uncertain receipt and keeps withdraw available", async () => {
     const props = { ...actions(), engine: "codex" };
     await showQueued({ ...props, entry: entry({ status: "failed", errorCode: "read_only", errorMessage: "Codex 输入框可能有草稿" }) });
     expect(container.querySelector("output")?.textContent).toBe("Codex 输入框可能有草稿");
     expect(buttons("更多操作")).toHaveLength(1);
     await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
-    expect(container.querySelector("output")?.textContent).toBe("Codex 投递待确认，请勿重复发送");
-    expect(container.querySelector("button")).toBeNull();
+    expect(container.querySelector("output")?.textContent).toBe("待确认");
+    expect(buttons("更多操作")).toHaveLength(0);
+    expect(buttons("撤销排队")).toHaveLength(1);
+    await clickAction("撤销排队");
+    expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
   });
 
   it("keeps the draft copyable but not writable if delivery wins the edit race", async () => {

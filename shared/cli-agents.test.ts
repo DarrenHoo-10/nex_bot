@@ -522,6 +522,8 @@ describe("parseCliOpArgs", () => {
     expect(parseCliOpArgs("dispatch_checks", { ref, items: ["git:clean"], command: "ls" })).toBeNull();
     expect(parseCliOpArgs("dispatch_checks", { ref, items: ["git:clean"], cwd: "/" })).toBeNull();
     expect(parseCliOpArgs("dispatch_checks", { ref, items: Array(7).fill("git:clean") })).toBeNull();
+    const unavailable = { checks: [{ item: "git:clean", ok: null, detail: "Git 不可用" }] };
+    expect(parseCliOpResult("dispatch_checks", unavailable)).toEqual(unavailable);
     expect(parseCliOpResult("dispatch_checks", { checks: [{ item: "git:clean", ok: false, detail: "" }] })).toBeNull();
   });
 

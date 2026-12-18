@@ -1959,6 +1959,10 @@ describe("search, launch options and attachments", () => {
     expect(restarted.automationPaused()).toBe(true);
     expect(restarted.summary().paused).toBe(true);
 
+    for (const actor of ["bot:sample", "bot-links", "team:r1:worker", "supervisor"]) {
+      await expect(f.app.cliHub.send(actor, sessionKey, "暂停期间不应投递")).rejects.toMatchObject({ code: "paused" });
+    }
+    expect(device.ops("send")).toHaveLength(0);
     // Human send works unaffected while paused and receives no provenance header.
     const humanSend = await f.call("cli-agents/send", { key: sessionKey, text: "人类直发消息" });
     expect(humanSend.status).toBe(200);

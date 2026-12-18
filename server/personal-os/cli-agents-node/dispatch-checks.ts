@@ -5,7 +5,7 @@ import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem } from "../../../shared/cli
 import { gitRunner, type DeviceGitOptions } from "./device-git.ts";
 import { resolveFilePath } from "./file-read.ts";
 
-async function fileFailure(cwd: string, name: string): Promise<string> {
+async function fileFailure(cwd: string, name: string): Promise<string | null> {
   try {
     const root = await realpath(cwd);
     const target = await realpath(resolveFilePath(name, root));
@@ -14,7 +14,7 @@ async function fileFailure(cwd: string, name: string): Promise<string> {
     return (await stat(target)).isFile() ? "" : "不是普通文件";
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? "文件不存在" : "无法检查文件";
+    return code === "ENOENT" || code === "ENOTDIR" ? "文件不存在" : null;
   }
 }
 
@@ -25,7 +25,7 @@ export async function dispatchChecks(
   if (!path.isAbsolute(cwd) || !items.length || items.length > DISPATCH_DONE_WHEN_MAX || !items.every(isDispatchCheckItem)) {
     throw new Error("无效的自动检查");
   }
-  let clean = "", pushed = "";
+  let clean: string | null = "", pushed: string | null = "";
   if (items.includes("git:clean") || items.includes("git:pushed")) {
     const git = gitRunner({ ...options, env: { ...options.env, GIT_NO_LAZY_FETCH: "1" } });
     try {
@@ -38,16 +38,19 @@ export async function dispatchChecks(
         if (!/^# branch\.upstream /m.test(status)) pushed = "当前分支没有上游分支";
         else {
           const ahead = await git(cwd, ["rev-list", "--count", "@{upstream}..HEAD", "--"]).catch(() => "");
-          if (!/^\d+$/.test(ahead.trim())) pushed = "无法读取上游分支";
+          if (!/^\d+$/.test(ahead.trim())) pushed = null;
           else if (Number(ahead) > 0) pushed = `有 ${ahead.trim()} 个未推送的提交`;
         }
       }
     } catch {
-      clean = pushed = "无法读取 Git 工作区状态";
+      clean = pushed = null;
     }
   }
   const checks = await Promise.all(items.map(async (item) => {
     const detail = item === "git:clean" ? clean : item === "git:pushed" ? pushed : await fileFailure(cwd, item.slice(5));
+    if (detail === null) {
+      return { item, ok: null, detail: item.startsWith("git:") ? "无法读取 Git 状态，未检查" : "无法检查文件" };
+    }
     return { item, ok: detail === "", detail };
   }));
   return { checks };

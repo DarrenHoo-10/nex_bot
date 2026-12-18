@@ -52,6 +52,13 @@ describe("read-only dispatch checks", () => {
     expect((await check()).every((entry) => entry.ok)).toBe(true);
   });
 
+  it("skips Git checks on read errors instead of requesting rework", async () => {
+    const result = await dispatchChecks(os.tmpdir(), ["git:clean", "git:pushed"], {
+      run: async () => { throw new Error("git unavailable"); },
+    });
+    expect(result.checks.map(check => check.ok)).toEqual([null, null]);
+  });
+
   it("rejects a directory and a link outside the session and treats punctuation only as a file name", async () => {
     const root = tempRepo(), cwd = path.join(root, "session");
     mkdirSync(cwd);
