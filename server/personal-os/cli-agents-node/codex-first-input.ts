@@ -15,16 +15,38 @@ const WARNING_BADGE = /(?:^|\s+)⚠\s*\d+ warnings?\s*·\s*f2 to view$/i;
 const DIALOG = /^\s*›\s*\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter confirm\s*·\s*esc skip|enter continue\s*·\s*esc back|esc to cancel|esc dismiss & close|do you trust|trust this folder|folder access|agent command center|update available/im;
 const SELECTION = /^\s*(?:text selection|selection mode|selecting text)\b|esc to (?:exit|clear) selection|(?:ctrl\+c|enter) to copy\b/im;
 
+function cellWidth(text: string): number {
+  let cells = 0;
+  for (const ch of text) {
+    if (/^[\u1100-\u115f\u2e80-\u303e\u3041-\u3096\u30a1-\u30ff\u3400-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff01-\uff60\uffe0-\uffe6]$/u.test(ch)) cells += 2;
+    else cells += 1;
+  }
+  return cells;
+}
+
+function wrappedAtMargin(previous: string, next: string, cols: number): boolean {
+  if (cols <= 0) return false;
+  const prevWidth = cellWidth(previous);
+  const firstChar = Array.from(next)[0] ?? "";
+  if (prevWidth >= cols || (prevWidth === cols - 1 && cellWidth(firstChar) === 2)) return true;
+  // Codex's ratatui status line word-wraps at whitespace and path separators.
+  const firstToken = next.match(/^\S+/)?.[0] ?? "";
+  if (!firstToken) return false;
+  const gap = /[\\/]$/.test(previous) ? 0 : 1;
+  return prevWidth + gap + cellWidth(firstToken) > cols;
+}
+
 function idleStatus(rows: string[], cols: number): boolean {
   if (rows.length > 1 && SESSION_FOOTER.test(rows[rows.length - 1])) rows = rows.slice(0, -1);
   if (!rows.length || rows.length > 4) return false;
   for (let i = 1; i < rows.length; i++) {
     const previous = rows[i - 1];
     const next = rows[i].trimStart();
-    // A wrapped status continues at the right margin or across a field separator.
+    // A wrapped status continues at the right margin (including word wrap) or across a field separator.
     // A second status header can be the real footer below a status-looking draft.
     if (!rows[i].startsWith("  ") || IDLE_STATUS.test(next)) return false;
-    if (previous.length !== cols && !next.startsWith("· ") && !(previous.endsWith(" ·") && /^(?:[a-f\d]{8}$|~(?:[/\\]|$)|\/|[A-Za-z]:[/\\])/i.test(next))) return false;
+    const afterSeparator = previous.endsWith(" ·") && /^(?:[a-f\d]{8}$|NexAgent(?:\s|$)|~(?:[/\\]|$)|\/|[A-Za-z]:[/\\])/i.test(next);
+    if (!wrappedAtMargin(previous, next, cols) && !next.startsWith("· ") && !afterSeparator) return false;
   }
   return IDLE_STATUS.test(rows.map((line) => line.trimStart()).join(" "));
 }

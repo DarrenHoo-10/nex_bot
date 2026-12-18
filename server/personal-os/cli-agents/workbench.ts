@@ -2346,7 +2346,10 @@ export class CliAgentWorkbench {
       // A waiting session was stopped for this message, or the turn already ended: it is the next message either way,
       // and the queue sends it as soon as the session takes input.
       if (waitingSteer.interruptWaiting || (failure.code === "turn_changed" && !waitingSteer.questionId)) this.pump(workbenchId);
-      else if (!waitingSteer.questionId) throw new CliOpError(failure.code, "没能插入这一轮，会在这一轮结束后发送");
+      else if (!waitingSteer.questionId) {
+        const hint = failure.code === "read_only" && isAllowedReadOnlyHint(failure.hint) ? `（${failure.hint}）` : "";
+        throw new CliOpError(failure.code, `没能插入这一轮${hint}，会在这一轮结束后发送`);
+      }
     }
     return this.entryView(this.entryRow(input.entryId));
   }

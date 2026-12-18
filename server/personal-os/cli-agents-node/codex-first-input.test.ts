@@ -21,6 +21,12 @@ describe("Codex empty input box", () => {
     ["shortcut-only footer", ["  ? for shortcuts"]],
     ["context footer", ["  92% context left", hints]],
     ["status split before its path", ["  GPT-6.2-Astra xhigh fast ·", "  D:\\work\\example · Example session", hints]],
+    ["session title word-wrapped at CJK token", [
+      "  GPT-6.3-Astra xhigh · D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\nexagent-new-feature-pro-ced59a9a · NexAgent",
+      "  新会话 · 05f9886c",
+      hints,
+    ]],
+    ["multi-line NexAgent footer after separator", [status + " ·", "  NexAgent 新会话 ·", "  05f9886c", hints]],
   ] as const)("recognizes %s", (_layout, footer) => {
     expect(codexEmptyComposer([prompt, "", ...footer].join("\r\n"), 120)).not.toBeNull();
   });
