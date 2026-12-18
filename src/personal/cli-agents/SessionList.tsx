@@ -684,9 +684,9 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(max<=1){strip.style.maskImage="";strip.style.webkitMaskImage="";return}
     const left=strip.scrollLeft>2, right=strip.scrollLeft<max-2;
     const mask=left&&right
-      ?"linear-gradient(90deg,transparent 0,#000 14px,#000 calc(100% - 14px),transparent 100%)"
-      :left?"linear-gradient(90deg,transparent 0,#000 14px,#000 100%)"
-      :"linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%)";
+      ?"linear-gradient(90deg,transparent 0,#000 28px,#000 calc(100% - 28px),transparent 100%)"
+      :left?"linear-gradient(90deg,transparent 0,#000 28px,#000 100%)"
+      :"linear-gradient(90deg,#000 0,#000 calc(100% - 28px),transparent 100%)";
     strip.style.maskImage=mask;strip.style.webkitMaskImage=mask;
   };
   useEffect(()=>{if(showDeviceBar)updateDeviceStripMask()},[showDeviceBar,groups.length]);

@@ -993,6 +993,9 @@
 }
 
 @media (max-width: 375px) {
-  .na-stage .cli-app .cli-list .na-tasks-entry { padding-inline: 8px; gap: 4px; }
+  .na-stage .cli-app .cli-list .na-tasks-entry { padding-inline: 10px; gap: 5px; }
+}
+
+@media (max-width: 320px) {
   .na-stage .cli-app .cli-list .na-tasks-entry > svg { display: none; }
 }

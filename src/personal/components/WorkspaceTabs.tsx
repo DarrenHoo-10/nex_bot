@@ -90,7 +90,7 @@ export function WorkspaceTabs({
     lastWorkspace.current = active;
   }
   const canEdit = useEditUserAvatar();
-  const iconSize = 22;
+  const iconSize = 28;
   const showBotBadge = active !== "bot" && botUnread > 0;
   const showAgentBadge = active !== "agent" && agentWaiting > 0;
 
