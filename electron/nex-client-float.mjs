@@ -12,7 +12,7 @@ const validSize = (value) => Number.isSafeInteger(value) && value > 0 && value <
 
 // One opt-in window per login. No session identifiers, previews, credentials or
 // drafts go in the preferences file. The window shares the in-memory cookie jar.
-export function createClientFloat({ owner, getOrigin, changed, expired, showMain }) {
+export function createClientFloat({ owner, getOrigin, changed, expired, showMain, hideMain }) {
   const prefs = path.join(app.getPath("userData"), "float.json");
   let anchor, chat = { width: 408, height: 494 }, permanent = false, dark = false;
   try {
@@ -24,7 +24,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
   function save() {
     try { writeFileSync(prefs, JSON.stringify({ ...anchor, ...chat, permanent })); } catch { /* keep in memory */ }
   }
-  let popup, home, ready = false, requestedKey, layout, view, drag;
+  let popup, home, ready = false, requestedKey, layout, view, drag, hideOwnerOnShow = false;
   const shortcuts = new Set();
   const owns = (contents) => Boolean(popup && !popup.isDestroyed() && home && getOrigin() === home
     && contents === popup.webContents && contents.getURL() === home + "/");
@@ -65,6 +65,10 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
     } else if (wasCompact || !popup.isVisible()) {
       popup.show();
       popup.focus();
+    }
+    if (hideOwnerOnShow && popup.isVisible() && !compact(view)) {
+      hideOwnerOnShow = false;
+      hideMain?.();
     }
   }
   function move(end) {
@@ -113,7 +117,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
   }
   function receive(event, action, data) {
     if (!accepts(event)) return;
-    if (action === "expired") { close(); expired(); return; }
+    if (action === "expired") { close(); showMain(); expired(); return; }
     if (action === "ready" && !ready) {
       ready = true;
       register("Alt+Q", "toggle");
@@ -129,16 +133,23 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
       const { body, bounds } = layout;
       drag = { edge, point: screen.getCursorScreenPoint(), start: { ...body, x: bounds.x + body.x, y: bounds.y + body.y } };
     } else if (action === "move" || action === "end") move(action === "end");
-    else if (action === "main") showMain();
+    else if (action === "main") { showMain(); close(); }
   }
-  function open(key) {
+  function open(key, options = {}) {
     const origin = getOrigin();
     if (!origin || owner.isDestroyed()) return;
     if (popup && origin !== home) close();
     requestedKey = key;
+    if (options.hideMain) hideOwnerOnShow = true;
     if (popup) {
       if (ready) {
-        if (view && !compact(view)) popup.focus();
+        if (view && !compact(view)) {
+          popup.focus();
+          if (hideOwnerOnShow) {
+            hideOwnerOnShow = false;
+            hideMain?.();
+          }
+        }
         send("open", { key });
       }
       return;
@@ -161,6 +172,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
     const detachPaste = installClipboardImagePaste(contents, clipboard, () => owns(contents) ? home : undefined);
     const fail = () => {
       if (win !== popup) return;
+      hideOwnerOnShow = false;
       close();
       if (!owner.isDestroyed()) void dialog.showMessageBox(owner, { type: "error", message: "悬浮窗加载失败，请检查连接或更新客户端后重试。" });
     };
@@ -180,6 +192,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
       for (const key of shortcuts) globalShortcut.unregister(key);
       shortcuts.clear();
       ready = false;
+      hideOwnerOnShow = false;
       popup = home = requestedKey = layout = view = drag = undefined;
       changed();
     });

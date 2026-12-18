@@ -305,13 +305,17 @@ else {
       floating = createClientFloat({
         owner: window, getOrigin: floatOrigin, changed: () => tray?.refresh(),
         showMain: () => tray?.show() || activateExistingWindow([window]),
+        hideMain: () => {
+          if (window.isDestroyed()) return;
+          if (!tray?.hide(window)) window.minimize();
+        },
         expired: () => window.webContents.send("nex:session-expired"),
       });
       window.once("closed", resetFloat);
       ipcMain.handle("client:open-float", (event, key) => {
         validate(event);
         if (!floatOrigin() || event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
-        floating.open(key);
+        floating.open(key, { hideMain: true });
       });
       // Shell-owned chrome also works with older Core UI and the offline login page.
       const chromeCss = readFileSync(path.join(root, "electron", "client", "window-chrome.css"), "utf8");

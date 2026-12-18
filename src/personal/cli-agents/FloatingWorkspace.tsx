@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, Maximize2, Minimize2, Minus, Pin, X } from "lucide-react";
+import { AppWindow, ChevronDown, ChevronLeft, ChevronRight, Maximize2, Minimize2, Minus, Pin, X } from "lucide-react";
 import { isCliKey, type CliSessionKey } from "../../../shared/cli-agents";
 import { BrandMark } from "../components/BrandMark";
 import { answerRequest } from "./api";
@@ -153,6 +153,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
             <button type="button" title={pinned ? "取消固定" : "固定窗口"} aria-label="固定窗口" aria-pressed={pinned} onClick={() => setPinned(value => !value)}><Pin size={16}/></button>
             <button type="button" title={wide ? "还原" : "放大"} aria-label={wide ? "还原" : "放大"} onClick={enlarge}>{wide ? <Minimize2 size={16}/> : <Maximize2 size={16}/>}</button>
           </>}
+          <button type="button" title="返回主窗口" aria-label="返回主窗口" onClick={bridge.main}><AppWindow size={15}/></button>
           <button type="button" title={`收起${shortcut}`} aria-label="收起悬浮窗" onClick={() => show("compact")}><Minus size={17}/></button>
         </div>
       </header>

@@ -54,20 +54,37 @@ html.nex-float-host, .nex-float-host body, .nex-float-host #root, .float-stage.w
 .float-stage .float-preview .float-dismiss { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; color: var(--float-sub); }
 .float-panel { position: absolute; inset: 5px; display: flex; flex-direction: column; overflow: hidden; }
 .float-header {
-  position: relative; display: flex; align-items: center; gap: 8px; flex: none; height: 60px;
-  padding: 6px 9px 4px 16px; border-bottom: 1px solid var(--float-line); cursor: move; touch-action: none;
+  position: relative; display: flex; align-items: center; gap: 6px; flex: none; height: 58px;
+  padding: 10px 8px 6px 10px; border-bottom: 1px solid var(--float-line); cursor: move; touch-action: none;
 }
-.float-header::before { content: ""; position: absolute; width: 34px; height: 3px; top: 5px; left: calc(50% - 17px); border-radius: 3px; background: var(--float-line); }
-.float-title { flex: 1; display: flex; gap: 11px; align-items: center; text-align: left; }
-.float-mark { position: relative; flex: none; }
-.float-heading { display: grid; gap: 1px; min-width: 0; }
-.float-heading strong { display: flex; align-items: center; gap: 5px; font-size: 14px; font-weight: 650; line-height: 21px; }
-.float-heading small { color: var(--float-muted); font-size: 11.5px; line-height: 17px; }
-.float-heading [data-tone="running"] { color: var(--float-blue); }
-.float-heading strong span, .float-heading small, .float-row-text > *, .float-inline > :is(strong,span), .float-preview-open strong {
-  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.float-header::before {
+  content: ""; position: absolute; width: 32px; height: 3px; top: 5px; left: calc(50% - 16px);
+  border-radius: 3px; background: var(--float-line); pointer-events: none;
 }
-.float-tools { display: flex; gap: 2px; }
+.float-stage .float-title {
+  flex: 1 1 0%; min-width: 0; overflow: hidden; display: flex; gap: 10px; align-items: center;
+  text-align: left; padding: 4px 8px 4px 6px; border-radius: 10px; transition: background-color 120ms;
+}
+.float-stage .float-title:hover { background: var(--float-inset); }
+.float-mark { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; }
+.float-heading {
+  flex: 1 1 0%; min-width: 0; overflow: hidden; display: flex; flex-direction: column;
+  justify-content: center; gap: 1px;
+}
+.float-heading strong {
+  display: flex; align-items: center; gap: 4px; min-width: 0; width: 100%;
+  font-size: 13.5px; font-weight: 650; line-height: 19px;
+}
+.float-heading strong svg { flex: none; color: var(--float-muted); }
+.float-heading small { color: var(--float-muted); font-size: 11.5px; line-height: 16px; }
+.float-heading [data-tone="running"] { color: var(--success-ink, var(--success, #16a34a)); }
+.float-heading strong span {
+  display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.float-heading small, .float-row-text > *, .float-inline > :is(strong,span), .float-preview-open strong {
+  display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.float-tools { flex: none; display: flex; align-items: center; gap: 2px; }
 .float-stage .float-tools button { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--float-sub); }
 .float-tools button:hover, .float-preview .float-dismiss:hover, .float-list .float-row:hover { background: var(--float-inset); }
 .float-tools button[aria-pressed="true"] { color: var(--float-blue); background: var(--float-tint); }
@@ -81,7 +98,7 @@ html.nex-float-host, .nex-float-host body, .nex-float-host #root, .float-stage.w
 .float-group h2 span { font-variant-numeric: tabular-nums; font-weight: 400; }
 .float-stage .float-list .float-row { display: flex; width: 100%; align-items: center; gap: 10px; padding: 9px 10px; text-align: left; border-radius: 10px; }
 .float-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--float-line); }
-.float-row[data-tone="running"] .float-dot { background: var(--brand); }
+.float-row[data-tone="running"] .float-dot { background: var(--success, var(--brand)); }
 .float-row[data-tone="waiting"] .float-dot, .float-row .float-dot[data-unread] { background: var(--float-badge); }
 .float-row-text { flex: 1; min-width: 0; }
 .float-row-text strong { color: var(--float-ink); font-size: 13.5px; font-weight: 600; }
