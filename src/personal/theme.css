@@ -1050,6 +1050,7 @@
   }
   .rk-workspace .job-list {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     margin-bottom: 18px;
   }
@@ -1059,6 +1060,7 @@
     justify-content: space-between;
     gap: 10px;
     width: 100%;
+    min-width: 0;
     padding: 12px 13px;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);

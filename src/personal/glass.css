@@ -284,7 +284,7 @@
 .rk-workspace .inspector-tabs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0; margin: 0 4px 6px; padding: 3px; border: 0; border-radius: 999px; background: var(--wash); }
 .rk-workspace .inspector-tabs button, .rk-workspace .inspector-tabs button.selected { flex: none; padding: 6px 0; border: 0; border-radius: 999px; background: none; font-size: 12px; font-weight: 500; color: var(--secondary-foreground); }
 .rk-workspace .inspector-tabs button.selected { background: var(--card); color: var(--foreground); box-shadow: 0 1px 4px #1e32501a; }
-.rk-workspace .inspector-content { flex: 1; min-height: 0; padding: 0 4px 8px; overflow-y: auto; scrollbar-width: none; }
+.rk-workspace .inspector-content { flex: 1; min-height: 0; padding: 0 4px 8px; overflow-x: hidden; overflow-y: auto; scrollbar-width: none; }
 .rk-workspace .inspector-content::-webkit-scrollbar { display: none; }
 .rk-workspace .inspector-content h2, .rk-workspace .inspector-content h3.day-label { margin: 14px 2px 6px; font-size: 11.5px; font-weight: 600; color: var(--muted-foreground); }
 .rk-workspace .inspector-content h2:first-child { margin-top: 10px; }
