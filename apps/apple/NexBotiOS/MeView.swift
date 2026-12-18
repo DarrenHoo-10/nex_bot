@@ -45,7 +45,7 @@ struct MeView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .background(asSheet ? Color.clear : Theme.canvas)
-        .presentationDetents(asSheet ? [.height(560), .large] : [.large])
+        .presentationDetents(asSheet ? [.height(460), .large] : [.large])
         .presentationDragIndicator(asSheet ? .visible : .hidden)
         .presentationCornerRadius(IOSToneRadius.xl)
         .presentationBackground {
@@ -64,12 +64,6 @@ struct MeView: View {
         .onDebugUI { cmd, _ in
             if cmd == "menulogout" { confirmLogout = true }
         }
-    }
-
-    private var onlineDeviceCount: Int {
-        let managed = workspace.managedDevices.filter { $0.online && $0.isComputer }.count
-        if managed > 0 { return managed }
-        return workspace.state?.onlineDevices.count ?? 0
     }
 
     private var profileCard: some View {
@@ -104,27 +98,11 @@ struct MeView: View {
     private var shortcutsCard: some View {
         VStack(spacing: 0) {
             row(
-                icon: SettingsCategory.devices.icon,
-                title: SettingsCategory.devices.rawValue,
-                trailing: onlineDeviceCount > 0 ? .value("\(onlineDeviceCount) 台在线") : .chevron
-            ) {
-                nav.openSettings(.devices, direct: true)
-            }
-            Divider().overlay(Theme.hairline).padding(.leading, 58)
-            row(
                 icon: SettingsCategory.stats.icon,
                 title: SettingsCategory.stats.rawValue,
                 trailing: .chevron
             ) {
                 nav.openSettings(.stats, direct: true)
-            }
-            Divider().overlay(Theme.hairline).padding(.leading, 58)
-            row(
-                icon: SettingsCategory.connectors.icon,
-                title: SettingsCategory.connectors.rawValue,
-                trailing: .chevron
-            ) {
-                nav.openSettings(.connectors, direct: true)
             }
             Divider().overlay(Theme.hairline).padding(.leading, 58)
             row(

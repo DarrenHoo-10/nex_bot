@@ -42,7 +42,7 @@ export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   stats: "用量统计",
   about: "关于",
 };
-export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, statsFocusDate, statsFocusNonce, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
+export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
   const pageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -63,7 +63,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
     <div className="preferences-layout">
       <nav className="preferences-nav" aria-label="设置分类">
         <div className="preferences-nav-title" aria-hidden="true">设置</div>
-        {categories.map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-current={category === id ? "page" : undefined} aria-controls={`${sectionId}-${id}`} onClick={() => onCategory(id)}>
+        {categories.filter(({ id }) => !hideStatsNav || id !== "stats").map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-current={category === id ? "page" : undefined} aria-controls={`${sectionId}-${id}`} onClick={() => onCategory(id)}>
           <span className="preferences-nav-icon" aria-hidden="true"><Icon size={17}/></span>
           <span className="preferences-nav-label">{label}</span>
           <ChevronRight size={16} className="preferences-nav-chevron" aria-hidden="true"/>

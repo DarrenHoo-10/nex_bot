@@ -8,9 +8,10 @@ struct SettingsView: View {
     @Environment(Navigation.self) private var nav
 
     var body: some View {
+        let categories = SettingsCategory.allCases.filter { $0 != .stats }
         ScrollView {
             VStack(spacing: 0) {
-                ForEach(Array(SettingsCategory.allCases.enumerated()), id: \.element) { index, item in
+                ForEach(Array(categories.enumerated()), id: \.element) { index, item in
                     Button { nav.openSettings(item) } label: {
                         HStack(spacing: 12) {
                             Image(systemName: item.icon)
@@ -30,7 +31,7 @@ struct SettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .iosTonePress(.row)
-                    if index < SettingsCategory.allCases.count - 1 {
+                    if index < categories.count - 1 {
                         Divider().overlay(Theme.hairline).padding(.leading, 58)
                     }
                 }

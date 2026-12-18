@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
-import { BarChart3, ChevronRight, Cpu, LogOut, Moon, Plug, Settings } from "lucide-react";
+import { BarChart3, ChevronRight, LogOut, Moon, Settings } from "lucide-react";
 import type { SettingsCategory } from "../panels";
 import { eventOrigin, SegmentedControl } from "../ui/motion";
 import type { ThemePreference } from "./WorkspaceAccount";
@@ -33,7 +33,6 @@ const SHEET_THEME_OPTIONS = [
 export function MePage({
   userName,
   connected,
-  onlineDevices = 0,
   theme,
   asSheet = false,
   onSettings,
@@ -74,28 +73,11 @@ export function MePage({
       </div>
 
       <section className="me-menu-card" aria-label="常用功能">
-        <button type="button" className="me-menu-row" onClick={() => onSettings("devices")}>
-          <span className="me-menu-icon" aria-hidden="true">
-            <Cpu size={18} />
-          </span>
-          <span className="me-menu-label">设备</span>
-          {onlineDevices > 0 ? <span className="me-menu-value">{onlineDevices} 台在线</span> : null}
-          <ChevronRight size={16} className="me-menu-chevron" aria-hidden="true" />
-        </button>
-
         <button type="button" className="me-menu-row" onClick={() => onSettings("stats")}>
           <span className="me-menu-icon" aria-hidden="true">
             <BarChart3 size={18} />
           </span>
           <span className="me-menu-label">用量统计</span>
-          <ChevronRight size={16} className="me-menu-chevron" aria-hidden="true" />
-        </button>
-
-        <button type="button" className="me-menu-row" onClick={() => onSettings("connectors")}>
-          <span className="me-menu-icon" aria-hidden="true">
-            <Plug size={18} />
-          </span>
-          <span className="me-menu-label">连接器</span>
           <ChevronRight size={16} className="me-menu-chevron" aria-hidden="true" />
         </button>
 
