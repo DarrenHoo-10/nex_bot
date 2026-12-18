@@ -368,17 +368,8 @@ struct ChatView: View {
             }
             ToolbarItem(placement: .principal) {
                 if isPhone {
-                    PhoneWorkspaceSwitch(
-                        active: .bot, agentWaiting: workspace.state?.cliAgents?.badge ?? 0,
-                        assistant: bot, selectAssistant: { switchingAssistant = true }
-                    ) { nav.selectTab($0) }
-                    .frame(maxWidth: 230)
-                    .sheet(isPresented: $switchingAssistant) {
-                        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-                            switchingAssistant = false
-                            if id != botID { nav.openChat(id) }
-                        }
-                        .modifier(PhoneWorkspaceSheet())
+                    PhoneWorkspaceSwitch(active: .bot, agentWaiting: nav.agentWaitingCount) {
+                        nav.selectTab($0)
                     }
                 } else { titleView }
             }
@@ -417,6 +408,7 @@ struct ChatView: View {
 
     private var topInsetBar: some View {
         VStack(spacing: 0) {
+            if isPhone { titleView }
             if let notice = workspace.notice { NoticeBanner(text: notice) }
             if let banner = modelBanner { noModelBanner(banner) }
             if let notice = memoryNotice { memoryPill(notice) }
@@ -934,9 +926,9 @@ struct ChatView: View {
 
     // MARK: Header
 
-    /// The compact flat title opens the assistant switcher.
-    private var titleView: some View {
-        Button { switchingAssistant.toggle() } label: {
+    /// Assistant selection belongs to this conversation, independently of the workspace tabs.
+    @ViewBuilder private var titleView: some View {
+        let title = Button { switchingAssistant.toggle() } label: {
             HStack(spacing: 6) {
                 if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 24) }
                 nameText
@@ -949,13 +941,26 @@ struct ChatView: View {
         }
         .chatPress(.button)
         .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
-        .popover(isPresented: $switchingAssistant, arrowEdge: .top) {
-            AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-                switchingAssistant = false
-                if id != botID { nav.openChat(id) }
+        if isPhone {
+            title
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.horizontal, 16)
+                .sheet(isPresented: $switchingAssistant) {
+                    assistantPicker.modifier(PhoneWorkspaceSheet())
+                }
+        } else {
+            title.popover(isPresented: $switchingAssistant, arrowEdge: .top) {
+                assistantPicker
+                    .frame(minWidth: 260, minHeight: 220)
+                    .presentationCompactAdaptation(.popover)
             }
-            .frame(minWidth: 260, minHeight: 220)
-            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private var assistantPicker: some View {
+        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
+            switchingAssistant = false
+            if id != botID { nav.openChat(id) }
         }
     }
 

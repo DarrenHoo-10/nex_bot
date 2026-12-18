@@ -1,5 +1,4 @@
 import SwiftUI
-import NexClientKit
 
 /// The phone's workspace control lives in the header, leaving the keyboard
 /// and composer side by side with their content. Swipe only inside the switch:
@@ -8,29 +7,21 @@ struct PhoneWorkspaceSwitch: View {
     let active: Navigation.RootTab
     var botUnread = 0
     var agentWaiting = 0
-    var assistant: Bot?
-    var selectAssistant: (() -> Void)?
     let onSelect: (Navigation.RootTab) -> Void
-    @Environment(WorkspaceStore.self) private var workspace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @Namespace private var selection
-
-    // The same control also fits next to the back and inspector buttons inside a chat.
-    private var inChat: Bool { selectAssistant != nil }
-    private var iconSize: CGFloat { inChat ? 22 : 29 }
 
     var body: some View {
         HStack(spacing: 1) {
             segment(.bot, count: botUnread)
             segment(.agent, count: agentWaiting)
         }
-        .padding(.horizontal, inChat ? 3 : 4)
+        .padding(.horizontal, 4)
         .background {
             Capsule()
                 .fill(Theme.secondary)
                 .overlay(Capsule().strokeBorder(Theme.border.opacity(0.45)))
-                .padding(.vertical, inChat ? 2 : 0)
         }
         .fixedSize(horizontal: false, vertical: true)
         .simultaneousGesture(DragGesture(minimumDistance: 22).onEnded { drag in
@@ -45,39 +36,23 @@ struct PhoneWorkspaceSwitch: View {
 
     private func segment(_ tab: Navigation.RootTab, count: Int) -> some View {
         let selected = tab == active
-        let current = tab == .bot ? assistant : nil
-        return Button {
-            if current != nil, let selectAssistant { selectAssistant() }
-            else { onSelect(tab) }
-        } label: {
-            HStack(spacing: inChat ? 5 : 6) {
-                Group {
-                    if let current {
-                        workspace.avatar(of: current, size: iconSize, animated: false)
-                    } else {
-                        PlushTabIcon(agent: tab == .agent, size: iconSize, active: selected)
-                            .scaleEffect(selected || inChat ? 1 : 0.92)
-                            .shadow(color: .black.opacity(selected && !inChat ? 0.13 : 0), radius: 1.4, y: 1)
+        return Button { onSelect(tab) } label: {
+            HStack(spacing: 5) {
+                PlushTabIcon(agent: tab == .agent, size: 26, active: selected)
+                    .overlay(alignment: .topTrailing) {
+                        if count > 0 && !selected {
+                            Circle().fill(Theme.danger).frame(width: 8, height: 8)
+                                .overlay(Circle().stroke(Theme.secondary, lineWidth: 1.5))
+                                .offset(x: 1)
+                        }
                     }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if count > 0 && !selected {
-                        Circle().fill(Theme.danger).frame(width: 8, height: 8)
-                            .overlay(Circle().stroke(Theme.secondary, lineWidth: 1.5))
-                            .offset(x: 1)
-                    }
-                }
-                Text(current?.name ?? tab.rawValue)
-                    .font(Theme.font(inChat ? 14 : 15, weight: selected ? .semibold : .medium))
-                    .lineLimit(1).truncationMode(.tail).minimumScaleFactor(0.86)
-                if current != nil {
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                }
+                Text(tab.rawValue)
+                    .font(Theme.font(14, weight: .semibold))
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
             .foregroundStyle(selected ? Theme.ink : Theme.muted)
-            .padding(.leading, inChat ? 9 : 10)
-            .padding(.trailing, inChat ? 9 : 13)
-            .frame(minWidth: 64, minHeight: inChat ? 34 : 37)
+            // Both segments keep the same footprint in a list or a navigation bar.
+            .frame(minWidth: 68, idealWidth: 92, maxWidth: 92, minHeight: 36)
             .background {
                 if selected {
                     Capsule()
@@ -90,7 +65,7 @@ struct PhoneWorkspaceSwitch: View {
             .frame(height: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(current.map { "\($0.name)，切换助手" } ?? rootTabAccessibilityLabel(tab, badge: count))
+        .accessibilityLabel(rootTabAccessibilityLabel(tab, badge: selected ? 0 : count))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -151,5 +126,5 @@ struct RootSidebarModeSwitch: View {
 
 private func rootTabAccessibilityLabel(_ tab: Navigation.RootTab, badge: Int) -> String {
     guard badge > 0 else { return tab.rawValue }
-    return "\(tab.rawValue)，\(badge) 项待处理"
+    return tab == .bot ? "Bot，\(badge) 条未读" : "Agent，\(badge) 个等你处理"
 }

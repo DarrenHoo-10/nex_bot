@@ -2095,6 +2095,25 @@ struct AgentSessionList: View {
         #endif
     }
 
+    /// Keep the project guide outside the session tree so its child levels
+    /// and selection backgrounds stay relative to the first session.
+    @ViewBuilder
+    private func folderBranch<Content: View>(expanded: Bool, @ViewBuilder content: () -> Content) -> some View {
+        if expanded {
+            #if os(iOS)
+            directoryStack(spacing: 2, content: content)
+                .padding(.leading, typeSize.isAccessibilitySize ? 16 : 22)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.muted.opacity(0.3))
+                        .frame(width: 1).padding(.leading, 11)
+                        .allowsHitTesting(false)
+                }
+            #else
+            content()
+            #endif
+        }
+    }
+
     private typealias TeamActivity = (working: Int, waiting: Int, paused: Bool)
 
     private func teamActivity(
@@ -2129,6 +2148,7 @@ struct AgentSessionList: View {
                         .padding(.leading, 6).frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .chatPress(.row)
+                    .disabled(!query.isEmpty)
                     .accessibilityValue(isClosed(deviceNodeId) ? "已折叠" : "已展开")
                     if !archivedMode {
                         Button { managingDevice = group.device.id } label: {
@@ -2186,7 +2206,7 @@ struct AgentSessionList: View {
                             Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                         }
 
-                        if !isClosed(folderNodeId) {
+                        folderBranch(expanded: !isClosed(folderNodeId)) {
                             ForEach(renderedFolder.rows) { entry in
                                 switch entry {
                                 case .session(let s, let depth, let childCount, let guides, let historyStyle, let parent):
@@ -2252,6 +2272,9 @@ struct AgentSessionList: View {
                             }
                         }
                     }
+                    #if os(iOS)
+                    .padding(.leading, single ? 0 : (typeSize.isAccessibilitySize ? 10 : 18))
+                    #endif
                 }
             }
             #if os(macOS)
@@ -2268,6 +2291,8 @@ struct AgentSessionList: View {
                 HStack(spacing: 8) {
                     Image(systemName: isClosed(folderNodeId) ? "chevron.right" : "chevron.down")
                         .font(.caption.bold()).foregroundStyle(Theme.nexAgentMuted).frame(width: 14)
+                    Image(systemName: "folder")
+                        .font(.subheadline).foregroundStyle(Theme.muted).accessibilityHidden(true)
                     Text(folder.label).font(.subheadline.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     if query.isEmpty {
                         Text("\(folder.sessions.count)").font(.footnote).monospacedDigit()
@@ -2278,6 +2303,7 @@ struct AgentSessionList: View {
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
             .chatPress(.row)
+            .disabled(!query.isEmpty)
             .accessibilityValue(isClosed(folderNodeId) ? "已折叠" : "已展开")
             #else
             Button { toggleNode(folderNodeId) } label: {

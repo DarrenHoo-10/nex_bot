@@ -2,7 +2,7 @@ import { usePhoneWidth } from "./use-phone-width";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, CheckCheck, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
+import { Archive, ArchiveRestore, CheckCheck, AlignJustify, Folder, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { CompanionsMenu } from "./CompanionsMenu";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
@@ -122,6 +122,7 @@ function writeOrderMap(key:string,order:OrderMap){try{localStorage.setItem(key,J
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
 export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListProps) {
+  const narrow = usePhoneWidth();
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -226,7 +227,21 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   });
   function saveOrder(device:string,next:string[]){setOrder(current=>{const all={...current,[device]:next};writeOrderMap(ORDER_KEY,all);return all})}
   function saveHiddenProjects(next:HiddenProjects){setHiddenProjectsState(next);writeHiddenProjects(next)}
-  function twist(id:string,name:string){const open=!!filter||!closed.has(id);return <button className="na-twist" disabled={!!filter} title={filter?"搜索时自动展开":undefined} aria-expanded={open} aria-label={(open?"收起":"展开")+name} onClick={()=>toggle(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}</button>}
+  function twist(id: string, name: string, heading?: ReactNode) {
+    const open = !!filter || !closed.has(id);
+    // On touch screens the name and icon share the disclosure target. The
+    // create and menu actions remain sibling buttons, outside that target.
+    const fullRow = narrow && heading != null;
+    return <>
+      <button type="button" className={fullRow ? "na-group-toggle" : "na-twist"}
+        disabled={!!filter} title={filter ? "搜索时自动展开" : undefined}
+        aria-expanded={open} aria-label={(open ? "收起" : "展开") + name} onClick={() => toggle(id)}>
+        {open ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}
+        {fullRow && heading}
+      </button>
+      {!fullRow && heading}
+    </>;
+  }
   const forkKey=forking?.key;
   const forkReady=!!forkKey && meta(forkKey)?.parent===forking.parent.key &&
     groups.some(group=>group.agents.some(agent=>agent.sessions.some(session=>session.key===forkKey)));
@@ -291,7 +306,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       : action==="archive" ? wbActions!.archive(row,ownRow(row.key),true) : wbActions!.remove(row,ownRow(row.key));
     void operation.catch(cause=>setError(userErrorText(cause)));
   }
-  const narrow = usePhoneWidth();
   // A collaboration run identifies the actual lead, even if the workbench
   // snapshot still points at a previous session. Normal forks keep their tree.
   const parentOf = (s: CliSessionView) => {
@@ -303,7 +317,12 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     const shown=askedSession(s,asked);
     return asked>0 || (shown.online && (shown.state==="running"||shown.state==="waiting")) || binding?.worker.status==="waiting";
   };
-  const treeIndent = (depth: number) => 35 + (depth > 1 ? 35 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11;
+  // Leave room for the project gutter. Rows and the guides for their
+  // siblings use the same offsets, including the capped deeper levels.
+  const treeIndent = (depth: number) => {
+    const secondStep = byTime ? 35 : 20;
+    return 35 + (depth > 1 ? secondStep : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11;
+  };
   type SessionOrderCtx={deviceId:string;projectKey:string};
   function sessions(rows:CliSessionView[],parents:ReadonlyMap<CliSessionKey,CliSessionKey|null>,parent:CliSessionKey|null,depth:number,ancestors:Set<string>,orderCtx:SessionOrderCtx, guides:number[]=[]):ReactNode {
     const keys=new Set(rows.map(s=>s.key));
@@ -651,7 +670,14 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       }
       const projects=orderProjects(grouped,saved);
       const now=Date.now();
-      return <section className="cli-device" key={device.id} data-single={single||undefined}>{single?null:<header>{twist(device.id,device.name)}<Monitor size={15}/><strong>{device.name}</strong><small className={device.online?"na-online":undefined}>{device.online?"在线":"离线"}</small><button className="icon-button" aria-label={"管理 "+device.name+" 的项目"} title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(device.id)}><AlignJustify size={15}/></button></header>}
+      return <section className="cli-device" key={device.id} data-single={single||undefined}>
+      {!single && <header>
+        {twist(device.id, device.name, <><Monitor size={15} aria-hidden/><strong>{device.name}</strong></>)}
+        <small className={device.online ? "na-online" : undefined}>{device.online ? "在线" : "离线"}</small>
+        <button type="button" className="icon-button" aria-label={"管理 "+device.name+" 的项目"} title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(device.id)}>
+          <AlignJustify size={15}/>
+        </button>
+      </header>}
       {!projects.length&&!archived&&!filter&&(single||!closed.has(device.id))?<p className="cli-empty">这台电脑上还没有会话{device.online?<button type="button" className="text-button cli-empty-action" onClick={()=>onNew(device.id)}>新建会话</button>:null}</p>:null}
       {(single||filter||!closed.has(device.id))&&projects.map(project=>{
         const entries=project.rows;
@@ -676,7 +702,10 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
           <div className="na-folder" draggable={movable} data-dragging={drag?.key===project.key&&drag.device===device.id?"1":undefined}
             onDragStart={movable?e=>{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",project.label);setDrag({device:device.id,key:project.key})}:undefined}
             onDragEnd={()=>{setDrag(null);setDrop(null)}}>
-            {twist(id,project.label)}<strong title={project.roots.length>1?project.roots.join("\n"):project.root||project.label}>{project.label}</strong>
+            {twist(id, project.label, <>
+              <Folder size={15} aria-hidden/>
+              <strong title={project.roots.length > 1 ? project.roots.join("\n") : project.root || project.label}>{project.label}</strong>
+            </>)}
             {!project.scratch&&project.root?<button type="button" className="icon-button na-folder-new" aria-label={"在 "+project.label+" 中新建会话"} title="新建会话" onClick={()=>onNew(device.id,project.root)}><Plus size={14}/></button>:null}
             <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set(),{deviceId:device.id,projectKey:project.key})}
           {olderCount>0?<button type="button" className="na-older" aria-expanded={open} onClick={()=>toggleEarlier(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}<span>更早 {olderCount}</span></button>:null}

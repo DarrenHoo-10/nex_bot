@@ -28,7 +28,6 @@ struct ContactsView: View {
     private var isWide: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone }
     // The library supplies its own shelf navigation / outline, including on iPad.
     private var isSplit: Bool { isWide && !nav.path.contains(.library) }
-    private var totalBotUnread: Int { workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) } }
 
     var body: some View {
         Group {
@@ -153,8 +152,8 @@ struct ContactsView: View {
             HStack(spacing: 8) {
                 RootSidebarModeSwitch(
                     active: nav.rootTab,
-                    botUnread: totalBotUnread,
-                    agentWaiting: agentWaitingCount
+                    botUnread: nav.botUnreadCount,
+                    agentWaiting: nav.agentWaitingCount
                 ) { mode in
                     if mode == .agent && nav.rootTab == .agent {
                         agentComposing = nil; agentTimeline = false; agentBoard = false
@@ -564,7 +563,7 @@ struct ContactsView: View {
             .iosTonePress(.icon)
             .accessibilityLabel(tab == .me ? "返回工作区" : "我的")
             Spacer(minLength: 0)
-            PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+            PhoneWorkspaceSwitch(active: tab, botUnread: nav.botUnreadCount, agentWaiting: nav.agentWaitingCount) {
                 if $0 != tab { nav.selectTab($0) }
             }
             Spacer(minLength: 0)
@@ -601,12 +600,6 @@ struct ContactsView: View {
         }
         .iosTonePress(.icon)
         .accessibilityLabel("新建")
-    }
-
-    private var agentWaitingCount: Int {
-        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
-        let summary = workspace.state?.cliAgents
-        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
     private var searchField: some View {

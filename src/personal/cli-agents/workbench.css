@@ -52,7 +52,7 @@
 .na-stage .cli-app .cli-device>header strong{font-size:13px;font-weight:640}
 .na-stage .cli-app .cli-device>header small{font-size:11px;display:flex;align-items:center;gap:4px}
 .na-online::before{content:"";width:5px;height:5px;border-radius:50%;background:#259560}
-.na-project{margin-left:9px}.na-folder{min-height:31px;padding:0 6px 0 2px;font-size:12px}
+.na-project{margin-left:16px}.na-folder{min-height:31px;padding:0 6px 0 2px;font-size:12px}
 .na-folder strong{flex:1;min-width:0;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-folder small,.na-folder svg{color:var(--na-muted)}
 /* the list header's icons: the clock turns green while sessions are listed by time */
@@ -451,13 +451,14 @@
 @keyframes na-breathe{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.18);opacity:.68}}
 
 
-/* projects are headings; sessions sit flush under them, tree lines only for forks */
+/* The project guide starts under its disclosure, leaving fork guides inside the session group. */
 .na-stage .cli-app .cli-device[data-single]>.na-project{margin-left:0}
 .na-folder{min-height:30px;margin-top:6px}
 .na-folder strong{color:var(--na-ink);font-size:12.5px;font-weight:650}
 .na-folder small{font-size:11px}
 .na-folder .na-twist{opacity:.45}.na-folder:hover .na-twist{opacity:1}
-.na-project>.na-branch{margin-left:6px;padding-left:0;border-left:0}
+.na-folder>svg{flex:none}
+.na-project>.na-branch{margin-left:10px;padding-left:10px;border-left:1px solid var(--na-line)}
 
 .na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2f9e5f}.na-dot[data-tone="waiting"]{background:#d68a12}
 .na-dot[data-tone="done"]{flex:none;background:#2f6fdb}

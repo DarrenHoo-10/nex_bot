@@ -15,15 +15,70 @@
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
     position: static!important; clip: auto; width: auto; height: auto; font-size: .8125rem;
   }
-  .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more) {
+  .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more, .cli-device > header > .icon-button) {
     width: 44px; min-width: 44px; height: 44px; opacity: 1;
   }
   .na-stage .cli-app .cli-list :is(.na-older, .na-attention-filters button) { min-height: 44px; }
   .na-stage .cli-app .cli-list .na-nav-tools { flex-wrap: wrap; gap: 2px; padding: 0; margin-top: 0; }
   .na-stage .cli-app .cli-list .na-nav-icons { margin-inline-start: auto; opacity: 1; }
+
+  /* Device → project → session. Only a project's own branch has a gutter.
+     Further generations draw their own lines inside the session row. */
+  .na-stage .cli-app .cli-list .cli-device {
+    --project-inset: clamp(14px, 4.5vw, 20px);
+    min-width: 0;
+  }
+  .na-stage .cli-app .cli-list .cli-device > header,
+  .na-stage .cli-app .cli-list .na-folder {
+    gap: 2px;
+    padding: 0;
+    margin: 0;
+    min-height: 44px;
+  }
+  .na-stage .cli-app .cli-list .na-group-toggle {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    min-height: 44px;
+    gap: 7px;
+    align-items: center;
+    justify-content: flex-start;
+    text-align: start;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--na-muted);
+    opacity: 1;
+  }
+  .na-stage .cli-app .cli-list .na-group-toggle:enabled:active { background: var(--na-hover); }
+  .na-stage .cli-app .cli-list .na-group-toggle strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--na-ink);
+    font-size: .875rem;
+    font-weight: 600;
+  }
+  .na-stage .cli-app .cli-list .cli-device > header strong { font-size: .9375rem; }
+  .na-stage .cli-app .cli-list .cli-device > header small { flex: none; font-size: .75rem; }
+  .na-stage .cli-app .cli-list .cli-device:not([data-single]) > .na-project {
+    margin-inline-start: var(--project-inset);
+  }
+  .na-stage .cli-app .cli-list .na-project > .na-branch {
+    margin-inline-start: 10px;
+    border-inline-start: 1px solid color-mix(in srgb, var(--na-muted) 30%, transparent);
+    padding-inline-start: 11px;
+    margin-block-end: 6px;
+  }
+  .na-stage .cli-app .cli-list .na-node > .na-branch {
+    margin-inline-start: 0;
+    padding-inline-start: 0;
+    border: 0;
+  }
   /* On phones the engine icon opens the row menu. Keep disclosure separate
      from the title tap, without taking two button widths off the end. */
-  .na-stage .cli-app .cli-list :is(.na-branch, .na-project) { margin-inline-start: 0; padding-inline-start: 0; border: 0; }
   .na-stage .cli-app .cli-list .cli-row[data-level] {
     position: relative;
     --tree-joint: 25px;
@@ -31,6 +86,10 @@
     padding-inline: var(--tree-indent, 2px) 8px;
     border-radius: 15px 15px 0 0;
     margin-block: 6px 0;
+  }
+  .na-stage .cli-app .cli-list .na-project .cli-row[data-level="0"] {
+    margin-block-start: 2px;
+    min-height: 52px;
   }
   .na-stage .cli-app .cli-list .cli-row[data-parent]:not(.is-selected) {
     background: color-mix(in srgb, var(--na-ink) 5%, transparent);
@@ -167,6 +226,19 @@
   .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--na-ink); }
   .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }
 }
+/* Keep the task and search controls in view on long lists. In landscape
+   and short keyboard viewports the directory gets the whole scroll area. */
+@media (max-width: 720px) and (min-height: 540px) {
+  .na-stage .cli-app .cli-side { scroll-padding-block-start: 96px; }
+  .na-stage .cli-app .cli-list .na-nav-tools {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--na-nav);
+    box-shadow: 0 1px var(--na-line);
+  }
+}
+
 @media (max-width: 720px) and (prefers-reduced-motion: reduce) {
   .na-stage .cli-app .cli-list :is(.cli-row, .na-nav-icons, .na-folder-new, .na-project-more) { transition: none; scale: none; }
 }

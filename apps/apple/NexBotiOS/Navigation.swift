@@ -72,6 +72,15 @@ final class Navigation {
         self.workspace = workspace
         self.agents = agents
     }
+
+    var botUnreadCount: Int { workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) } }
+
+    var agentWaitingCount: Int {
+        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
+        let summary = workspace.state?.cliAgents
+        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+    }
+
     var agentMode: Bool {
         get { rootTab == .agent }
         set { rootTab = newValue ? .agent : .bot }

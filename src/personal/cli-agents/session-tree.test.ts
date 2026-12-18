@@ -127,6 +127,40 @@ describe("directory text selection", () => {
 });
 
 describe("project grouping", () => {
+  it("lets phone users fold a device or project by name without triggering a session action", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const first = session({ title: "修复登录", lastActivityAt: recent(1) });
+      const other = session({ deviceId: "other", cwd: "/work/beta", title: "另一台电脑", lastActivityAt: recent(2) });
+      await mount([first, other], { selectedKey: first.key });
+      const deviceName = container.querySelector('[aria-label="收起办公室电脑"] strong')!;
+      const folderName = () => project("alpha").querySelector(".na-folder strong")!;
+
+      await click(folderName());
+      expect(titles()).toEqual(["另一台电脑"]);
+      await search("登录");
+      expect(titles()).toEqual(["修复登录"]);
+      expect(folderName().closest("button")?.disabled).toBe(true);
+      await search("");
+      expect(titles()).toEqual(["另一台电脑"]);
+      await click(folderName());
+      await click(project("alpha").querySelector(".na-folder-new"));
+      expect(onNew).toHaveBeenCalledWith(first.deviceId, first.cwd);
+      expect(titles(project("alpha"))).toEqual(["修复登录"]);
+
+      await click(deviceName);
+      expect(folders()).toEqual(["beta"]);
+      await click(deviceName);
+      expect(onSelect).not.toHaveBeenCalled();
+      await click(project("alpha").querySelector(".cli-row-main"));
+      expect(onSelect).toHaveBeenCalledWith(first.key);
+    } finally {
+      match.mockRestore();
+    }
+  });
+
   it("folds worktrees, long-path prefixes and scratch chats into one project each", async () => {
     await mount([
       session({ nativeId: "m", title: "主线", cwd: String.raw`D:\ProgrammingProjects\nex_bot`, lastActivityAt: recent(5) }),

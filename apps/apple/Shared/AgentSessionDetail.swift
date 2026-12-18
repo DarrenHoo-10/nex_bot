@@ -560,24 +560,29 @@ struct AgentSessionDetail: View {
     }
 
     #if os(iOS)
-    @ViewBuilder private func phoneTitle(_ session: CliSession) -> some View {
-        if let phoneNavigation, !phoneNavigation.regularWidth {
-            HStack(spacing: 0) {
-                Button { phoneNavigation.selectTab(.bot) } label: {
-                    PlushTabIcon(agent: false, size: 23, active: false)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .chatPress(.icon).accessibilityLabel("切换到 Bot")
-                sessionTitle(session)
-                    .padding(.horizontal, 10)
-                    .background(Capsule().fill(Theme.card).shadow(color: .black.opacity(0.08), radius: 2, y: 1))
-            }
-            .padding(.trailing, 3)
-            .background(Capsule().fill(Theme.secondary))
-            .frame(maxWidth: 224)
-        } else {
-            sessionTitle(session)
+    private var workspaceNavigation: Navigation? {
+        guard let phoneNavigation, !phoneNavigation.regularWidth else { return nil }
+        return phoneNavigation
+    }
+
+    private func terminalButton(_ session: CliSession, attach: Bool) -> some View {
+        Button { openTerminalOrMaterialize(session, attach: attach) } label: {
+            Image(systemName: "terminal").font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Theme.ink)
         }
+        .chatPress(.icon)
+        .accessibilityLabel("打开远程终端")
+    }
+
+    private func phoneSessionHeader(_ session: CliSession, attach: Bool) -> some View {
+        sessionTitle(session)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 52)
+            .overlay(alignment: .trailing) {
+                if attach || canMaterializeTerminal(session) {
+                    terminalButton(session, attach: attach).padding(.trailing, 10)
+                }
+            }
     }
 
     private func sessionTitle(_ session: CliSession) -> some View {
@@ -596,7 +601,7 @@ struct AgentSessionDetail: View {
                     }
                 }
             }
-            .foregroundStyle(Theme.ink).frame(maxWidth: 208, minHeight: 40).contentShape(Rectangle())
+            .foregroundStyle(Theme.ink).frame(maxWidth: 280, minHeight: 44).contentShape(Rectangle())
         }
         .chatPress(.button)
         .accessibilityHint("切换同一项目的会话")
@@ -1115,6 +1120,7 @@ struct AgentSessionDetail: View {
         .navigationTitle(pagedExecution ? "执行详情" : model.displayTitle(for: session))
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(pagedExecution)
+        .toolbarRole(regular ? .automatic : .editor)
         .agentSessionNavigationBar()
         .onChange(of: horizontalSizeClass) { _, size in
             // a file panel has no iPhone form; the workspace and pasted text fall back to their sheets
@@ -1173,25 +1179,22 @@ struct AgentSessionDetail: View {
                         Text(model.displayTitle(for: session)).font(Theme.font(11.5))
                             .foregroundStyle(Theme.muted).lineLimit(1)
                     }.frame(maxWidth: 192)
+                } else if let nav = workspaceNavigation {
+                    PhoneWorkspaceSwitch(active: .agent, botUnread: nav.botUnreadCount) {
+                        nav.selectTab($0)
+                    }
                 } else {
-                    phoneTitle(session)
+                    sessionTitle(session)
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if attach || canMaterializeTerminal(session) {
-                    Button {
-                        if terminalVisible { sidePaneOpen = false }
-                        else { openTerminalOrMaterialize(session, attach: attach) }
-                    } label: {
-                        if terminalVisible {
-                            Text("回到对话").font(Theme.font(14, weight: .medium)).foregroundStyle(Theme.ink)
-                        } else {
-                            Image(systemName: "terminal").font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(Theme.ink)
-                        }
+                if terminalVisible {
+                    Button { sidePaneOpen = false } label: {
+                        Text("回到对话").font(Theme.font(14, weight: .medium)).foregroundStyle(Theme.ink)
                     }
                     .chatPress(.icon)
-                    .accessibilityLabel(terminalVisible ? "返回对话" : "打开远程终端")
+                } else if workspaceNavigation == nil && (attach || canMaterializeTerminal(session)) {
+                    terminalButton(session, attach: attach)
                 }
                 if !terminalVisible {
                     Button { phoneActionsOpen = true } label: {
@@ -1323,13 +1326,16 @@ struct AgentSessionDetail: View {
     private func phoneLayout<Conversation: View>(_ conversation: Conversation, session: CliSession, attach: Bool) -> some View {
         let terminalVisible = attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal
         return ZStack {
-            conversation
-                // Keep the chat, its scroll position, and its single live subscription mounted
-                // behind the dedicated phone page. Returning does not reopen the session.
-                .opacity(executionTarget == nil ? 1 : 0)
-                .accessibilityHidden(executionTarget != nil || terminalVisible)
-                .allowsHitTesting(executionTarget == nil && !terminalVisible)
-                .disabled(executionTarget != nil || terminalVisible)
+            // Keep the chat, its scroll position, and its single live subscription mounted
+            // behind the dedicated phone page. Returning does not reopen the session.
+            VStack(spacing: 0) {
+                if workspaceNavigation != nil { phoneSessionHeader(session, attach: attach) }
+                conversation
+            }
+            .opacity(executionTarget == nil ? 1 : 0)
+            .accessibilityHidden(executionTarget != nil || terminalVisible)
+            .allowsHitTesting(executionTarget == nil && !terminalVisible)
+            .disabled(executionTarget != nil || terminalVisible)
 
             if let executionTarget {
                 AgentExecutionDetails(model: model, session: session, target: executionTarget)

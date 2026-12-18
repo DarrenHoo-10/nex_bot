@@ -592,7 +592,7 @@ struct AgentNewSessionPage: View {
             AgentDirectoryBrowser(model: model, deviceId: $deviceId, start: dir) { choice in
                 dir = choice; picker = nil
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.fraction(0.62), .large])
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: presenting(.options)) {
@@ -717,7 +717,6 @@ struct AgentNewSessionPage: View {
             },
             onAppear: { setUp(); focused = true },
             onDevicesChange: { setUp() },
-            onDeviceChange: { prev in if !prev.isEmpty { dir = nil } },
             onEnginesChange: { available in if !available.contains(engine), let first = available.first, !(pickedEngine && missingPickable) { engine = first } },
             onLoadModels: {
                 chosenModel = ""; effort = ""; probeError = ""
@@ -1625,7 +1624,6 @@ private struct NewSessionLifecycleModifier: ViewModifier {
     let onPickerChange: (NewSessionPicker?) -> Void
     let onAppear: () -> Void
     let onDevicesChange: () -> Void
-    let onDeviceChange: (String) -> Void
     let onEnginesChange: ([CliEngine]) -> Void
     let onLoadModels: () async -> Void
     let onCheckGit: () async -> Void
@@ -1640,7 +1638,6 @@ private struct NewSessionLifecycleModifier: ViewModifier {
             .onChange(of: picker) { _, next in onPickerChange(next) }
             .onAppear(perform: onAppear)
             .onChange(of: model.devices.map(\.id)) { _, _ in onDevicesChange() }
-            .onChange(of: deviceId) { previous, _ in onDeviceChange(previous) }
             .onChange(of: engines) { _, available in onEnginesChange(available) }
             // a CLI found by 重新检测 or a switched account gets its own model list
             .task(id: "\(deviceId)\n\(engine.rawValue)\n\(accountId)\n\(engines.contains(engine))") { await onLoadModels() }
@@ -2159,9 +2156,12 @@ struct AgentDirectoryBrowser: View {
     @Binding var deviceId: String
     let start: AgentDirChoice?
     let choose: (AgentDirChoice) -> Void
+    // Browse locally so dismissing the sheet preserves the original device and directory.
+    @State private var pendingDeviceID: String?
     @State private var current = ""
     @State private var listing: CliDirListing?
-    @State private var loading = false
+    @State private var loadError: String?
+    @State private var retry = 0
     @State private var query = ""
     @State private var known: [String: Bool] = [:]
     @State private var began = false
@@ -2170,17 +2170,25 @@ struct AgentDirectoryBrowser: View {
     @Environment(\.dismiss) private var dismiss
     #endif
 
-    private var recents: [String] { CliSessions.recentCwds(model.sessions, deviceId: deviceId) }
+    private var browsingID: String { pendingDeviceID ?? deviceId }
+    private var online: Bool { model.device(browsingID)?.online == true }
+    private var loading: Bool { listing == nil && loadError == nil }
+    private var recents: [String] { CliSessions.recentCwds(model.sessions, deviceId: browsingID) }
     private var parsed: CliPaths.Query { CliPaths.read(query, current: current) }
-    private var missing: Bool { !current.isEmpty && listing?.path == current && listing?.exists == false }
+    private var missing: Bool { !current.isEmpty && listing?.exists == false }
+    private var canConfirm: Bool { online && !current.isEmpty && listing != nil && parsed == .filter("") }
+    private var lookupPath: String? {
+        if case .path(let path) = parsed { return path }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
                 #if os(iOS)
                 HStack(spacing: 8) {
                     Text("选择目录").font(Theme.font(16, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                    if model.devices.count == 1, let d = model.device(deviceId) {
+                    if model.devices.count == 1, let d = model.device(browsingID) {
                         Label(d.name, systemImage: "desktopcomputer")
                             .font(Theme.font(11.5, weight: .medium))
                             .foregroundStyle(Theme.nexAgentMuted)
@@ -2196,7 +2204,7 @@ struct AgentDirectoryBrowser: View {
                             .frame(width: 28, height: 28)
                             .background(Theme.nexAgentInset, in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .chatPress(.icon)
                     .accessibilityLabel("关闭")
                 }
                 #endif
@@ -2215,13 +2223,13 @@ struct AgentDirectoryBrowser: View {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(Theme.nexAgentMuted)
                         }
-                        .buttonStyle(.plain)
+                        .chatPress(.icon)
                         .accessibilityLabel("清空搜索")
                     }
                 }
                 .padding(.horizontal, 11)
                 #if os(iOS)
-                .frame(height: 40)
+                .frame(height: 44)
                 #else
                 .frame(height: 36)
                 #endif
@@ -2235,18 +2243,19 @@ struct AgentDirectoryBrowser: View {
                             .frame(width: 28, height: 28)
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(.plain).disabled(current.isEmpty).accessibilityLabel("上一级")
+                    .chatPress(.icon).disabled(current.isEmpty).accessibilityLabel("上一级")
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
+                            let crumbs = CliPaths.crumbs(current)
                             HStack(spacing: 3) {
-                                Button("全部") { go("") }.buttonStyle(.plain)
+                                Button("全部") { go("") }.chatPress()
                                     .font(Theme.font(12.5, weight: current.isEmpty ? .semibold : .medium))
                                     .foregroundStyle(current.isEmpty ? Theme.nexAgentInk : Theme.nexAgentMuted)
-                                ForEach(Array(CliPaths.crumbs(current).enumerated()), id: \.offset) { index, crumb in
+                                ForEach(Array(crumbs.enumerated()), id: \.offset) { index, crumb in
                                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.5))
-                                    Button(crumb.label) { go(crumb.path) }.buttonStyle(.plain)
-                                        .font(Theme.font(12.5, weight: index == CliPaths.crumbs(current).count - 1 ? .semibold : .medium))
-                                        .foregroundStyle(index == CliPaths.crumbs(current).count - 1 ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                                    Button(crumb.label) { go(crumb.path) }.chatPress()
+                                        .font(Theme.font(12.5, weight: index == crumbs.count - 1 ? .semibold : .medium))
+                                        .foregroundStyle(index == crumbs.count - 1 ? Theme.nexAgentInk : Theme.nexAgentMuted)
                                         .id(index)
                                 }
                             }
@@ -2264,7 +2273,16 @@ struct AgentDirectoryBrowser: View {
             Divider().overlay(Theme.nexAgentBorder)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if loading && rows.isEmpty { ProgressView().frame(maxWidth: .infinity).padding(.top, 24) }
+                    if let loadError {
+                        HStack {
+                            Text(loadError).font(.footnote).foregroundStyle(Theme.nexAgentMuted)
+                            Spacer()
+                            Button("重试") { retry += 1 }.chatPress()
+                        }
+                        .padding(.horizontal, 8)
+                    } else if loading && rows.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity).padding(.top, 24)
+                    }
                     if missing && query.isEmpty {
                         Text("这个文件夹还不存在，开始会话时会新建")
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -2279,7 +2297,7 @@ struct AgentDirectoryBrowser: View {
                         }
                         rowView(row)
                     }
-                    if !loading, rows.isEmpty, !current.isEmpty, !missing {
+                    if listing != nil, rows.isEmpty, !current.isEmpty, !missing {
                         Text(query.isEmpty ? "没有子文件夹" : "没有匹配的文件夹")
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                             .frame(maxWidth: .infinity).padding(.vertical, 24)
@@ -2288,7 +2306,11 @@ struct AgentDirectoryBrowser: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
             }
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #else
             .frame(minHeight: 160)
+            #endif
             Divider().overlay(Theme.nexAgentBorder)
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -2299,8 +2321,8 @@ struct AgentDirectoryBrowser: View {
                             .font(Theme.font(13, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1)
-                        if let parent = CliPaths.parent(current) {
-                            Text(parent)
+                        if CliPaths.parent(current) != nil {
+                            Text(current)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .lineLimit(1)
@@ -2309,8 +2331,14 @@ struct AgentDirectoryBrowser: View {
                     }
                 }
                 Spacer(minLength: 4)
-                Button(missing ? "新建并使用" : "使用此目录") { choose(AgentDirChoice(path: current, create: missing)) }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(current.isEmpty)
+                Button(missing ? "新建并使用" : "使用此目录", action: confirmCurrent)
+                    #if os(iOS)
+                    .buttonStyle(PillButtonStyle(primary: true))
+                    #else
+                    .buttonStyle(.borderedProminent).tint(Theme.brand)
+                    #endif
+                    .fixedSize()
+                    .disabled(!canConfirm)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -2322,10 +2350,10 @@ struct AgentDirectoryBrowser: View {
         .onAppear {
             guard !began else { return }
             began = true
-            if let start { current = start.create ? (CliPaths.parent(start.path) ?? "") : start.path }
+            if let start { go(start.create ? (CliPaths.parent(start.path) ?? "") : start.path) }
         }
-        .task(id: "\(deviceId)\n\(current)") { await load() }
-        .task(id: { if case .path(let p) = parsed { return p } else { return "" } }()) { await lookUp() }
+        .task(id: "\(browsingID)\n\(current)\n\(retry)") { await load() }
+        .task(id: lookupPath) { await lookUp() }
     }
 
     @ViewBuilder private var devices: some View {
@@ -2333,20 +2361,28 @@ struct AgentDirectoryBrowser: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(model.devices) { d in
-                        Button { deviceId = d.id; go("") } label: {
-                            Label(d.name + (d.online ? "" : "（离线）"), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
-                                .foregroundStyle(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentInk)
+                        Button {
+                            guard d.id != browsingID else { return }
+                            pendingDeviceID = d.id
+                            known.removeAll()
+                            go("")
+                        } label: {
+                            Label(d.name + (d.online ? "" : "（离线）"), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == browsingID ? .semibold : .medium))
+                                .foregroundStyle(d.id == browsingID ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                 .padding(.horizontal, 10).padding(.vertical, 5)
-                                .background(d.id == deviceId ? Theme.nexAgentSoft : .clear, in: Capsule())
-                                .overlay(Capsule().strokeBorder(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+                                .background(d.id == browsingID ? Theme.nexAgentSoft : .clear, in: Capsule())
+                                .overlay(Capsule().strokeBorder(d.id == browsingID ? Theme.nexAgentAccent : Theme.nexAgentBorder))
                         }
-                        .buttonStyle(.plain).disabled(!d.online)
+                        .chatPress()
+                        .disabled(!d.online)
+                        .opacity(d.online ? 1 : 0.55)
+                        .accessibilityAddTraits(d.id == browsingID ? .isSelected : [])
                     }
                 }
             }
         } else {
             #if os(macOS)
-            if let d = model.device(deviceId) {
+            if let d = model.device(browsingID) {
                 Label(d.name, systemImage: "desktopcomputer").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             }
             #endif
@@ -2381,9 +2417,10 @@ struct AgentDirectoryBrowser: View {
             }
             out += recentRows
         }
-        if listing?.path == current {
-            let locationRows = (listing?.entries ?? [])
-                .filter { (!$0.name.hasPrefix(".") || text.hasPrefix(".")) && matches($0.name) }
+        if let listing {
+            let recentPaths = Set(out.map(\.path))
+            let locationRows = listing.entries
+                .filter { !recentPaths.contains($0.path) && (!$0.name.hasPrefix(".") || text.hasPrefix(".")) && matches($0.name) }
                 .enumerated()
                 .map { idx, entry in
                     Row(
@@ -2395,7 +2432,7 @@ struct AgentDirectoryBrowser: View {
                 }
             out += locationRows
         }
-        if !current.isEmpty, !raw.isEmpty, CliPaths.validName(raw), !(listing?.entries ?? []).contains(where: { $0.name.lowercased() == text }) {
+        if let listing, !current.isEmpty, !raw.isEmpty, CliPaths.validName(raw), !listing.entries.contains(where: { $0.name.lowercased() == text }) {
             out.append(Row(kind: .create, path: CliPaths.join(current, raw), name: raw))
         }
         return out
@@ -2468,25 +2505,53 @@ struct AgentDirectoryBrowser: View {
     private func act(_ row: Row) {
         switch row.kind {
         case .folder, .go: go(row.path)
-        case .create: choose(AgentDirChoice(path: row.path, create: true))
+        case .create: confirm(AgentDirChoice(path: row.path, create: true))
         }
     }
 
-    private func go(_ path: String) { current = path; query = "" }
+    private func go(_ path: String) {
+        query = ""
+        // A different computer may have the same path, including the roots view.
+        listing = nil
+        loadError = nil
+        if path == current { retry += 1 }
+        current = path
+    }
+
+    private func confirm(_ choice: AgentDirChoice) {
+        guard online else { return }
+        deviceId = browsingID
+        choose(choice)
+    }
+
+    private func confirmCurrent() {
+        guard canConfirm else { return }
+        confirm(AgentDirChoice(path: current, create: missing))
+    }
 
     private func submit() {
-        if let first = rows.first { act(first) } else if !current.isEmpty { choose(AgentDirChoice(path: current, create: missing)) }
+        if parsed == .filter("") { confirmCurrent() }
+        else if let first = rows.first { act(first) }
     }
 
     private func load() async {
-        loading = true
-        let path = current
-        let next = (try? await model.dirs(deviceId: deviceId, path: path)) ?? CliDirListing(path: path, parent: CliPaths.parent(path), exists: false)
-        if path == current { listing = next; loading = false }
+        let device = browsingID, path = current
+        loadError = nil
+        do {
+            let next = try await model.dirs(deviceId: device, path: path)
+            guard !Task.isCancelled, device == browsingID, path == current else { return }
+            listing = next
+        } catch {
+            guard !Task.isCancelled, device == browsingID, path == current else { return }
+            loadError = CliErrorText.text(for: error, fallback: "无法读取目录")
+        }
     }
 
     private func lookUp() async {
-        guard case .path(let path) = parsed, known[path] == nil else { return }
-        if let found = try? await model.dirs(deviceId: deviceId, path: path) { known[path] = found.exists }
+        let device = browsingID
+        guard let path = lookupPath, known[path] == nil else { return }
+        guard let found = try? await model.dirs(deviceId: device, path: path),
+              !Task.isCancelled, device == browsingID else { return }
+        known[path] = found.exists
     }
 }
