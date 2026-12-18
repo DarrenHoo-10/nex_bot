@@ -561,14 +561,14 @@ final class FloatingPanelController {
         let nearRight = abs(targetArea.maxX - (pt.x + Self.orbSize / 2)) <= Self.snapThreshold
         edgeDocked = nearLeft || nearRight
 
+        let chatBase = wide ? Self.wideChatSize : chatSize
         let size: NSSize = switch mode {
         case .orb: NSSize(width: Self.orbSize, height: Self.orbSize)
         case .bar: NSSize(width: clamp(barWidth, 168, 336), height: Self.barHeight)
         case .list: NSSize(width: min(Self.listSize.width, targetArea.width - 24), height: min(Self.listSize.height, targetArea.height - 24))
         case .chat:
-            let base = wide ? Self.wideChatSize : chatSize
-            NSSize(width: clamp(base.width, Self.minChatSize.width, max(Self.minChatSize.width, targetArea.width - 24)),
-                   height: clamp(base.height, Self.minChatSize.height, max(Self.minChatSize.height, targetArea.height - 24)))
+            NSSize(width: clamp(chatBase.width, Self.minChatSize.width, max(Self.minChatSize.width, targetArea.width - 24)),
+                   height: clamp(chatBase.height, Self.minChatSize.height, max(Self.minChatSize.height, targetArea.height - 24)))
         }
 
         let isFlushOrb = mode == .orb && edgeDocked && !isDragging
