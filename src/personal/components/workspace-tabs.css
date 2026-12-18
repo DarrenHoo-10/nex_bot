@@ -760,8 +760,8 @@
   .workspace-top-action,
   .workspace-top-spacer {
     flex: 0 0 auto;
-    width: 40px;
-    height: 40px;
+    width: 42px;
+    height: 42px;
     display: inline-grid;
     place-items: center;
     border: 0;
@@ -777,9 +777,9 @@
     background: color-mix(in srgb, currentColor 7%, transparent);
   }
   .workspace-top-avatar-disc {
-    width: 32px;
-    height: 32px;
-    font-size: 14px;
+    width: 38px;
+    height: 38px;
+    font-size: 15px;
     font-weight: 650;
   }
   .workspace-top-title {

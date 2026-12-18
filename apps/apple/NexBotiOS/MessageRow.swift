@@ -164,15 +164,15 @@ struct MessageRow: View {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(.caption).foregroundStyle(Theme.muted)
             }
-            if !media.isEmpty {
-                AttachmentCards(links: media, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true, onOpenImage: onOpenImage)
-            }
             if !split.body.isEmpty {
                 ChatMarkdown(source: split.body, hug: true)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .foregroundStyle(Theme.onUserBubble)
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(Theme.userBubble, in: IOSToneBubble.user)
+            }
+            if !media.isEmpty {
+                AttachmentCards(links: media, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true, onOpenImage: onOpenImage)
             }
             if !files.isEmpty {
                 AttachmentCards(links: files, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
@@ -208,10 +208,10 @@ struct MessageRow: View {
             let conversation = workspace.conversation(for: message.botID)
             let pictures = AttachmentLink.embeddedImages(message.content)
             let body = AttachmentLink.stripped(message.content)
+            if !body.isEmpty { reply(body) }
             if !pictures.isEmpty {
                 AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id, onOpenImage: onOpenImage)
             }
-            if !body.isEmpty { reply(body) }
             if message.role == "assistant", let refs = message.references {
                 MessageReferencesView(
                     references: refs,

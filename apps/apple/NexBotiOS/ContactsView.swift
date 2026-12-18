@@ -538,7 +538,7 @@ struct ContactsView: View {
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
         HStack(spacing: 4) {
             Button { nav.showMenu = true } label: {
-                UserAvatar(workspace: workspace, size: 30, connected: workspace.connection == .connected)
+                UserAvatar(workspace: workspace, size: 36, connected: workspace.connection == .connected)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .iosTonePress(.icon)

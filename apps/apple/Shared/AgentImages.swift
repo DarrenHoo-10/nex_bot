@@ -721,6 +721,36 @@ struct AgentImageMessage: View {
     }
 
     @ViewBuilder
+    private func photoQueueStrip(for images: [(name: String, path: String)], trailing: Bool = false) -> some View {
+        let localPhotos = localImages.filter { !$0.isVideo }
+        let remotePhotos = images.filter { !ChatAttachment.isVideoFileName($0.name) }
+        if !localPhotos.isEmpty || !remotePhotos.isEmpty {
+            #if os(iOS)
+            let tileSize: CGFloat = 60
+            #else
+            let tileSize: CGFloat = 68
+            #endif
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(localPhotos) { local in
+                        AgentImagePreview(name: local.name, path: local.id.uuidString, load: { _ in local.data }, local: true, squareSize: tileSize) { data, thumbnail in
+                            openGallery(clickedPath: local.id.uuidString, data: data, thumbnail: thumbnail, images: images)
+                        }
+                    }
+                    ForEach(remotePhotos, id: \.path) { item in
+                        AgentImagePreview(name: item.name, path: item.path, load: load, loadOriginal: loadOriginal, squareSize: tileSize) { data, thumbnail in
+                            openGallery(clickedPath: item.path, data: data, thumbnail: thumbnail, images: images)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+                .frame(minWidth: 0, alignment: trailing ? .trailing : .leading)
+            }
+            .fixedSize(horizontal: localPhotos.count + remotePhotos.count <= 3, vertical: false)
+        }
+    }
+
+    @ViewBuilder
     private func mediaTile(name: String, path: String, allImages: [(name: String, path: String)]) -> some View {
         if ChatAttachment.isVideoFileName(name), let loadVideo {
             AgentVideoPreview(name: name, path: path, loadVideo: loadVideo)
@@ -753,27 +783,17 @@ struct AgentImageMessage: View {
         let (caption, images) = Self.contents(of: text)
         // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
         Group {
+            let videos = images.filter { ChatAttachment.isVideoFileName($0.name) }
             if markdown {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path, allImages: images) }
                     if !caption.isEmpty { AgentReplyCaption(caption: caption, streaming: streaming).equatable() }
+                    ForEach(videos, id: \.path) { item in mediaTile(name: item.name, path: item.path, allImages: images) }
+                    photoQueueStrip(for: images)
                 }
             } else {
                 let parsedAnn = CliTranscript.parseSentAnnotations(caption)
                 let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
                 VStack(alignment: .trailing, spacing: 6) {
-                    if !images.isEmpty || !localImages.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
-                            ForEach(localImages) { image in
-                                AgentImagePreview(name: image.name, path: image.id.uuidString, load: { _ in image.data }, local: true) { data, thumbnail in
-                                    openGallery(clickedPath: image.id.uuidString, data: data, thumbnail: thumbnail, images: images)
-                                }
-                            }
-                            ForEach(images, id: \.path) { item in
-                                mediaTile(name: item.name, path: item.path, allImages: images)
-                            }
-                        }
-                    }
                     if !bodyText.isEmpty {
                         AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
                             .equatable()
@@ -781,6 +801,14 @@ struct AgentImageMessage: View {
                             .background(Theme.nexAgentUserBubble, in: Bubble.user)
                             .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
                     }
+                    if !videos.isEmpty {
+                        OutlineFlow(spacing: 6, trailing: true) {
+                            ForEach(videos, id: \.path) { item in
+                                mediaTile(name: item.name, path: item.path, allImages: images)
+                            }
+                        }
+                    }
+                    photoQueueStrip(for: images, trailing: true)
                     if !parsedAnn.annotations.isEmpty {
                         AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
                     }
@@ -1128,6 +1156,7 @@ private struct AgentImagePreview: View {
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
     var local = false
+    var squareSize: CGFloat? = nil
     var onOpen: ((Data, CGImage) -> Void)? = nil
     @State private var thumbnail: CGImage?
     @State private var data: Data?
@@ -1136,14 +1165,18 @@ private struct AgentImagePreview: View {
     @State private var saveError = ""
 
     private var bounds: CGSize {
+        if let squareSize { return CGSize(width: squareSize, height: squareSize) }
         #if os(iOS)
-        CGSize(width: 36, height: 36)
+        return CGSize(width: 36, height: 36)
         #else
-        CGSize(width: 240, height: 160)
+        return CGSize(width: 240, height: 160)
         #endif
     }
 
-    private var cornerRadius: CGFloat { bounds.width <= 36 ? 5 : 12 }
+    private var cornerRadius: CGFloat {
+        if squareSize != nil { return 10 }
+        return bounds.width <= 36 ? 5 : 12
+    }
 
     var body: some View {
         Button {
@@ -1154,11 +1187,18 @@ private struct AgentImagePreview: View {
         } label: {
             Group {
                 if let thumbnail {
-                    let width = CGFloat(thumbnail.width)
-                    let height = CGFloat(thumbnail.height)
-                    let scale = min(bounds.width / width, bounds.height / height)
-                    Image(thumbnail, scale: 1, label: Text(name)).resizable()
-                        .frame(width: width * scale, height: height * scale)
+                    if let squareSize {
+                        Image(thumbnail, scale: 1, label: Text(name)).resizable()
+                            .scaledToFill()
+                            .frame(width: squareSize, height: squareSize)
+                            .clipped()
+                    } else {
+                        let width = CGFloat(thumbnail.width)
+                        let height = CGFloat(thumbnail.height)
+                        let scale = min(bounds.width / width, bounds.height / height)
+                        Image(thumbnail, scale: 1, label: Text(name)).resizable()
+                            .frame(width: width * scale, height: height * scale)
+                    }
                 } else {
                     RoundedRectangle(cornerRadius: cornerRadius).fill(Theme.card)
                         .overlay {

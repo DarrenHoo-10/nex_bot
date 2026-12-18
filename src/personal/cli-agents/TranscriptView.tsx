@@ -103,8 +103,8 @@ export function ReplyText({ source, supplied, messageKey, local = true, core, ac
   const CopyIcon = copied.state === "copied" ? Check : copied.state === "failed" ? X : Copy;
   const openFile = useSessionFileOpener();
   const body = <>
-    <MessageImages images={media.images} fitImage messageKey={messageKey}/>
     {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text} onOpenFile={openFile}/></Suspense> : null}
+    <MessageImages images={media.images} fitImage messageKey={messageKey}/>
   </>;
   const translationAction = translation || status !== "idle" || offerManual ? (
     <button type="button" className="na-original" disabled={status === "working"}

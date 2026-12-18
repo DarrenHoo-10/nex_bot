@@ -425,7 +425,7 @@
   justify-items: end;
   min-width: 0;
 }
-.na-queue-delivered > .message-media {
+.na-queue-delivered > .message-media:not(.message-media-queue) {
   justify-content: flex-end;
   max-width: 100%;
 }

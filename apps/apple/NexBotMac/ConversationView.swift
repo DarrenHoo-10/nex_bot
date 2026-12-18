@@ -987,6 +987,30 @@ private struct MessageRow: View {
         }
     }
 
+    @ViewBuilder private func mediaQueueView(_ media: [AttachmentLink], trailing: Bool) -> some View {
+        let videos = media.filter(\.isVideo)
+        let photos = media.filter(\.isImage)
+        if !videos.isEmpty {
+            VStack(alignment: trailing ? .trailing : .leading, spacing: 8) {
+                ForEach(videos) { link in mediaThumbnail(link) }
+            }
+        }
+        if !photos.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(photos) { link in
+                        mediaThumbnail(link)
+                            .frame(width: 68, height: 68)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .fixedSize(horizontal: photos.count <= 4, vertical: false)
+        }
+    }
+
     @ViewBuilder private func mediaThumbnail(_ link: AttachmentLink) -> some View {
         if link.isVideo {
             VideoAttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenVideo)
@@ -1004,19 +1028,15 @@ private struct MessageRow: View {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(Theme.font(11)).foregroundStyle(Theme.muted)
             }
-            if !media.isEmpty {
-                VStack(alignment: .trailing, spacing: 8) {
-                    ForEach(media) { link in
-                        mediaThumbnail(link)
-                    }
-                }
-            }
             if !parsed.body.isEmpty {
                 ChatMarkdown(source: parsed.body, hug: true)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(Theme.userBubble, in: Bubble.user)
                     .chatActionTrigger(message.id, active: $actionMessageID)
+            }
+            if !media.isEmpty {
+                mediaQueueView(media, trailing: true)
             }
             ForEach(files) { link in
                 AttachmentCard(link: link, conversation: workspace.conversation(for: botID))
@@ -1076,14 +1096,10 @@ private struct MessageRow: View {
                 } else {
                     let media = AttachmentLink.embeddedImages(message.content)
                     let body = AttachmentLink.stripped(message.content)
-                    if !media.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(media) { link in
-                                mediaThumbnail(link)
-                            }
-                        }
-                    }
                     if !body.isEmpty { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
+                    if !media.isEmpty {
+                        mediaQueueView(media, trailing: false)
+                    }
                 }
             }
             if message.role == "assistant", let refs = message.references {
