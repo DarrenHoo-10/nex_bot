@@ -60,8 +60,7 @@ extension View {
         modifier(DictationComposerChrome(controller: controller, accent: accent, cornerRadius: cornerRadius))
     }
 
-    /// On iOS, turns an empty unfocused text field into a press-to-talk bar ("输入消息，或按住说话")
-    /// where a quick tap focuses the field for typing and a short hold launches full-screen dictation.
+    /// A tap focuses the empty field, a hold starts dictation. The field can keep its own placeholder.
     func dictationHoldField(
         controller: DictationController,
         client: CoreClient?,
@@ -70,6 +69,7 @@ extension View {
         disabled: Bool = false,
         suggestion: String? = nil,
         onAcceptSuggestion: (() -> Void)? = nil,
+        keepPlaceholder: Bool = false,
         onTapToType: @escaping () -> Void,
         onSend: (() -> Void)? = nil,
         onInsert: (() -> Void)? = nil,
@@ -84,6 +84,7 @@ extension View {
             disabled: disabled,
             suggestion: suggestion,
             onAcceptSuggestion: onAcceptSuggestion,
+            keepPlaceholder: keepPlaceholder,
             onTapToType: onTapToType,
             onSend: onSend,
             onInsert: onInsert,
@@ -104,6 +105,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
     let disabled: Bool
     let suggestion: String?
     let onAcceptSuggestion: (() -> Void)?
+    let keepPlaceholder: Bool
     let onTapToType: () -> Void
     let onSend: (() -> Void)?
     /// Called right before the transcript lands in the draft, so the composer does not take it for a paste.
@@ -129,7 +131,8 @@ private struct DictationHoldFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         let currentSuggestion = activeSuggestion
         content
-            .opacity(showBar ? 0 : 1)
+            .opacity(showBar && !keepPlaceholder ? 0 : 1)
+            .accessibilityHidden(showBar)
             .overlay(alignment: currentSuggestion == nil ? .leading : .topLeading) {
                 if showBar || holding {
                     HStack(alignment: currentSuggestion == nil ? .center : .top, spacing: 8) {
@@ -144,13 +147,15 @@ private struct DictationHoldFieldModifier: ViewModifier {
                                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             } else {
                                 HStack(spacing: 8) {
-                                    Image(systemName: "waveform")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .frame(width: 24, height: 24)
-                                        .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
-                                    Text("输入消息，或按住说话")
-                                        .font(Theme.font(15))
-                                        .lineLimit(1)
+                                    if !keepPlaceholder {
+                                        Image(systemName: "waveform")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .frame(width: 24, height: 24)
+                                            .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
+                                        Text("输入消息，或按住说话")
+                                            .font(Theme.font(15))
+                                            .lineLimit(1)
+                                    }
                                     Spacer(minLength: 0)
                                 }
                                 .foregroundStyle(Theme.muted)
@@ -192,6 +197,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                                     cancelledByMove = false
                                 }
                         )
+                        .accessibilityElement(children: .ignore)
                         .accessibilityLabel("按住转文字，轻点输入文字")
                         .accessibilityAction { onTapToType() }
                         if currentSuggestion != nil, showBar {
@@ -339,7 +345,8 @@ private struct DictationBackdropView: View {
     private var cueText: String {
         let base: String
         if controller.phase == .finishing {
-            base = controller.zone == .send ? "识别后发送" : "识别后填入"
+            if controller.awaitingEditTranscript { base = "识别后编辑" }
+            else { base = controller.zone == .send ? "识别后发送" : "识别后填入" }
         } else {
             switch controller.zone {
             case .cancel: base = "松手 取消"
