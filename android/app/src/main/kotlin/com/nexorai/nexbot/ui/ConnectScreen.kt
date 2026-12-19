@@ -580,6 +580,8 @@ private fun originLabel(origin: String): String =
 
 private fun privacyUrl(origin: String): String {
     val parsed = CoreOrigin.parse(origin)
-    val base = if (parsed is CoreOrigin.Result.Valid) parsed.origin else DefaultOrigin
+    val base = (parsed as? CoreOrigin.Result.Valid)?.origin
+        ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+        ?: DefaultOrigin
     return "${base.trimEnd('/')}/privacy.html"
 }

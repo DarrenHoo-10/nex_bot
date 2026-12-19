@@ -88,24 +88,32 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
   const { transactionId, bindingToken, stepId, provider, expiresAt } = transaction;
   const [step, setStep] = useState<"choose" | "link" | "register">("choose");
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const busyRef = useRef(false), cancelRef = useRef(cancel);
-  busyRef.current = busy;
+  const exitedRef = useRef(false), cancelRef = useRef(cancel);
   cancelRef.current = cancel;
   useEffect(() => {
+    if (busy || exitedRef.current) return;
     const remaining = expiresAt - Date.now();
     if (remaining <= 0) {
-      if (!busyRef.current) cancelRef.current("验证已过期，请重新登录");
+      exitedRef.current = true;
+      cancelRef.current("验证已过期，请重新登录");
       return;
     }
     const timer = setTimeout(() => {
-      if (!busyRef.current) cancelRef.current("验证已过期，请重新登录");
+      if (!exitedRef.current) {
+        exitedRef.current = true;
+        cancelRef.current("验证已过期，请重新登录");
+      }
     }, remaining);
     return () => clearTimeout(timer);
-  }, [expiresAt]);
+  }, [expiresAt, busy]);
 
   async function respond(choice: "link" | "register", form?: HTMLFormElement) {
-    if (busy) return;
-    if (Date.now() >= expiresAt) { cancel("验证已过期，请重新登录"); return; }
+    if (busy || exitedRef.current) return;
+    if (Date.now() >= expiresAt) {
+      exitedRef.current = true;
+      cancel("验证已过期，请重新登录");
+      return;
+    }
     setBusy(true); setError("");
     const fields = form ? new FormData(form) : undefined;
     if (form) (form.elements.namedItem("password") as HTMLInputElement).value = "";
@@ -116,6 +124,7 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
       });
       if (!("token" in session) || !session.token) throw new Error("登录未完成，请重试");
       await finish(session);
+      exitedRef.current = true;
     } catch (e) {
       const status = (e as { status?: number }).status;
       if (status === 409 || status === 410 || status === 401) {
@@ -124,12 +133,19 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
           : status === 410
             ? "验证已过期，请重新登录"
             : "登录事务无效或已过期，请重新登录";
+        exitedRef.current = true;
         cancel(serverErrorText(e, status, fallback));
         return;
       }
       if (choice === "link" && status === 400) setError(serverErrorText(e, status, "原邮箱或密码不正确，请重新输入"));
       else setError(userErrorText(e, "登录失败，请重试"));
-    } finally { setBusy(false); }
+    } finally {
+      setBusy(false);
+      if (!exitedRef.current && Date.now() >= expiresAt) {
+        exitedRef.current = true;
+        cancelRef.current("验证已过期，请重新登录");
+      }
+    }
   }
 
   const link = () => { setError(""); setStep("link"); };
@@ -158,7 +174,7 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
     {error && <p className="login-error" role="alert">{error}</p>}
     <div className="login-signup">
       {step !== "choose" && <button type="button" disabled={busy} onClick={() => { setStep("choose"); setError(""); }}>重新选择</button>}
-      <button type="button" disabled={busy} onClick={() => cancel()}>取消</button>
+      <button type="button" disabled={busy} onClick={() => { exitedRef.current = true; cancel(); }}>取消</button>
     </div>
   </div>;
 }

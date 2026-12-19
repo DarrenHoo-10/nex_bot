@@ -7,6 +7,7 @@ import { api, desktop } from "./api";
 import { clearLocalCache, purgeLocalCache } from "./local-content-cache";
 import { HomePage } from "./HomePage";
 import { LoginMethods, SignupLink, type LoginSession } from "./LoginMethods";
+import { privacyPolicyUrl } from "./privacy-url";
 export type { LoginSession } from "./LoginMethods";
 
 interface IdentityStatus {
@@ -15,15 +16,6 @@ interface IdentityStatus {
 }
 const SESSION_CHECK_INTERVAL = 5 * 60_000;
 const FOREGROUND_CHECK_MIN_INTERVAL = 60_000;
-const DEFAULT_PRIVACY_URL = "https://bot.nexorai.com.cn/privacy.html";
-
-function privacyHref(): string {
-  if (!desktop) return "/privacy.html";
-  if (typeof location === "undefined" || desktop.platform === "android" || location.hostname.endsWith(".nexbot.invalid")) {
-    return DEFAULT_PRIVACY_URL;
-  }
-  return /^https?:$/.test(location.protocol) ? `${location.origin}/privacy.html` : DEFAULT_PRIVACY_URL;
-}
 
 const Account = createContext<{ status?: IdentityStatus; logout(): Promise<void>; deleteAccount(): Promise<void> }>({ logout: async () => {}, deleteAccount: async () => {} });
 export function useAccount() { return useContext(Account); }
@@ -200,7 +192,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
     {confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
   </Account.Provider>;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
-  const privacyLink = <div className="login-privacy"><a href={privacyHref()} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+  const privacyLink = <div className="login-privacy"><a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer" onClick={(event) => {
     if (desktop?.openExternal) {
       event.preventDefault();
       void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));

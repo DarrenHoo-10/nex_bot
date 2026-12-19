@@ -24,10 +24,7 @@ struct LoginView: View {
         return trimmed.isEmpty ? CoreOrigin.defaultString : trimmed
     }
 
-    private var privacyURL: URL {
-        let base = (try? CoreOrigin(originLabel).string) ?? CoreOrigin.defaultString
-        return URL(string: "\(base)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
-    }
+    private var privacyURL: URL { CoreOrigin.privacyPolicyURL(for: originLabel) }
 
     private var currentMode: LoginMode { LoginMode.current(mode, model.loginMethods) }
 

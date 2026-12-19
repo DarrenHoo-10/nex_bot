@@ -5,12 +5,21 @@ import Foundation
 public struct CoreOrigin: Hashable, Sendable, CustomStringConvertible {
     public static let defaultString = "https://bot.nexorai.com.cn"
     public static let `default` = CoreOrigin(unchecked: defaultString)
+    public static let defaultPrivacyPolicyURL = URL(string: "\(defaultString)/privacy.html")!
 
     /// Normalized `scheme://host[:port]` without a trailing slash.
     public let string: String
     public var description: String { string }
     public var url: URL { URL(string: string)! }
     public var isHTTPS: Bool { string.hasPrefix("https:") }
+    /// Privacy policy URL for HTTPS origins; HTTP origins fall back to the official HTTPS policy.
+    public var privacyPolicyURL: URL {
+        guard isHTTPS, let target = URL(string: "\(string)/privacy.html") else { return Self.defaultPrivacyPolicyURL }
+        return target
+    }
+    public static func privacyPolicyURL(for value: String) -> URL {
+        (try? CoreOrigin(value).privacyPolicyURL) ?? defaultPrivacyPolicyURL
+    }
     public var host: String { URLComponents(string: string)?.host.map(Self.bareHost) ?? "" }
     public var isPrivateHost: Bool { Self.isPrivate(host: host) }
     /// Account login needs HTTPS, except on private hosts.

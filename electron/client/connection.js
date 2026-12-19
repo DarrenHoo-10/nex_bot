@@ -170,7 +170,9 @@ function privacyUrl() {
     const value = document.getElementById("origin").value.trim();
     if (value) {
       const url = new URL(value);
-      if (url.protocol === "https:" || url.protocol === "http:") return `${url.origin}/privacy.html`;
+      if (url.protocol === "https:" && !url.username && !url.password && !url.hostname.endsWith(".nexbot.invalid")) {
+        return `${url.origin}/privacy.html`;
+      }
     }
   } catch { /* fallback */ }
   return "https://bot.nexorai.com.cn/privacy.html";

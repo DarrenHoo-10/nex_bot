@@ -82,9 +82,7 @@ struct AboutSettingsView: View {
         }.font(.subheadline)
     }
 
-    private var privacyURL: URL {
-        URL(string: "\(workspace.client.origin.string)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
-    }
+    private var privacyURL: URL { workspace.client.origin.privacyPolicyURL }
 }
 
 @MainActor @Observable

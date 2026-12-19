@@ -323,6 +323,22 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/auth/poll").count, 1)
     }
 
+    @MainActor func testAppModelBrowserLoginBacksOffOnTransient429AndEnforcesHTTPSPrivacyURL() async throws {
+        let core = methodsCore(poll: { n in
+            n == 1 ? .json(["error": "请求太频繁，请稍后再试"], status: 429) : .json(AuthTests.session)
+        })
+        let model = appModel(core)
+        await model.start()
+        await model.loginWithBrowser(provider: "google") { _ in true }
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(core.recorded("/api/auth/poll").count, 2)
+        await model.logout()
+
+        XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: "https://self.example.com").absoluteString, "https://self.example.com/privacy.html")
+        XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: "http://127.0.0.1:8799"), CoreOrigin.defaultPrivacyPolicyURL)
+        XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: ""), CoreOrigin.defaultPrivacyPolicyURL)
+    }
+
     @MainActor func testAppModelAppleLoginAndCancel() async throws {
         let core = methodsCore()
         let model = appModel(core)

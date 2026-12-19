@@ -84,9 +84,7 @@ struct AboutSettingsPane: View {
         }
     }
 
-    private var privacyURL: URL {
-        URL(string: "\(workspace.client.origin.string)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
-    }
+    private var privacyURL: URL { workspace.client.origin.privacyPolicyURL }
 
     private var hasStatus: Bool {
         if case .idle = updater.status { return false }

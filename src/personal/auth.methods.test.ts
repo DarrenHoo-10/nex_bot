@@ -10,6 +10,7 @@ vi.mock("./local-content-cache", () => ({ clearLocalCache: vi.fn(), purgeLocalCa
 import { AccountDeletion, LoginGate } from "./auth";
 import { AccountMethods } from "./AccountMethods";
 import { LoginMethods, shownLoginMethods, type LoginSession } from "./LoginMethods";
+import { DEFAULT_PRIVACY_URL, privacyPolicyUrl } from "./privacy-url";
 
 const session: LoginSession = { token: "t".repeat(43), coreId: "core-1", sessionId: "session-1", expiresAt: Date.now() + 3_600_000 };
 const failure = (message: string, status: number) => Object.assign(new Error(message), { status });
@@ -213,6 +214,40 @@ it("exits choose_account and shows Core's wording on 409, 410 and 401 instead of
     expect(host.querySelector(".login-error")?.textContent).not.toContain("原邮箱或密码不正确");
     expect(finish).not.toHaveBeenCalled();
   }
+});
+
+it("exits choose_account immediately when a failed submit finishes after expiresAt", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(new Date("2026-12-19T00:00:00Z"));
+  let rejectLink!: (reason: unknown) => void;
+  const respond = vi.fn()
+    .mockResolvedValueOnce({ ...choiceIds, status: "choose_account", provider: "phone", expiresAt: Date.now() + 5_000 })
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectLink = reject; }));
+  core({
+    "client/identity": () => ({ loginMethods: ["sms", "password"] }),
+    "auth/start": () => ({ transactionId: "t", bindingToken: "b", stepId: "s" }),
+    "auth/respond": body => respond(body),
+  });
+  await mount();
+  await type(input("phone"), "13800000000"); await click(button("获取验证码"));
+  await type(input("code"), "123456"); await submit();
+  await click(button("用原邮箱登录并绑定"));
+  await type(input("email"), "original@example.test"); await type(input("password"), "wrong");
+  await submit();
+  await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+  expect(host.querySelector(".login-choice")).not.toBeNull();
+  await act(async () => { rejectLink(failure("密码错误", 400)); await Promise.resolve(); });
+  expect(host.querySelector(".login-choice")).toBeNull();
+  expect(host.querySelector(".login-error")?.textContent).toBe("验证已过期，请重新登录");
+  expect(finish).not.toHaveBeenCalled();
+});
+
+it("resolves privacy policy URL over HTTPS only and falls back to official hosted URL", () => {
+  expect(privacyPolicyUrl("https://core.example.com")).toBe("https://core.example.com/privacy.html");
+  expect(privacyPolicyUrl("https://core.example.com:8443/path")).toBe("https://core.example.com:8443/privacy.html");
+  expect(privacyPolicyUrl("http://127.0.0.1:8799")).toBe(DEFAULT_PRIVACY_URL);
+  expect(privacyPolicyUrl("https://abc.nexbot.invalid")).toBe(DEFAULT_PRIVACY_URL);
+  expect(privacyPolicyUrl("")).toBe(DEFAULT_PRIVACY_URL);
 });
 
 it("stops Apple polling at the choice, allows cancellation and requires a second click to register", async () => {

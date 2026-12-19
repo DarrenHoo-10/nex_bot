@@ -202,6 +202,7 @@ type Bridge = {
   rememberLogin?(session: { token: string; coreId: string; sessionId: string; expiresAt: number }): Promise<void>;
   forgetLogin?(): Promise<void>;
   openExternal(url: string): Promise<void>;
+  coreOrigin?(): Promise<string>;
   focusWindow?(): Promise<void>;
   preferences(): Promise<{ openAtLogin: boolean; notifications: boolean }>;
   quit(): Promise<void>;

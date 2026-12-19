@@ -34,6 +34,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -76,7 +77,8 @@ class Repository(
     /** Opens a URL in the system browser (never a WebView); false when nothing could open it. */
     private val openBrowser: (String) -> Boolean = { false },
     private val onSessionEnd: () -> Unit = {},
-    private val onClearWorkspaceData: (namespace: String, webOrigin: String) -> Unit = { _, _ -> },
+    private val onClearWorkspaceData: suspend (namespaces: List<String>, webOrigins: List<String>) -> Unit = { _, _ -> },
+    private val persistDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     enum class Phase { Starting, Login, Ready }
 
@@ -132,6 +134,10 @@ class Repository(
     private var cursor: String? = null
     @Volatile private var loadedSync: SyncState? = null
     private val syncLock = Any()
+    private val persistenceLock = Any()
+    @Volatile private var persistenceGeneration = 0L
+    private val cleanupLock = Any()
+    private var pendingCleanupJob: Job? = null
     private data class History(val messages: List<MessageRow>, val hasMore: Boolean)
     private val localHistory = LinkedHashMap<String, History>()
 
@@ -195,7 +201,7 @@ class Repository(
     // ---- session ---------------------------------------------------------
 
     private suspend fun bootstrap() {
-        val saved = withContext(Dispatchers.IO) { store.load() }
+        val saved = withContext(persistDispatcher) { synchronized(persistenceLock) { store.load() } }
         if (saved == null || saved.origin.isEmpty() || saved.token.isEmpty()) {
             _state.update { it.copy(phase = Phase.Login) }
             return
@@ -226,10 +232,23 @@ class Repository(
             expire(saved, null)
             return
         }
-        client = core
+        awaitWorkspaceCleanup()
         val renewed = saved.copy(sessionId = resumed.sessionId, expiresAt = resumed.expiresAt)
-        withContext(Dispatchers.IO) { store.save(renewed) }
-        _state.update { it.copy(connection = renewed, phase = Phase.Ready) }
+        val committed = withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                val current = _state.value
+                if (current.phase != Phase.Starting || current.connection != saved) {
+                    false
+                } else {
+                    persistenceGeneration++
+                    store.save(renewed)
+                    client = core
+                    _state.update { it.copy(connection = renewed, phase = Phase.Ready) }
+                    true
+                }
+            }
+        }
+        if (!committed) return
         enterReady()
     }
 
@@ -363,21 +382,55 @@ class Repository(
 
     /**
      * Polls every `pollIntervalSeconds`, or at once when woken. 202 keeps
-     * waiting, a session or choice ends it, a 4xx is final and shown as Core worded it;
-     * a 5xx or a dropped network (common while switching apps) is polled again.
+     * waiting, a session or choice ends it, a terminal 4xx is final and shown as Core worded it;
+     * transient 429 and 5xx responses back off for a bounded number of consecutive attempts,
+     * and dropped networks (common while switching apps) keep polling until the deadline.
      */
     private suspend fun pollBrowser(prepared: Prepared, login: BrowserLoginTransaction): LoginResult {
         val interval = login.pollIntervalSeconds.coerceIn(1, 30) * 1_000L
         val window = (login.expiresAt - clock()).takeIf { it in 1L..BROWSER_LOGIN_MAX_MS } ?: BROWSER_LOGIN_MAX_MS
         val deadline = clock() + window
         var left = window
+        var nextDelay = interval
+        var allowWake = true
+        var consecutive429 = 0
+        var consecutive5xx = 0
         while (left > 0) {
-            withTimeoutOrNull(minOf(interval, left)) { browserWake.receive() }
+            val wait = minOf(nextDelay, left)
+            if (allowWake) {
+                withTimeoutOrNull(wait) { browserWake.receive() }
+            } else {
+                delay(wait)
+                browserWake.tryReceive()
+            }
+            if (clock() >= deadline) break
+            allowWake = true
+            nextDelay = interval
             val result = try {
-                prepared.core.pollLogin(login)
+                val polled = prepared.core.pollLogin(login)
+                consecutive429 = 0
+                consecutive5xx = 0
+                polled
             } catch (failure: CoreException) {
-                if (failure.status !in 500..599) throw failure
-                null
+                when {
+                    failure.status == 429 -> {
+                        consecutive429++
+                        consecutive5xx = 0
+                        if (consecutive429 > BROWSER_POLL_MAX_429) throw failure
+                        nextDelay = maxOf(interval, (1_000L + consecutive429 * 1_000L).coerceAtMost(4_000L))
+                        allowWake = false
+                        null
+                    }
+                    failure.status in 500..599 -> {
+                        consecutive5xx++
+                        consecutive429 = 0
+                        if (consecutive5xx > BROWSER_POLL_MAX_5XX) throw failure
+                        nextDelay = maxOf(interval, (consecutive5xx * 2_000L).coerceAtMost(8_000L))
+                        allowWake = false
+                        null
+                    }
+                    else -> throw failure
+                }
             } catch (_: IOException) {
                 null
             }
@@ -468,22 +521,34 @@ class Repository(
             sessionId = session.sessionId,
             expiresAt = session.expiresAt,
         )
-        withContext(Dispatchers.IO) { store.save(saved) }
-        client = prepared.core
+        awaitWorkspaceCleanup()
+        val previous = _state.value.connection
+        if (previous != null && (previous.token.isNotBlank() || previous.sessionId.isNotBlank()) &&
+            workspaceNamespace(previous) != workspaceNamespace(saved)) {
+            scheduleWorkspaceCleanup(previous)
+            awaitWorkspaceCleanup()
+        }
+        withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                persistenceGeneration++
+                store.save(saved)
+                client = prepared.core
+                _state.update {
+                    it.copy(
+                        phase = Phase.Ready,
+                        connection = saved,
+                        busy = false,
+                        error = null,
+                        notice = null,
+                        sms = null,
+                        browserLogin = null,
+                        choiceProvider = null,
+                    )
+                }
+            }
+        }
         pendingSms = null
         dropChoice()
-        _state.update {
-            it.copy(
-                phase = Phase.Ready,
-                connection = saved,
-                busy = false,
-                error = null,
-                notice = null,
-                sms = null,
-                browserLogin = null,
-                choiceProvider = null,
-            )
-        }
         enterReady()
     }
 
@@ -562,6 +627,50 @@ class Repository(
     private fun clearedConnection(previous: StoredConnection?): StoredConnection? =
         previous?.origin?.takeIf { it.isNotBlank() }?.let { StoredConnection(origin = it) }
 
+    private fun scheduleWorkspaceCleanup(connection: StoredConnection?) {
+        val namespaces = connection?.let(::workspaceCleanupNamespaces).orEmpty()
+        if (namespaces.isEmpty()) return
+        val webOrigins = namespaces.map(::workspaceWebOrigin)
+        val job = synchronized(cleanupLock) {
+            val previous = pendingCleanupJob
+            scope.launch(start = CoroutineStart.LAZY) {
+                previous?.join()
+                runCatching { onClearWorkspaceData(namespaces, webOrigins) }
+            }.also { pendingCleanupJob = it }
+        }
+        job.start()
+    }
+
+    private suspend fun awaitWorkspaceCleanup() {
+        while (true) {
+            val job = synchronized(cleanupLock) { pendingCleanupJob } ?: return
+            job.join()
+            if (synchronized(cleanupLock) { pendingCleanupJob === job }) return
+        }
+    }
+
+    private fun saveConnectionIfCurrent(
+        updated: StoredConnection,
+        expectedGeneration: Long,
+        expectedOrigin: String = updated.origin,
+        expectedSessionId: String = updated.sessionId,
+        expectedToken: String = updated.token,
+    ): Boolean = synchronized(persistenceLock) {
+        val current = _state.value
+        val active = current.connection
+        if (persistenceGeneration != expectedGeneration ||
+            current.phase != Phase.Ready ||
+            active == null ||
+            active.origin != expectedOrigin ||
+            active.sessionId != expectedSessionId ||
+            active.token != expectedToken
+        ) {
+            return@synchronized false
+        }
+        store.save(updated)
+        true
+    }
+
     /**
      * Losing the session must not lose the app: state changes first, then the
      * live jobs stop. `stopLive()` cancels the stream this function may be
@@ -573,19 +682,22 @@ class Repository(
         message: String?,
         endedForCleanup: StoredConnection? = null,
     ) {
+        val cleanupTarget = endedForCleanup ?: connection ?: _state.value.connection
         client = null
-        loadedSync = null
-        localHistory.clear()
-        cursor = null
-        selectedSeq = 0
-        synchronized(syncLock) { syncGeneration++ }
-        val sanitized = connection?.copy(token = "", sessionId = "")
-        _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
-        synchronized(store) { store.clear() }
-        if (endedForCleanup != null && endedForCleanup.origin.isNotBlank()) {
-            val namespace = workspaceNamespace(endedForCleanup)
-            onClearWorkspaceData(namespace, workspaceWebOrigin(namespace))
+        synchronized(syncLock) {
+            loadedSync = null
+            localHistory.clear()
+            cursor = null
+            selectedSeq = 0
+            syncGeneration++
         }
+        val sanitized = connection?.copy(token = "", sessionId = "")
+        synchronized(persistenceLock) {
+            persistenceGeneration++
+            _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
+            store.clear()
+        }
+        scheduleWorkspaceCleanup(cleanupTarget)
         onSessionEnd()
         stopLive()
     }
@@ -1043,7 +1155,10 @@ class Repository(
                 }
                 if (outcome.applied) {
                     outcome.connectionToSave?.let { saved ->
-                        scope.launch(Dispatchers.IO) { store.save(saved) }
+                        val expectedGeneration = outcome.persistenceGeneration
+                        scope.launch(persistDispatcher) {
+                            saveConnectionIfCurrent(saved, expectedGeneration)
+                        }
                     }
                     if (outcome.invalid) {
                         requestReload(forceSnapshot = true)
@@ -1123,6 +1238,7 @@ class Repository(
         val previousState: UiState = UiState(),
         val nextState: UiState = UiState(),
         val connectionToSave: StoredConnection? = null,
+        val persistenceGeneration: Long = 0L,
     )
 
     private fun isStaleSync(candidate: SyncState, current: SyncState): Boolean {
@@ -1169,6 +1285,7 @@ class Repository(
             pendingCursor = null
             pendingRevision = null
         }
+        val expectedPersistenceGen = persistenceGeneration
         var connectionToSave: StoredConnection? = null
         val connection = previous.connection?.let { saved ->
             if (saved.workspaceCoreId == next.sync.coreId) saved
@@ -1193,6 +1310,7 @@ class Repository(
             previousState = previous,
             nextState = _state.value,
             connectionToSave = connectionToSave,
+            persistenceGeneration = expectedPersistenceGen,
         )
     }
 
@@ -1357,6 +1475,7 @@ class Repository(
 
     private fun refreshSessionIfNeeded() {
         val connection = _state.value.connection ?: return
+        val expectedGeneration = persistenceGeneration
         if (refreshInFlight || connection.expiresAt <= refreshCeiling) return
         if (!SyncPolicy.shouldRefresh(clock(), connection.expiresAt)) return
         val refreshing = client ?: return
@@ -1371,18 +1490,29 @@ class Repository(
                     refreshCeiling = 0L
                 }
                 if (session.token == connection.token && session.expiresAt == connection.expiresAt) return@launch
-                val updated = connection.copy(
-                    token = session.token,
-                    sessionId = session.sessionId,
-                    expiresAt = session.expiresAt,
-                )
-                withContext(Dispatchers.IO) {
-                    synchronized(store) {
+                withContext(persistDispatcher) {
+                    synchronized(persistenceLock) {
                         val state = _state.value
-                        if (state.phase == Phase.Ready && state.connection == connection) store.save(updated)
+                        val active = state.connection
+                        if (client === refreshing &&
+                            persistenceGeneration == expectedGeneration &&
+                            state.phase == Phase.Ready &&
+                            active != null &&
+                            active.origin == connection.origin &&
+                            active.sessionId == connection.sessionId &&
+                            active.token == connection.token
+                        ) {
+                            val updated = active.copy(
+                                token = session.token,
+                                sessionId = session.sessionId,
+                                expiresAt = session.expiresAt,
+                            )
+                            persistenceGeneration++
+                            store.save(updated)
+                            _state.update { it.copy(connection = updated) }
+                        }
                     }
                 }
-                if (client === refreshing) _state.update { it.copy(connection = updated) }
             } catch (failure: CoreException) {
                 if (client === refreshing && failure.status == 401) expire(connection, "登录已过期，请重新登录")
             } catch (_: Exception) {
@@ -1432,15 +1562,34 @@ class Repository(
 
         /** The longest a browser login is polled when Core's expiry looks wrong (clock skew, missing). */
         const val BROWSER_LOGIN_MAX_MS = 15 * 60_000L
+
+        /** Consecutive 429 / 5xx poll failures tolerated before failing browser sign-in. */
+        const val BROWSER_POLL_MAX_429 = 3
+        const val BROWSER_POLL_MAX_5XX = 5
     }
 }
 
-internal fun workspaceNamespace(connection: StoredConnection): String {
-    val scope = connection.account.ifBlank { connection.sessionId }.ifBlank { connection.publicCoreId }
-    return MessageDigest.getInstance("SHA-256")
-        .digest("${connection.origin}\n$scope".toByteArray())
+private fun hashWorkspaceNamespace(origin: String, scope: String): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest("$origin\n$scope".toByteArray())
         .take(16)
         .joinToString("") { "%02x".format(it) }
+
+internal fun workspaceNamespace(connection: StoredConnection): String {
+    val scope = connection.account.ifBlank { connection.sessionId }.ifBlank { connection.publicCoreId }
+    return hashWorkspaceNamespace(connection.origin, scope)
+}
+
+internal fun workspaceCleanupNamespaces(connection: StoredConnection): List<String> {
+    if (connection.origin.isBlank()) return emptyList()
+    return linkedSetOf<String>().apply {
+        add(workspaceNamespace(connection))
+        // Also purge legacy pre-upgrade blank-account and coreId-fallback namespaces.
+        add(hashWorkspaceNamespace(connection.origin, ""))
+        if (connection.publicCoreId.isNotBlank()) {
+            add(hashWorkspaceNamespace(connection.origin, connection.publicCoreId))
+        }
+    }.toList()
 }
 
 internal fun workspaceWebOrigin(namespace: String): String = "https://$namespace.nexbot.invalid"

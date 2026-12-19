@@ -13,6 +13,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -126,7 +128,8 @@ class RepositoryTest {
         tailDelayMs: Long = 1,
         snapshotMinIntervalMs: Long = 1,
         backgroundGraceMs: Long = 1,
-        onClearWorkspaceData: (String, String) -> Unit = { _, _ -> },
+        onClearWorkspaceData: suspend (List<String>, List<String>) -> Unit = { _, _ -> },
+        persistDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): Repository = Repository(
         store = store,
         notifier = notifier,
@@ -140,6 +143,7 @@ class RepositoryTest {
         backgroundGraceMs = backgroundGraceMs,
         openBrowser = openBrowser,
         onClearWorkspaceData = onClearWorkspaceData,
+        persistDispatcher = persistDispatcher,
     )
 
     private fun json(body: String): MockResponse = MockResponse()
@@ -845,7 +849,7 @@ class RepositoryTest {
         val second = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "", sessionId = "s2")
         assertTrue(workspaceNamespace(first) != workspaceNamespace(second))
 
-        val cleared = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        val cleared = Collections.synchronizedList(mutableListOf<Pair<List<String>, List<String>>>())
         store.saved = StoredConnection(
             origin = origin(),
             publicCoreId = "core-1",
@@ -856,17 +860,149 @@ class RepositoryTest {
         )
         fixture.enqueue(json(resumeBody()))
         fixture.enqueue(json(stateBody()))
-        val repo = repository(onClearWorkspaceData = { ns, webOrigin -> cleared.add(ns to webOrigin) })
+        val repo = repository(onClearWorkspaceData = { namespaces, webOrigins -> cleared.add(namespaces to webOrigins) })
         try {
             repo.start()
             await(repo) { it.phase == Repository.Phase.Ready }
-            val expectedNamespace = workspaceNamespace(requireNotNull(repo.state.value.connection))
+            val active = requireNotNull(repo.state.value.connection)
+            val expectedNamespaces = workspaceCleanupNamespaces(active)
+            assertTrue(expectedNamespaces.contains(workspaceNamespace(active)))
+            assertTrue(expectedNamespaces.contains(workspaceNamespace(active.copy(account = "", sessionId = "", publicCoreId = ""))))
             repo.forgetWorkspace()
             val after = await(repo) { it.phase == Repository.Phase.Login }
             assertEquals("", after.connection?.account.orEmpty())
             assertEquals("", after.connection?.token.orEmpty())
             assertEquals("", after.connection?.sessionId.orEmpty())
-            assertEquals(listOf(expectedNamespace to workspaceWebOrigin(expectedNamespace)), cleared.toList())
+            withTimeout(5_000) { while (cleared.isEmpty()) delay(10) }
+            assertEquals(listOf(expectedNamespaces to expectedNamespaces.map(::workspaceWebOrigin)), cleared.toList())
+        } finally {
+            repo.close()
+        }
+    }
+
+    private class HoldablePersistDispatcher : CoroutineDispatcher() {
+        @Volatile var hold = false
+        private val pending = Collections.synchronizedList(mutableListOf<Runnable>())
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (hold) pending.add(block) else Dispatchers.IO.dispatch(context, block)
+        }
+
+        fun pendingCount(): Int = pending.size
+
+        fun drain(): List<Runnable> = synchronized(pending) { pending.toList().also { pending.clear() } }
+    }
+
+    @Test
+    fun `delayed workspaceCoreId save after logout or forgetWorkspace never writes back old token`() = runBlocking {
+        for (useForget in listOf(false, true)) {
+            val persist = HoldablePersistDispatcher()
+            store.saved = StoredConnection(
+                origin = origin(),
+                publicCoreId = "core-1",
+                account = "owner@example.test",
+                token = "token-old",
+                sessionId = "s1",
+                expiresAt = System.currentTimeMillis() + 3_600_000,
+            )
+            fixture.enqueue(json(resumeBody()))
+            fixture.onState = { _, _ ->
+                persist.hold = true
+                json(stateBody())
+            }
+            val repo = repository(persistDispatcher = persist)
+            try {
+                repo.start()
+                await(repo) { it.phase == Repository.Phase.Ready }
+                withTimeout(5_000) { while (persist.pendingCount() < 1) delay(10) }
+                if (useForget) repo.forgetWorkspace() else repo.logout()
+                await(repo) { it.phase == Repository.Phase.Login }
+                if (!useForget) requestsFor("/api/auth/logout", 1)
+                assertNull(store.saved)
+
+                val delayedWrites = persist.drain()
+                assertTrue(delayedWrites.isNotEmpty())
+                delayedWrites.forEach { it.run() }
+                assertNull(store.saved)
+            } finally {
+                fixture.onState = null
+                repo.close()
+            }
+        }
+    }
+
+    @Test
+    fun `delayed workspaceCoreId save never overwrites a newer account login`() = runBlocking {
+        val persist = HoldablePersistDispatcher()
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "first@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000,
+        )
+        fixture.enqueue(json(resumeBody()))
+        fixture.onState = { count, _ ->
+            if (count == 1) persist.hold = true
+            json(stateBody())
+        }
+        val repo = repository(persistDispatcher = persist)
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Ready }
+            withTimeout(5_000) { while (persist.pendingCount() < 1) delay(10) }
+            val staleWrites = persist.drain()
+            persist.hold = false
+            repo.logout()
+            await(repo) { it.phase == Repository.Phase.Login }
+            requestsFor("/api/auth/logout", 1)
+
+            fixture.enqueue(json(identityBody()))
+            fixture.enqueue(json("""{"transactionId":"tx-2","bindingToken":"bind-2","stepId":"step-2","challenge":"password","expiresAt":0}"""))
+            fixture.enqueue(json("""{"token":"token-new","sessionId":"s2","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"protocol":"native-v1","version":1}"""))
+            repo.login(origin(), "second@example.test", "secret")
+            await(repo) { it.phase == Repository.Phase.Ready && it.connection?.sessionId == "s2" }
+
+            staleWrites.forEach { it.run() }
+            assertEquals("token-new", store.saved?.token)
+            assertEquals("s2", store.saved?.sessionId)
+        } finally {
+            fixture.onState = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `expired 401 session triggers workspace cleanup and browser poll retries transient 429`() = runBlocking {
+        val cleared = Collections.synchronizedList(mutableListOf<List<String>>())
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000,
+        )
+        fixture.enqueue(json(resumeBody()))
+        fixture.enqueue(json("""{"error":"登录已过期"}""").setResponseCode(401))
+        val repo = repository(onClearWorkspaceData = { namespaces, _ -> cleared.add(namespaces) })
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Login }
+            withTimeout(5_000) { while (cleared.isEmpty()) delay(10) }
+            assertTrue(cleared.first().isNotEmpty())
+
+            fixture.enqueue(json(identityBody("""["browser:google"]""")))
+            fixture.enqueue(json(browserStartBody()))
+            fixture.enqueue(json("""{"error":"请求太频繁，请稍后再试"}""").setResponseCode(429))
+            fixture.enqueue(json(sessionBody()))
+            fixture.enqueue(json(stateBody()))
+            repo.startBrowserLogin(origin(), "google")
+            await(repo) { it.browserLogin == "google" }
+            repo.wakeBrowserLogin()
+            val ready = await(repo, timeout = 10_000) { it.phase == Repository.Phase.Ready }
+            assertEquals("token-1", ready.connection?.token)
         } finally {
             repo.close()
         }

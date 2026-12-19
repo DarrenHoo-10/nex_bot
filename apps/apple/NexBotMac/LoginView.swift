@@ -14,10 +14,7 @@ struct LoginView: View {
 
     private var currentMode: LoginMode { LoginMode.current(mode, model.loginMethods) }
 
-    private var privacyURL: URL {
-        let base = (try? CoreOrigin(model.origin.trimmingCharacters(in: .whitespacesAndNewlines)).string) ?? CoreOrigin.defaultString
-        return URL(string: "\(base)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
-    }
+    private var privacyURL: URL { CoreOrigin.privacyPolicyURL(for: model.origin) }
 
     var body: some View {
         ZStack {

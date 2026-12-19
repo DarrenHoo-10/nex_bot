@@ -11,10 +11,13 @@ import com.nexorai.nexbot.data.PrefsConnectionStore
 import com.nexorai.nexbot.notifications.NotificationNotifier
 import com.nexorai.nexbot.sync.Repository
 import java.io.File
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class NexBotApp : Application() {
     internal val phoneAccess by lazy { com.nexorai.nexbot.phone.PhoneAccess(this, repository) }
@@ -30,17 +33,37 @@ class NexBotApp : Application() {
             store = PrefsConnectionStore(this, KeystoreSecretBox()),
             notifier = NotificationNotifier(this),
             onSessionEnd = { phoneAccess.revoke() },
-            onClearWorkspaceData = { namespace, webOrigin ->
-                appScope.launch(Dispatchers.IO) {
-                    runCatching { File(cacheDir, "cli-images/$namespace.nexbot.invalid").deleteRecursively() }
-                    runCatching { File(cacheDir, "cli-images/$namespace").deleteRecursively() }
+            onClearWorkspaceData = { namespaces, webOrigins ->
+                withContext(Dispatchers.IO) {
+                    for (namespace in namespaces) {
+                        runCatching { File(cacheDir, "cli-images/$namespace.nexbot.invalid").deleteRecursively() }
+                        runCatching { File(cacheDir, "cli-images/$namespace").deleteRecursively() }
+                    }
                 }
-                appScope.launch(Dispatchers.Main.immediate) {
-                    runCatching { WebStorage.getInstance().deleteOrigin(webOrigin) }
+                withContext(Dispatchers.Main.immediate) {
                     runCatching {
-                        val cookies = CookieManager.getInstance()
-                        cookies.removeAllCookies(null)
-                        cookies.flush()
+                        val storage = WebStorage.getInstance()
+                        for (webOrigin in webOrigins) {
+                            runCatching { storage.deleteOrigin(webOrigin) }
+                        }
+                        // All WebView pages run under synthetic *.nexbot.invalid origins; deleteAllData()
+                        // purges localStorage and IndexedDB sequentially before the next WebView mounts.
+                        if (webOrigins.isNotEmpty() && webOrigins.all { Uri.parse(it).host?.endsWith(".nexbot.invalid") == true }) {
+                            storage.deleteAllData()
+                        }
+                    }
+                    withTimeoutOrNull(2_000L) {
+                        suspendCancellableCoroutine<Unit> { continuation ->
+                            try {
+                                val cookies = CookieManager.getInstance()
+                                cookies.removeAllCookies {
+                                    runCatching { cookies.flush() }
+                                    if (continuation.isActive) continuation.resume(Unit)
+                                }
+                            } catch (_: Throwable) {
+                                if (continuation.isActive) continuation.resume(Unit)
+                            }
+                        }
                     }
                 }
             },

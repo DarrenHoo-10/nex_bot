@@ -210,10 +210,16 @@ public final class AppModel {
         let expires = Date(timeIntervalSince1970: login.pending.expiresAt / 1000)
         let deadline = expires > Date() ? expires : Date().addingTimeInterval(600)
         var next = Date().addingTimeInterval(interval)
+        var allowWake = true
+        var consecutive429 = 0
+        var consecutive5xx = 0
         while browserLogin == login {
-            if Date() >= deadline { fail(CoreError(kind: .unsupported, message: "登录已超时，请重试")); return }
-            if browserPollNow || Date() >= next {
+            let now = Date()
+            if now >= deadline { fail(CoreError(kind: .unsupported, message: "登录已超时，请重试")); return }
+            if (allowWake && browserPollNow) || now >= next {
                 browserPollNow = false
+                allowWake = true
+                var wait = interval
                 do {
                     // A session that arrives after a cancel is still used: the user did sign in, and it is already saved.
                     if let outcome = try await service.pollBrowser(login) {
@@ -221,13 +227,33 @@ public final class AppModel {
                         accept(outcome)
                         return
                     }
+                    consecutive429 = 0
+                    consecutive5xx = 0
                 } catch {
                     let e = CoreError.wrap(error)
                     if e.isCancellation { return }
-                    // Core answered: failed, cancelled or expired. Network trouble keeps polling until the deadline.
-                    if let status = e.status, (400..<500).contains(status) { fail(e); return }
+                    if let status = e.status {
+                        if status == 429 {
+                            consecutive429 += 1
+                            consecutive5xx = 0
+                            if consecutive429 > 3 { fail(e); return }
+                            wait = max(interval, min(4, Double(1 + consecutive429)))
+                            allowWake = false
+                        } else if (500..<600).contains(status) {
+                            consecutive5xx += 1
+                            consecutive429 = 0
+                            if consecutive5xx > 5 { fail(e); return }
+                            wait = max(interval, min(8, Double(consecutive5xx * 2)))
+                            allowWake = false
+                        } else if (400..<500).contains(status) {
+                            // Core answered: failed, cancelled or expired.
+                            fail(e)
+                            return
+                        }
+                    }
+                    // Network trouble (status == nil) keeps polling until the deadline.
                 }
-                next = Date().addingTimeInterval(interval)
+                next = Date().addingTimeInterval(wait)
             }
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
         }

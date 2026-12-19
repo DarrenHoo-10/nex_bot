@@ -7,6 +7,7 @@ import type { ClientUpdateState } from "./api";
 const f = vi.hoisted(() => ({ desktop: undefined as undefined | {
   updateState: ReturnType<typeof vi.fn>; checkUpdate: ReturnType<typeof vi.fn>; installUpdate: ReturnType<typeof vi.fn>;
   onUpdateState: (callback: (state: ClientUpdateState) => void) => () => void;
+  coreOrigin?: ReturnType<typeof vi.fn>;
 } }));
 vi.mock("./api", () => ({ get desktop() { return f.desktop; } }));
 import { AboutSettings } from "./AboutSettings";
@@ -114,4 +115,13 @@ it("shows a re-check failure alongside a ready desktop update without losing ins
   expect(host.textContent).toContain("检查更新失败：HTTP 503");
   await click();
   expect(f.desktop!.installUpdate).toHaveBeenCalledTimes(1);
+});
+
+it("uses HTTPS coreOrigin for the privacy link on Android and falls back on HTTP", async () => {
+  f.desktop!.coreOrigin = vi.fn().mockResolvedValue("https://self.example.com");
+  await render();
+  expect(host.querySelector<HTMLAnchorElement>('a[href*="privacy.html"]')?.href).toBe("https://self.example.com/privacy.html");
+  f.desktop!.coreOrigin = vi.fn().mockResolvedValue("http://127.0.0.1:8799");
+  await act(async () => root.render(createElement(AboutSettings, { key: "http-origin" })));
+  expect(host.querySelector<HTMLAnchorElement>('a[href*="privacy.html"]')?.href).toBe("https://bot.nexorai.com.cn/privacy.html");
 });

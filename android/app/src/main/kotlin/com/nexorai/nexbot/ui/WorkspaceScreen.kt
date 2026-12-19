@@ -236,7 +236,7 @@ internal class AndroidWorkspace(
     private val context: Context,
     private val repository: Repository,
     private val origin: String,
-    coreOrigin: String,
+    private val coreOrigin: String,
     private val onRenderGone: (didCrash: Boolean, priority: Int) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(context, "workspace"))
@@ -962,6 +962,7 @@ internal class AndroidWorkspace(
                 when (name) {
                     "forget" -> {
                         runCatching {
+                            web.evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(_){}", null)
                             web.clearCache(true)
                             web.clearHistory()
                         }
@@ -992,6 +993,7 @@ internal class AndroidWorkspace(
                         (activity.application as com.nexorai.nexbot.NexBotApp).phoneAccess.configure(activity)
                     }
                     "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
+                    "coreOrigin" -> { reply(generation, id, JSONObject().put("value", coreOrigin), port); return@launch }
                     "ensureMicrophone" -> { ensureMicrophone(generation, port, id); return@launch }
                     "updateState" -> { reply(generation, id, JSONObject().put("value", updater.state), port); return@launch }
                     "checkUpdate" -> { updater.check(); reply(generation, id, JSONObject().put("value", updater.state), port); return@launch }
