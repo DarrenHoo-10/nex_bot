@@ -127,9 +127,9 @@ struct RootSidebarModeSwitch: View {
         ) { mode, selected in
             let count = badgeCount(for: mode)
             HStack(spacing: 6) {
-                PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
+                PlushTabIcon(agent: mode == .agent, size: 26, active: selected)
                 Text(mode.rawValue)
-                    .font(Theme.font(13, weight: .medium))
+                    .font(Theme.font(15, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Theme.foreground : Theme.muted)
                     .lineLimit(1)
                 if count > 0 {
@@ -142,7 +142,7 @@ struct RootSidebarModeSwitch: View {
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 30)
+            .frame(height: 42)
             .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
         }
         .accessibilityLabel("切换 Bot 或 Agent")
