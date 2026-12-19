@@ -1709,7 +1709,7 @@ describe("Web todo surfaces", () => {
     HTMLElement.prototype.showPopover ??= function () {};
     HTMLElement.prototype.hidePopover ??= function () {};
     await showTodos([]);
-    const entry = container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!;
+    const entry = container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!;
     expect(entry.querySelector(".contact-unread")?.textContent).toBe("3");
     await click(entry);
     const form = container.querySelector<HTMLFormElement>(".todo-quick")!;
@@ -1766,7 +1766,7 @@ describe("Web todo surfaces", () => {
   it.each(["workspace", "daily panel"])("reports a partially successful bulk move once in the %s", async surface => {
     const daily = surface === "daily panel";
     await showTodos([todo("第一项", { date: "2026-12-02" }), todo("第二项", { date: "2026-12-03" })], [], daily);
-    if (!daily) await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+    if (!daily) await click(container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!);
     const view = container.querySelector(daily ? ".daily-todo-panel" : ".todo-app")!;
     fixture.api.mockResolvedValueOnce({}).mockRejectedValueOnce(Object.assign(new Error("保存失败"), { status: 503 }));
     await click(button(view, "全部改到今天"));
@@ -1870,7 +1870,7 @@ describe("Web todo surfaces", () => {
       fixture.desktop = { platform: "android", minimize: vi.fn() };
       const item = todo("手机端待办详情");
       await showTodos([item]);
-      await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+      await click(container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!);
       expect(container.querySelector(".todo-app")).not.toBeNull();
 
       // Open detail drawer on mobile, then trigger back gesture: closes detail first without leaving todos.
@@ -1885,7 +1885,7 @@ describe("Web todo surfaces", () => {
       expect(container.querySelector(".contact-sidebar.is-open")).not.toBeNull();
 
       // Re-entering todos and tapping the top-left button opens the contact sidebar cleanly.
-      await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+      await click(container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!);
       expect(container.querySelector(".todo-app")).not.toBeNull();
       await click(container.querySelector<HTMLButtonElement>(".todo-mobile-nav")!);
       expect(container.querySelector(".todo-app .contact-sidebar.is-open")).not.toBeNull();

@@ -893,9 +893,6 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         handlers={rowHandlers}
       />;
   }
-  const checkout = useCallback((s:CliSessionView) => review?.checkouts?.[s.cwd] ?? {
-    project:s.cwd, worktree:s.cwd, branch:s.gitBranch?.trim() || "未记录分支"
-  }, [review]);
   /** Worth showing without opening history: live, recent, or the open session. */
   const current = useCallback((s: CliSessionView, nowMs: number) => {
     const shown = askedSession(s, pending?.get(s.key) || 0);
@@ -906,8 +903,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   /** What a search looks at without asking the computers: names, folders, harness, role and branch. */
   const haystack=useCallback((s:CliSessionView,project:{label:string;root:string})=>{
     const binding=workerBinding(s.key);
-    return [label(s),project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout(s).worktree,checkout(s).branch,binding?.worker.role,binding?.worker.name,binding?.run.title].filter(Boolean).join(" ");
-  },[workerBinding,label,checkout]);
+    const checkout=review?.checkouts?.[s.cwd];
+    return [label(s),project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout?.worktree,checkout?.branch ?? s.gitBranch,binding?.worker.role,binding?.worker.name,binding?.run.title].filter(Boolean).join(" ");
+  },[workerBinding,label,review]);
   // A visible result can be acknowledged as soon as it opens. Keep that row
   // selectable in the same filter until the user moves on.
   const held = useRef<{ key: CliSessionKey; filter: AttentionFilter } | null>(null);
