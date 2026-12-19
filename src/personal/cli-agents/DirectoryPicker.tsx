@@ -25,6 +25,8 @@ export interface DirectoryPickerProps {
   source(deviceId: string): DirectorySource;
   recents: readonly string[];
   disabled?: boolean;
+  appearance?: "chip" | "cap" | "card";
+  align?: "start" | "end";
 }
 
 /** Keeps the root prefix and trailing segments so long parent paths remain readable. */
@@ -44,7 +46,7 @@ function shortenPath(path: string, max = 32): string {
   return `${prefix}${sep}…${sep}${tail.join(sep)}`;
 }
 
-export function DirectoryPicker({ devices, deviceId, onDevice, value, onChange, source, recents, disabled }: DirectoryPickerProps) {
+export function DirectoryPicker({ devices, deviceId, onDevice, value, onChange, source, recents, disabled, appearance = "chip", align = "start" }: DirectoryPickerProps) {
   const compact = useCompactComposer();
   const [open, setOpen] = useState(false);
   const [current, setCurrent] = useState("");
@@ -55,7 +57,7 @@ export function DirectoryPicker({ devices, deviceId, onDevice, value, onChange, 
   const [known, setKnown] = useState<Record<string, boolean>>({});
   const [crumbFade, setCrumbFade] = useState({ left: false, right: false });
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null), input = useRef<HTMLInputElement>(null), crumbBar = useRef<HTMLElement>(null);
-  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 440, "start", false, compact ? "sheet" : "anchored");
+  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 440, align, false, compact ? "sheet" : "anchored");
   const dirs = useMemo(() => source(deviceId), [source, deviceId]);
 
   // opening starts where the choice is (or at the top with recent folders); touch devices wait for a tap on search
@@ -145,10 +147,18 @@ export function DirectoryPicker({ devices, deviceId, onDevice, value, onChange, 
   const currentParent = current ? parentPath(current) : null;
 
   const chip = value ? baseName(value.path) : "选择目录";
-  return <div className="model-menu-root" ref={root}>
-    <button ref={trigger} type="button" className="na-pick-chip" data-empty={!value || undefined} aria-label="工作目录" aria-haspopup="dialog" aria-expanded={open}
-      title={value ? (value.create ? "将新建 " : "") + value.path : undefined} disabled={disabled} onClick={() => setOpen(!open)}>
-      <Folder size={14}/><span>{chip}</span>{value?.create ? <em>新建</em> : null}<ChevronDown size={13}/>
+  const triggerClass = appearance === "chip"
+    ? "na-pick-chip"
+    : value
+      ? (appearance === "card" ? "na-ctx-hit na-ctx-dir-btn" : "na-ctx-hit na-cap-dir-btn")
+      : "na-ctx-dir-empty";
+  return <div className="model-menu-root na-dir-slot" ref={root}>
+    <button ref={trigger} type="button" className={triggerClass} data-empty={!value || undefined} aria-label="工作目录" aria-haspopup="dialog" aria-expanded={open}
+      title={value ? (value.create ? "将新建 " : "") + value.path : "选择工作目录"} disabled={disabled} onClick={() => setOpen(!open)}>
+      {appearance === "chip" || !value ? <Folder size={appearance === "chip" ? 14 : 12}/> : null}
+      <span className={appearance === "chip" || !value ? undefined : "na-ctx-mono"}>{chip}</span>
+      {value?.create ? <em className="na-ctx-new-badge">新建</em> : null}
+      {appearance === "chip" ? <ChevronDown size={13}/> : null}
     </button>
     {open && <div ref={panel} popover="manual" className="model-menu na-model-menu na-dir-menu" data-sheet={compact ? "true" : undefined} role="dialog" aria-label="选择工作目录"
       onKeyDown={(event) => {

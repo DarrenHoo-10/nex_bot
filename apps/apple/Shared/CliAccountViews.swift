@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import NexClientKit
 
 #if os(macOS)
@@ -28,6 +29,29 @@ func cliAccountStatusLabel(_ status: CliAccountStatus) -> (text: String, color: 
     }
 }
 
+func cliAccountProviderLabel(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let lower = trimmed.lowercased()
+    if lower == "claude and gpt" || lower == "claude and gpt models" {
+        return "Claude / GPT"
+    }
+    if lower == "gemini models" {
+        return "Gemini"
+    }
+    if lower.hasSuffix(" models") {
+        let stripped = String(trimmed.dropLast(" models".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stripped.isEmpty { return stripped }
+    }
+    return trimmed
+}
+
+func cliAccountDefaultBadge(_ acc: CliAccountView) -> String? {
+    guard acc.isDefault else { return nil }
+    return acc.name.trimmingCharacters(in: .whitespacesAndNewlines) == "默认" ? "当前默认" : "默认"
+}
+
 func resolveCliAccount(_ accounts: [CliAccountView]?, engine: CliEngine, preferredId: String?) -> CliAccountView? {
     let list = (accounts ?? []).filter { $0.engine == engine }
     guard !list.isEmpty else { return nil }
@@ -42,36 +66,473 @@ struct CliAccountWeeklyQuotaView: View {
     var body: some View {
         if let weekly, !weekly.isEmpty {
             let multi = weekly.count > 1
-            VStack(alignment: .leading, spacing: 3) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: compact ? 3 : 4) {
                 ForEach(Array(weekly.enumerated()), id: \.offset) { _, win in
                     let used = max(0, min(100, win.usedPercent))
                     let remaining = Int((100 - used).rounded())
                     let fresh = win.isFresh
-                    let color: Color = !fresh ? Theme.muted : (used >= 100 ? Theme.danger : (used >= 80 ? Theme.approval : Theme.brand))
-                    let prefix = multi && (win.provider?.isEmpty == false) ? "\(win.provider!) " : "周剩余 "
-                    let text = used >= 100 ? (multi && (win.provider?.isEmpty == false) ? "\(win.provider!) 已用尽" : "已用尽") : "\(prefix)\(remaining)%"
-                    HStack(spacing: 6) {
+                    let barColor: Color = !fresh
+                        ? Theme.muted.opacity(0.42)
+                        : (used >= 100 ? Theme.danger : (used >= 80 ? Theme.approval : Theme.success))
+                    let valueColor: Color = !fresh
+                        ? Theme.muted
+                        : (used >= 100 ? Theme.danger : (used >= 80 ? Theme.approval : Theme.nexAgentMuted))
+                    let label = (multi ? cliAccountProviderLabel(win.provider) : nil) ?? "周剩余"
+                    let valueText = used >= 100 ? "已用尽" : "\(remaining)%"
+                    GridRow {
+                        Text(label)
+                            .font(Theme.font(compact ? 10.5 : 11))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .gridColumnAlignment(.leading)
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
-                                Capsule().fill(Theme.foreground.opacity(0.12))
-                                Capsule().fill(color)
-                                    .frame(width: max(remaining > 0 ? 3 : 0, geo.size.width * CGFloat(remaining) / 100))
+                                Capsule().fill(Theme.nexAgentInk.opacity(0.09))
+                                if remaining > 0 {
+                                    Capsule().fill(barColor)
+                                        .frame(width: max(4, geo.size.width * CGFloat(remaining) / 100))
+                                }
                             }
                         }
-                        .frame(height: 4)
-                        Text(text)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(used >= 100 ? Theme.danger : Theme.muted)
-                            .monospacedDigit()
-                            .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 48, maxWidth: .infinity)
+                        .frame(height: compact ? 4.5 : 5)
+                        Text(valueText)
+                            .font(Theme.font(compact ? 10.5 : 11, weight: used >= 80 ? .semibold : .medium).monospacedDigit())
+                            .foregroundStyle(valueColor)
+                            .lineLimit(1)
+                            .gridColumnAlignment(.trailing)
                     }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(label) \(used >= 100 ? "已用尽" : "剩余 \(remaining)%")")
                 }
             }
         } else if !compact {
             Text("周额度 —")
-                .font(.system(size: 11))
+                .font(Theme.font(11))
                 .foregroundStyle(Theme.muted)
         }
+    }
+}
+
+struct CliAccountOptionRow: View {
+    let account: CliAccountView
+    let selected: Bool
+    let onSelect: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        let defaultBadge = cliAccountDefaultBadge(account)
+        let statusBadge = cliAccountStatusLabel(account.status)
+        let hasQuota = account.weekly?.isEmpty == false
+        Button(action: onSelect) {
+            HStack(alignment: hasQuota ? .top : .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Text(account.name)
+                            .font(Theme.font(13.5, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let defaultBadge {
+                            Text(defaultBadge)
+                                .font(Theme.font(10, weight: .semibold))
+                                .foregroundStyle(selected ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(selected ? Theme.nexAgentSurface : Theme.nexAgentInset, in: Capsule())
+                                .fixedSize()
+                        }
+                        if let statusBadge {
+                            Text(statusBadge.text)
+                                .font(Theme.font(10, weight: .semibold))
+                                .foregroundStyle(statusBadge.color)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(statusBadge.color.opacity(0.13), in: Capsule())
+                                .fixedSize()
+                        }
+                    }
+                    if hasQuota {
+                        CliAccountWeeklyQuotaView(weekly: account.weekly, compact: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                        .padding(.top, hasQuota ? 2 : 0)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, hasQuota ? 8 : 9)
+            .frame(minHeight: 38, alignment: .leading)
+            .background(selected ? Theme.nexAgentSoft.opacity(0.55) : Color.clear, in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: account.id, suppressed: selected)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Single-purpose tool picker popover for New Session.
+/// Selecting an engine applies it immediately using its default/saved account;
+/// account switching lives in its own adjacent trigger (`CliAccountSwitchPopover`).
+struct AgentHarnessPicker: View {
+    let startable: [CliEngine]
+    let installedEngines: [CliEngine]
+    let selectedEngine: CliEngine
+    let accountsForEngine: (CliEngine) -> [CliAccountView]
+    let preferredAccountId: (CliEngine) -> String?
+    let agyNeedsUpdate: Bool
+    let missingPickable: Bool
+    let supportsAccounts: Bool
+    var popoverWidth: CGFloat = 296
+    let onSelectEngine: @MainActor (CliEngine) -> Void
+    let onManageAccounts: @MainActor () -> Void
+
+    @State private var openManageOnDisappear = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("运行工具")
+                    .font(Theme.font(12, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
+
+            let listStack = VStack(alignment: .leading, spacing: 2) {
+                ForEach(startable, id: \.self) { e in
+                    engineRow(e)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
+
+            ViewThatFits(in: .vertical) {
+                listStack.fixedSize(horizontal: false, vertical: true)
+                ScrollView { listStack }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: 300)
+            }
+            .frame(maxHeight: 300)
+
+            if supportsAccounts {
+                Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
+                Button {
+                    openManageOnDisappear = true
+                    dismiss()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "key")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text("管理账号…")
+                            .font(Theme.font(13, weight: .medium))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TonePressStyle(.row))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+        }
+        .frame(width: popoverWidth, alignment: .leading)
+        .background(Theme.nexAgentSurface)
+        #if os(iOS)
+        .presentationCompactAdaptation(.popover)
+        #else
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        #endif
+        .onDisappear {
+            guard openManageOnDisappear else { return }
+            openManageOnDisappear = false
+            let open = onManageAccounts
+            #if os(iOS)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(80))
+                open()
+            }
+            #else
+            Task { @MainActor in
+                open()
+            }
+            #endif
+        }
+    }
+
+    private func engineRow(_ e: CliEngine) -> some View {
+        let installed = installedEngines.contains(e)
+        let accList = installed ? accountsForEngine(e) : []
+        let resolved = !accList.isEmpty ? resolveCliAccount(accList, engine: e, preferredId: preferredAccountId(e)) : nil
+        let isSelected = e == selectedEngine && installed
+        let unavailableReason: String? = installed ? nil : (e == .agy && agyNeedsUpdate ? "需要更新" : missingPickable ? "未安装" : "不可用")
+        let disabled = !installed && !missingPickable
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        let statusBadge = resolved.flatMap { cliAccountStatusLabel($0.status) }
+        let subtitle: (text: String, color: Color)? = {
+            if let unavailableReason { return (unavailableReason, Theme.nexAgentMuted) }
+            if let statusBadge {
+                let text = (accList.count > 1 && resolved != nil) ? "\(resolved?.name ?? "") · \(statusBadge.text)" : statusBadge.text
+                return (text, statusBadge.color)
+            }
+            if accList.count > 1, let resolved {
+                let prefix = resolved.isDefault ? "默认账号" : "当前账号"
+                return ("\(prefix)：\(resolved.name)", Theme.nexAgentMuted)
+            }
+            return nil
+        }()
+
+        return Button {
+            onSelectEngine(e)
+        } label: {
+            HStack(spacing: 10) {
+                AgentEngineIcon(engine: e, tone: installed ? .idle : .offline, size: 22, showStatusDot: false)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(cliAccountEngineLabel(e))
+                        .font(Theme.font(13.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(installed ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle.text)
+                            .font(Theme.font(11.5))
+                            .foregroundStyle(subtitle.color)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(minHeight: 40)
+            .background(isSelected ? Theme.nexAgentSoft.opacity(0.55) : Color.clear, in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(TonePressStyle(.row))
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1)
+        .toneGlideItem(id: e, suppressed: disabled || isSelected)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// Standalone account switcher popover used from both New Session and the session inspector.
+struct CliAccountSwitchPopover: View {
+    let engine: CliEngine
+    let accounts: [CliAccountView]
+    let activeAccountId: String?
+    var title: String = "切换账号"
+    var popoverWidth: CGFloat = 316
+    let onSelect: @MainActor (CliAccountView) -> Void
+    let onManageAccounts: @MainActor () -> Void
+
+    @State private var openManageOnDisappear = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                AgentEngineIcon(engine: engine, tone: .idle, size: 18, showStatusDot: false)
+                Text(title)
+                    .font(Theme.font(13, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(accounts.count) 个账号")
+                    .font(Theme.font(11).monospacedDigit())
+                    .foregroundStyle(Theme.nexAgentMuted)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
+
+            let listStack = VStack(alignment: .leading, spacing: 2) {
+                ForEach(accounts) { acc in
+                    CliAccountOptionRow(account: acc, selected: activeAccountId == acc.id) {
+                        dismiss()
+                        onSelect(acc)
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
+
+            ViewThatFits(in: .vertical) {
+                listStack.fixedSize(horizontal: false, vertical: true)
+                ScrollView { listStack }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: 300)
+            }
+            .frame(maxHeight: 300)
+
+            Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
+            Button {
+                openManageOnDisappear = true
+                dismiss()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "key")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text("管理账号…")
+                        .font(Theme.font(13, weight: .medium))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TonePressStyle(.row))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+        }
+        .frame(width: popoverWidth, alignment: .leading)
+        .background(Theme.nexAgentSurface)
+        #if os(iOS)
+        .presentationCompactAdaptation(.popover)
+        #else
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        #endif
+        .onDisappear {
+            guard openManageOnDisappear else { return }
+            openManageOnDisappear = false
+            let open = onManageAccounts
+            #if os(iOS)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(80))
+                open()
+            }
+            #else
+            Task { @MainActor in
+                open()
+            }
+            #endif
+        }
+    }
+}
+
+/// Shared account-switch state & busy-session confirmation coordinator for both
+/// `AgentComposer` (model popover) and `AgentInspectorAccountRow` (session overview card).
+@MainActor @Observable
+final class CliAccountSwitchController {
+    var managing = false
+    var confirmBusy: CliAccountView?
+    var confirmBusyReason: String?
+    var confirmBusyStartOpId: String?
+    var switchError: String?
+
+    func switchAccount(
+        model: CliAgentsModel,
+        sessionKey: CliSessionKey,
+        to acc: CliAccountView,
+        forceStop: Bool = false,
+        expectedStartOpId: String? = nil,
+        onError: (@MainActor (String) -> Void)? = nil
+    ) async {
+        switchError = nil
+        do {
+            _ = try await model.switchAccount(key: sessionKey, accountId: acc.id, forceStop: forceStop, expectedStartOpId: expectedStartOpId)
+        } catch let err as CoreError {
+            let msg = err.message
+            let isUnknownStart = msg == "handoff_start_unknown" || msg.hasPrefix("handoff_start_unknown:")
+            let nextOpId: String? = msg.hasPrefix("handoff_start_unknown:") ? {
+                let s = String(msg.dropFirst("handoff_start_unknown:".count))
+                return s.isEmpty ? nil : s
+            }() : nil
+            if err.code == "busy" && ((msg == "session_busy" && !forceStop) || (isUnknownStart && (!forceStop || nextOpId != expectedStartOpId))) {
+                confirmBusyReason = isUnknownStart ? "handoff_start_unknown" : "session_busy"
+                confirmBusyStartOpId = nextOpId
+                confirmBusy = acc
+            } else {
+                if expectedStartOpId != nil {
+                    confirmBusy = nil
+                    confirmBusyReason = nil
+                    confirmBusyStartOpId = nil
+                    await model.refresh()
+                }
+                switchError = err.message
+                onError?(err.message)
+            }
+        } catch {
+            switchError = error.localizedDescription
+            onError?(error.localizedDescription)
+        }
+    }
+}
+
+struct CliAccountSwitchDialogsModifier: ViewModifier {
+    @Bindable var controller: CliAccountSwitchController
+    let model: CliAgentsModel
+    let session: CliSession
+    var onError: (@MainActor (String) -> Void)? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $controller.managing) {
+                if let dev = model.device(session.deviceId) {
+                    CliAccountManagerSheet(client: model.currentClient, deviceId: dev.id, deviceName: dev.name, model: model)
+                }
+            }
+            .alert(
+                "切换账号",
+                isPresented: Binding(get: { controller.confirmBusy != nil }, set: { if !$0 { controller.confirmBusy = nil } }),
+                presenting: controller.confirmBusy
+            ) { acc in
+                Button("取消", role: .cancel) {
+                    controller.confirmBusyReason = nil
+                    controller.confirmBusyStartOpId = nil
+                }
+                Button(controller.confirmBusyReason == "handoff_start_unknown" ? "放弃并切换" : "停止并切换") {
+                    let opId = controller.confirmBusyStartOpId
+                    controller.confirmBusyReason = nil
+                    controller.confirmBusyStartOpId = nil
+                    Task {
+                        await controller.switchAccount(
+                            model: model,
+                            sessionKey: session.key,
+                            to: acc,
+                            forceStop: true,
+                            expectedStartOpId: opId,
+                            onError: onError
+                        )
+                    }
+                }
+            } message: { acc in
+                Text(controller.confirmBusyReason == "handoff_start_unknown"
+                     ? "上次切换的启动结果待确认，放弃并切换到「\(acc.name)」？待发消息将保留，若原进程稍后启动将自动停止并隐藏。"
+                     : "停止当前回复并切换到「\(acc.name)」？")
+            }
     }
 }
 
@@ -265,7 +726,8 @@ struct CliAccountManagerSheet: View {
                         }
                     }
                 } header: {
-                    HStack {
+                    HStack(spacing: 6) {
+                        AgentEngineIcon(engine: engine, tone: .idle, size: 17, showStatusDot: false)
                         Text(cliAccountEngineLabel(engine))
                         Spacer()
                         Button("添加") { openForm(engine: engine, editing: nil) }
@@ -281,20 +743,34 @@ struct CliAccountManagerSheet: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(acc.name).font(.subheadline.weight(.medium))
-                if acc.isDefault {
-                    Text("默认").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Theme.wash, in: Capsule())
+                if let defaultBadge = cliAccountDefaultBadge(acc) {
+                    Text(defaultBadge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(Theme.nexAgentSoft, in: Capsule())
                 }
                 if acc.engine == .codex && acc.sharedHome && !acc.builtIn {
                     Text("共享会话").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Theme.wash, in: Capsule())
                 }
                 if let st = cliAccountStatusLabel(acc.status) {
-                    Text(st.text).font(.caption2).foregroundStyle(st.color)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
+                    Text(st.text).font(.caption2.weight(.semibold)).foregroundStyle(st.color)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background(st.color.opacity(0.12), in: Capsule())
                 }
                 Spacer()
+                if acc.status != .ok {
+                    Button { openAuth(acc) } label: {
+                        Text("登录")
+                            .font(Theme.font(11.5, weight: .semibold))
+                            .foregroundStyle(Theme.onInk)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Theme.ink, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Menu {
                     if !acc.isDefault {
                         Button("设为默认") { Task { await setDefault(acc) } }
@@ -316,7 +792,7 @@ struct CliAccountManagerSheet: View {
             }
             CliAccountWeeklyQuotaView(weekly: acc.weekly)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 
     private func formBody(engine: CliEngine, editing: CliAccountView?) -> some View {
@@ -589,10 +1065,10 @@ func cliAccountQuotaSummary(_ weekly: [CliAccountWeeklyWindow]?) -> String {
     let multi = fresh.count > 1
     let parts = fresh.map { win -> String in
         let rem = Int(max(0, min(100, 100 - win.usedPercent)).rounded())
-        let label = multi && (win.provider?.isEmpty == false) ? "\(win.provider!) " : ""
-        return rem == 0 ? "\(label)已用尽" : "\(label)余\(rem)%"
+        let label = multi ? (cliAccountProviderLabel(win.provider).map { "\($0) " } ?? "") : ""
+        return rem == 0 ? "\(label)已用尽" : "\(label)余 \(rem)%"
     }
-    return " · " + parts.joined(separator: "/")
+    return " · " + parts.joined(separator: " / ")
 }
 
 private extension String {
@@ -603,11 +1079,11 @@ struct AgentInspectorAccountRow: View {
     let model: CliAgentsModel
     let session: CliSession
     var cardStyle = false
-    @State private var managing = false
-    @State private var confirmBusy: CliAccountView?
-    @State private var confirmBusyReason: String?
-    @State private var confirmBusyStartOpId: String?
-    @State private var switchError: String?
+    @State private var picking = false
+    @State private var switcher = CliAccountSwitchController()
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     private var list: [CliAccountView] {
         model.accounts(for: session.deviceId, engine: session.engine)
@@ -621,21 +1097,17 @@ struct AgentInspectorAccountRow: View {
         model.device(session.deviceId)?.cliAgents?.features.contains("accounts") == true
     }
 
-    private var accountMenu: some View {
-        Menu {
-            ForEach(list) { acc in
-                let selected = active?.id == acc.id
-                let quotaSuffix = cliAccountQuotaSummary(acc.weekly)
-                let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
-                Button {
-                    Task { await performSwitch(acc, forceStop: false) }
-                } label: {
-                    let label = acc.name + (acc.isDefault ? " (默认)" : "") + stSuffix + quotaSuffix
-                    if selected { Label(label, systemImage: "checkmark") } else { Text(label) }
-                }
-            }
-            Divider()
-            Button { managing = true } label: { Label("管理账号…", systemImage: "key") }
+    private var isRegularPopover: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .regular
+        #else
+        true
+        #endif
+    }
+
+    private var accountButton: some View {
+        Button {
+            picking.toggle()
         } label: {
             if cardStyle {
                 Text("切换")
@@ -643,16 +1115,28 @@ struct AgentInspectorAccountRow: View {
                     .foregroundStyle(Theme.nexAgentInk)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(picking ? Theme.nexAgentSoft : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             } else {
                 Text("切换")
                     .font(.caption)
             }
         }
-        #if os(macOS)
-        .menuStyle(.borderlessButton)
-        #endif
+        .buttonStyle(.plain)
         .fixedSize()
+        .popover(isPresented: $picking, arrowEdge: .bottom) {
+            CliAccountSwitchPopover(
+                engine: session.engine,
+                accounts: list,
+                activeAccountId: active?.id,
+                popoverWidth: isRegularPopover ? 316 : 300,
+                onSelect: { acc in
+                    Task { await switcher.switchAccount(model: model, sessionKey: session.key, to: acc) }
+                },
+                onManageAccounts: {
+                    switcher.managing = true
+                }
+            )
+        }
     }
 
     var body: some View {
@@ -673,7 +1157,7 @@ struct AgentInspectorAccountRow: View {
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        accountMenu
+                        accountButton
                     }
                     .frame(minHeight: 31)
                 } else {
@@ -684,70 +1168,17 @@ struct AgentInspectorAccountRow: View {
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1)
                         Spacer(minLength: 0)
-                        accountMenu
+                        accountButton
                     }
                 }
-                if let switchError {
+                if let switchError = switcher.switchError {
                     Text(switchError)
                         .font(.caption2)
                         .foregroundStyle(Theme.danger)
                         .padding(.leading, cardStyle ? 24 : 62)
                 }
             }
-            .sheet(isPresented: $managing) {
-                if let dev = model.device(session.deviceId) {
-                    CliAccountManagerSheet(client: model.currentClient, deviceId: dev.id, deviceName: dev.name, model: model)
-                }
-            }
-            .alert(
-                "切换账号",
-                isPresented: Binding(get: { confirmBusy != nil }, set: { if !$0 { confirmBusy = nil } }),
-                presenting: confirmBusy
-            ) { acc in
-                Button("取消", role: .cancel) {
-                    confirmBusyReason = nil
-                    confirmBusyStartOpId = nil
-                }
-                Button(confirmBusyReason == "handoff_start_unknown" ? "放弃并切换" : "停止并切换") {
-                    let opId = confirmBusyStartOpId
-                    confirmBusyReason = nil
-                    confirmBusyStartOpId = nil
-                    Task { await performSwitch(acc, forceStop: true, expectedStartOpId: opId) }
-                }
-            } message: { acc in
-                Text(confirmBusyReason == "handoff_start_unknown"
-                     ? "上次切换的启动结果待确认，放弃并切换到「\(acc.name)」？待发消息将保留，若原进程稍后启动将自动停止并隐藏。"
-                     : "停止当前回复并切换到「\(acc.name)」？")
-            }
-        }
-    }
-
-    private func performSwitch(_ acc: CliAccountView, forceStop: Bool, expectedStartOpId: String? = nil) async {
-        switchError = nil
-        do {
-            _ = try await model.switchAccount(key: session.key, accountId: acc.id, forceStop: forceStop, expectedStartOpId: expectedStartOpId)
-        } catch let err as CoreError {
-            let msg = err.message
-            let isUnknownStart = msg == "handoff_start_unknown" || msg.hasPrefix("handoff_start_unknown:")
-            let nextOpId: String? = msg.hasPrefix("handoff_start_unknown:") ? {
-                let s = String(msg.dropFirst("handoff_start_unknown:".count))
-                return s.isEmpty ? nil : s
-            }() : nil
-            if err.code == "busy" && ((msg == "session_busy" && !forceStop) || (isUnknownStart && (!forceStop || nextOpId != expectedStartOpId))) {
-                confirmBusyReason = isUnknownStart ? "handoff_start_unknown" : "session_busy"
-                confirmBusyStartOpId = nextOpId
-                confirmBusy = acc
-            } else {
-                if expectedStartOpId != nil {
-                    confirmBusy = nil
-                    confirmBusyReason = nil
-                    confirmBusyStartOpId = nil
-                    await model.refresh()
-                }
-                switchError = err.message
-            }
-        } catch {
-            switchError = error.localizedDescription
+            .modifier(CliAccountSwitchDialogsModifier(controller: switcher, model: model, session: session))
         }
     }
 }
@@ -919,6 +1350,7 @@ struct DeviceManageSheet: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
+                AgentEngineIcon(engine: item.engine, tone: item.installed ? .idle : .offline, size: 22, showStatusDot: false)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(cliAccountEngineLabel(item.engine))

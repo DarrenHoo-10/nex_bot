@@ -8,6 +8,29 @@ import {
 import { isFreshQuotaSample } from "../../../shared/cli-stats";
 import "./cli-accounts.css";
 
+export function formatQuotaProvider(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === "claude and gpt" || lower === "claude and gpt models") {
+    return "Claude / GPT";
+  }
+  if (lower === "gemini models") {
+    return "Gemini";
+  }
+  if (lower.endsWith(" models")) {
+    const stripped = trimmed.slice(0, -" models".length).trim();
+    if (stripped) return stripped;
+  }
+  return trimmed;
+}
+
+export function accountDefaultLabel(acc: CliAccountView): string | null {
+  if (!acc.isDefault) return null;
+  return acc.name.trim() === "默认" ? "当前默认" : "默认";
+}
+
 export function accountStatusMeta(status: CliAccountStatus): { label: string; tone?: "warn" | "danger" } | null {
   switch (status) {
     case "ok":
@@ -61,14 +84,16 @@ export function AccountWeeklyQuota({
         const remaining = Math.round(100 - used);
         const fresh = isFreshQuotaSample(win.observedAt, now);
         const pace = !fresh ? "idle" : used === 100 ? "exhaust" : used >= 80 ? "tight" : "ok";
-        const prefix = multi && win.provider ? `${win.provider} ` : "周剩余 ";
-        const text = used === 100 ? (multi && win.provider ? `${win.provider} 已用尽` : "已用尽") : `${prefix}${remaining}%`;
+        const name = (multi ? formatQuotaProvider(win.provider) : undefined) ?? "周剩余";
+        const valueText = used === 100 ? "已用尽" : `${remaining}%`;
+        const ariaText = used === 100 ? `${name} 已用尽` : `${name} 剩余 ${remaining}%`;
         return (
           <div key={`${win.provider ?? "w"}:${idx}`} className="na-acc-quota-row" data-pace={pace}>
-            <div className="na-acc-quota-track" role="meter" aria-label={text} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining}>
+            <span className="na-acc-quota-name">{name}</span>
+            <div className="na-acc-quota-track" role="meter" aria-label={ariaText} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining}>
               <span style={{ width: `${remaining}%` }} />
             </div>
-            <span className="na-acc-quota-label">{text}</span>
+            <span className="na-acc-quota-label">{valueText}</span>
           </div>
         );
       })}

@@ -2,7 +2,7 @@
 // the project, CLI, branch/worktree, and (when supported) permission chips sit in a row above it, and sending
 // starts the session with that message.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, GitBranch, Layers, PanelLeftOpen, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { Check, GitBranch, Layers, PanelLeftOpen, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import {
   CLI_WORKTREE_NAME_MAX,
   cliPermissionLabel,
@@ -25,10 +25,11 @@ import type { LaunchChoice } from "./CliModelMenu";
 import { Composer, type ComposerStarter } from "./Composer";
 import { getNewSessionPermissions, saveNewSessionPermission } from "./composer-additions";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
-import { HarnessPicker, STARTABLE } from "./HarnessPicker";
+import { AccountPicker, HarnessPicker, STARTABLE } from "./HarnessPicker";
 import type { DirectorySource } from "./directory-source";
 import { AGENT_LABEL, canReprobe, deviceBlocker } from "./session-model";
-import { resolveAccount } from "./AccountWeeklyQuota";
+import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
+import { HarnessMark } from "./tokendance/HarnessMark";
 import { branchProblem, randomBranch, type LaunchRequest } from "./use-launches";
 import { BrandMark } from "../components/BrandMark";
 import { TokenActivityCalendar } from "./TokenActivityCalendar";
@@ -39,6 +40,13 @@ export type NewSessionRequest = LaunchRequest;
 
 const EMPTY_FEATURES: readonly string[] = [];
 const NOOP_ASYNC = async () => undefined;
+
+function middleTrunc(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const head = Math.floor((limit - 1) / 2);
+  const tail = limit - 1 - head;
+  return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
+}
 
 export interface NewSessionComposerProps {
   devices: readonly CliDeviceView[];
@@ -62,6 +70,9 @@ export interface NewSessionComposerProps {
 }
 
 export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recents, source, onLaunch, onShowDirectory, calendarDays, streakDays, onOpenStatsDate, onInspectPaste, onManageAccounts }: NewSessionComposerProps) {
+  const compact = useCompactComposer();
+  const [toolOpen, setToolOpen] = useState(false);
+  const cardIconRef = useRef<HTMLButtonElement>(null);
   const defaultDevice = devices.find((entry) => entry.id === initialDeviceId)
     ?? devices.find((entry) => !deviceBlocker(entry))
     ?? devices.find((entry) => entry.online)
@@ -73,11 +84,16 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const [engine, setEngine] = useState<CliEngine>(engines[0] ?? "claude");
   const [accountByKey, setAccountByKey] = useState<Record<string, string>>({});
   const supportsAccounts = !!device?.cliAgents?.features?.includes("accounts");
+  const currentEngineAccounts = useMemo(
+    () => (supportsAccounts ? engineAccounts(device?.accounts, engine) : []),
+    [supportsAccounts, device?.accounts, engine],
+  );
   const activeAccount = useMemo(
     () => (supportsAccounts ? resolveAccount(device?.accounts, engine, accountByKey[`${deviceId}\n${engine}`]) : undefined),
     [supportsAccounts, device?.accounts, engine, deviceId, accountByKey],
   );
   const accountUnauth = !!activeAccount && (activeAccount.status === "unauth" || activeAccount.status === "missing" || activeAccount.status === "conflict");
+  const showAccountControl = supportsAccounts && !!activeAccount && (currentEngineAccounts.length > 1 || accountUnauth);
   // A computer that can look for its CLIs again keeps a missing CLI the user picked (the form says it is missing and offers 重新检测).
   const missingPickable = !!device?.online && hasCliFeature(device.cliAgents, "probe");
   const picked = useRef(false);
@@ -318,6 +334,179 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     setProbing(true); setProbeError("");
     try { await probeDevice(deviceId); } catch (error) { setProbeError(cliErrorText(error, "检测失败")); } finally { setProbing(false); }
   };
+  const manageAccountsCb = deviceId && onManageAccounts && supportsAccounts ? () => onManageAccounts(deviceId) : undefined;
+  const toolDisabled = !device?.online || !device.cliAgents;
+  const showPathSlash = !!dir && (worktreeOn || !!selectedBranch);
+
+  const directoryNode = (
+    <DirectoryPicker
+      appearance={compact ? "card" : "cap"}
+      align={compact ? "start" : "end"}
+      devices={devices}
+      disabled={!deviceId}
+      deviceId={deviceId}
+      onDevice={(id) => { setDeviceId(id); setDir(null); }}
+      value={dir}
+      onChange={setDir}
+      source={source}
+      recents={recent}
+    />
+  );
+
+  const optionsNode = (
+    <SessionOptions
+      appearance={compact ? "card" : "cap"}
+      align={compact ? "start" : "end"}
+      git={git}
+      dirPath={dir?.path ?? ""}
+      repoRoot={repoRoot}
+      worktreeOn={worktreeOn}
+      onToggleWorktree={toggleWorktree}
+      onSwitchToNewWorktree={switchToNewWorktree}
+      worktreeTab={worktreeTab}
+      onWorktreeTab={(nextTab) => {
+        setWorktreeTab(nextTab);
+        if (nextTab === "new" && !newBranch) setNewBranch(randomBranch());
+        if (nextTab === "named" && !selectedNamed && activeNamed.length > 0) selectNamed(activeNamed[0]);
+      }}
+      canUseNamedWorktrees={canUseNamedWorktrees}
+      rawWorktrees={rawWorktrees}
+      namedWorktrees={namedWorktrees}
+      onNamedWorktreesChange={(next) => {
+        setNamedWorktrees(next);
+        // keep selectedNamed synced if it was renamed
+        if (selectedNamedId) {
+          const found = next.find((entry) => entry.id === selectedNamedId && !entry.stale);
+          if (!found) selectNamed(sortNamedWorktreesByRecency(next.filter((entry) => !entry.stale))[0] ?? null);
+        }
+      }}
+      selectedNamed={selectedNamed}
+      onSelectNamed={selectNamed}
+      newWorktreeName={newWorktreeName}
+      onNewWorktreeName={setNewWorktreeName}
+      newBranch={newBranch}
+      onNewBranch={setNewBranch}
+      branches={branchInfo?.branches ?? []}
+      currentBranch={branchInfo?.current}
+      dirty={branchInfo?.dirty}
+      selectedBranch={selectedBranch}
+      onSelectedBranch={(next) => { setSelectedBranch(next); setDirtyAction(undefined); }}
+      baseBranch={baseBranch}
+      onBaseBranch={setBaseBranch}
+      worktreeBranches={worktreeBranches}
+      worktreeCurrentBranch={worktreeCurrentBranch}
+      worktreeDirty={worktreeDirty}
+      worktreeBranch={worktreeBranch}
+      worktreeCreateBranch={worktreeCreateBranch}
+      onWorktreeBranch={(next, opts) => {
+        setWorktreeBranch(next);
+        setWorktreeCreateBranch(!!opts?.create);
+        setWorktreeDirtyAction(undefined);
+      }}
+      worktreeDirtyAction={worktreeDirtyAction}
+      onWorktreeDirtyAction={setWorktreeDirtyAction}
+      problem={branchError}
+      dirtyAction={dirtyAction}
+      onDirtyAction={setDirtyAction}
+    />
+  );
+
+  const permissionNode = canChoosePermissions && selectedPermissions ? (
+    <PermissionPicker
+      appearance={compact ? "card" : "cap"}
+      engine={engine}
+      modes={permissionModes}
+      value={selectedPermissions}
+      onChange={(mode) => {
+        saveNewSessionPermission(engine, mode);
+        setModeOf((current) => ({ ...current, [engine]: mode }));
+      }}
+    />
+  ) : null;
+
+  const accountNode = showAccountControl && activeAccount ? (
+    <AccountPicker
+      appearance={compact ? "card" : "cap"}
+      engine={engine}
+      accounts={currentEngineAccounts}
+      activeAccount={activeAccount}
+      onSelect={(nextAccountId) => {
+        setAccountByKey((prev) => ({ ...prev, [`${deviceId}\n${engine}`]: nextAccountId }));
+      }}
+      onManageAccounts={manageAccountsCb}
+      disabled={toolDisabled}
+    />
+  ) : null;
+
+  const contextBar = compact ? (
+    <div className="na-new-options na-new-card" role="group" aria-label="会话设置">
+      <button
+        ref={cardIconRef}
+        type="button"
+        className="na-ctx-brand-btn"
+        aria-label="切换运行工具"
+        disabled={toolDisabled}
+        onClick={() => setToolOpen((v) => !v)}
+      >
+        <HarnessMark agentId={engine} size="md"/>
+      </button>
+      <div className="na-ctx-meta">
+        <div className="na-ctx-line1">
+          <div className="na-ctx-line1-main">
+            <HarnessPicker
+              appearance="card"
+              open={toolOpen}
+              onOpenChange={setToolOpen}
+              extraInsideRef={cardIconRef}
+              engines={engines}
+              value={engine}
+              onChange={(next) => { picked.current = true; setEngine(next); }}
+              accounts={device?.accounts}
+              accountId={activeAccount?.id}
+              accountIdForEngine={(e) => accountByKey[`${deviceId}\n${e}`]}
+              onManageAccounts={manageAccountsCb}
+              disabled={toolDisabled}
+              agyNeedsUpdate={device?.cliAgents?.agyNeedsUpdate}
+              missingPickable={missingPickable}
+            />
+            {accountNode}
+          </div>
+          {permissionNode}
+        </div>
+        <div className="na-ctx-line2">
+          {directoryNode}
+          {showPathSlash ? <span className="na-ctx-slash" aria-hidden="true">/</span> : null}
+          {optionsNode}
+        </div>
+      </div>
+    </div>
+  ) : (
+    <div className="na-new-options na-new-cap" role="group" aria-label="会话设置">
+      <div className="na-cap-left">
+        <HarnessPicker
+          appearance="cap"
+          engines={engines}
+          value={engine}
+          onChange={(next) => { picked.current = true; setEngine(next); }}
+          accounts={device?.accounts}
+          accountId={activeAccount?.id}
+          accountIdForEngine={(e) => accountByKey[`${deviceId}\n${e}`]}
+          onManageAccounts={manageAccountsCb}
+          disabled={toolDisabled}
+          agyNeedsUpdate={device?.cliAgents?.agyNeedsUpdate}
+          missingPickable={missingPickable}
+        />
+        {accountNode}
+      </div>
+      <div className="na-cap-right">
+        {directoryNode}
+        {showPathSlash ? <span className="na-ctx-slash" aria-hidden="true">/</span> : null}
+        {optionsNode}
+        {permissionNode}
+      </div>
+    </div>
+  );
+
   return (
     <section className="cli-pane na-new" aria-label="新建会话" data-testid="cli-new-session">
       <header className="cli-pane-head">
@@ -344,88 +533,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           </div>
         </div>
         <div className="na-new-dock na-new-stack">
-          <div className="na-new-options" role="group" aria-label="会话设置">
-            <DirectoryPicker devices={devices} disabled={!deviceId}
-              deviceId={deviceId} onDevice={(id) => { setDeviceId(id); setDir(null); }} value={dir} onChange={setDir}
-              source={source} recents={recent}/>
-            <HarnessPicker
-              engines={engines}
-              value={engine}
-              onChange={(next) => { picked.current = true; setEngine(next); }}
-              accounts={device?.accounts}
-              accountId={activeAccount?.id}
-              onAccountChange={(nextEngine, nextAccountId) => {
-                setAccountByKey((prev) => ({ ...prev, [`${deviceId}\n${nextEngine}`]: nextAccountId }));
-              }}
-              onManageAccounts={deviceId && onManageAccounts && device?.cliAgents?.features?.includes("accounts") ? () => onManageAccounts(deviceId) : undefined}
-              disabled={!device?.online || !device.cliAgents}
-              agyNeedsUpdate={device?.cliAgents?.agyNeedsUpdate}
-              missingPickable={missingPickable}
-            />
-            <SessionOptions
-              git={git}
-              dirPath={dir?.path ?? ""}
-              repoRoot={repoRoot}
-              worktreeOn={worktreeOn}
-              onToggleWorktree={toggleWorktree}
-              onSwitchToNewWorktree={switchToNewWorktree}
-              worktreeTab={worktreeTab}
-              onWorktreeTab={(nextTab) => {
-                setWorktreeTab(nextTab);
-                if (nextTab === "new" && !newBranch) setNewBranch(randomBranch());
-                if (nextTab === "named" && !selectedNamed && activeNamed.length > 0) selectNamed(activeNamed[0]);
-              }}
-              canUseNamedWorktrees={canUseNamedWorktrees}
-              rawWorktrees={rawWorktrees}
-              namedWorktrees={namedWorktrees}
-              onNamedWorktreesChange={(next) => {
-                setNamedWorktrees(next);
-                // keep selectedNamed synced if it was renamed
-                if (selectedNamedId) {
-                  const found = next.find((entry) => entry.id === selectedNamedId && !entry.stale);
-                  if (!found) selectNamed(sortNamedWorktreesByRecency(next.filter((entry) => !entry.stale))[0] ?? null);
-                }
-              }}
-              selectedNamed={selectedNamed}
-              onSelectNamed={selectNamed}
-              newWorktreeName={newWorktreeName}
-              onNewWorktreeName={setNewWorktreeName}
-              newBranch={newBranch}
-              onNewBranch={setNewBranch}
-              branches={branchInfo?.branches ?? []}
-              currentBranch={branchInfo?.current}
-              dirty={branchInfo?.dirty}
-              selectedBranch={selectedBranch}
-              onSelectedBranch={(next) => { setSelectedBranch(next); setDirtyAction(undefined); }}
-              baseBranch={baseBranch}
-              onBaseBranch={setBaseBranch}
-              worktreeBranches={worktreeBranches}
-              worktreeCurrentBranch={worktreeCurrentBranch}
-              worktreeDirty={worktreeDirty}
-              worktreeBranch={worktreeBranch}
-              worktreeCreateBranch={worktreeCreateBranch}
-              onWorktreeBranch={(next, opts) => {
-                setWorktreeBranch(next);
-                setWorktreeCreateBranch(!!opts?.create);
-                setWorktreeDirtyAction(undefined);
-              }}
-              worktreeDirtyAction={worktreeDirtyAction}
-              onWorktreeDirtyAction={setWorktreeDirtyAction}
-              problem={branchError}
-              dirtyAction={dirtyAction}
-              onDirtyAction={setDirtyAction}
-            />
-            {canChoosePermissions && selectedPermissions ? <PermissionPicker
-              engine={engine}
-              modes={permissionModes}
-              value={selectedPermissions}
-              onChange={(mode) => {
-                saveNewSessionPermission(engine, mode);
-                setModeOf((current) => ({ ...current, [engine]: mode }));
-              }}
-            /> : null}
-          </div>
-          {/* only what needs attention; the folder's full path is on its chip */}
+          {compact ? contextBar : null}
+          {/* only what needs attention; the folder's full path is on its trigger */}
           {status || probeError ? <div className="na-new-status">
             <span className="na-new-path" role="alert">{probeError || status}</span>
             {reprobable ? <button type="button" className="na-new-probe" disabled={probing} onClick={() => void reprobe()}>{probing ? "正在检测…" : "重新检测"}</button> : null}
@@ -434,6 +543,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
             ) : null}
           </div> : null}
           <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
+            header={compact ? undefined : contextBar}
             starter={starter} onSend={NOOP_ASYNC} onInterrupt={NOOP_ASYNC} onInspectPaste={onInspectPaste}/>
         </div>
       </div>
@@ -444,6 +554,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
 /** Branch and Worktree picker. Keeps the Worktree toggle switch, and when enabled switches cleanly
  * between user-named favorite worktrees (with in-worktree branch picking) and creating a fresh worktree. */
 function SessionOptions({
+  appearance = "cap",
+  align = "start",
   git,
   dirPath,
   repoRoot,
@@ -481,6 +593,8 @@ function SessionOptions({
   dirtyAction,
   onDirtyAction,
 }: {
+  appearance?: "cap" | "card";
+  align?: "start" | "end";
   git: boolean;
   dirPath: string;
   repoRoot: string;
@@ -522,7 +636,7 @@ function SessionOptions({
   const [open, setOpen] = useState(false);
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
-  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 376, "start", false, compact ? "sheet" : "anchored");
+  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 376, align, false, compact ? "sheet" : "anchored");
 
   const activeNamedCount = useMemo(() => namedWorktrees.filter((entry) => !entry.stale).length, [namedWorktrees]);
   const switching = !worktreeOn && !!selectedBranch && selectedBranch !== currentBranch;
@@ -530,12 +644,22 @@ function SessionOptions({
   const worktreeSwitching = !!selectedNamed && !!effectiveWorktreeBranch && (worktreeCreateBranch || effectiveWorktreeBranch !== worktreeCurrentBranch);
   const customNewName = newWorktreeName.trim();
 
-  // Outer chip never leaks raw paths: shows custom alias (plus target branch when switching), "Worktree", or current branch.
-  const chipLabel = worktreeOn
+  // Outer trigger never leaks raw paths: shows custom alias (plus target branch when switching), "Worktree", or current branch.
+  const desktopLabel = worktreeOn
     ? (worktreeTab === "named"
-      ? (compact ? "" : selectedNamed ? (worktreeSwitching ? `${selectedNamed.name} · ${effectiveWorktreeBranch}` : selectedNamed.name) : "常用工作树")
-      : (!compact && customNewName ? customNewName : "Worktree"))
-    : compact ? "" : selectedBranch;
+      ? (selectedNamed ? (worktreeSwitching ? `${selectedNamed.name} · ${effectiveWorktreeBranch}` : selectedNamed.name) : "常用工作树")
+      : (customNewName || "Worktree"))
+    : selectedBranch;
+
+  const mobileBranch = worktreeOn
+    ? (worktreeTab === "named"
+      ? (effectiveWorktreeBranch || selectedNamed?.name || "常用工作树")
+      : (newBranch.trim() || "Worktree"))
+    : selectedBranch;
+
+  const mobileWorktreeBadge = worktreeOn
+    ? (worktreeTab === "named" ? (selectedNamed?.name || "Worktree") : (customNewName || "Worktree"))
+    : null;
 
   const chipTitle = worktreeOn
     ? (worktreeTab === "named" && selectedNamed
@@ -555,12 +679,33 @@ function SessionOptions({
   const showCurrentAlert = !!problem && !(worktreeOn && worktreeTab === "named" && selectedNamed && worktreeDirty && worktreeSwitching && !worktreeDirtyAction);
 
   return <div className="model-menu-root na-options-slot" ref={root}>
-    <button ref={trigger} type="button" className="na-pick-chip na-options-chip" data-on={worktreeOn || switching || undefined} data-invalid={problem ? true : undefined}
-      aria-label="会话选项" aria-haspopup="dialog" aria-expanded={open} title={chipTitle} onClick={() => setOpen(!open)}>
-      <GitBranch size={15}/>
-      {chipLabel ? <span>{chipLabel}</span> : null}
-      {compact && (switching || worktreeSwitching) ? <i className="na-options-dot" aria-hidden="true"/> : null}
-      <ChevronDown size={13}/>
+    <button
+      ref={trigger}
+      type="button"
+      className={appearance === "card" ? "na-ctx-hit na-ctx-branch-btn" : worktreeOn ? "na-ctx-wt-btn" : "na-ctx-hit na-cap-branch-btn"}
+      data-on={worktreeOn || switching || undefined}
+      data-worktree={worktreeOn || undefined}
+      data-invalid={problem ? true : undefined}
+      aria-label="会话选项"
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      title={chipTitle}
+      onClick={() => setOpen(!open)}
+    >
+      {appearance === "card" ? (
+        <>
+          {mobileBranch
+            ? <span className="na-ctx-mono na-ctx-branch-text">{middleTrunc(mobileBranch, 22)}</span>
+            : <GitBranch size={12}/>}
+          {mobileWorktreeBadge ? <span className="na-ctx-wt-pill">{mobileWorktreeBadge}</span> : null}
+        </>
+      ) : worktreeOn ? (
+        <span className="na-ctx-wt-pill">{middleTrunc(desktopLabel, 24)}</span>
+      ) : desktopLabel ? (
+        <span className="na-ctx-mono na-cap-branch-text">{middleTrunc(desktopLabel, 24)}</span>
+      ) : (
+        <GitBranch size={13}/>
+      )}
     </button>
     {open && <div ref={panel} popover="manual" className="model-menu na-model-menu na-options-menu" data-sheet={compact || undefined} role="dialog" aria-label="会话选项"
       onKeyDown={(event) => {
@@ -654,34 +799,41 @@ function SessionOptions({
 }
 
 function PermissionPicker({
+  appearance = "cap",
   engine,
   modes,
   value,
   onChange,
 }: {
+  appearance?: "cap" | "card";
   engine: CliEngine;
   modes: readonly CliPermissionMode[];
   value: CliPermissionMode;
   onChange(next: CliPermissionMode): void;
 }) {
-  const compact = useCompactComposer();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
-  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 216, "start", false, compact ? "sheet" : "anchored");
+  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 220, "end", false, "anchored");
 
   const currentLabel = cliPermissionLabel(engine, value);
-  const close = () => { setOpen(false); if (!compact) trigger.current?.focus(); };
+  const close = () => { setOpen(false); trigger.current?.focus(); };
 
   return <div className="model-menu-root na-perm-slot" ref={root}>
-    <button ref={trigger} type="button" className="na-pick-chip na-perm-chip"
+    <button
+      ref={trigger}
+      type="button"
+      className={appearance === "card" ? "na-ctx-perm-btn is-icon" : "na-ctx-perm-btn"}
       data-warn={value !== "full" || undefined}
-      aria-label="权限" aria-haspopup="dialog" aria-expanded={open}
-      title={`权限 · ${currentLabel}`} onClick={() => setOpen(!open)}>
+      aria-label="权限"
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      title={`权限 · ${currentLabel}`}
+      onClick={() => setOpen(!open)}
+    >
       {value === "full" ? <ShieldCheck size={14}/> : <ShieldAlert size={14}/>}
-      {compact ? null : <span>{currentLabel}</span>}
-      <ChevronDown size={13}/>
+      {appearance === "cap" ? <span>{currentLabel}</span> : null}
     </button>
-    {open && <div ref={panel} popover="manual" className="model-menu na-model-menu na-options-menu na-perm-menu" data-sheet={compact || undefined} role="dialog" aria-label="权限"
+    {open && <div ref={panel} popover="manual" className="model-menu na-model-menu na-options-menu na-perm-menu" role="dialog" aria-label="权限"
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.preventDefault();
@@ -689,13 +841,7 @@ function PermissionPicker({
           close();
         }
       }}>
-      {compact ? <>
-        <div className="na-dir-handle" aria-hidden="true"/>
-        <div className="na-options-sheet-head">
-          <strong>权限</strong>
-          <button type="button" className="icon-button" aria-label="关闭权限" onClick={close}><X size={17}/></button>
-        </div>
-      </> : null}
+      <div className="na-model-head"><span>操作权限</span></div>
       <div className="na-options-body">
         <div className="na-option-modes" role="radiogroup" aria-label="权限">
           {modes.map((mode) => <button key={mode} type="button" role="radio" aria-checked={value === mode}
