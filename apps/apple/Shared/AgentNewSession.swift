@@ -853,6 +853,7 @@ struct AgentNewSessionPage: View {
             catalog = model.cachedModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount) ?? CliModelCatalog()
             catalogScope = scope
         }
+        let previousError = modelError
         loadingModels = true
         modelError = ""
         defer {
@@ -864,12 +865,14 @@ struct AgentNewSessionPage: View {
             let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
             guard !Task.isCancelled, modelLoadGeneration == generation,
                   deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
-            if !options.models.isEmpty || catalogScope != scope || catalog.models.isEmpty {
-                catalog = options
-                catalogScope = scope
-            }
+            catalog = options
+            catalogScope = scope
+            modelError = ""
         } catch {
             if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
+                if modelLoadGeneration == generation && deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount && modelError.isEmpty {
+                    modelError = previousError
+                }
                 return
             }
             guard modelLoadGeneration == generation,
@@ -2248,7 +2251,7 @@ struct AgentComposerModelOptions: View {
         if !model.isEmpty {
             guard !catalog.models.contains(where: { $0.id == model }) else { return nil }
             let title = CliLaunches.modelDisplayLabel(catalog.models, id: model)
-            let subtitle = catalog.models.isEmpty ? "已选模型" : "已选模型（当前不在可用列表）"
+            let subtitle = catalog.models.isEmpty ? "已选模型" : "已选模型（当前不可用，发送将自动切换）"
             return OutOfCatalogStatus(title: title, subtitle: subtitle)
         }
         if hideDefaultRowForRunningDynamic && !resolvedFallback.isEmpty {

@@ -10,11 +10,13 @@ const CHAT_COMPOSER_ZONE = [
 const CHAT_CONTENT_ZONE = [
   ".cli-transcript",
   ".na-new-body",
+  ".na-side-blank",
   ".transcript",
   ".group-history",
 ].join(", ");
 const CHAT_PANEL_CONTAINER = [
   ".cli-pane",
+  ".na-side",
   ".group-chat",
   "main",
 ].join(", ");
@@ -39,7 +41,9 @@ const KEEP_KEYBOARD_ZONE = [
 const KEEP_KEYBOARD_CONTROL = [
   "button",
   "summary",
+  "a[href]",
   '[role="button"]',
+  '[role="link"]',
   '[role="menuitem"]',
   '[role="menuitemradio"]',
   '[role="option"]',
@@ -47,14 +51,15 @@ const KEEP_KEYBOARD_CONTROL = [
   '[role="switch"]',
   "[data-keep-keyboard]",
 ].join(", ");
-const TOUCH_IGNORE_TARGET = [
+const SWIPE_IGNORE_TARGET = [
   EDITABLE_OR_NATIVE,
   KEEP_KEYBOARD_ZONE,
-  KEEP_KEYBOARD_CONTROL,
-  "a[href]",
-  "label",
-  '[role="link"]',
   '[role="slider"]',
+].join(", ");
+const TAP_IGNORE_TARGET = [
+  SWIPE_IGNORE_TARGET,
+  KEEP_KEYBOARD_CONTROL,
+  "label",
   '[role="checkbox"]',
   '[role="radio"]',
   '[role="menu"]',
@@ -72,6 +77,7 @@ interface TouchDismissState {
   startedAt: number;
   maxDist: number;
   targetInput: HTMLElement;
+  allowTapDismiss: boolean;
   lockedHorizontal: boolean;
   dismissed: boolean;
 }
@@ -191,7 +197,7 @@ export function installKeepKeyboard(doc: Document = document): void {
     if (!isTextInput(active)) return;
     const target = resolveElement(event.target);
     if (!target || !isSamePanelChatContent(active, target)) return;
-    if (target.closest(TOUCH_IGNORE_TARGET)) return;
+    if (target.closest(SWIPE_IGNORE_TARGET)) return;
     if (hasActiveTranscriptSelection(doc, active)) return;
     const point = event.touches[0];
     if (!point) return;
@@ -202,6 +208,7 @@ export function installKeepKeyboard(doc: Document = document): void {
       startedAt: lastTouchAt,
       maxDist: 0,
       targetInput: active,
+      allowTapDismiss: !target.closest(TAP_IGNORE_TARGET),
       lockedHorizontal: false,
       dismissed: false,
     };
@@ -244,7 +251,7 @@ export function installKeepKeyboard(doc: Document = document): void {
     const point = findTouchById(event.changedTouches, current.id);
     if (!point) return;
     touchState = null;
-    if (current.dismissed) return;
+    if (current.dismissed || !current.allowTapDismiss) return;
     if (Date.now() - current.startedAt > TAP_MAX_DURATION_MS) return;
     const dx = point.clientX - current.startX;
     const dy = point.clientY - current.startY;

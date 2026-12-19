@@ -767,12 +767,12 @@ final class IOSKeyboardDismissBridge {
                 let anchorFrame = anchor.convert(anchor.bounds, to: anchorWindow).insetBy(dx: -6, dy: -6)
                 return anchorFrame.intersects(responderFrame) ? responder : nil
             }
-            return targetWindow != nil ? responder : nil
+            return nil
         }
         if let inputResponder = composerInput?.responder {
             return responder === inputResponder ? responder : nil
         }
-        return scopeAnchorView == nil ? responder : nil
+        return nil
     }
 
     func dismiss(in expectedWindow: UIWindow? = nil, force: Bool = false, beforeResign: (() -> Void)? = nil) {
@@ -977,7 +977,14 @@ private struct IOSKeyboardDismissProbe: UIViewRepresentable {
             guard let position = textView.closestPosition(to: point) else { return false }
             let offset = textView.offset(from: textView.beginningOfDocument, to: position)
             for candidate in [offset, offset - 1] where candidate >= 0 && candidate < attributed.length {
-                if attributed.attribute(.link, at: candidate, effectiveRange: nil) != nil {
+                guard attributed.attribute(.link, at: candidate, effectiveRange: nil) != nil else { continue }
+                guard let start = textView.position(from: textView.beginningOfDocument, offset: candidate),
+                      let end = textView.position(from: start, offset: 1),
+                      let range = textView.textRange(from: start, to: end) else {
+                    continue
+                }
+                let glyphRect = textView.firstRect(for: range)
+                if !glyphRect.isNull && !glyphRect.isEmpty && glyphRect.insetBy(dx: -4, dy: -4).contains(point) {
                     return true
                 }
             }
@@ -1002,18 +1009,6 @@ private struct IOSKeyboardDismissProbe: UIViewRepresentable {
 
         private static let interactiveTraits: UIAccessibilityTraits = [.button, .link, .adjustable, .searchField, .keyboardKey]
 
-        private static func hasLinkAttribute(_ attributed: NSAttributedString) -> Bool {
-            guard attributed.length > 0 else { return false }
-            var found = false
-            attributed.enumerateAttribute(.link, in: NSRange(location: 0, length: attributed.length)) { value, _, stop in
-                if value != nil {
-                    found = true
-                    stop.pointee = true
-                }
-            }
-            return found
-        }
-
         private static func hitsInteractiveAccessibilityControl(in view: UIView?, touch: UITouch) -> Bool {
             guard let view, view.window != nil else { return false }
             let screenPoint = UIAccessibility.convertToScreenCoordinates(
@@ -1030,17 +1025,14 @@ private struct IOSKeyboardDismissProbe: UIViewRepresentable {
                 guard let node = object as? NSObject else { return false }
                 if node.isAccessibilityElement {
                     let frame = node.accessibilityFrame
-                    if frame.contains(screenPoint) {
-                        if !node.accessibilityTraits.isDisjoint(with: interactiveTraits) {
-                            return true
-                        }
-                        if let attributed = node.accessibilityAttributedLabel, hasLinkAttribute(attributed) {
-                            return true
-                        }
+                    if frame.contains(screenPoint) && !node.accessibilityTraits.isDisjoint(with: interactiveTraits) {
+                        return true
                     }
                 }
+                if remainingBudget <= 0 { return false }
                 if let elements = node.accessibilityElements {
                     for child in elements {
+                        if remainingBudget <= 0 { return false }
                         if inspect(child, depth: depth + 1) { return true }
                     }
                 } else {
@@ -1048,12 +1040,14 @@ private struct IOSKeyboardDismissProbe: UIViewRepresentable {
                     if count != NSNotFound && count > 0 {
                         let limit = min(count, 128)
                         for index in 0..<limit {
+                            if remainingBudget <= 0 { return false }
                             if let child = node.accessibilityElement(at: index), inspect(child, depth: depth + 1) {
                                 return true
                             }
                         }
                     } else if let uiView = object as? UIView {
                         for subview in uiView.subviews.reversed() {
+                            if remainingBudget <= 0 { return false }
                             if subview.bounds.contains(touch.location(in: subview)), inspect(subview, depth: depth + 1) {
                                 return true
                             }

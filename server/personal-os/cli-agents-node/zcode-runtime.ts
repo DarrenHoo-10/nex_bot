@@ -465,11 +465,13 @@ export class ZcodeRuntime {
   private connecting: Promise<ZcodeAppServer> | null = null;
   private serverIdle: NodeJS.Timeout | null = null;
   private readonly serverLeases = new WeakMap<ZcodeAppServer, number>();
+  private readonly taintedServers = new WeakSet<ZcodeAppServer>();
   private readonly processes = new Set<ZcodeAppServer>();
   private readonly requests = new Map<string, Request>();
   private modelMeta = new Map<string, ModelMeta>();
   private catalog?: { until: number; result: Promise<CliModelCatalog> };
   private scans?: Promise<void>;
+  private diagnostic?: { op: string; reason: string; at: number };
 
   constructor(private readonly options: ZcodeRuntimeOptions) {
     const homes = options.homes ?? [];
@@ -698,6 +700,16 @@ export class ZcodeRuntime {
       });
   }
 
+  get lastDiagnostic(): Readonly<{ op: string; reason: string; at: number }> | undefined {
+    return this.diagnostic;
+  }
+
+  private recordDiagnostic(op: string, error: unknown): void {
+    const reason = safeError(error);
+    this.diagnostic = { op, reason, at: Date.now() };
+    console.warn(`[zcode] ${op}: ${reason}`);
+  }
+
   private borrowServer(server: ZcodeAppServer): void {
     this.serverLeases.set(server, (this.serverLeases.get(server) ?? 0) + 1);
   }
@@ -706,10 +718,23 @@ export class ZcodeRuntime {
     const next = (this.serverLeases.get(server) ?? 1) - 1;
     if (next <= 0) this.serverLeases.delete(server);
     else this.serverLeases.set(server, next);
+    this.reapOrArmServer(server);
   }
 
   private activeBorrowCount(server: ZcodeAppServer): number {
     return this.serverLeases.get(server) ?? 0;
+  }
+
+  private reapOrArmServer(server: ZcodeAppServer): void {
+    if (this.sessions.size === 0 && this.activeBorrowCount(server) === 0 && this.taintedServers.has(server)) {
+      this.taintedServers.delete(server);
+      if (this.server === server) this.server = null;
+      if (!server.isClosed) void server.close().catch(() => {});
+      return;
+    }
+    if (this.server === server && !server.isClosed) {
+      this.armServerIdle();
+    }
   }
 
   private armServerIdle(): void {
@@ -746,7 +771,8 @@ export class ZcodeRuntime {
       await server.request("session/close", { sessionId: session.id }, 5000).catch(() => {});
     }
     this.options.changed();
-    this.armServerIdle();
+    if (server) this.reapOrArmServer(server);
+    else this.armServerIdle();
   }
 
   /** Natively archives or restores a ZCode session in `db.sqlite` and `tasks-index.sqlite`. */
@@ -810,7 +836,6 @@ export class ZcodeRuntime {
   private async readModels(): Promise<CliModelCatalog> {
     const server = await this.ensureServer();
     this.borrowServer(server);
-    let failed = false;
     let response: ZcodeRecord;
     try {
       const workspacePath = await canonicalCwd(this.options.homedir ?? os.homedir());
@@ -823,16 +848,11 @@ export class ZcodeRuntime {
         12_000,
       );
     } catch (error) {
-      failed = true;
+      this.taintedServers.add(server);
+      this.recordDiagnostic("readModels", error);
       throw operationError(error);
     } finally {
       this.releaseServerBorrow(server);
-      if (failed && this.sessions.size === 0 && this.activeBorrowCount(server) === 0 && this.server === server) {
-        this.server = null;
-        void server.close().catch(() => {});
-      } else if (this.server === server && !server.isClosed) {
-        this.armServerIdle();
-      }
     }
     const probeId = asZcodeString(asZcodeRecord(response.session).sessionId);
     if (probeId) {
@@ -891,6 +911,7 @@ export class ZcodeRuntime {
     selection?: ModelSelection;
     thoughtLevel?: string;
     fullId?: string;
+    supportsReasoning?: boolean;
   } {
     if (!modelId) {
       return effort ? { thoughtLevel: effort } : {};
@@ -898,11 +919,17 @@ export class ZcodeRuntime {
     const meta = this.modelMeta.get(modelId);
     const parsed = meta ? { providerId: meta.providerId, modelId: meta.modelId } : parseModelId(modelId);
     if (!parsed) return effort ? { thoughtLevel: effort } : {};
-    let reasoningLevel = effort;
-    if (meta?.requiresReasoning) {
-      if (!reasoningLevel || !meta.efforts.includes(reasoningLevel)) {
-        reasoningLevel = meta.defaultLevel ?? meta.efforts[0];
+    let reasoningLevel: string | undefined;
+    if (meta) {
+      if (meta.requiresReasoning && meta.efforts.length > 0) {
+        reasoningLevel = effort && meta.efforts.includes(effort)
+          ? effort
+          : (meta.defaultLevel ?? meta.efforts[0]);
+      } else {
+        reasoningLevel = undefined;
       }
+    } else {
+      reasoningLevel = effort;
     }
     return {
       selection: {
@@ -912,6 +939,7 @@ export class ZcodeRuntime {
       },
       ...(reasoningLevel ? { thoughtLevel: reasoningLevel } : {}),
       fullId: `${parsed.providerId}/${parsed.modelId}`,
+      ...(meta ? { supportsReasoning: meta.requiresReasoning && meta.efforts.length > 0 } : {}),
     };
   }
 
@@ -958,7 +986,7 @@ export class ZcodeRuntime {
     }
     const safeCwd = await canonicalCwd(cwd);
     if ((settings.model || settings.effort) && this.modelMeta.size === 0) {
-      await this.models().catch(() => {});
+      await this.models().catch((error) => this.recordDiagnostic("start.modelsWarmup", error));
     }
     const server = await this.ensureServer();
     this.borrowServer(server);
@@ -1017,9 +1045,6 @@ export class ZcodeRuntime {
       return id;
     } finally {
       this.releaseServerBorrow(server);
-      if (this.server === server && !server.isClosed) {
-        this.armServerIdle();
-      }
     }
   }
 
@@ -1045,9 +1070,6 @@ export class ZcodeRuntime {
         this.options.changed();
       } finally {
         this.releaseServerBorrow(server);
-        if (this.server === server && !server.isClosed) {
-          this.armServerIdle();
-        }
       }
       return;
     }
@@ -1077,9 +1099,6 @@ export class ZcodeRuntime {
       this.options.changed();
     } finally {
       this.releaseServerBorrow(server);
-      if (this.server === server && !server.isClosed) {
-        this.armServerIdle();
-      }
     }
   }
 
@@ -1140,8 +1159,16 @@ export class ZcodeRuntime {
         session.settings.permissions = settings.permissions;
       }
       if (settings.model) {
-        if (this.modelMeta.size === 0) await this.models().catch(() => {});
-        const resolved = this.resolveSelection(settings.model, settings.effort ?? session.settings.effort);
+        if (this.modelMeta.size === 0) {
+          await this.models().catch((error) => this.recordDiagnostic("applySettings.modelsWarmup", error));
+        }
+        const targetMeta = this.modelMeta.get(settings.model);
+        const inheritedEffort =
+          settings.effort ??
+          (targetMeta && targetMeta.requiresReasoning && targetMeta.efforts.length > 0 && session.settings.effort && targetMeta.efforts.includes(session.settings.effort)
+            ? session.settings.effort
+            : undefined);
+        const resolved = this.resolveSelection(settings.model, inheritedEffort);
         if (resolved.selection) {
           const result = await server.request(
             "session/setModel",
@@ -1152,9 +1179,27 @@ export class ZcodeRuntime {
           session.model = resolved.fullId ?? settings.model;
           session.modelSelection = resolved.selection;
           session.settings.model = settings.model;
-          if (resolved.thoughtLevel) {
-            await server.request("session/setThoughtLevel", { sessionId: session.id, thoughtLevel: resolved.thoughtLevel }, 10_000).catch(() => {});
-            session.settings.effort = resolved.thoughtLevel;
+          if (resolved.supportsReasoning === false) {
+            delete session.settings.effort;
+          } else if (resolved.thoughtLevel) {
+            try {
+              const thoughtResult = await server.request(
+                "session/setThoughtLevel",
+                { sessionId: session.id, thoughtLevel: resolved.thoughtLevel },
+                10_000,
+              );
+              if (thoughtResult.settings) this.absorbSettings(session, asZcodeRecord(thoughtResult.settings));
+              session.settings.effort = resolved.thoughtLevel;
+            } catch (error) {
+              this.recordDiagnostic("applySettings.setThoughtLevel", error);
+              if (session.modelSelection?.reasoningLevel === resolved.thoughtLevel) {
+                const { reasoningLevel: _dropped, ...rest } = session.modelSelection;
+                session.modelSelection = rest;
+              }
+              if (session.settings.effort === resolved.thoughtLevel) {
+                delete session.settings.effort;
+              }
+            }
           }
         }
       } else if (settings.effort) {
@@ -1370,9 +1415,6 @@ export class ZcodeRuntime {
       return { turn: turnNumber, started: true };
     } finally {
       this.releaseServerBorrow(server);
-      if (this.server === server && !server.isClosed) {
-        this.armServerIdle();
-      }
     }
   }
 

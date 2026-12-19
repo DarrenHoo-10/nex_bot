@@ -6277,6 +6277,24 @@ private struct AgentComposer: View {
     private var effectiveChosenModel: String {
         hydratedKey == session.key ? chosenModel : (AgentDrafts.savedModel(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? chosenModel)
     }
+    private var isDynamicCatalogEngine: Bool { session.engine == .agy || session.engine == .zcode }
+    private var hasStaleDynamicChosenModel: Bool {
+        let modelId = effectiveChosenModel
+        guard isDynamicCatalogEngine, !modelId.isEmpty, !activeCatalog.models.isEmpty else { return false }
+        return !activeCatalog.models.contains(where: { $0.id == modelId })
+    }
+    private var outboundChosenModel: String {
+        hasStaleDynamicChosenModel ? "" : effectiveChosenModel
+    }
+    private var outboundEffort: String? {
+        guard let current = effectiveEffort, !current.isEmpty else { return nil }
+        let targetModel = outboundChosenModel
+        let validEfforts = offeredEfforts(for: targetModel)
+        if isDynamicCatalogEngine && !activeCatalog.models.isEmpty {
+            guard !validEfforts.isEmpty, validEfforts.contains(current) else { return nil }
+        }
+        return CliLaunches.resolveEffort(engine: session.engine, offered: validEfforts, preferred: current)
+    }
     private var canSetOnSend: Bool { session.engine == .claude && session.liveIn == .nexbot && session.terminal != nil }
     private var runningModel: String { session.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
     private var fallbackModel: String { runningModel.isEmpty ? (activeCatalog.current ?? "") : runningModel }
@@ -7411,6 +7429,7 @@ private struct AgentComposer: View {
             catalog = model.cachedModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount) ?? CliModelCatalog(models: [])
             catalogScope = scope
         }
+        let previousError = modelError
         loadingModels = true
         modelError = ""
         defer {
@@ -7422,12 +7441,24 @@ private struct AgentComposer: View {
             let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
             guard !Task.isCancelled, modelLoadGeneration == generation,
                   session.deviceId == targetDevice, session.engine == targetEngine, activeAccountID == targetAccount else { return }
-            if !options.models.isEmpty || catalogScope != scope || catalog.models.isEmpty {
-                catalog = options
-                catalogScope = scope
+            catalog = options
+            catalogScope = scope
+            modelError = ""
+            if isDynamicCatalogEngine && !options.models.isEmpty && !chosenModel.isEmpty
+                && !options.models.contains(where: { $0.id == chosenModel }) {
+                if let currentEffort = effort, !currentEffort.isEmpty {
+                    let fallbackEfforts = offeredEfforts(for: "")
+                    if fallbackEfforts.isEmpty || !fallbackEfforts.contains(currentEffort) {
+                        effort = nil
+                        AgentDrafts.efforts[session.key] = nil
+                    }
+                }
             }
         } catch {
             if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
+                if modelLoadGeneration == generation && session.deviceId == targetDevice && session.engine == targetEngine && activeAccountID == targetAccount && modelError.isEmpty {
+                    modelError = previousError
+                }
                 return
             }
             guard modelLoadGeneration == generation,
@@ -7720,9 +7751,9 @@ private struct AgentComposer: View {
         do {
             // Auto-continue stopped session on send!
             if wasStopped {
-                let activeEffort = effectiveEffort
-                let activeModel = effectiveChosenModel
-                let level = (canSetOnResume && activeEffort != nil) ? resolvedEffort : nil
+                let staleDynamicModel = hasStaleDynamicChosenModel
+                let activeModel = outboundChosenModel
+                let level = canSetOnResume ? outboundEffort : nil
                 let requestedModel = canSetOnResume && !activeModel.isEmpty ? activeModel : nil
                 let mode = pendingPermission
                 let continued = try await model.continueSessionDetailed(session.key, effort: level, model: requestedModel, permissions: mode)
@@ -7730,10 +7761,22 @@ private struct AgentComposer: View {
                 if targetKey != session.key {
                     AgentDrafts.adopt(from: session.key, to: targetKey)
                 }
+                if staleDynamicModel {
+                    chosenModel = ""
+                    AgentDrafts.models[session.key] = nil
+                    AgentDrafts.models[targetKey] = nil
+                    if level == nil {
+                        effort = nil
+                        AgentDrafts.efforts[session.key] = nil
+                        AgentDrafts.efforts[targetKey] = nil
+                    }
+                }
                 if continued.pendingHandoff != true {
                     if let mode { tookPermission(targetKey, mode) }
-                    if let activeEffort { AgentDrafts.efforts[targetKey] = activeEffort }
-                    if let level { AgentDrafts.appliedEfforts[targetKey] = level }
+                    if let level {
+                        AgentDrafts.efforts[targetKey] = level
+                        AgentDrafts.appliedEfforts[targetKey] = level
+                    }
                     if let requestedModel {
                         AgentDrafts.models[targetKey] = requestedModel
                         AgentDrafts.appliedModels[targetKey] = requestedModel
@@ -7751,10 +7794,19 @@ private struct AgentComposer: View {
 
             if ((canDispatchQueued && session.managedProtocol) || session.canTakeOverProtocol) && !wasStopped && canConfigureProtocol {
                 let previousModel = AgentDrafts.appliedModels[targetKey]
-                let activeModel = effectiveChosenModel
+                let staleDynamicModel = hasStaleDynamicChosenModel
+                let activeModel = outboundChosenModel
                 let requestedModel = activeModel.isEmpty ? (previousModel == nil ? nil : activeCatalog.current) : activeModel
-                let level = effectiveEffort == nil ? nil : resolvedEffort
+                let level = outboundEffort
                 let mode = pendingPermission
+                if staleDynamicModel {
+                    chosenModel = ""
+                    AgentDrafts.models[targetKey] = nil
+                    if level == nil {
+                        effort = nil
+                        AgentDrafts.efforts[targetKey] = nil
+                    }
+                }
                 if (requestedModel != nil && requestedModel != previousModel) || (level != nil && level != AgentDrafts.appliedEfforts[targetKey]) || mode != nil {
                     let continued = try await model.continueSessionDetailed(targetKey, effort: level, model: requestedModel, permissions: mode)
                     if continued.pendingHandoff != true {
