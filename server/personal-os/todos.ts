@@ -10,6 +10,7 @@ import {
   type Row,
 } from "./store.ts";
 import type { AgentModule } from "./agents.ts";
+import { formatNativeChannelHint, resolveNativeChannelContext } from "./channel-tasks.ts";
 import { ChatFiles } from "./chat-files.ts";
 import type { JobModule } from "./jobs.ts";
 import type {
@@ -147,10 +148,31 @@ export class TodoModule {
       for (const m of taskMessages) pushAll(extractAttachmentIdsFromText(String(m.content ?? "")));
       if (!candidates.length) {
         const transcriptRows = this.store.all(
-          "SELECT content FROM transcript WHERE task_id=? AND role='user' ORDER BY created_at ASC, rowid ASC",
+          "SELECT content FROM transcript WHERE task_id=? AND (role='user' OR (role='assistant' AND source_key LIKE 'attachment:%')) ORDER BY created_at ASC, rowid ASC",
           call.task_id,
         );
         for (const row of transcriptRows) pushAll(extractAttachmentIdsFromText(String(row.content ?? "")));
+      }
+      if (!candidates.length) {
+        const quotedFeishu = this.store.get(
+          "SELECT app_id, chat_id, parent_id FROM personal_feishu_messages WHERE task_id=? AND parent_id IS NOT NULL LIMIT 1",
+          call.task_id,
+        );
+        if (quotedFeishu?.parent_id) {
+          const parentRow = this.store.get(
+            "SELECT task_id FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND task_id IS NOT NULL LIMIT 1",
+            quotedFeishu.app_id,
+            quotedFeishu.chat_id,
+            quotedFeishu.parent_id,
+          );
+          if (parentRow?.task_id) {
+            const parentMsgs = this.store.all(
+              "SELECT content FROM visible_agent_messages WHERE task_id=? AND role='user' ORDER BY seq ASC",
+              parentRow.task_id,
+            );
+            for (const m of parentMsgs) pushAll(extractAttachmentIdsFromText(String(m.content ?? "")));
+          }
+        }
       }
     }
     // Belt-and-suspenders for multi-message Feishu turns (e.g. user sends an image then asks to save a todo).
@@ -283,7 +305,14 @@ export class TodoModule {
   }
   // Broker and the panel share the same records. Saving a note never starts work.
   tool(call: Row, args: Record<string, unknown>) {
-    if (call.tool_name === "todo.list") return { items: this.list() };
+    if (call.tool_name === "todo.list") {
+      return {
+        items: this.list().map((item) => {
+          const sourceChannel = resolveNativeChannelContext(this.store, { todoId: item.id });
+          return sourceChannel ? { ...item, sourceChannel } : item;
+        }),
+      };
+    }
     if (call.tool_name !== "todo.save" && call.tool_name !== "todo.delete") throw new Error("未知的待办能力");
     return this.store.transaction(() => {
       const receipt = this.store.get("SELECT * FROM todo_tool_receipts WHERE call_id=?", call.id);
@@ -500,9 +529,11 @@ export class TodoModule {
           .map((s) => `- [${s.done ? "x" : " "}] ${s.text}`)
           .join("\n");
         const attachmentLines = (todo.attachments ?? [])
-          .map((a) => `- [${a.name.replace(/[[\]\\]/g, "_")}](${a.url})（可用 attachment.read 读取，attachmentId: ${a.id}）`)
+          .map((a) => `- [${a.name.replace(/[[\]\\]/g, "_")}](${a.url})（attachmentId: ${a.id}；可用 attachment.read 查看，派发 NexAgent 编码任务时传给 cli.send 的 attachmentIds）`)
           .join("\n");
-        const prompt = `请完成待办：${row.title}\n\n${row.description}${steps ? "\n\n步骤：\n" + steps : ""}${attachmentLines ? "\n\n附件：\n" + attachmentLines : ""}${row.due_date ? "\n截止日期：" + row.due_date : ""}${feedback ? "\n\n上一版结果：\n" + previous.slice(0, 12000) + "\n\n修改要求：" + feedback : ""}\n\n完成后提交具体结果，等待用户验收。`;
+        const channelCtx = resolveNativeChannelContext(this.store, { todoId });
+        const channelHint = channelCtx ? formatNativeChannelHint(channelCtx) : "";
+        const prompt = `请完成待办：${row.title}\n\n${row.description}${steps ? "\n\n步骤：\n" + steps : ""}${attachmentLines ? "\n\n附件：\n" + attachmentLines : ""}${channelHint ? "\n\n" + channelHint : ""}${row.due_date ? "\n截止日期：" + row.due_date : ""}${feedback ? "\n\n上一版结果：\n" + previous.slice(0, 12000) + "\n\n修改要求：" + feedback : ""}\n\n完成后提交具体结果，等待用户验收。`;
         // A todo runs as a background job: the main chat stays free, and a busy assistant queues it
         // in its background slots. A revision goes to the todo's own job while it is not stopped.
         const job = this.store.get(

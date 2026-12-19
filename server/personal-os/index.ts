@@ -80,7 +80,7 @@ import type { AttachmentObjects } from './attachment-objects.ts';
 export { OssAttachmentObjects } from './attachment-objects.ts';
 import { ChatFiles, chatImageMime, videoAttachmentLimit } from "./chat-files.ts";
 import { ArchiveUploads } from "./archive-uploads.ts";
-import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
+import { CLI_ATTACH_MAX_BYTES, parseCliKey } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
@@ -372,7 +372,6 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
   agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
   const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
-  runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
@@ -517,6 +516,17 @@ export async function createPersonalApp(options: AppOptions) {
     return hosts.has(host);
   };
   const originFor = (host: string) => options.publicOrigin && host === new URL(options.publicOrigin).host ? new URL(options.publicOrigin).origin : `http://${host}`;
+  const deviceImageOrigin = (deviceId: string, fallback = options.publicOrigin ?? origin) => {
+    const host = gateway.deviceHost(deviceId);
+    if (host && hostAllowed(host)) return originFor(host);
+    if (deviceId === gateway.hostDeviceId) return origin;
+    return fallback;
+  };
+  runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults, {
+    images: cliImages,
+    files,
+    imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
+  });
   function ownerSocketSession(session: Row | undefined) {
     if (!session) return { ok: false, status: 401 } as const;
     if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 } as const;
@@ -1634,7 +1644,16 @@ export async function createPersonalApp(options: AppOptions) {
         const bytes = await readCliAttachment(request, request.headers["content-length"], isMediaRoute ? videoAttachmentLimit : CLI_ATTACH_MAX_BYTES);
         if (!bytes) { json(response, 413, { error: isMediaRoute ? "视频不能超过 25 MB" : "附件不能超过 8 MB", code: "too_large" }); return; }
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
-        const result = await cliRoutes.handle({ method: "POST", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner, bytes, imageOrigin: options.publicOrigin ?? requestOrigin });
+        const uploadKey = isMediaRoute ? parseCliKey(url.searchParams.get("key")) : null;
+        const result = await cliRoutes.handle({
+          method: "POST",
+          pathname: url.pathname,
+          search: url.searchParams,
+          sessionId: String(session.id),
+          owner: session.user_id === store.owner,
+          bytes,
+          imageOrigin: uploadKey ? deviceImageOrigin(uploadKey.deviceId, options.publicOrigin ?? requestOrigin) : (options.publicOrigin ?? requestOrigin),
+        });
         if (result) { json(response, result.status, result.body); return; }
       }
       if (!mutating) { json(response, 404, { error: "Not found" }); return; }

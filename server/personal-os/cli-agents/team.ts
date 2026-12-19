@@ -338,8 +338,8 @@ export class CliAgentTeamScheduler {
     this.stoppedGraceMs = tuning.stoppedGraceMs ?? 5000;
 
     hub.teamSnapshot = () => this.listRuns();
-    hub.requestHiddenFromUser = (request) => this.leadHeldApprovals.has(request.id);
-    hub.onRequestCreated = (request) => this.onRequestCreated(request);
+    this.detach.add(hub.addRequestHider((request) => this.leadHeldApprovals.has(request.id)));
+    this.detach.add(hub.onRequestCreated((request) => this.onRequestCreated(request)));
     this.detach.add(hub.onTeamCall((deviceId, ref, command, args) => this.handleCall(deviceId, ref, command, args)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
     this.detach.add(hub.onOpSettled((event) => this.onOpSettled(event)));
@@ -379,8 +379,6 @@ export class CliAgentTeamScheduler {
     for (const off of this.detach) off();
     this.detach.clear();
     if (this.hub.teamSnapshot) this.hub.teamSnapshot = null;
-    if (this.hub.requestHiddenFromUser) this.hub.requestHiddenFromUser = null;
-    if (this.hub.onRequestCreated) this.hub.onRequestCreated = null;
   }
 
   /** Called by HTTP routes whenever the human user sends a message to a session. */

@@ -169,7 +169,7 @@ export class CoreStore {
       });
     }
     // Preserve the policy sets and checksums used by historical migrations (tools added later stay out of them).
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "user.avatar" && action !== "cli.review" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "user.avatar" && action !== "cli.review" && action !== "cli.approve" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {

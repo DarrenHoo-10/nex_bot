@@ -2,6 +2,8 @@ import SwiftUI
 #if os(iOS)
 import UIKit
 import UniformTypeIdentifiers
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Keep SwiftUI's native field, undo stack, selection and marked text. Only consult
@@ -16,12 +18,37 @@ import UniformTypeIdentifiers
 
     /// Commits any active IME marked text before an explicit programmatic draft replacement.
     func finishComposing() {
-        guard let textInput = responder as? any UITextInput, textInput.markedTextRange != nil else { return }
+        guard let responder, responder.isFirstResponder,
+              let textInput = responder as? any UITextInput, textInput.markedTextRange != nil else { return }
         textInput.unmarkText()
     }
     #else
-    var composing: Bool { false }
-    func finishComposing() {}
+    fileprivate weak var window: NSWindow?
+    fileprivate weak var responder: NSTextView?
+    fileprivate var verifyOwnership: (@MainActor () -> Bool)?
+
+    var composing: Bool {
+        guard let responder, let window, window.isKeyWindow, window.firstResponder === responder else { return false }
+        guard verifyOwnership?() == true else {
+            self.responder = nil
+            self.window = nil
+            self.verifyOwnership = nil
+            return false
+        }
+        return responder.hasMarkedText()
+    }
+
+    func finishComposing() {
+        guard let responder, let window, window.isKeyWindow, window.firstResponder === responder else { return }
+        guard verifyOwnership?() == true else {
+            self.responder = nil
+            self.window = nil
+            self.verifyOwnership = nil
+            return
+        }
+        guard responder.hasMarkedText() else { return }
+        responder.unmarkText()
+    }
     #endif
 }
 
@@ -53,10 +80,176 @@ struct ChatComposerField: View {
             .font(Theme.font(14.5))
             .lineLimit(1...6)
             .frame(minHeight: 24, alignment: .topLeading)
+            .background(MacComposerEditorBridge(focused: focus.wrappedValue, input: input))
             .padding(.horizontal, 17).padding(.top, 14).padding(.bottom, 10)
             #endif
     }
 }
+
+#if os(macOS)
+private struct MacComposerEditorBridge: NSViewRepresentable {
+    let focused: Bool
+    let input: ComposerInput
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(input: input, focused: focused)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        view.isHidden = true
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.input = input
+        context.coordinator.focused = focused
+        context.coordinator.attach(to: nsView)
+        if focused {
+            context.coordinator.bindIfOwned()
+            context.coordinator.scheduleRecheck()
+        } else {
+            context.coordinator.clearIfOwned()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.dismantle()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        weak var anchorView: NSView?
+        weak var input: ComposerInput?
+        weak var boundResponder: NSTextView?
+        var focused: Bool
+        private var recheckTask: Task<Void, Never>?
+
+        init(input: ComposerInput, focused: Bool) {
+            self.input = input
+            self.focused = focused
+            super.init()
+            let center = NotificationCenter.default
+            center.addObserver(
+                self,
+                selector: #selector(handleTextDidBeginEditing(_:)),
+                name: NSText.didBeginEditingNotification,
+                object: nil
+            )
+            center.addObserver(
+                self,
+                selector: #selector(handleTextDidEndEditing(_:)),
+                name: NSText.didEndEditingNotification,
+                object: nil
+            )
+        }
+
+        func attach(to view: NSView) {
+            anchorView = view
+        }
+
+        @objc private func handleTextDidBeginEditing(_ note: Notification) {
+            guard let textView = note.object as? NSTextView,
+                  let win = anchorView?.window, textView.window === win else { return }
+            if focused {
+                bindIfOwned(candidate: textView)
+            } else if boundResponder === textView || input?.responder === textView {
+                clearIfOwned()
+            }
+        }
+
+        @objc private func handleTextDidEndEditing(_ note: Notification) {
+            guard let textView = note.object as? NSTextView,
+                  let win = anchorView?.window, textView.window === win else { return }
+            if boundResponder === textView || input?.responder === textView {
+                clearIfOwned()
+            }
+        }
+
+        func scheduleRecheck() {
+            recheckTask?.cancel()
+            recheckTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard !Task.isCancelled, let self else { return }
+                if self.focused {
+                    self.bindIfOwned()
+                } else {
+                    self.clearIfOwned()
+                }
+            }
+        }
+
+        func bindIfOwned(candidate: NSTextView? = nil) {
+            guard focused,
+                  let anchorView,
+                  let win = anchorView.window,
+                  let container = anchorView.superview,
+                  let tv = candidate ?? (win.firstResponder as? NSTextView),
+                  tv.window === win,
+                  win.firstResponder === tv,
+                  ownsEditor(tv, anchorView: anchorView, container: container) else {
+                clearIfOwned()
+                return
+            }
+            boundResponder = tv
+            input?.window = win
+            input?.responder = tv
+            input?.verifyOwnership = { [weak self, weak tv] in
+                guard let self, let tv,
+                      self.focused,
+                      let anchorView = self.anchorView,
+                      let win = anchorView.window,
+                      let container = anchorView.superview,
+                      win.isKeyWindow,
+                      tv.window === win,
+                      win.firstResponder === tv else { return false }
+                return self.ownsEditor(tv, anchorView: anchorView, container: container)
+            }
+        }
+
+        private func ownsEditor(_ tv: NSTextView, anchorView: NSView, container: NSView) -> Bool {
+            let delegateView = tv.delegate as? NSView
+            let editorView: NSView = delegateView ?? tv.enclosingScrollView ?? tv
+            let anchorRect = anchorView.convert(anchorView.bounds, to: nil)
+            let editorRect = editorView.convert(editorView.bounds, to: nil)
+            if !anchorRect.isEmpty && !editorRect.isEmpty {
+                return anchorRect.insetBy(dx: -4, dy: -4).intersects(editorRect)
+            }
+            return tv.isDescendant(of: container) || delegateView?.isDescendant(of: container) == true
+        }
+
+        func clearIfOwned() {
+            recheckTask?.cancel()
+            recheckTask = nil
+            guard let input else {
+                boundResponder = nil
+                return
+            }
+            if let bound = boundResponder {
+                if input.responder === bound {
+                    input.responder = nil
+                    input.window = nil
+                    input.verifyOwnership = nil
+                }
+            } else if input.window === anchorView?.window {
+                input.responder = nil
+                input.window = nil
+                input.verifyOwnership = nil
+            }
+            boundResponder = nil
+        }
+
+        func dismantle() {
+            recheckTask?.cancel()
+            recheckTask = nil
+            NotificationCenter.default.removeObserver(self)
+            clearIfOwned()
+            anchorView = nil
+        }
+    }
+}
+#endif
 
 #if os(iOS)
 /// Native multiline UIKit composer field for NexAgent on iOS/iPadOS.
@@ -189,7 +382,8 @@ struct IOSComposerTextView: UIViewRepresentable {
 
         // Apply only external SwiftUI mutations (restore, clear, dictation, skill insert, card expand).
         // Skip echoes of user edits so cursor, undo stack, and IME marked text stay untouched.
-        if text != coordinator.lastSyncedText, view.markedTextRange == nil || text.isEmpty {
+        if (text != coordinator.lastSyncedText || (text.isEmpty && !(view.text ?? "").isEmpty)),
+           view.markedTextRange == nil || text.isEmpty {
             coordinator.isSyncingFromSwiftUI = true
             if view.markedTextRange != nil {
                 view.unmarkText()
@@ -804,6 +998,7 @@ struct ComposerModelTriggerLabel: View {
     var interactive = true
     var open = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
@@ -824,12 +1019,15 @@ struct ComposerModelTriggerLabel: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentMuted.opacity(highlighted ? 0.95 : 0.72))
+                    .rotationEffect(.degrees(open ? 180 : 0))
+                    .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: open)
                     .fixedSize()
             }
         }
         .padding(.horizontal, 8)
         .frame(height: 32)
         .background(highlighted ? (open ? Theme.nexAgentSoft : Theme.wash) : .clear, in: shape)
+        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: highlighted)
         .contentShape(shape)
         .onHover { hovering = $0 }
     }

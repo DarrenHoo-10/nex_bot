@@ -1,5 +1,5 @@
 /* File references in NexAgent replies and tool rows: link colour, no extra chrome. */
-.cli-app .file-ref{display:inline;font:inherit;color:var(--na-accent,#176643);background:transparent;border:0;margin:0;padding:0;text-align:inherit;cursor:pointer;
+.cli-app .file-ref{display:inline;font:inherit;color:var(--na-accent,#176643);background:transparent;border:0;margin:0;padding:0;text-align:inherit;cursor:pointer;user-select:text;-webkit-user-select:text;
   text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px;text-decoration-color:color-mix(in srgb,currentColor 38%,transparent);overflow-wrap:anywhere;border-radius:3px}
 .cli-app .file-ref:hover{text-decoration-color:currentColor;background:var(--na-soft,#cde8d8)}
 .cli-app .file-ref:focus-visible{outline:2px solid var(--na-accent,#176643);outline-offset:1px}

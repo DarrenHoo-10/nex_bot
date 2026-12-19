@@ -20,6 +20,7 @@ struct SettingsView: View {
                         SettingsNavItem(item: item, selected: category == item) { category = item }
                     }
                 }
+                .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
                 .frame(width: 192)
                 ZStack(alignment: .topLeading) {
                     pane(.account) { scroll { AccountPane(active: category == .account) { confirmingLogout = true } } }
@@ -119,8 +120,10 @@ private struct SettingsNavItem: View {
     let selected: Bool
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: item.icon).font(.system(size: 13.5, weight: selected ? .semibold : .regular)).frame(width: 18)
@@ -129,11 +132,17 @@ private struct SettingsNavItem: View {
             }
             .foregroundStyle(selected ? Theme.foreground : (hovering ? Theme.foreground : Theme.muted))
             .padding(.horizontal, 12).frame(height: 40)
-            .background(selected ? Theme.wash : (hovering ? Theme.hoverLens : .clear), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-            .contentShape(Rectangle())
+            .background {
+                if selected {
+                    shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+                }
+            }
+            .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: selected)
+            .contentShape(shape)
         }
         .buttonStyle(TonePressStyle(.row))
         .onHover { hovering = $0 }
+        .toneGlideItem(id: item, suppressed: selected)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

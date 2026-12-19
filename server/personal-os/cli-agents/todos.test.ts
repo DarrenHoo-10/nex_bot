@@ -24,6 +24,7 @@ import {
   sessionInstruction,
 } from "../cli-agents-node/team-cli.ts";
 import { createPersonalApp } from "../index.ts";
+import { ChatFiles } from "../chat-files.ts";
 import { todayForTodos } from "../todos.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -182,6 +183,10 @@ describe("NexAgent nex todo", () => {
     const botId = app.store.createBot("研发助手");
     const today = todayForTodos();
     const yesterday = addDaysIso(today, -1);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
+    const todoShot = new ChatFiles(app.store).upload({ botId, name: "ui-bug.png", data: png.toString("base64") }, app.store.session);
+    const shotMsgId = app.agents.publish(botId, "user", "message", `![ui-bug.png](/api/attachments/${todoShot.id})`, `todo-shot:${todoShot.id}`)!;
+    app.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", shotMsgId, todoShot.id);
 
     app.todos.save({
       id: "todo_overdue",
@@ -195,7 +200,26 @@ describe("NexAgent nex todo", () => {
         { text: "抓取事件日志", done: true },
         { text: "替换轮询退出逻辑", done: false },
       ],
+      attachmentIds: [todoShot.id],
     });
+    const feishuConv = app.store.createConversation(botId, "飞书测试群");
+    const feishuAt = Date.UTC(2026, 11, 19, 2, 10, 0); // 2026-12-19 10:10 CST
+    app.store.run(
+      "INSERT INTO personal_feishu_messages(message_id,app_id,chat_id,chat_type,sender_open_id,task_id,conversation_id,state,created_at) VALUES(?,?,?,?,?,NULL,?,'routed',?)",
+      "om_cli_show_1", "cli_show_app", "oc_cli_show_grp", "group", "ou_wangwu", feishuConv, feishuAt,
+    );
+    app.store.run(
+      "INSERT OR REPLACE INTO feishu_group_settings(app_id,chat_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_show_app", "oc_cli_show_grp", "运维报警群", feishuAt,
+    );
+    app.store.run(
+      "INSERT OR REPLACE INTO feishu_users(app_id,open_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_show_app", "ou_wangwu", "王五", feishuAt,
+    );
+    const feishuMsgId = app.agents.publish(
+      botId, "user", "message", `![ui-bug.png](/api/attachments/${todoShot.id})`, "todo-cli-feishu-msg-1", null, null, feishuAt, feishuConv,
+    )!;
+    app.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", feishuMsgId, todoShot.id);
     app.todos.save({
       id: "todo_today",
       version: 0,
@@ -368,6 +392,7 @@ describe("NexAgent nex todo", () => {
     expect(textList.code).toBe(0);
     expect(textList.stdout).toContain("修复 Windows 自动更新");
     expect(textList.stdout).toContain("步骤 1/2");
+    expect(textList.stdout).toContain("附件 1");
     expect(textList.stdout).toContain("研发助手");
     expect(textList.stdout).not.toContain("历史已完成事项");
 
@@ -398,8 +423,13 @@ describe("NexAgent nex todo", () => {
     });
     expect(showRes.code).toBe(0);
     expect(showRes.stdout).toContain("待办：修复 Windows 自动更新");
+    expect(showRes.stdout).toContain("来源通道：飞书群「运维报警群」");
+    expect(showRes.stdout).toContain("chat_id: oc_cli_show_grp");
+    expect(showRes.stdout).toContain("发送人: 王五 (ou_wangwu)");
+    expect(showRes.stdout).toContain("时间约 2026-12-19 09:55–10:25 CST");
     expect(showRes.stdout).toContain("[x] 抓取事件日志");
     expect(showRes.stdout).toContain("[ ] 替换轮询退出逻辑");
+    expect(showRes.stdout).toContain(`ui-bug.png（image/png，attachmentId: ${todoShot.id}）`);
     expect(showRes.stdout).toContain("你添加了待办");
 
     const getJson = await runNode(nexMjs, ["todo", "get", "todo_today", "--json"], { env: baseEnv });

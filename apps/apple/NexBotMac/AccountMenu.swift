@@ -108,6 +108,7 @@ struct AccountMenu: View {
 
             MenuItem(icon: "rectangle.portrait.and.arrow.right", title: "退出登录", danger: true, action: logout)
         }
+        .toneGlideContainer(fill: Theme.wash, cornerRadius: ToneRadius.md)
         .padding(6)
         .frame(width: 312)
         .background(Theme.glassStrong)
@@ -121,7 +122,6 @@ private struct MenuItem: View {
     let title: String
     var danger = false
     let action: () -> Void
-    @State private var hover = false
 
     var body: some View {
         Button(action: action) {
@@ -137,10 +137,9 @@ private struct MenuItem: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 36)
-            .background(hover ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         }
         .buttonStyle(TonePressStyle(.row))
-        .onHover { hover = $0 }
+        .toneGlideItem(id: title)
     }
 }

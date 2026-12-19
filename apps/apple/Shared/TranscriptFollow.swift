@@ -2,6 +2,24 @@ import SwiftUI
 
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+
+enum TranscriptContentResize: Sendable {
+    case expand
+    case collapse
+}
+
+private struct TranscriptContentResizeKey: EnvironmentKey {
+    static var defaultValue: (@MainActor (TranscriptContentResize) -> Void)? { nil }
+}
+
+extension EnvironmentValues {
+    var transcriptContentResize: (@MainActor (TranscriptContentResize) -> Void)? {
+        get { self[TranscriptContentResizeKey.self] }
+        set { self[TranscriptContentResizeKey.self] = newValue }
+    }
+}
 #endif
 
 fileprivate enum ScrollBand: Equatable {
@@ -31,6 +49,7 @@ final class TranscriptFollow: NSObject {
     private(set) var unseen = 0
     @ObservationIgnored private(set) var generation = 0
     @ObservationIgnored private(set) var atBottom = false
+    @ObservationIgnored private(set) var hasMeasured = false
     @ObservationIgnored private var lastObservedSeq = 0
     @ObservationIgnored private var band: ScrollBand = .near
     private var near: Bool { band == .near }
@@ -43,9 +62,23 @@ final class TranscriptFollow: NSObject {
     @ObservationIgnored private var pending: Request?
     @ObservationIgnored private var scheduled = false
     @ObservationIgnored private var settling: Task<Void, Never>?
-    #if os(iOS)
     @ObservationIgnored private var nextFrameWaiterID: UInt64 = 0
     @ObservationIgnored private var frameWaiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
+    #if os(macOS)
+    @ObservationIgnored private var scheduledTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledDelayed = false
+    @ObservationIgnored private var lastFlushAt: ContinuousClock.Instant?
+    @ObservationIgnored private var legacyProgrammaticUntil: ContinuousClock.Instant?
+    @ObservationIgnored private var legacyProgrammaticDownwardOnly = false
+    @ObservationIgnored fileprivate var legacyLiveScrolling = false
+    @ObservationIgnored private var measureEpoch: UInt64 = 0
+    @ObservationIgnored private var recheckEpoch: UInt64 = 0
+    @ObservationIgnored private var recheckFrames = 0
+
+    static var macFrameInterval: Duration {
+        let fps = max(60, NSScreen.main?.maximumFramesPerSecond ?? 60)
+        return .nanoseconds(1_000_000_000 / fps)
+    }
     #endif
 
     private struct Request {
@@ -73,6 +106,10 @@ final class TranscriptFollow: NSObject {
     }
 
     fileprivate func measured(_ band: ScrollBand, atBottom: Bool) {
+        hasMeasured = true
+        #if os(macOS)
+        measureEpoch &+= 1
+        #endif
         self.band = band
         self.atBottom = atBottom
         updateJump()
@@ -117,7 +154,6 @@ final class TranscriptFollow: NSObject {
         enqueue(Request(proxy: proxy, id: Self.bottom, anchor: .bottom, animation: nil, automatic: true, onlyIfNotAtBottom: true))
     }
 
-    #if os(iOS)
     func waitForFrame() async {
         guard !Task.isCancelled else { return }
         nextFrameWaiterID &+= 1
@@ -129,7 +165,11 @@ final class TranscriptFollow: NSObject {
                     return
                 }
                 frameWaiters[id] = continuation
+                #if os(macOS)
+                schedule(waitForNextFrame: true)
+                #else
                 schedule()
+                #endif
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -150,7 +190,6 @@ final class TranscriptFollow: NSObject {
             continuation.resume()
         }
     }
-    #endif
 
     func latest(_ proxy: ScrollViewProxy, animation: Animation? = nil) {
         cancel()
@@ -187,9 +226,17 @@ final class TranscriptFollow: NSObject {
         settling?.cancel()
         settling = nil
         legacyDragging = false
-        #if os(iOS)
-        resumeAllFrameWaiters()
+        #if os(macOS)
+        scheduledTask?.cancel()
+        scheduledTask = nil
+        scheduled = false
+        scheduledDelayed = false
+        legacyProgrammaticUntil = nil
+        legacyProgrammaticDownwardOnly = false
+        legacyLiveScrolling = false
+        recheckFrames = 0
         #endif
+        resumeAllFrameWaiters()
     }
 
     fileprivate func pause(_ value: Bool) {
@@ -236,29 +283,59 @@ final class TranscriptFollow: NSObject {
         schedule()
     }
 
+    #if os(iOS)
     private func schedule() {
         guard !scheduled else { return }
         scheduled = true
-        #if os(iOS)
         let frame = CADisplayLink(target: self, selector: #selector(nextFrame(_:)))
         frame.add(to: .main, forMode: .common)
-        #else
-        DispatchQueue.main.async { [weak self] in self?.flush() }
-        #endif
     }
 
-    #if os(iOS)
     @objc private func nextFrame(_ frame: CADisplayLink) {
         frame.invalidate()
         flush()
+    }
+    #else
+    private func schedule(waitForNextFrame: Bool = false) {
+        let urgent = pending?.automatic == false && !waitForNextFrame
+        if scheduled {
+            guard urgent && scheduledDelayed else { return }
+            scheduledTask?.cancel()
+            scheduledTask = nil
+            scheduled = false
+            scheduledDelayed = false
+        }
+        scheduled = true
+        let delay: Duration
+        if urgent {
+            delay = .zero
+        } else if waitForNextFrame || (!hasMeasured && pending?.onlyIfNotAtBottom == true) {
+            delay = Self.macFrameInterval
+        } else if let last = lastFlushAt {
+            let elapsed = last.duration(to: .now)
+            let interval = Self.macFrameInterval
+            delay = elapsed < interval ? interval - elapsed : .zero
+        } else {
+            delay = .zero
+        }
+        scheduledDelayed = delay > .zero
+        scheduledTask = Task { @MainActor [weak self] in
+            if delay > .zero {
+                do { try await Task.sleep(for: delay, clock: .continuous) } catch { return }
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.scheduledTask = nil
+            self.scheduledDelayed = false
+            self.flush()
+        }
     }
     #endif
 
     private func flush() {
         scheduled = false
-        #if os(iOS)
         defer { resumeAllFrameWaiters() }
-        #endif
         guard let request = pending else {
             // A short unread range can land at the bottom. Wait for its layout,
             // never using the pre-jump geometry to decide whether to resume.
@@ -267,11 +344,30 @@ final class TranscriptFollow: NSObject {
                 if unseen != 0 { unseen = 0 }
             }
             settlingUnread = false
+            #if os(macOS)
+            if recheckFrames > 0 {
+                if measureEpoch != recheckEpoch || recheckFrames == 1 {
+                    recheckFrames = 0
+                    if atBottom && !paused && !touching {
+                        setReading(false)
+                        if unseen != 0 { unseen = 0 }
+                    }
+                } else {
+                    recheckFrames -= 1
+                    schedule(waitForNextFrame: true)
+                }
+            }
+            #endif
             return
         }
         pending = nil
         guard !request.automatic || (!touching && !paused && !reading) else { return }
         guard !request.onlyIfNotAtBottom || !atBottom else { return }
+        #if os(macOS)
+        lastFlushAt = ContinuousClock.now
+        legacyProgrammaticDownwardOnly = request.id == Self.bottom
+        legacyProgrammaticUntil = ContinuousClock.now.advanced(by: .milliseconds(request.animation == nil ? 120 : 320))
+        #endif
         withAnimation(request.animation) {
             request.proxy.scrollTo(request.id, anchor: request.anchor)
         }
@@ -286,7 +382,12 @@ final class TranscriptFollow: NSObject {
     @ObservationIgnored private var lastOffsetChange = ContinuousClock.now
 
     fileprivate func settle(_ proxy: ScrollViewProxy) {
-        guard touching, !legacyDragging else { return }
+        #if os(macOS)
+        let activeDrag = legacyDragging || legacyLiveScrolling
+        #else
+        let activeDrag = legacyDragging
+        #endif
+        guard touching, !activeDrag else { return }
         lastOffsetChange = .now
         guard settling == nil else { return }
         settling = Task { @MainActor [weak self] in
@@ -295,14 +396,80 @@ final class TranscriptFollow: NSObject {
                 guard let self, !Task.isCancelled else { return }
                 if stamp != lastOffsetChange { continue }
                 settling = nil
-                if !legacyDragging { release(proxy) }
+                #if os(macOS)
+                let stillDragging = legacyDragging || legacyLiveScrolling
+                #else
+                let stillDragging = legacyDragging
+                #endif
+                if !stillDragging { release(proxy) }
                 return
             }
         }
     }
+    #if os(macOS)
+    /// Hold the reader's position when expanding an inline code/diff/table block at the bottom,
+    /// then resume following automatically if the transcript still fits at the bottom.
+    func beginContentExpansion() {
+        guard !reading, !paused else { return }
+        cancel()
+        setReading(true)
+        scheduleBottomRecheck()
+    }
+
+    func beginContentCollapse() {
+        guard reading, !paused, !touching, pending == nil, !settlingUnread else { return }
+        scheduleBottomRecheck()
+    }
+
+    private func scheduleBottomRecheck() {
+        recheckEpoch = measureEpoch
+        recheckFrames = 10
+        schedule(waitForNextFrame: true)
+    }
+
+    fileprivate func beginLegacyLiveScroll() {
+        legacyProgrammaticUntil = nil
+        legacyProgrammaticDownwardOnly = false
+        touch(interacting: true)
+        settling?.cancel()
+        settling = nil
+        legacyLiveScrolling = true
+    }
+
+    fileprivate func endLegacyLiveScroll(_ proxy: ScrollViewProxy) {
+        guard legacyLiveScrolling else { return }
+        legacyLiveScrolling = false
+        settle(proxy)
+    }
+
+    fileprivate func pulseLegacyDiscreteScroll(_ proxy: ScrollViewProxy) {
+        legacyProgrammaticUntil = nil
+        legacyProgrammaticDownwardOnly = false
+        touch(interacting: true)
+        settle(proxy)
+    }
+    fileprivate func handleLegacyOffsetChange(old: LegacyGeometry, new: LegacyGeometry) {
+        let scrolledUp = new.viewport.minY < old.viewport.minY - 0.5
+        let heightUnchanged = abs(old.contentHeight - new.contentHeight) <= 0.5
+            && abs(old.viewport.height - new.viewport.height) <= 0.5
+        let contentDidNotShrink = new.contentHeight >= old.contentHeight - 0.5
+        if let until = legacyProgrammaticUntil {
+            if ContinuousClock.now < until, !(legacyProgrammaticDownwardOnly && scrolledUp) {
+                if legacyProgrammaticDownwardOnly && new.atBottom {
+                    legacyProgrammaticUntil = nil
+                }
+                return
+            }
+            legacyProgrammaticUntil = nil
+        }
+        if heightUnchanged || (scrolledUp && contentDidNotShrink) {
+            touch()
+        }
+    }
+    #endif
 }
 
-private struct LegacyGeometry: Equatable {
+fileprivate struct LegacyGeometry: Equatable {
     var viewport = CGRect.zero
     var contentHeight: CGFloat = 0
     var distance: CGFloat { contentHeight - viewport.maxY }
@@ -327,8 +494,7 @@ private struct TranscriptGeometry: Equatable {
     }
 }
 
-#if os(iOS)
-@available(iOS 18, *)
+@available(iOS 18, macOS 15, *)
 private struct SizeChangeAnchorModifier: ViewModifier {
     let follow: TranscriptFollow
     let paused: Bool
@@ -346,7 +512,6 @@ private struct SizeChangeAnchorModifier: ViewModifier {
         }
     }
 }
-#endif
 
 private struct LegacyTranscriptDrag: ViewModifier {
     let follow: TranscriptFollow
@@ -372,17 +537,11 @@ extension View {
     func transcriptScroll(_ follow: TranscriptFollow, proxy: ScrollViewProxy, paused: Bool, anchorSizeChanges: Bool = false) -> some View {
         Group {
             if #available(iOS 18, macOS 15, *) {
-                #if os(iOS)
                 let useSystemAnchor = anchorSizeChanges
-                #else
-                let useSystemAnchor = false
-                #endif
                 self
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor(.bottom, for: .alignment)
-                    #if os(iOS)
                     .modifier(SizeChangeAnchorModifier(follow: follow, paused: paused, enabled: useSystemAnchor))
-                    #endif
                     .onScrollGeometryChange(for: TranscriptGeometry.self, of: { TranscriptGeometry($0, trackContent: useSystemAnchor) }) { old, new in
                         follow.measured(new.band, atBottom: new.atBottom)
                         if useSystemAnchor {
@@ -396,8 +555,15 @@ extension View {
                         }
                     }
                     .onScrollPhaseChange { old, phase, context in
-                        if phase == .tracking || phase == .interacting {
-                            follow.touch(interacting: useSystemAnchor && phase == .interacting)
+                        #if os(macOS)
+                        let isUserScroll = phase == .tracking || phase == .interacting || phase == .decelerating
+                        let isActiveMotion = phase == .interacting || phase == .decelerating
+                        #else
+                        let isUserScroll = phase == .tracking || phase == .interacting
+                        let isActiveMotion = phase == .interacting
+                        #endif
+                        if isUserScroll {
+                            follow.touch(interacting: useSystemAnchor && isActiveMotion)
                         } else if phase == .animating {
                             follow.animationBegan()
                         } else if phase == .idle {
@@ -407,12 +573,25 @@ extension View {
                         }
                     }
             } else {
+                #if os(macOS)
+                self.modifier(LegacyMacScrollAnchorModifier(follow: follow, paused: paused, enabled: anchorSizeChanges))
+                    .modifier(LegacyTranscriptDrag(follow: follow, proxy: proxy))
+                #else
                 self.defaultScrollAnchor(.bottom)
                     .modifier(LegacyTranscriptDrag(follow: follow, proxy: proxy))
+                #endif
             }
         }
         .onChange(of: paused, initial: true) { follow.pause(paused) }
         .onDisappear { follow.cancel() }
+        #if os(macOS)
+        .environment(\.transcriptContentResize) { [weak follow] kind in
+            switch kind {
+            case .expand: follow?.beginContentExpansion()
+            case .collapse: follow?.beginContentCollapse()
+            }
+        }
+        #endif
     }
 
     @MainActor @ViewBuilder
@@ -420,11 +599,7 @@ extension View {
         if #available(iOS 18, macOS 15, *) {
             self
         } else {
-            #if os(iOS)
             let useSystemAnchor = anchorSizeChanges
-            #else
-            let useSystemAnchor = false
-            #endif
             self.onGeometryChange(for: LegacyGeometry.self) { geometry in
                 LegacyGeometry(viewport: geometry.bounds(of: .scrollView) ?? .zero, contentHeight: geometry.size.height)
             } action: { new in
@@ -440,12 +615,168 @@ extension View {
                 } else if old.viewport.height != new.viewport.height {
                     follow.refresh(proxy)
                 }
-                guard old.viewport.minY != new.viewport.minY else { return }
                 #if os(macOS)
-                if old.contentHeight == new.contentHeight && old.viewport.height == new.viewport.height { follow.touch() }
+                guard old.viewport.height > 0, abs(old.viewport.minY - new.viewport.minY) > 0.5 else { return }
+                follow.handleLegacyOffsetChange(old: old, new: new)
+                #else
+                guard old.viewport.minY != new.viewport.minY else { return }
                 #endif
                 follow.settle(proxy)
             }
+            #if os(macOS)
+            .background(LegacyMacScrollProbe(follow: follow, proxy: proxy).accessibilityHidden(true))
+            #endif
         }
     }
 }
+
+#if os(macOS)
+/// Mirrors `SizeChangeAnchorModifier` on macOS 14 without changing view identity, so manual
+/// expansion or reading lifts `.defaultScrollAnchor(.bottom)` instead of snapping to the end.
+private struct LegacyMacScrollAnchorModifier: ViewModifier {
+    let follow: TranscriptFollow
+    let paused: Bool
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        let anchored = !enabled || (!follow.reading && !follow.interacting && !paused)
+        content.defaultScrollAnchor(anchored ? .bottom : nil)
+    }
+}
+
+/// Observes live-scroll notifications strictly on the enclosing transcript `NSScrollView`
+/// so real user wheel/trackpad scrolling preempts macOS 14 programmatic-scroll suppression.
+private struct LegacyMacScrollProbe: NSViewRepresentable {
+    let follow: TranscriptFollow
+    let proxy: ScrollViewProxy
+
+    final class Marker: NSView {
+        weak var follow: TranscriptFollow?
+        var proxy: ScrollViewProxy?
+        private weak var observedScrollView: NSScrollView?
+        private var inPairedGesture = false
+        private var startOriginY: CGFloat?
+        private var liveActive = false
+        private var resolveScheduled = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { attach(nil) } else { scheduleResolve() }
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            if superview == nil { attach(nil) } else { scheduleResolve() }
+        }
+
+        func sync(follow: TranscriptFollow, proxy: ScrollViewProxy) {
+            self.follow = follow
+            self.proxy = proxy
+            if window != nil, enclosingScrollView !== observedScrollView {
+                scheduleResolve()
+            }
+        }
+
+        private func scheduleResolve() {
+            guard !resolveScheduled else { return }
+            resolveScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.resolveScheduled = false
+                guard self.window != nil else {
+                    self.attach(nil)
+                    return
+                }
+                self.attach(self.enclosingScrollView)
+            }
+        }
+
+        private func attach(_ scrollView: NSScrollView?) {
+            guard observedScrollView !== scrollView else { return }
+            if liveActive, let proxy {
+                follow?.endLegacyLiveScroll(proxy)
+            }
+            inPairedGesture = false
+            liveActive = false
+            startOriginY = nil
+            removeObservers()
+            observedScrollView = scrollView
+            guard let scrollView else { return }
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(liveScrollWillStart(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+            center.addObserver(self, selector: #selector(liveScrollDidScroll(_:)), name: NSScrollView.didLiveScrollNotification, object: scrollView)
+            center.addObserver(self, selector: #selector(liveScrollDidEnd(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+        }
+
+        private func removeObservers() {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSScrollView.willStartLiveScrollNotification, object: nil)
+            center.removeObserver(self, name: NSScrollView.didLiveScrollNotification, object: nil)
+            center.removeObserver(self, name: NSScrollView.didEndLiveScrollNotification, object: nil)
+        }
+
+        func tearDown() {
+            attach(nil)
+            proxy = nil
+            follow = nil
+        }
+
+        @objc private func liveScrollWillStart(_ note: Notification) {
+            guard let scrollView = observedScrollView else { return }
+            inPairedGesture = true
+            startOriginY = scrollView.contentView.bounds.origin.y
+        }
+
+        @objc private func liveScrollDidScroll(_ note: Notification) {
+            guard let scrollView = observedScrollView else { return }
+            guard inPairedGesture else {
+                // Discrete wheel events may post didLiveScroll without willStart/didEnd.
+                if let proxy {
+                    follow?.pulseLegacyDiscreteScroll(proxy)
+                }
+                return
+            }
+            let y = scrollView.contentView.bounds.origin.y
+            if !liveActive || follow?.legacyLiveScrolling == false {
+                if !liveActive, let start = startOriginY, abs(y - start) <= 0.5 { return }
+                liveActive = true
+                follow?.beginLegacyLiveScroll()
+            }
+        }
+
+        @objc private func liveScrollDidEnd(_ note: Notification) {
+            inPairedGesture = false
+            startOriginY = nil
+            guard liveActive else { return }
+            liveActive = false
+            if let proxy {
+                follow?.endLegacyLiveScroll(proxy)
+            }
+        }
+
+        deinit {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSScrollView.willStartLiveScrollNotification, object: nil)
+            center.removeObserver(self, name: NSScrollView.didLiveScrollNotification, object: nil)
+            center.removeObserver(self, name: NSScrollView.didEndLiveScrollNotification, object: nil)
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker {
+        let view = Marker()
+        view.follow = follow
+        view.proxy = proxy
+        return view
+    }
+
+    func updateNSView(_ nsView: Marker, context: Context) {
+        nsView.sync(follow: follow, proxy: proxy)
+    }
+
+    static func dismantleNSView(_ nsView: Marker, coordinator: ()) {
+        nsView.tearDown()
+    }
+}
+#endif

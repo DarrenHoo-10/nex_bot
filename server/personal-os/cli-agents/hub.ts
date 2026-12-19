@@ -379,10 +379,10 @@ export class CliAgentHub {
   workbench: WorkbenchSink | null = null;
   /** Set by the team scheduler; collaboration runs ride on list subscribes. */
   teamSnapshot: (() => CliTeamRunView[]) | null = null;
-  /** Optional hook returning true when a pending request is held for lead review rather than shown to the user. */
-  requestHiddenFromUser: ((request: CliRequestView) => boolean) | null = null;
-  /** Optional hook called synchronously after a new device request is persisted, before pushing to clients. */
-  onRequestCreated: ((request: CliRequestView) => void) | null = null;
+  /** Predicates returning true when a pending request is held for lead/Bot review rather than shown to the user. */
+  private readonly requestHiders = new Set<(request: CliRequestView) => boolean>();
+  /** Listeners called synchronously after a new device request is persisted, before pushing to clients. */
+  private readonly requestCreatedListeners = new Set<(request: CliRequestView) => void>();
   /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
@@ -493,8 +493,8 @@ export class CliAgentHub {
     this.sendListeners.clear();
     this.watchListeners.clear();
     this.teamSnapshot = null;
-    this.requestHiddenFromUser = null;
-    this.onRequestCreated = null;
+    this.requestHiders.clear();
+    this.requestCreatedListeners.clear();
     return closing;
   }
 
@@ -1478,7 +1478,7 @@ export class CliAgentHub {
       summary_json: this.store.encrypt(JSON.stringify({ summary: message.summary })), options_json: extra,
       status: "pending", decided_by: null, decision_json: null, created_at: at, expires_at: expiresAt,
     });
-    if (this.onRequestCreated) {
+    if (this.requestCreatedListeners.size > 0) {
       const created: CliRequestView = {
         id: message.id, key: asKey(key), kind: message.kind, tool: message.tool, summary: message.summary,
         ...(message.detail !== undefined ? { detail: message.detail } : {}),
@@ -1487,7 +1487,9 @@ export class CliAgentHub {
         ...(message.always === true && message.kind === "permission" ? { always: true } : {}),
         createdAt: at, expiresAt,
       };
-      try { this.onRequestCreated(created); } catch { /* ignore a broken hook */ }
+      for (const listener of [...this.requestCreatedListeners]) {
+        try { listener(created); } catch { /* ignore a broken hook */ }
+      }
     }
     this.emitRequests(key);
     this.refreshSummary();
@@ -1538,26 +1540,33 @@ export class CliAgentHub {
     };
   }
 
+  private isRequestHidden(view: CliRequestView): boolean {
+    for (const hide of [...this.requestHiders]) {
+      try { if (hide(view)) return true; } catch { /* ignore a broken hider */ }
+    }
+    return false;
+  }
+
   /** Pending requests, oldest first; one session's when `key` is given.
-   * Requests held for lead-session review are hidden unless `includeHidden` is set. */
+   * Requests held for lead-session or Bot review are hidden unless `includeHidden` is set. */
   requests(key?: string, options?: { includeHidden?: boolean }): CliRequestView[] {
     const rows = key
       ? this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND session_key=? ORDER BY created_at,id", key)
       : this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' ORDER BY created_at,id");
-    const hide = options?.includeHidden === true ? null : this.requestHiddenFromUser;
-    const dbViews = hide
-      ? rows.map((row) => this.requestView(row)).filter((view) => !hide(view))
+    const checkHidden = options?.includeHidden !== true && this.requestHiders.size > 0;
+    const dbViews = checkHidden
+      ? rows.map((row) => this.requestView(row)).filter((view) => !this.isRequestHidden(view))
       : rows.map((row) => this.requestView(row));
     const secretViews = this.secretRequestsProvider ? this.secretRequestsProvider(key) : [];
     if (!secretViews.length) return dbViews;
     return [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
-  /** A worker waiting only on its lead has no user action yet. A simultaneous visible card still wins. */
+  /** A session waiting only on its lead or Bot has no user action yet. A simultaneous visible card still wins. */
   pendingRequestKeys() {
     const visible = new Set<string>(), held = new Set<string>();
     for (const card of this.requests(undefined, { includeHidden: true })) {
-      const keys = card.kind === "permission" && this.requestHiddenFromUser?.(card) ? held : visible;
+      const keys = card.kind === "permission" && this.isRequestHidden(card) ? held : visible;
       keys.add(card.key);
     }
     return { visible, held };
@@ -1744,6 +1753,16 @@ export class CliAgentHub {
   onRequestClosed(listener: (requestId: string, key: string, by: CliRequestResolvedBy) => void): () => void {
     this.requestClosedListeners.add(listener);
     return () => { this.requestClosedListeners.delete(listener); };
+  }
+
+  addRequestHider(predicate: (request: CliRequestView) => boolean): () => void {
+    this.requestHiders.add(predicate);
+    return () => { this.requestHiders.delete(predicate); };
+  }
+
+  onRequestCreated(listener: (request: CliRequestView) => void): () => void {
+    this.requestCreatedListeners.add(listener);
+    return () => { this.requestCreatedListeners.delete(listener); };
   }
 
   linkGen(deviceId: string): number | undefined {

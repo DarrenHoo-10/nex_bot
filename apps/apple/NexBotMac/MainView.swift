@@ -344,6 +344,14 @@ struct MainView: View {
                 store?.rekey(from: oldKey, to: newKey)
                 FloatingPanelController.shared.rekey(from: oldKey, to: newKey)
             }
+            agents.onWorkspaceCleared = {
+                AgentSendStore.shared.resetWorkspace()
+                AgentDrafts.clearTransientWorkspace()
+            }
+            agents.onSessionDeleted = { key in
+                AgentSendStore.shared.removeSession(key)
+                AgentDrafts.removeSession(key)
+            }
             FloatingPanelController.shared.attach(workspace: workspace, agents: agents, ui: ui) {
                 openWindow(id: "main")
                 NSApp.activate()

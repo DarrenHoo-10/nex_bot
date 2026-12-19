@@ -8,7 +8,7 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicContextSubtitle, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode, type RefObject } from "react";
+import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -172,19 +172,31 @@ export type OpenFileHandler = (ref: FileRef, external: boolean) => void;
 const FileOpenContext = createContext<OpenFileHandler | undefined>(undefined);
 // Inline code inside a file link stays code: a button must not nest in a button.
 const InsideFileLink = createContext(false);
+function hasTextSelection(): boolean {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  return Boolean(selection.getRangeAt(0).toString().trim() || selection.toString().trim());
+}
 function FileRefButton({ fileRef, code = false, children }: { fileRef: FileRef; code?: boolean; children: ReactNode }) {
   const openFile = useContext(FileOpenContext), preview = useContext(FilePreviewContext);
   const label = fileRef.line ? `${fileRef.path}:${fileRef.line}` : fileRef.path;
-  return <button type="button" className={code ? "file-ref is-code" : "file-ref"} title={openFile && desktop?.openPath ? `打开 ${label}（Ctrl+点击用默认应用打开）` : `打开 ${label}`}
-    onClick={(event) => { event.preventDefault(); if (openFile) openFile(fileRef, event.ctrlKey || event.metaKey); else preview?.(fileRef); }}
+  const activate = (event: ReactMouseEvent | ReactKeyboardEvent) => {
+    if (event.type === "click" && hasTextSelection()) return;
+    event.preventDefault();
+    if (openFile) openFile(fileRef, event.ctrlKey || event.metaKey);
+    else preview?.(fileRef);
+  };
+  return <span role="link" tabIndex={0} className={code ? "file-ref is-code" : "file-ref"} title={openFile && desktop?.openPath ? `打开 ${label}（Ctrl+点击用默认应用打开）` : `打开 ${label}`}
+    onClick={activate}
+    onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") activate(event); }}
     onContextMenu={(event) => {
-      if (!desktop?.showLinkContextMenu || window.getSelection()?.toString()) return;
+      if (!desktop?.showLinkContextMenu || hasTextSelection()) return;
       event.preventDefault();
       event.stopPropagation();
       void desktop.showLinkContextMenu(label);
     }}>
     <InsideFileLink.Provider value={true}>{children}</InsideFileLink.Provider>
-  </button>;
+  </span>;
 }
 const imageName = /\.(?:png|jpe?g|webp|gif)$/i;
 /** Images are always served by Core; clients never receive storage URLs. */
@@ -243,11 +255,21 @@ function MarkdownLink({ href, children, ...props }: ComponentProps<'a'> & ExtraP
       ? <video className="generated-chat-video" src={`/api/attachments/${attachment}?preview=1`} controls playsInline preload="metadata" aria-label={label}/>
       : undefined;
   if (preview && attachment && !media && !chatArchiveMime(label)) {
-    return <button type="button" className="file-chip" onClick={() => preview({ attachmentId: attachment, path: label })}>
+    const openAttachment = (event: ReactMouseEvent | ReactKeyboardEvent) => {
+      if (event.type === "click" && hasTextSelection()) return;
+      event.preventDefault();
+      preview({ attachmentId: attachment, path: label });
+    };
+    return <span role="link" tabIndex={0} className="file-chip" onClick={openAttachment}
+      onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") openAttachment(event); }}>
       <InsideFileLink.Provider value={true}>{children}</InsideFileLink.Provider>
-    </button>;
+    </span>;
   }
   return <>{media}<a href={href} target={href?.startsWith("http") ? "_blank" : undefined} rel="noopener noreferrer" className={href?.startsWith("/api/attachments/") ? "file-chip" : undefined} download={href?.startsWith("/api/attachments/") || undefined} onClick={(e) => {
+    if (hasTextSelection()) {
+      e.preventDefault();
+      return;
+    }
     if (href?.startsWith("/api/attachments/")) {
       downloadChatFile(e);
       return;
@@ -2991,11 +3013,12 @@ function cliDispatchMeta(message: RecordRow): { label: string; tone: "running" |
   if (event === "start") return { label: "已派发到 NexAgent", tone: "running" };
   if (event === "accepted") return { label: "NexAgent 已验收", tone: "accepted" };
   if (event === "cancelled") return { label: "NexAgent 已取消", tone: "cancelled" };
-  if (event === "question" || event === "recovery") {
+  if (event === "approval") return { label: "NexAgent 权限待审核", tone: "reviewing" };
+  if (event === "escalated" || event === "question" || event === "recovery") {
     const raw = str(message.content);
     const sep = raw.indexOf("）：");
     const detail = sep >= 0 ? raw.slice(sep + 2).trim() : raw;
-    return { label: "NexAgent 需要决定", tone: "question", detail: detail || undefined };
+    return { label: event === "escalated" ? "NexAgent 高危操作待审批" : "NexAgent 需要决定", tone: "question", detail: detail || undefined };
   }
   if (reason === "error") return { label: "NexAgent 出错 · 待验收", tone: "error" };
   if (reason === "interrupted") return { label: "NexAgent 已中断 · 待验收", tone: "cancelled" };

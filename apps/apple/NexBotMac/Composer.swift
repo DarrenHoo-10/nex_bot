@@ -356,6 +356,7 @@ struct Composer: View {
 
     private var mentionMenu: some View {
         let list = mentions
+        let activeIndex = min(mentionIndex, max(0, list.count - 1))
         return VStack(spacing: 2) {
             ForEach(Array(list.enumerated()), id: \.element.id) { index, peer in
                 Button { insertMention(peer) } label: {
@@ -368,12 +369,15 @@ struct Composer: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(index == min(mentionIndex, list.count - 1) ? Theme.secondary : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TonePressStyle(.row))
+                .toneGlideItem(id: peer.id, isActive: index == activeIndex) { inside in
+                    if inside && mentionIndex != index { mentionIndex = index }
+                }
             }
         }
+        .toneGlideContainer(fill: Theme.wash, cornerRadius: 8, clearsOnExit: false)
         .padding(6)
         .glass(RoundedRectangle(cornerRadius: 16, style: .continuous), strong: true)
         .accessibilityLabel("提及同伴 Agent")

@@ -377,15 +377,20 @@ describe("composer for a session outside nex_bot's terminals", () => {
 
   it.each([
     session({ nativeId: "agy-desktop", engine: "agy", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "codex-desktop", engine: "codex", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "claude-desktop", engine: "claude", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "codex-term", engine: "codex", state: "running", liveIn: "terminal", terminal: undefined }),
     session({ nativeId: "offline", online: false, state: "running" }),
     session({ nativeId: "unknown", state: "stopped", writerUnknown: true }),
-  ])("attempts to send an editable draft and displays a rejection only afterward ($nativeId)", async row => {
+  ])("renders no fork-takeover prompt, attempts to send an editable draft, and displays a rejection only afterward ($nativeId)", async row => {
     const error = "设备返回的发送失败原因";
     const onSend = vi.fn(async () => ({})).mockRejectedValueOnce(new CliApiError(error, "not_in_terminal", 409, error));
     await show(row, onSend);
     const input = area();
     await type("保留这条草稿");
     expect(input.readOnly).toBe(false);
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
     expect(container.querySelector("[role=alert], .cli-composer-note")).toBeNull();
     expect(sendButton().disabled).toBe(false);
     expect(onSend).not.toHaveBeenCalled();

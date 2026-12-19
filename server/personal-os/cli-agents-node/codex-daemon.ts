@@ -32,6 +32,7 @@ const RETRY_MS = 15_000;
 const LIST_EVERY_MS = 1500;
 const REQUEST_TTL_MS = 1_790_000;
 const LINE_MAX = 8 * 1024 * 1024;
+const FORK_LINE_MAX = 128 * 1024 * 1024;
 
 export class DaemonError extends Error {
   constructor(
@@ -215,6 +216,7 @@ async function connectCodexProcess(
   home: string,
   mode: "proxy" | "stdio",
   cwd?: string,
+  lineMax: number = LINE_MAX,
 ): Promise<DaemonPeer> {
   const file = await options.codexPath();
   if (!file) throw new DaemonError("cli_missing", "未找到 Codex");
@@ -259,15 +261,16 @@ async function connectCodexProcess(
     child.stderr?.on("data", () => {});
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
+      const start = buffer.length;
       buffer += chunk;
-      let at = buffer.indexOf("\n");
+      let at = buffer.indexOf("\n", start);
       while (at >= 0) {
         const line = buffer.slice(0, at);
         buffer = buffer.slice(at + 1);
         for (const listener of lines) listener(line);
         at = buffer.indexOf("\n");
       }
-      if (buffer.length > LINE_MAX) stop();
+      if (buffer.length > lineMax) stop();
     });
     child.once("spawn", () =>
       resolve({
@@ -326,7 +329,8 @@ export async function forkCodexThread(
   input: { executable: string; home: string; cwd: string; parentId: string; lastTurnId?: string },
   options: Pick<ProxyConnectorOptions, "platform" | "env"> = {},
 ): Promise<string> {
-  const peer = await connectCodexProcess({ ...options, codexPath: async () => input.executable }, input.home, "stdio", input.cwd);
+  // `thread/fork` returns the forked thread's turns in one JSON-RPC line, which can exceed 8 MiB on long threads.
+  const peer = await connectCodexProcess({ ...options, codexPath: async () => input.executable }, input.home, "stdio", input.cwd, FORK_LINE_MAX);
   const rpc = new Rpc(peer, { notification() {}, request() {}, closed() {} });
   const closed = new Promise<void>((resolve) => peer.onClose(resolve));
   try {
@@ -334,7 +338,7 @@ export async function forkCodexThread(
     rpc.notify("initialized");
     const result = await rpc.request("thread/fork", {
       threadId: input.parentId, cwd: input.cwd, ...(input.lastTurnId ? { lastTurnId: input.lastTurnId } : {}),
-    }, 20_000);
+    }, 30_000);
     const thread = rec(result.thread);
     const id = thread?.id;
     if (!isCliNativeId(id) || id === input.parentId) throw new DaemonError("unknown", "Codex 没有返回分叉会话 ID");
@@ -346,8 +350,8 @@ export async function forkCodexThread(
       await rpc.request("thread/delete", { threadId: id }, 6_000).catch(() => undefined);
       throw new DaemonError("invalid", "这台电脑的 Codex 版本不支持从指定回复分支，升级 Codex 后再试");
     }
-    // like a new thread: naming it persists the rollout before any turn
-    await rpc.request("thread/name/set", { threadId: id, name: emptyCodexTitle(id) }, 6_000);
+    // like a new thread: naming it persists the rollout before any turn, but never fail after the fork already exists
+    await rpc.request("thread/name/set", { threadId: id, name: emptyCodexTitle(id) }, 6_000).catch(() => undefined);
     return id;
   } finally {
     rpc.close();

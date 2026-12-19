@@ -2,6 +2,9 @@
 // Each account has at most one active flow (5-minute hard timeout).
 // Credentials, API keys, and pasted authorization codes are never logged.
 import type { ChildProcessByStdio } from "node:child_process";
+import { chmod, mkdtemp } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type {
   CliAccountEngine,
@@ -13,7 +16,9 @@ import type {
   CliEngine,
 } from "../../../shared/cli-agents.ts";
 import { killCliTree, spawnCli } from "../../procs.ts";
-import { type CliAccountManager, type ResolvedAccount } from "./accounts.ts";
+import { assignEnvVars, type CliAccountManager, type ResolvedAccount } from "./accounts.ts";
+import { readAgyTokenFile, removeDirBestEffort, sameAgyDirIdentity, type AgyVerifiedDirIdentity } from "./agy-profile.ts";
+import { normalizeFsKey } from "./codex-shadow-home.ts";
 import { systemProxyEnvironment } from "./system-proxy.ts";
 
 const FLOW_TIMEOUT_MS = 5 * 60_000;
@@ -34,12 +39,17 @@ interface ActiveFlow {
   child?: ChildProcessByStdio<Writable, Readable, Readable>;
   timer?: NodeJS.Timeout;
   urlTimer?: NodeJS.Timeout;
+  settling?: boolean;
   settled: boolean;
+  cancelled?: boolean;
   lastEmittedPhase?: CliAuthFlowView["phase"];
   cancelRpc?: () => void;
   urlDebounce?: NodeJS.Timeout;
   gen: number;
   accountVersion: number;
+  tempCwd?: string;
+  initialAgyToken?: { fileName: string; fingerprint: string; mtimeMs: number; ino: number } | null;
+  verifiedDirIdentity?: AgyVerifiedDirIdentity;
 }
 
 export interface AccountAuthOptions {
@@ -79,6 +89,9 @@ export class CliAccountAuth {
   private readonly flows = new Map<string, ActiveFlow>();
   private readonly byAccount = new Map<string, string>();
   private readonly flowGen = new Map<string, number>();
+  private readonly backgroundProbes = new Set<Promise<unknown>>();
+  private readonly terminatingDirs = new Map<string, number>();
+  private readonly stuckChildren = new Map<string, Set<ChildProcessByStdio<Writable, Readable, Readable>>>();
   private readonly env: NodeJS.ProcessEnv;
   private nextGen = 1;
   private disposed = false;
@@ -87,10 +100,119 @@ export class CliAccountAuth {
     this.env = options.env ?? process.env;
   }
 
+  private agyDirKeys(active: ActiveFlow): string[] {
+    if (active.resolved.row.engine !== "agy") return [];
+    const plat = this.options.platform ?? process.platform;
+    const keys = new Set<string>([normalizeFsKey(active.resolved.effectiveDir, plat)]);
+    if (active.verifiedDirIdentity) {
+      keys.add(normalizeFsKey(active.verifiedDirIdentity.effectiveReal, plat));
+    }
+    return [...keys];
+  }
+
+  /** True while an Antigravity login child for `dir` is still being terminated or failed to exit. */
+  hasTerminatingForDir(dir: string, platform?: NodeJS.Platform): boolean {
+    const plat = platform ?? this.options.platform ?? process.platform;
+    const target = normalizeFsKey(dir, plat);
+    if ((this.terminatingDirs.get(target) ?? 0) > 0) return true;
+    const stuck = this.stuckChildren.get(target);
+    return Boolean(stuck && stuck.size > 0);
+  }
+
+  /** True while a login flow (including async settlement) is active for `accountId`. */
+  hasActiveForAccount(accountId: string): boolean {
+    for (const flow of this.flows.values()) {
+      if (!flow.settled && !flow.cancelled && flow.view.accountId === accountId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** True while an Antigravity login flow (including async settlement or child teardown) is active for `dir`. */
+  hasActiveForDir(dir: string, platform?: NodeJS.Platform): boolean {
+    const plat = platform ?? this.options.platform ?? process.platform;
+    if (this.hasTerminatingForDir(dir, plat)) return true;
+    const target = normalizeFsKey(dir, plat);
+    for (const flow of this.flows.values()) {
+      if (
+        !flow.settled
+        && !flow.cancelled
+        && flow.resolved.row.engine === "agy"
+        && (normalizeFsKey(flow.resolved.effectiveDir, plat) === target
+          || (flow.verifiedDirIdentity && normalizeFsKey(flow.verifiedDirIdentity.effectiveReal, plat) === target))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Terminates `active.child` while holding a synchronous `terminatingDirs` reservation
+   * (or `stuckChildren` entry until exit/close if `killCliTree` returns `false`). */
+  private async killFlowChild(active: ActiveFlow, timeoutMs: number): Promise<boolean> {
+    const child = active.child;
+    if (!child) return true;
+    active.child = undefined;
+    const dirKeys = this.agyDirKeys(active);
+    for (const key of dirKeys) {
+      this.terminatingDirs.set(key, (this.terminatingDirs.get(key) ?? 0) + 1);
+    }
+    let exited = false;
+    try {
+      exited = await killCliTree(child, timeoutMs).catch(() => false);
+    } finally {
+      if (!exited && dirKeys.length > 0) {
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          for (const key of dirKeys) {
+            const set = this.stuckChildren.get(key);
+            if (!set) continue;
+            set.delete(child);
+            if (set.size === 0) this.stuckChildren.delete(key);
+          }
+        };
+        for (const key of dirKeys) {
+          let set = this.stuckChildren.get(key);
+          if (!set) {
+            set = new Set();
+            this.stuckChildren.set(key, set);
+          }
+          set.add(child);
+        }
+        child.once("exit", release);
+        child.once("close", release);
+        if (child.exitCode !== null || child.signalCode !== null) release();
+      }
+      for (const key of dirKeys) {
+        const next = (this.terminatingDirs.get(key) ?? 1) - 1;
+        if (next <= 0) this.terminatingDirs.delete(key);
+        else this.terminatingDirs.set(key, next);
+      }
+    }
+    return exited;
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
     const ids = [...this.flows.keys()];
     await Promise.all(ids.map((id) => this.cancel(id, "cancelled")));
+    if (this.backgroundProbes.size > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(this.backgroundProbes),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
   }
 
   async cancelForAccount(accountId: string): Promise<void> {
@@ -106,7 +228,30 @@ export class CliAccountAuth {
   }
 
   private isCurrent(active: ActiveFlow): boolean {
-    return !this.disposed && !active.settled && this.flows.get(active.view.flowId) === active && this.byAccount.get(active.view.accountId) === active.view.flowId;
+    return !this.disposed
+      && !active.settled
+      && !active.settling
+      && !active.cancelled
+      && this.flows.get(active.view.flowId) === active
+      && this.byAccount.get(active.view.accountId) === active.view.flowId;
+  }
+
+  private ownsActive(active: ActiveFlow): boolean {
+    return !this.disposed
+      && !active.settled
+      && !active.cancelled
+      && this.flowGen.get(active.view.flowId) === active.gen
+      && this.flows.get(active.view.flowId) === active
+      && this.byAccount.get(active.view.accountId) === active.view.flowId;
+  }
+
+  private detachActive(active: ActiveFlow): void {
+    if (this.flows.get(active.view.flowId) === active) {
+      this.flows.delete(active.view.flowId);
+      if (this.byAccount.get(active.view.accountId) === active.view.flowId) {
+        this.byAccount.delete(active.view.accountId);
+      }
+    }
   }
 
   async start(input: CliAuthStartInput): Promise<CliAuthFlowView> {
@@ -119,6 +264,9 @@ export class CliAccountAuth {
     const prevId = this.byAccount.get(input.accountId);
     const prevByAccount = prevId ? this.flows.get(prevId) : undefined;
     const prevById = this.flows.get(input.flowId);
+    if (prevById && prevById.view.accountId !== input.accountId) {
+      throw new Error("登录流程标识已被其他账号占用");
+    }
     const gen = this.nextGen++;
     const view: CliAuthFlowView = {
       flowId: input.flowId,
@@ -149,18 +297,27 @@ export class CliAccountAuth {
     if (prevByAccount && prevByAccount !== active) toCancel.add(prevByAccount);
     if (prevById && prevById !== active) toCancel.add(prevById);
     for (const old of toCancel) {
-      if (old.settled) continue;
+      if (old.settled || old.cancelled) continue;
+      old.cancelled = true;
       old.settled = true;
+      old.settling = false;
       this.cleanupTimers(old);
-      if (this.flows.get(old.view.flowId) === old) this.flows.delete(old.view.flowId);
       try { old.cancelRpc?.(); } catch { /* ignore */ }
-      if (old.child) await killCliTree(old.child, 2000).catch(() => {});
+      // Reserve terminatingDirs synchronously BEFORE removing `old` from `this.flows`.
+      const killPromise = this.killFlowChild(old, 2000);
+      if (this.flows.get(old.view.flowId) === old) this.flows.delete(old.view.flowId);
+      await killPromise;
+      await this.cleanupTempCwd(old);
       old.view = { ...old.view, phase: "cancelled", updatedAt: Date.now() };
       // Never emit a cancellation for the same flowId after the new flow has already published `starting`.
       if (old.view.flowId !== active.view.flowId) this.emit(old);
     }
     if (!this.isCurrent(active)) {
       if (this.flowGen.get(active.view.flowId) !== active.gen) throw new Error("登录流程已被新的请求替换");
+      return this.viewOrThrowSuperseded(active);
+    }
+    if (engine === "agy" && this.hasTerminatingForDir(row.effectiveDir, this.options.platform)) {
+      await this.fail(active, "failed", "上一次登录进程尚未退出，请稍后再试");
       return this.viewOrThrowSuperseded(active);
     }
 
@@ -203,7 +360,7 @@ export class CliAccountAuth {
     } else if (engine === "claude") {
       this.startClaudeCli(active, executable, input.claudeType === "console" ? "console" : "sub", authEnv);
     } else {
-      this.startAgyCli(active, executable, authEnv);
+      await this.startAgyCli(active, executable, authEnv);
     }
 
     return this.viewOrThrowSuperseded(active);
@@ -274,29 +431,57 @@ export class CliAccountAuth {
       return this.viewOrThrowSuperseded(active);
     }
 
+    // Transition to `submitting` synchronously BEFORE any await to block concurrent duplicate submits.
     active.view = { ...active.view, phase: "submitting", error: undefined, errorCode: undefined, updatedAt: Date.now() };
     this.emit(active);
+
+    if (active.resolved.row.engine === "agy" && !active.resolved.row.builtIn) {
+      let currentIdentity: AgyVerifiedDirIdentity;
+      try {
+        currentIdentity = await this.options.accounts.verifyAccountDirIdentity(active.resolved);
+      } catch {
+        await this.fail(active, "failed", "账号目录发生变更，请重新登录");
+        return this.viewOrThrowSuperseded(active);
+      }
+      if (!this.isCurrent(active)) {
+        if (this.flowGen.get(active.view.flowId) !== active.gen) throw new Error("登录流程已被新的请求替换");
+        return this.viewOrThrowSuperseded(active);
+      }
+      if (this.options.accounts.accountVersion(active.view.accountId) !== active.accountVersion) {
+        await this.fail(active, "failed", "账号配置已变更，请重新登录");
+        return this.viewOrThrowSuperseded(active);
+      }
+      if (!sameAgyDirIdentity(active.verifiedDirIdentity, currentIdentity)) {
+        await this.fail(active, "failed", "账号目录发生变更，请重新登录");
+        return this.viewOrThrowSuperseded(active);
+      }
+      if (!active.child || active.child.stdin.destroyed) {
+        await this.fail(active, "expired", "登录会话已结束，请重试");
+        return this.viewOrThrowSuperseded(active);
+      }
+    }
+
     active.child.stdin.write(`${code}\n`);
     return this.viewOrThrowSuperseded(active);
   }
 
   async cancel(flowId: string, reason: "cancelled" | "failed" = "cancelled"): Promise<boolean> {
     const active = this.flows.get(flowId);
-    if (!active || active.settled) return true;
+    if (!active || active.settled || active.cancelled) return true;
+    active.cancelled = true;
     active.settled = true;
+    active.settling = false;
     this.cleanupTimers(active);
-    this.flows.delete(flowId);
-    if (this.byAccount.get(active.view.accountId) === flowId) {
-      this.byAccount.delete(active.view.accountId);
-    }
     try {
       active.cancelRpc?.();
     } catch {
       // ignore
     }
-    if (active.child) {
-      await killCliTree(active.child, 2000).catch(() => {});
-    }
+    // Reserve terminatingDirs synchronously BEFORE detaching from `this.flows` so `hasActiveForDir` has no gap.
+    const killPromise = this.killFlowChild(active, 2000);
+    this.detachActive(active);
+    await killPromise;
+    await this.cleanupTempCwd(active);
     active.view = { ...active.view, phase: reason, updatedAt: Date.now() };
     this.emit(active);
     return true;
@@ -309,48 +494,108 @@ export class CliAccountAuth {
     active.timer = active.urlTimer = active.urlDebounce = undefined;
   }
 
+  private async cleanupTempCwd(active: ActiveFlow): Promise<void> {
+    const dir = active.tempCwd;
+    if (!dir) return;
+    active.tempCwd = undefined;
+    await removeDirBestEffort(dir);
+  }
+
   private emit(active: ActiveFlow): void {
     const latestGen = this.flowGen.get(active.view.flowId);
     if (latestGen !== undefined && latestGen !== active.gen) return;
     if (active.lastEmittedPhase && TERMINAL_PHASES.has(active.lastEmittedPhase)) return;
-    if (active.settled && !TERMINAL_PHASES.has(active.view.phase)) return;
+    if ((active.settled || active.settling) && !TERMINAL_PHASES.has(active.view.phase)) return;
     active.lastEmittedPhase = active.view.phase;
     this.options.onUpdate({ ...active.view });
   }
 
   private async succeed(active: ActiveFlow): Promise<void> {
-    if (active.settled) return;
-    active.settled = true;
+    if (active.settled || active.settling || active.cancelled) return;
+    active.settling = true;
     this.cleanupTimers(active);
-    this.flows.delete(active.view.flowId);
-    if (this.byAccount.get(active.view.accountId) === active.view.flowId) {
-      this.byAccount.delete(active.view.accountId);
+    await this.killFlowChild(active, 1500);
+    await this.cleanupTempCwd(active);
+    if (!this.ownsActive(active)) return;
+
+    const finishFailed = (message: string) => {
+      active.settled = true;
+      active.settling = false;
+      this.detachActive(active);
+      active.view = { ...active.view, phase: "failed", errorCode: "failed", error: message, updatedAt: Date.now() };
+      this.emit(active);
+    };
+
+    if (this.options.accounts.accountVersion(active.view.accountId) !== active.accountVersion) {
+      finishFailed("账号配置已变更，请重新登录");
+      return;
     }
-    if (active.child) {
-      await killCliTree(active.child, 1500).catch(() => {});
+
+    if (active.resolved.row.engine === "agy" && !active.resolved.row.builtIn) {
+      const platform = this.options.platform ?? process.platform;
+      let currentIdentity: AgyVerifiedDirIdentity;
+      try {
+        currentIdentity = await this.options.accounts.verifyAccountDirIdentity(active.resolved);
+      } catch {
+        if (!this.ownsActive(active)) return;
+        finishFailed("账号目录发生变更，请重新登录");
+        return;
+      }
+      if (!this.ownsActive(active)) return;
+      if (this.options.accounts.accountVersion(active.view.accountId) !== active.accountVersion) {
+        finishFailed("账号配置已变更，请重新登录");
+        return;
+      }
+      if (!sameAgyDirIdentity(active.verifiedDirIdentity, currentIdentity)) {
+        finishFailed("账号目录发生变更，请重新登录");
+        return;
+      }
+      const after = await readAgyTokenFile(currentIdentity.effectiveReal, this.env, platform);
+      if (!this.ownsActive(active)) return;
+      if (this.options.accounts.accountVersion(active.view.accountId) !== active.accountVersion) {
+        finishFailed("账号配置已变更，请重新登录");
+        return;
+      }
+      if (!after) {
+        finishFailed("登录完成但未在隔离目录检测到凭据文件，请检查 Antigravity CLI 版本");
+        return;
+      }
+      const before = active.initialAgyToken;
+      if (before) {
+        const updated = after.fileName !== before.fileName
+          || after.fingerprint !== before.fingerprint
+          || after.mtimeMs !== before.mtimeMs
+          || (before.ino > 0 && after.ino !== before.ino);
+        if (!updated) {
+          finishFailed("登录完成但隔离目录凭据未更新，请检查 Antigravity CLI 版本");
+          return;
+        }
+      }
     }
-    const ownsGen = this.flowGen.get(active.view.flowId) === active.gen;
-    if (!ownsGen) return;
-    if (this.options.accounts.accountVersion(active.view.accountId) === active.accountVersion) {
-      this.options.accounts.markStatus(active.view.accountId, "ok");
-      void this.options.accounts.probeAll({ id: active.view.accountId, includeQuota: true, emit: true, force: true });
-    }
+
+    active.settled = true;
+    active.settling = false;
+    this.detachActive(active);
+    this.options.accounts.markStatus(active.view.accountId, "ok", undefined, { resetQuota: true });
+    const probe = this.options.accounts
+      .probeAll({ id: active.view.accountId, includeQuota: true, emit: true, force: true })
+      .catch(() => {});
+    this.backgroundProbes.add(probe);
+    void probe.finally(() => { this.backgroundProbes.delete(probe); });
     active.view = { ...active.view, phase: "succeeded", error: undefined, errorCode: undefined, updatedAt: Date.now() };
     this.emit(active);
   }
 
   private async fail(active: ActiveFlow, code: CliAuthErrorCode, message: string): Promise<void> {
-    if (active.settled) return;
-    active.settled = true;
+    if (active.settled || active.settling || active.cancelled) return;
+    active.settling = true;
     this.cleanupTimers(active);
-    this.flows.delete(active.view.flowId);
-    if (this.byAccount.get(active.view.accountId) === active.view.flowId) {
-      this.byAccount.delete(active.view.accountId);
-    }
-    if (active.child) {
-      await killCliTree(active.child, 1500).catch(() => {});
-    }
-    if (this.flowGen.get(active.view.flowId) !== active.gen) return;
+    await this.killFlowChild(active, 1500);
+    await this.cleanupTempCwd(active);
+    if (!this.ownsActive(active)) return;
+    active.settled = true;
+    active.settling = false;
+    this.detachActive(active);
     active.view = { ...active.view, phase: "failed", errorCode: code, error: message, updatedAt: Date.now() };
     this.emit(active);
   }
@@ -510,12 +755,79 @@ export class CliAccountAuth {
     this.wireCodeUrlCli(active, child, CLAUDE_URL_RE, "Claude Code");
   }
 
-  private startAgyCli(active: ActiveFlow, executable: string, baseEnv: NodeJS.ProcessEnv): void {
+  private async startAgyCli(active: ActiveFlow, executable: string, baseEnv: NodeJS.ProcessEnv): Promise<void> {
+    const platform = this.options.platform ?? process.platform;
+    let verified: AgyVerifiedDirIdentity | undefined;
+    if (!active.resolved.row.builtIn) {
+      try {
+        verified = await this.options.accounts.verifyAccountDirIdentity(active.resolved);
+      } catch {
+        await this.fail(active, "failed", "账号目录无效或发生冲突，请重新登录");
+        return;
+      }
+      if (!this.isCurrent(active)) return;
+      active.verifiedDirIdentity = verified;
+      const existing = await readAgyTokenFile(verified.effectiveReal, this.env, platform);
+      if (!this.isCurrent(active)) return;
+      active.initialAgyToken = existing
+        ? { fileName: existing.fileName, fingerprint: existing.fingerprint, mtimeMs: existing.mtimeMs, ino: existing.ino }
+        : null;
+    }
+    let tempCwd: string | undefined;
+    try {
+      tempCwd = await mkdtemp(path.join(os.tmpdir(), "nexbot-agy-login-"));
+      if (process.platform !== "win32") await chmod(tempCwd, 0o700);
+    } catch {
+      if (tempCwd) await removeDirBestEffort(tempCwd);
+      await this.fail(active, "failed", "无法准备登录临时目录");
+      return;
+    }
+    if (!this.isCurrent(active)) {
+      await removeDirBestEffort(tempCwd);
+      return;
+    }
+    if (verified) {
+      let rechecked: AgyVerifiedDirIdentity;
+      try {
+        rechecked = await this.options.accounts.verifyAccountDirIdentity(active.resolved);
+      } catch {
+        await removeDirBestEffort(tempCwd);
+        await this.fail(active, "failed", "账号目录发生变更，请重新登录");
+        return;
+      }
+      if (!this.isCurrent(active)) {
+        await removeDirBestEffort(tempCwd);
+        return;
+      }
+      if (!sameAgyDirIdentity(verified, rechecked)) {
+        await removeDirBestEffort(tempCwd);
+        await this.fail(active, "failed", "账号目录发生变更，请重新登录");
+        return;
+      }
+    }
+    active.tempCwd = tempCwd;
     const env = { ...baseEnv };
+    if (platform !== "win32") {
+      delete env.DISPLAY;
+      delete env.WAYLAND_DISPLAY;
+    }
+    if (verified) {
+      assignEnvVars(env, { GEMINI_HOME: verified.geminiReal, ANTIGRAVITY_CLI_CONFIG_DIR: verified.effectiveReal }, platform);
+    }
     env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     env.PYTHONUNBUFFERED = "1";
-    const args = ["acp", "--login", ...this.options.accounts.extraLaunchArgs(active.resolved)];
-    const child = spawnCli(executable, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+    const api = platform === "win32" ? path.win32 : path.posix;
+    const launchArgs = verified
+      ? ["--gemini-dir", verified.geminiReal, "--app-data-dir", api.basename(verified.effectiveReal) || "antigravity-cli"]
+      : this.options.accounts.extraLaunchArgs(active.resolved);
+    const args = ["acp", "--login", ...launchArgs];
+    let child: ChildProcessByStdio<Writable, Readable, Readable>;
+    try {
+      child = spawnCli(executable, args, { cwd: tempCwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    } catch {
+      await this.fail(active, "failed", "无法启动 Antigravity CLI");
+      return;
+    }
     active.child = child;
     this.wireCodeUrlCli(active, child, GOOGLE_URL_RE, "Antigravity CLI");
   }
@@ -530,14 +842,14 @@ export class CliAccountAuth {
     let submitTail = "";
     let sawNetworkError = false;
     active.urlTimer = setTimeout(() => {
-      if (!active.settled && active.view.phase === "starting") {
+      if (!active.settled && !active.settling && active.view.phase === "starting") {
         void this.fail(active, "timeout", `获取 ${label} 登录链接超时`);
       }
     }, URL_READY_TIMEOUT_MS);
     active.urlTimer.unref?.();
 
     const emitUrl = (candidate: string) => {
-      if (active.settled || active.view.url || !isSafeHttpsUrl(candidate)) return;
+      if (active.settled || active.settling || active.view.url || !isSafeHttpsUrl(candidate)) return;
       if (active.urlTimer) { clearTimeout(active.urlTimer); active.urlTimer = undefined; }
       if (active.urlDebounce) { clearTimeout(active.urlDebounce); active.urlDebounce = undefined; }
       active.view = { ...active.view, phase: "code_input", url: candidate, updatedAt: Date.now() };
@@ -545,7 +857,7 @@ export class CliAccountAuth {
     };
 
     const scan = (chunk: string) => {
-      if (active.settled) return;
+      if (active.settled || active.settling) return;
       const clean = chunk.replace(ANSI_RE, "");
       if (active.view.phase === "submitting" && !sawNetworkError) {
         submitTail = (submitTail + clean).slice(-512);
@@ -577,7 +889,7 @@ export class CliAccountAuth {
     child.stderr.on("data", scan);
     child.on("error", () => void this.fail(active, "failed", `无法启动 ${label}`));
     child.on("close", (code) => {
-      if (active.settled) return;
+      if (active.settled || active.settling) return;
       if (code === 0) void this.succeed(active);
       else if (active.view.phase === "submitting") {
         if (sawNetworkError) void this.fail(active, "timeout", `连接 ${label} 登录服务失败，请检查网络或代理`);

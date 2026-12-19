@@ -2,13 +2,13 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_SEND_TEXT, utf8ByteLength, type CliSessionKey } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, utf8ByteLength } from "../../../shared/cli-agents";
 import { createPastedTextCard, type PastedTextCard } from "../paste-cards";
 import { PastedTextCards } from "../components/PastedTextCards";
 import { CliApiError } from "./api";
 import { getExtras, saveExtras } from "./composer-additions";
 import { session } from "./fixtures";
-import { readNotes, storeNotes, type Note } from "./WorkbenchReview";
+import { storeNotes, type Note } from "./WorkbenchReview";
 
 const uploadAttachment = vi.hoisted(() =>
   vi.fn(async () => ({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" })),
@@ -412,7 +412,7 @@ describe("Composer pasted text attachments", () => {
     expect(onStart).toHaveBeenLastCalledWith(`启动\n\n${raw}`, [], true);
   });
 
-  it("isolates pasted drafts across sessions and restores cards to the forked key on failed takeover", async () => {
+  it("isolates pasted drafts across sessions and preserves pasted cards and attachments on rejected direct send", async () => {
     const first = session({ nativeId: "iso-a" });
     const second = session({ nativeId: "iso-b" });
     const raw = "a".repeat(230);
@@ -426,35 +426,32 @@ describe("Composer pasted text attachments", () => {
     await renderComposer({ session: first });
     expect(pasteCards()).toHaveLength(1);
 
-    const forked = session({ nativeId: "iso-forked" });
-    const forkedKey: CliSessionKey = forked.key;
-    createdKeys.add(forkedKey);
     const blocked = session({
-      nativeId: "takeover-src",
+      nativeId: "blocked-direct-src",
+      engine: "codex",
       online: true,
       state: "idle",
       liveIn: "desktop",
       terminal: undefined,
       sendVia: undefined,
     });
-    await renderComposer({
-      session: blocked,
-      onTakeover: async (prepare) => {
-        const prepared = await prepare(forkedKey);
-        expect(prepared).toBe(raw);
-        throw new Error("接管失败");
-      },
+    const png = new File([new Uint8Array([137, 80, 78, 71])], "keep.png", { type: "image/png" });
+    const onSend = vi.fn(async () => {
+      throw new CliApiError("会话正在电脑其他窗口打开，关闭后可继续", "not_in_terminal", 409, "会话正在电脑其他窗口打开，关闭后可继续");
     });
+    await renderComposer({ session: blocked, onSend });
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    await type("保留草稿");
     await pastePlain(raw);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
+    await pastePlain("", { items: [{ kind: "file", type: png.type, getAsFile: () => png }], files: [png] });
+    await submit();
     await flush();
-    // Matches SessionPane.takeover finally calling onKeyChange(nextKey).
-    await renderComposer({ session: forked });
-    expect(getExtras(forkedKey).pastes.map((entry) => entry.content)).toEqual([raw]);
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(area().value).toBe("保留草稿");
+    expect(getExtras(blocked.key).pastes.map((entry) => entry.content)).toEqual([raw]);
+    expect(getExtras(blocked.key).files.map((entry) => entry.file.name)).toEqual(["keep.png"]);
     expect(pasteCards()).toHaveLength(1);
-    expect(container.querySelector(".cli-composer-error")?.textContent).toBe("接管失败");
+    expect(container.querySelector(".cli-composer-error")?.textContent).toBe("会话正在电脑其他窗口打开，关闭后可继续");
   });
 
   it("enforces MAX_SEND_TEXT without re-rendering the isolated toolbar on intermediate keystrokes", async () => {
@@ -1105,229 +1102,11 @@ describe("async failed send recovery", () => {
   });
 });
 
-describe("fork takeover snapshot isolation and editable paste interception", () => {
-  const blockedSession = (nativeId: string) =>
-    session({
-      nativeId,
-      online: true,
-      state: "idle",
-      liveIn: "desktop",
-      terminal: undefined,
-      sendVia: undefined,
-    });
+describe("editable paste interception and media caps", () => {
   const restoreButton = (label: "合并草稿" | "丢弃上一条") =>
     [...container.querySelectorAll<HTMLButtonElement>(".float-restore button")].find(
       (button) => button.textContent === label,
     )!;
-  const makeNote = (id: string, body: string): Note => ({
-    id,
-    message: "m1",
-    num: 1,
-    start: 0,
-    end: 2,
-    quote: "选区",
-    body,
-  });
-
-  it("consumes only the snapshotted items on takeover success and preserves cards, text, and notes added while waiting", async () => {
-    const src = blockedSession("tk-ok-src");
-    const forked = session({ nativeId: "tk-ok-fork" });
-    createdKeys.add(forked.key);
-    const cardA = "a".repeat(210);
-    const cardB = "b".repeat(210);
-    const n1 = makeNote("tn1", "快照注释");
-    const n2 = makeNote("tn2", "新增注释");
-    storeNotes(src.key, [n1]);
-    const onNotes = vi.fn((next: Note[]) => storeNotes(src.key, next));
-
-    let resolveFork!: (key: CliSessionKey) => void;
-    let preparedPayload: string | null = null;
-    await renderComposer({
-      session: src,
-      notes: [n1],
-      onNotes,
-      onTakeover: async (prepare) => {
-        const nextKey = await new Promise<CliSessionKey>((resolve) => { resolveFork = resolve; });
-        preparedPayload = await prepare(nextKey);
-      },
-    });
-    await type("旧");
-    await pastePlain(cardA);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    expect(container.querySelector<HTMLButtonElement>(".na-takeover-action")!.disabled).toBe(true);
-
-    // Add card B, edit text, and append note n2 while waiting for fork creation.
-    await type("旧改");
-    await pastePlain(cardB);
-    storeNotes(src.key, [n1, n2]);
-    await renderComposer({ session: src, notes: [n1, n2], onNotes, onTakeover: vi.fn(async () => {}) });
-
-    await act(async () => {
-      resolveFork(forked.key);
-    });
-    await flush();
-    expect(preparedPayload).toBe(`旧\n\n${cardA}\n\n引用「选区」\n注释：快照注释`);
-
-    // Matches SessionPane.takeover finally calling onKeyChange(nextKey).
-    await renderComposer({ session: forked, notes: readNotes(forked.key) });
-    expect(getExtras(src.key).pastes).toEqual([]);
-    expect(readNotes(src.key)).toEqual([]);
-    expect(area().value).toBe("旧改");
-    expect(getExtras(forked.key).pastes.map((entry) => entry.content)).toEqual([cardB]);
-    expect(readNotes(forked.key).map((entry) => entry.id)).toEqual(["tn2"]);
-  });
-
-  it("keeps newly added cards separate behind merge/discard on failed takeover without overwriting target or other sessions", async () => {
-    const cardA = "c".repeat(210);
-    const cardB = "d".repeat(210);
-    const cardD = "e".repeat(210);
-
-    // 1. Target is empty: card B moves to forked key and card A waits behind merge/discard.
-    const src1 = blockedSession("tk-fail-src1");
-    const fork1 = session({ nativeId: "tk-fail-fork1" });
-    createdKeys.add(fork1.key);
-    let resolveFork1!: (key: CliSessionKey) => void;
-    await renderComposer({
-      session: src1,
-      onTakeover: async (prepare) => {
-        const nextKey = await new Promise<CliSessionKey>((resolve) => { resolveFork1 = resolve; });
-        expect(await prepare(nextKey)).toBe(`旧\n\n${cardA}`);
-        throw new Error("分支发送失败");
-      },
-    });
-    await type("旧");
-    await pastePlain(cardA);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    await pastePlain(cardB);
-    await act(async () => {
-      resolveFork1(fork1.key);
-    });
-    await flush();
-    await renderComposer({ session: fork1 });
-    expect(area().value).toBe("");
-    expect(getExtras(fork1.key).pastes.map((entry) => entry.content)).toEqual([cardB]);
-    expect(container.querySelector(".float-restore")?.textContent).toContain("分支发送失败");
-    expect(sendButton().disabled).toBe(true);
-    await act(async () => {
-      restoreButton("合并草稿").click();
-    });
-    expect(area().value).toBe("旧");
-    expect(getExtras(fork1.key).pastes.map((entry) => entry.content)).toEqual([cardA, cardB]);
-
-    // 2. Target already has draft D: D is untouched, A is behind merge/discard, and B stays on src2.
-    const src2 = blockedSession("tk-fail-src2");
-    const fork2 = session({ nativeId: "tk-fail-fork2" });
-    createdKeys.add(fork2.key);
-    saveExtras(fork2.key, { files: [], pastes: [createPastedTextCard(cardD)], goal: null });
-    let resolveFork2!: (key: CliSessionKey) => void;
-    await renderComposer({
-      session: src2,
-      onTakeover: async (prepare) => {
-        const nextKey = await new Promise<CliSessionKey>((resolve) => { resolveFork2 = resolve; });
-        await prepare(nextKey);
-        throw new Error("目标冲突");
-      },
-    });
-    await pastePlain(cardA);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    await pastePlain(cardB);
-    await act(async () => {
-      resolveFork2(fork2.key);
-    });
-    await flush();
-    await renderComposer({ session: fork2 });
-    expect(getExtras(fork2.key).pastes.map((entry) => entry.content)).toEqual([cardD]);
-    expect(container.querySelector(".float-restore")?.textContent).toContain("目标冲突");
-    expect(getExtras(src2.key).pastes.map((entry) => entry.content)).toEqual([cardB]);
-
-    // 3. Switching away to session C while takeover is pending leaves C unblocked and untouched.
-    const src3 = blockedSession("tk-fail-src3");
-    const fork3 = session({ nativeId: "tk-fail-fork3" });
-    const other = session({ nativeId: "tk-fail-other" });
-    createdKeys.add(fork3.key);
-    let resolveFork3!: (key: CliSessionKey) => void;
-    await renderComposer({
-      session: src3,
-      onTakeover: async (prepare) => {
-        const nextKey = await new Promise<CliSessionKey>((resolve) => { resolveFork3 = resolve; });
-        await prepare(nextKey);
-        throw new Error("后台接管失败");
-      },
-    });
-    await pastePlain(cardA);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    const onSendOther = vi.fn(async () => ({ turn: 1 }));
-    await renderComposer({ session: other, onSend: onSendOther });
-    await type("C正常发送");
-    expect(sendButton().disabled).toBe(false);
-    await submit();
-    expect(onSendOther).toHaveBeenCalledWith("C正常发送");
-    await type("C保留");
-    await act(async () => {
-      resolveFork3(fork3.key);
-    });
-    await flush();
-    expect(area().value).toBe("C保留");
-    expect(pasteCards()).toHaveLength(0);
-    expect(container.querySelector("[role=alert]")).toBeNull();
-
-    // 4. Failing before prepare (fork creation error) keeps both A and B untouched on src4.
-    const src4 = blockedSession("tk-fail-src4");
-    let rejectFork4!: (err: Error) => void;
-    await renderComposer({
-      session: src4,
-      onTakeover: () => new Promise<void>((_resolve, reject) => { rejectFork4 = reject; }),
-    });
-    await pastePlain(cardA);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    await pastePlain(cardB);
-    await act(async () => {
-      rejectFork4(new Error("创建分支失败"));
-    });
-    await flush();
-    expect(getExtras(src4.key).pastes.map((entry) => entry.content)).toEqual([cardA, cardB]);
-    expect(container.querySelector(".cli-composer-error")?.textContent).toBe("创建分支失败");
-
-    // 5. Failing inside prepare before snapshot consumption (upload failure) moves A once without duplicating.
-    const src5 = blockedSession("tk-fail-src5");
-    const fork5 = session({ nativeId: "tk-fail-fork5" });
-    createdKeys.add(fork5.key);
-    const png = new File([new Uint8Array([1, 2, 3])], "fail.png", { type: "image/png" });
-    uploadAttachment.mockRejectedValueOnce(new Error("上传失败"));
-    let resolveFork5!: (key: CliSessionKey) => void;
-    await renderComposer({
-      session: src5,
-      features: ["attach"],
-      onTakeover: async (prepare) => {
-        const nextKey = await new Promise<CliSessionKey>((resolve) => { resolveFork5 = resolve; });
-        await prepare(nextKey);
-      },
-    });
-    await pastePlain(cardA);
-    await pastePlain("", { items: [{ kind: "file", type: png.type, getAsFile: () => png }], files: [png] });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    await pastePlain(cardB);
-    await act(async () => {
-      resolveFork5(fork5.key);
-    });
-    await flush();
-    expect(getExtras(src5.key).pastes).toEqual([]);
-    await renderComposer({ session: fork5 });
-    expect(getExtras(fork5.key).pastes.map((entry) => entry.content)).toEqual([cardB]);
-    expect(container.querySelector(".float-restore")?.textContent).toContain("上传失败");
-  });
 
   it("matches paste interception to textarea editability while Stop is in flight and on read-only side drafts", async () => {
     let resolveInterrupt!: (value: unknown) => void;
@@ -1384,7 +1163,7 @@ describe("fork takeover snapshot isolation and editable paste interception", () 
     expect(pasteCards()).toHaveLength(0);
   });
 
-  it("enforces the 5-media limit (picked + restored) before send, start, upload, and takeover without dropping drafts", async () => {
+  it("enforces the 5-media limit (picked + restored) before send, start, and upload without dropping drafts", async () => {
     const png = (name: string) => new File([new Uint8Array([1, 2, 3])], name, { type: "image/png" });
     const restored = (id: string, kind: "image" | "video" | "file") => ({
       id,
@@ -1428,7 +1207,7 @@ describe("fork takeover snapshot isolation and editable paste interception", () 
     await submit();
     expect(onSend).toHaveBeenCalledTimes(1);
 
-    // Floating, starter, and takeover all count picked + restored images/videos together before any request.
+    // Floating and starter count picked + restored images/videos together before any request.
     const overMedia = () => ({
       files: ["f1", "f2", "f3"].map((id) => ({ id, file: png(`${id}.png`) })),
       restored: [restored("r1", "image"), restored("r2", "image"), restored("rv1", "video")],
@@ -1456,21 +1235,6 @@ describe("fork takeover snapshot isolation and editable paste interception", () 
     expect(getExtras(starterRow.key).files).toHaveLength(3);
     expect(container.querySelector(".cli-composer-error")?.textContent).toContain("移除");
 
-    const tkRow = blockedSession("media-cap-takeover");
-    createdKeys.add(tkRow.key);
-    saveExtras(tkRow.key, overMedia());
-    const onTakeover = vi.fn(async () => {});
-    uploadAttachment.mockClear();
-    await renderComposer({ session: tkRow, features: ["attach"], onTakeover });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    await flush();
-    expect(onTakeover).not.toHaveBeenCalled();
-    expect(uploadAttachment).not.toHaveBeenCalled();
-    expect(getExtras(tkRow.key).files).toHaveLength(3);
-    expect(container.querySelector(".cli-composer-error")?.textContent).toContain("移除");
-
     // Non-media files do not count toward the 5-media cap.
     const exactRow = session({ nativeId: "media-cap-exact" });
     createdKeys.add(exactRow.key);
@@ -1487,117 +1251,5 @@ describe("fork takeover snapshot isolation and editable paste interception", () 
     await renderComposer({ session: exactRow, onSend: onExactSend });
     await submit();
     expect(onExactSend).toHaveBeenCalledTimes(1);
-  });
-
-  it("locks only snapshotted paste cards during fork takeover (including stale preview callbacks) and unlocks after finish", async () => {
-    const cardA = "x".repeat(210);
-    const cardB = "y".repeat(210);
-    const removeBtn = (index: number) => pasteCards()[index]!.querySelector<HTMLButtonElement>(".paste-card-remove")!;
-
-    // External preview callbacks captured before takeover are blocked only for snapshotted card A on src.
-    const src = blockedSession("tk-lock-src");
-    const other = session({ nativeId: "tk-lock-other" });
-    createdKeys.add(other.key);
-    let expandA!: () => void;
-    let removeA!: () => void;
-    let rejectFork!: (err: Error) => void;
-    const onTakeover = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectFork = reject; }));
-    await renderComposer({
-      session: src,
-      onTakeover,
-      onInspectPaste: (_card, onExpand, onRemove) => {
-        expandA = onExpand;
-        removeA = onRemove;
-      },
-    });
-    await pastePlain(cardA);
-    const savedA = getExtras(src.key).pastes[0]!;
-    await act(async () => {
-      pasteCards()[0]!.querySelector<HTMLButtonElement>(".paste-card-main")!.click();
-    });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    expect(removeBtn(0).disabled).toBe(true);
-    await act(async () => {
-      expandA();
-      removeA();
-    });
-    expect(area().value).toBe("");
-    expect(getExtras(src.key).pastes.map((entry) => entry.id)).toEqual([savedA.id]);
-
-    // Typing and newly pasted card B stay fully editable/removable while A remains locked.
-    await type("新增");
-    await pastePlain(cardB);
-    expect(removeBtn(0).disabled).toBe(true);
-    expect(removeBtn(1).disabled).toBe(false);
-    await act(async () => {
-      removeBtn(1).click();
-    });
-    expect(getExtras(src.key).pastes.map((entry) => entry.id)).toEqual([savedA.id]);
-
-    // Lock is scoped per key: another session reusing the same card id stays unlocked; returning keeps A locked.
-    saveExtras(other.key, { files: [], pastes: [savedA], goal: null });
-    await renderComposer({ session: other });
-    expect(removeBtn(0).disabled).toBe(false);
-    await act(async () => {
-      expandA();
-    });
-    expect(area().value).toBe("");
-    await renderComposer({ session: src, onTakeover });
-    expect(removeBtn(0).disabled).toBe(true);
-
-    // Rejecting takeover unlocks A so both remove button and previously captured expand callback work again.
-    await act(async () => {
-      rejectFork(new Error("建分支失败"));
-    });
-    await flush();
-    expect(removeBtn(0).disabled).toBe(false);
-    area().blur();
-    await act(async () => {
-      expandA();
-    });
-    expect(area().value).toBe(`新增\n${cardA}`);
-    expect(getExtras(src.key).pastes).toEqual([]);
-
-    // Built-in preview dialog hides expand/remove for locked A while keeping copy, and failed merge has only one A.
-    const src2 = blockedSession("tk-lock-src2");
-    const fork2 = session({ nativeId: "tk-lock-fork2" });
-    createdKeys.add(fork2.key);
-    let resolveFork2!: (key: CliSessionKey) => void;
-    await renderComposer({
-      session: src2,
-      onTakeover: async (prepare) => {
-        const nextKey = await new Promise<CliSessionKey>((resolve) => { resolveFork2 = resolve; });
-        expect(await prepare(nextKey)).toBe(cardA);
-        throw new Error("发送失败");
-      },
-    });
-    await pastePlain(cardA);
-    await act(async () => {
-      pasteCards()[0]!.querySelector<HTMLButtonElement>(".paste-card-main")!.click();
-    });
-    const dialogLabels = () =>
-      [...container.querySelectorAll<HTMLButtonElement>("dialog.paste-preview-dialog button")].map((b) => b.textContent?.trim());
-    expect(dialogLabels()).toEqual(expect.arrayContaining(["展开编辑", "复制", "移除"]));
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".na-takeover-action")!.click();
-    });
-    expect(dialogLabels()).not.toContain("展开编辑");
-    expect(dialogLabels()).not.toContain("移除");
-    expect(dialogLabels()).toContain("复制");
-    await pastePlain(cardB);
-    await act(async () => {
-      resolveFork2(fork2.key);
-    });
-    await flush();
-    await renderComposer({ session: fork2 });
-    expect(area().value).toBe("");
-    await act(async () => {
-      restoreButton("合并草稿").click();
-    });
-    expect(area().value).toBe("");
-    expect(getExtras(fork2.key).pastes.map((entry) => entry.content)).toEqual([cardA, cardB]);
-    expect(removeBtn(0).disabled).toBe(false);
   });
 });

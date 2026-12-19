@@ -2,7 +2,7 @@
 export const feishuTools = [
   {
     name: "feishu_read",
-    description: "调用飞书开放平台只读接口（GET）。path 形如 /open-apis/docx/v1/documents/{document_id}/raw_content；params 为查询参数；as=user 表示以主人身份调用（需要主人已完成授权）。",
+    description: "调用飞书开放平台只读接口（GET）。path 形如 /open-apis/docx/v1/documents/{document_id}/raw_content；params 为查询参数；as=user 表示以主人身份调用（需要主人已完成授权）。读取消息图片时传 path=/open-apis/im/v1/messages/{message_id}/resources/{image_key}、params={type:'image'}，会自动保存为附件并返回 attachmentId、url 与图片内容，可直接用于 todo.save(attachmentIds) 或 cli.send(attachmentIds)。",
     inputSchema: {
       type: "object",
       properties: { path: { type: "string" }, params: { type: "object", additionalProperties: true }, as: { type: "string", enum: ["bot", "user"] } },

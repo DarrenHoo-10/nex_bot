@@ -3312,9 +3312,7 @@ describe("fork", () => {
     expect([...container.querySelectorAll("[role=alert]")].map((entry) => entry.textContent)).toContain("电脑端版本过旧，无法分支");
   });
 
-  it("offers one-click fork takeover for an externally opened Codex Desktop session and delivers the draft", async () => {
-    fixture.branchSession.mockResolvedValue({ id: "row-takeover", parentId: "row-main", version: 1 });
-    fixture.startSession.mockResolvedValue({ key: "dev1:codex:f9" });
+  it("hides any fork-takeover prompt on externally opened sessions, delivers directly when reachable, and preserves draft on rejection without auto-forking", async () => {
     const desktopCodex = session({
       key: "dev1:codex:s1",
       engine: "codex",
@@ -3322,22 +3320,43 @@ describe("fork", () => {
       liveIn: "desktop",
       terminal: undefined,
     });
+    const rejection = "会话正在电脑其他窗口打开，关闭后可继续";
+    fixture.sendMessage
+      .mockRejectedValueOnce(new CliApiError(rejection, "not_in_terminal", 409, rejection))
+      .mockResolvedValueOnce({ turn: 1, started: true });
     await mount({ devices: [device()], sessions: [desktopCodex] }, desktopCodex.key);
-    expect(container.querySelector(".na-takeover-text")?.textContent).toBe("在 Codex 桌面应用中打开");
-    const input = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
-    await typeText(input, "我想把回读功能独立评估一下");
-    await click(button("分叉接管"));
-    await flush();
-    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "codex", "D:\\work\\alpha", {
-      parentId: "row-takeover",
-      forkFrom: "dev1:codex:s1",
+
+    // No fork/takeover prompt on open or after a live refresh.
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "list.delta", upserts: [desktopCodex], removes: [] });
     });
-    expect(fixture.sendMessage).toHaveBeenCalledWith(
-      "dev1:codex:f9",
-      "我想把回读功能独立评估一下",
-      expect.objectContaining({ delivery: "send" }),
-    );
-    expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:codex:f9");
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
+
+    const input = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
+    await typeText(input, "保留原会话发送");
+    await click(button("发送"));
+    await flush();
+
+    // Rejection surfaces accurate feedback, keeps draft, and never auto-forks.
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(1, desktopCodex.key, "保留原会话发送", undefined);
+    expect(fixture.branchSession).not.toHaveBeenCalled();
+    expect(fixture.startSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")?.textContent).toBe(rejection);
+    expect(input.value).toBe("保留原会话发送");
+
+    // Once the original session accepts delivery, sending delivers straight to it without forking.
+    await click(button("发送"));
+    await flush();
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(2, desktopCodex.key, "保留原会话发送", undefined);
+    expect(fixture.branchSession).not.toHaveBeenCalled();
+    expect(fixture.startSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")).toBeNull();
+    expect(input.value).toBe("");
+    expect(localStorage.getItem("nexbot.cliSelected")).toBe(desktopCodex.key);
   });
 });
 

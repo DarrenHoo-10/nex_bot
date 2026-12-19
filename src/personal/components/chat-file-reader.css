@@ -15,7 +15,7 @@
   --na-line: var(--border);
   --na-inset: var(--secondary);
 }
-.rk-workspace .markdown .file-ref { display: inline; font: inherit; padding: 0; border: none; background: transparent; color: var(--link); text-align: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; overflow-wrap: anywhere; }
+.rk-workspace .markdown .file-ref { display: inline; font: inherit; padding: 0; border: none; background: transparent; color: var(--link); text-align: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .rk-workspace .markdown .file-ref code { color: inherit; }
 .chat-file-reader > header, .file-reader-notes-head, .file-reader-notes article {
   display: flex; align-items: center; gap: 10px;

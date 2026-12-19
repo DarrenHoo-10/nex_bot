@@ -17,11 +17,21 @@ public struct CliForkPoint: Encodable, Sendable, Hashable {
 public struct CliContinueResult: Sendable, Decodable {
     public let key: CliSessionKey
     public let pendingHandoff: Bool?
+
+    public init(key: CliSessionKey, pendingHandoff: Bool? = nil) {
+        self.key = key
+        self.pendingHandoff = pendingHandoff
+    }
 }
 
 public struct CliMaterializeResult: Sendable, Decodable {
     public let key: CliSessionKey
     public let permissions: CliPermissionMode?
+
+    public init(key: CliSessionKey, permissions: CliPermissionMode? = nil) {
+        self.key = key
+        self.permissions = permissions
+    }
 }
 
 private struct CliContinueBody: Encodable { let key: String; let effort: String?; let model: String?; var permissions: String? = nil; var accountId: String? = nil }

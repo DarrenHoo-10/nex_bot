@@ -26,9 +26,10 @@ export function SelectionBar({ root, onQuote }: {
       // after the browser settles the selection of this gesture
       frame = requestAnimationFrame(() => {
         const selection = document.getSelection();
-        const text = selection?.toString().trim() ?? "";
-        if (!selection || selection.isCollapsed || !selection.rangeCount || !text) return;
+        if (!selection || selection.isCollapsed || !selection.rangeCount) return;
         const range = selection.getRangeAt(0);
+        const text = (range.toString() || selection.toString()).trim();
+        if (!text) return;
         const element = (node: Node) => node instanceof Element ? node : node.parentElement;
         const start = element(range.startContainer)?.closest(".message .bubble"), end = element(range.endContainer)?.closest(".message .bubble");
         const message = start?.closest<HTMLElement>("[data-message-id]");

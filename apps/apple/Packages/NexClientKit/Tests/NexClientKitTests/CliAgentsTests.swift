@@ -648,6 +648,99 @@ final class CliAgentsTests: XCTestCase {
         codexApp.sendVia = "inbox"
         XCTAssertEqual(CliSessions.composerMode(codexApp), .send(running: false))
         XCTAssertFalse(CliSessions.canAttach(codexApp))
+        XCTAssertFalse(CliSessions.canAttach(cliSession(terminal: "")))
+        XCTAssertEqual(CliSessions.composerMode(cliSession(terminal: "")), .blocked(hint: "在电脑上运行"))
+    }
+
+    func testSendStrategyAndDirectDeliveryContract() async throws {
+        // Deliverable managed / channel sessions use workbench send or queue.
+        let managed = cliSession(state: .idle)
+        XCTAssertEqual(CliSessions.sendStrategy(for: managed, queued: false, compactBlocks: false), .workbenchSend)
+        XCTAssertEqual(CliSessions.sendStrategy(for: managed, queued: true, compactBlocks: false), .workbenchQueue)
+        XCTAssertEqual(CliSessions.sendStrategy(for: managed, queued: false, compactBlocks: true), .workbenchQueue)
+
+        for (engine, via, liveIn) in [
+            (CliEngine.claude, "inbox", CliLiveIn.desktop),
+            (CliEngine.codex, "inbox", CliLiveIn.desktop),
+            (CliEngine.codex, "daemon", CliLiveIn.terminal),
+            (CliEngine.agy, "acp", CliLiveIn.background),
+            (CliEngine.zcode, "host", CliLiveIn.background),
+        ] {
+            var routed = cliSession(state: .running, liveIn: liveIn, terminal: nil, engine: engine)
+            routed.sendVia = via
+            XCTAssertEqual(CliSessions.sendStrategy(for: routed, queued: false, compactBlocks: false), .workbenchSend)
+            XCTAssertEqual(CliSessions.sendStrategy(for: routed, queued: true, compactBlocks: false), .workbenchQueue)
+        }
+
+        // Stopped sessions auto-continue before sending, so they stay on the workbench path.
+        XCTAssertEqual(CliSessions.sendStrategy(for: cliSession(state: .stopped, terminal: nil), queued: false, compactBlocks: false), .workbenchSend)
+        var stoppedUnknown = cliSession(state: .stopped, terminal: nil); stoppedUnknown.writerUnknown = true
+        XCTAssertEqual(CliSessions.sendStrategy(for: stoppedUnknown, queued: false, compactBlocks: false), .workbenchSend)
+
+        // Blocked non-stopped sessions (offline, external desktop/terminal without channel, empty terminal, launch placeholder)
+        // must send directly without outbox contract even if compactBlocks/queued are set.
+        let blockedCases: [CliSession] = [
+            cliSession(online: false, state: .idle),
+            cliSession(online: false, state: .running),
+            cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .claude),
+            cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .codex),
+            cliSession(state: .running, liveIn: .desktop, terminal: nil, engine: .zcode),
+            cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .agy),
+            cliSession(state: .idle, liveIn: .terminal, terminal: nil, engine: .codex),
+            cliSession(state: .idle, liveIn: .nexbot, terminal: ""),
+            CliLaunches.row(CliLaunches.make(CliLaunchRequest(deviceId: "d1", engine: .codex, cwd: "/work"), now: 1)),
+        ]
+        for blocked in blockedCases {
+            XCTAssertEqual(CliSessions.sendStrategy(for: blocked, queued: false, compactBlocks: false), .direct, blocked.key)
+            XCTAssertEqual(CliSessions.sendStrategy(for: blocked, queued: true, compactBlocks: true), .direct, blocked.key)
+        }
+
+        // Direct cliSend omits delivery/clientMessageId/requestId so Core runs hub.send directly and surfaces rejections.
+        let core = StubCore()
+        var attempt = 0
+        core.handle { req in
+            guard req.method == "POST", req.path == "/api/cli-agents/send" else {
+                return .json(["error": "unhandled"], status: 404)
+            }
+            attempt += 1
+            switch attempt {
+            case 1:
+                return .json(["turn": 1, "started": true])
+            case 2:
+                return .json(["error": "会话正在电脑其他窗口打开，关闭后可继续", "code": "not_in_terminal"], status: 409)
+            default:
+                return .json(["messageId": "m-fail", "status": "failed", "queued": true])
+            }
+        }
+        let client = core.client(token: "tok")
+
+        let ok = try await client.cliSend(key: "d1:codex:s1", text: "直投消息")
+        XCTAssertTrue(ok.dispatched)
+        let firstBody = try XCTUnwrap(core.recorded("/api/cli-agents/send").first?.json)
+        XCTAssertEqual(firstBody["key"] as? String, "d1:codex:s1")
+        XCTAssertEqual(firstBody["text"] as? String, "直投消息")
+        XCTAssertNil(firstBody["delivery"])
+        XCTAssertNil(firstBody["clientMessageId"])
+        XCTAssertNil(firstBody["requestId"])
+
+        do {
+            _ = try await client.cliSend(key: "d1:codex:s1", text: "失败保留")
+            XCTFail("expected direct send rejection")
+        } catch {
+            let err = CoreError.wrap(error)
+            XCTAssertEqual(err.code, "not_in_terminal")
+            XCTAssertEqual(err.status, 409)
+            XCTAssertEqual(CliErrorText.text(for: err), "会话正在电脑其他窗口打开，关闭后可继续")
+        }
+
+        let wb = try await client.cliSend(key: "d1:claude:s1", text: "工作台发送", clientMessageId: "c1", requestId: "r1")
+        XCTAssertFalse(wb.dispatched)
+        XCTAssertFalse(wb.enqueued)
+        XCTAssertEqual(wb.messageId, "m-fail")
+        let thirdBody = try XCTUnwrap(core.recorded("/api/cli-agents/send").last?.json)
+        XCTAssertEqual(thirdBody["delivery"] as? String, "send")
+        XCTAssertEqual(thirdBody["clientMessageId"] as? String, "c1")
+        XCTAssertEqual(thirdBody["requestId"] as? String, "r1")
     }
 
     func testDeviceBlockerAndRecentFolders() {
