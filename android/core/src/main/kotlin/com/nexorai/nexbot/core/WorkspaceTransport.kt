@@ -14,7 +14,13 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 
 /** The bundled workspace can call only the signed-in Core's API, never a supplied host. */
-class WorkspaceTransport(private val origin: String, private val token: () -> String?, private val http: OkHttpClient = CoreClient.defaultHttp()) {
+class WorkspaceTransport(
+    private val origin: String,
+    private val token: () -> String?,
+    private val http: OkHttpClient = CoreClient.defaultHttp(),
+    private val storageGeneration: () -> Long = { 0L },
+    private val expectedStorageGeneration: Long = storageGeneration(),
+) {
     data class Reply(val status: Int, val body: ByteArray, val contentType: String = "")
     data class MediaStream(
         val status: Int,
@@ -148,35 +154,73 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         return MediaStream(response.code, response.header("Content-Type").orEmpty(), headers, closingStream)
     }
 
+    private fun isStorageGenerationCurrent(expectedGeneration: Long = expectedStorageGeneration): Boolean =
+        storageGeneration() == expectedGeneration && token()?.isNotBlank() == true
+
+    private fun writeCacheFile(
+        directory: File,
+        prefix: String,
+        fileName: String,
+        bytes: ByteArray,
+        expectedGeneration: Long = expectedStorageGeneration,
+    ) {
+        if (!isStorageGenerationCurrent(expectedGeneration)) return
+        val target = File(directory, fileName)
+        runCatching {
+            if (!isStorageGenerationCurrent(expectedGeneration)) return
+            directory.mkdirs()
+            if (!isStorageGenerationCurrent(expectedGeneration)) {
+                directory.deleteRecursively()
+                return
+            }
+            val tmp = File.createTempFile(prefix, ".tmp", directory)
+            try {
+                tmp.writeBytes(bytes)
+                if (!isStorageGenerationCurrent(expectedGeneration)) {
+                    tmp.delete()
+                    directory.deleteRecursively()
+                    return
+                }
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                if (!isStorageGenerationCurrent(expectedGeneration)) {
+                    target.delete()
+                    directory.deleteRecursively()
+                }
+            } finally {
+                tmp.delete()
+            }
+        }
+    }
+
     /** Returns an already cached image preview without touching the network. */
     fun cachedImageOnly(path: String, directory: File): Reply? {
         val cli = isCliImage(path)
         if (!cli && !attachmentPreview.matches(path)) return null
         val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
+        if (storageGeneration() != expectedStorageGeneration) throw IOException("登录已失效")
         val id = (if (cli) "cli-" else "chat-") + path.substringAfterLast('/')
         for ((mime, ext) in imageTypes) {
             val cached = File(directory, "$id.$ext")
             if (cached.isFile) {
                 val bytes = cached.readBytes()
-                if (token() != bearer) throw IOException("登录已失效")
+                if (token() != bearer || storageGeneration() != expectedStorageGeneration) throw IOException("登录已失效")
                 return Reply(200, bytes, mime)
             }
         }
         return null
     }
 
-    fun saveCachedImage(path: String, directory: File, mime: String, bytes: ByteArray) {
+    fun saveCachedImage(
+        path: String,
+        directory: File,
+        mime: String,
+        bytes: ByteArray,
+        expectedGeneration: Long = expectedStorageGeneration,
+    ) {
         val ext = imageTypes[mime.substringBefore(';').trim()] ?: return
         if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) return
         val id = (if (isCliImage(path)) "cli-" else "chat-") + path.substringAfterLast('/')
-        runCatching {
-            directory.mkdirs()
-            val tmp = File.createTempFile("image-", ".tmp", directory)
-            try {
-                tmp.writeBytes(bytes)
-                Files.move(tmp.toPath(), File(directory, "$id.$ext").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } finally { tmp.delete() }
-        }
+        writeCacheFile(directory, "image-", "$id.$ext", bytes, expectedGeneration)
     }
 
     /** The WebView's synthetic origin already isolates this directory by account and server. */
@@ -184,7 +228,10 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         val cli = isCliImage(path)
         require(cli || attachmentPreview.matches(path))
         val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
-        fun checkSession() { if (token() != bearer) throw IOException("登录已失效") }
+        fun checkSession() {
+            if (token() != bearer || storageGeneration() != expectedStorageGeneration) throw IOException("登录已失效")
+        }
+        checkSession()
         val id = (if (cli) "cli-" else "chat-") + path.substringAfterLast('/')
         for ((mime, ext) in imageTypes) {
             val cached = File(directory, "$id.$ext")
@@ -199,14 +246,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         checkSession()
         val ext = imageTypes[reply.contentType.substringBefore(';')]
         if (reply.status != 200 || ext == null || reply.body.isEmpty()) throw IOException("图片加载失败")
-        runCatching {
-            directory.mkdirs()
-            val tmp = File.createTempFile("image-", ".tmp", directory)
-            try {
-                tmp.writeBytes(reply.body)
-                Files.move(tmp.toPath(), File(directory, "$id.$ext").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } finally { tmp.delete() }
-        }
+        writeCacheFile(directory, "image-", "$id.$ext", reply.body)
         return reply
     }
 
@@ -214,7 +254,10 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
     fun botAvatar(path: String, directory: File): Reply {
         require(isBotAvatar(path))
         val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
-        fun checkSession() { if (token() != bearer) throw IOException("登录已失效") }
+        fun checkSession() {
+            if (token() != bearer || storageGeneration() != expectedStorageGeneration) throw IOException("登录已失效")
+        }
+        checkSession()
         val id = "avatar-" + path.substringAfterLast('/')
         for ((mime, ext) in imageTypes) {
             val cached = File(directory, "$id.$ext")
@@ -230,14 +273,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         if (reply.status != 200 || ext == null || reply.body.isEmpty() || reply.body.size > 10 * 1024 * 1024) {
             throw IOException("头像加载失败")
         }
-        runCatching {
-            directory.mkdirs()
-            val tmp = File.createTempFile("avatar-", ".tmp", directory)
-            try {
-                tmp.writeBytes(reply.body)
-                Files.move(tmp.toPath(), File(directory, "$id.$ext").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } finally { tmp.delete() }
-        }
+        writeCacheFile(directory, "avatar-", "$id.$ext", reply.body)
         return reply
     }
 

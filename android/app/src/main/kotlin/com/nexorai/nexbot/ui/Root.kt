@@ -2,7 +2,9 @@ package com.nexorai.nexbot.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -13,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nexorai.nexbot.data.StoredConnection
@@ -24,6 +27,7 @@ private data class RootProjection(
     val phase: Repository.Phase,
     val connection: StoredConnection?,
     val selectedBotId: String?,
+    val startingError: String?,
 )
 
 private data class LoginProjection(
@@ -43,6 +47,7 @@ private fun Repository.UiState.toRootProjection(): RootProjection = RootProjecti
     phase = phase,
     connection = connection,
     selectedBotId = selectedBotId,
+    startingError = if (phase == Repository.Phase.Starting) error else null,
 )
 
 private fun Repository.UiState.toLoginProjection(): LoginProjection = LoginProjection(
@@ -68,7 +73,7 @@ fun NexBotRoot(repository: Repository) {
     NexTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             when (root.phase) {
-                Repository.Phase.Starting -> StartingScreen()
+                Repository.Phase.Starting -> StartingScreen(error = root.startingError, onRetry = repository::retry)
                 Repository.Phase.Login -> LoginRoute(repository)
                 Repository.Phase.Ready -> {
                     val workspaceState = remember(root) {
@@ -121,18 +126,29 @@ private fun LoginRoute(repository: Repository) {
 }
 
 @Composable
-private fun StartingScreen() {
+private fun StartingScreen(error: String?, onRetry: () -> Unit) {
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        CircularProgressIndicator()
-        Text(
-            "正在连接你的 Agent…",
-            modifier = Modifier.padding(top = 16.dp),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (error == null) {
+            CircularProgressIndicator()
+            Text(
+                "正在连接你的 Agent…",
+                modifier = Modifier.padding(top = 16.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Text(
+                error,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(16.dp))
+            NexButton("重试", onClick = onRetry)
+        }
     }
 }

@@ -33,6 +33,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -136,8 +137,18 @@ class Repository(
     private val syncLock = Any()
     private val persistenceLock = Any()
     @Volatile private var persistenceGeneration = 0L
+    private val workspaceStorageGeneration = AtomicLong(0L)
     private val cleanupLock = Any()
     private var pendingCleanupJob: Job? = null
+    private val workspaceLock = Any()
+    private var activeWorkspaceTeardown: (suspend () -> Unit)? = null
+    private var bootstrapJob: Job? = null
+    private val bootstrapWake = Channel<Unit>(Channel.CONFLATED)
+    private data class SessionOwnership(
+        val client: CoreClient,
+        val connection: StoredConnection,
+        val generation: Long,
+    )
     private data class History(val messages: List<MessageRow>, val hasMore: Boolean)
     private val localHistory = LinkedHashMap<String, History>()
 
@@ -160,7 +171,7 @@ class Repository(
     private var snapshotDemandSeq = 0L
     private var snapshotFailureCount = 0
     private var snapshotRetryAt = 0L
-    private var syncGeneration = 0L
+    @Volatile private var syncGeneration = 0L
     private var scheduleToken = 0L
     private var pendingRevision: Long? = null
     private var pendingCursor: Long? = null
@@ -195,7 +206,7 @@ class Repository(
         if (started) return
         started = true
         if (background) foreground = false
-        scope.launch { bootstrap() }
+        bootstrapJob = scope.launch { bootstrap() }
     }
 
     // ---- session ---------------------------------------------------------
@@ -206,30 +217,53 @@ class Repository(
             _state.update { it.copy(phase = Phase.Login) }
             return
         }
-        _state.update { it.copy(connection = saved, phase = Phase.Starting) }
+        _state.update { it.copy(connection = saved, phase = Phase.Starting, error = null) }
         if (clock() >= saved.expiresAt) {
-            expire(saved, "登录已过期，请重新登录")
+            expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
             return
         }
         val core = clientFactory(saved.origin).also { it.useToken(saved.token) }
-        // The OS can start the accessibility service before the network is available.
-        // A background startup must not discard the saved login on a transient failure.
         var retry = 1_000L
         var resumed: ResumedSession? = null
+        var definiteInvalidation = false
         while (clock() < saved.expiresAt) {
+            val current = _state.value
+            if (current.phase != Phase.Starting || current.connection != saved) return
             try {
                 resumed = core.resume(saved.token)
                 break
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (foreground || (failure is CoreException && failure.status in listOf(401, 403))) break
-                delay(retry)
+                if (failure is CoreException && failure.status in listOf(401, 403)) {
+                    definiteInvalidation = true
+                    break
+                }
+                // Transient network or 5xx failure: preserve credentials and local workspace data,
+                // keep the starting screen recoverable, and retry with backoff or immediate wake.
+                _state.update {
+                    if (it.phase == Phase.Starting && it.connection == saved) {
+                        it.copy(connected = false, error = failure.message ?: "无法连接 Core，正在重试…")
+                    } else it
+                }
+                val remaining = (saved.expiresAt - clock()).coerceAtLeast(0L)
+                if (remaining == 0L) break
+                withTimeoutOrNull(minOf(retry, remaining)) { bootstrapWake.receive() }
                 retry = (retry * 2).coerceAtMost(15_000)
             }
         }
-        if (resumed == null || !resumed.authenticated || resumed.coreId != saved.publicCoreId) {
-            expire(saved, null)
+        if (definiteInvalidation) {
+            expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
+            return
+        }
+        if (resumed == null) {
+            if (clock() >= saved.expiresAt) {
+                expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
+            }
+            return
+        }
+        if (!resumed.authenticated || resumed.coreId != saved.publicCoreId) {
+            expire(saved, null, expectedStartingConnection = saved)
             return
         }
         awaitWorkspaceCleanup()
@@ -243,13 +277,13 @@ class Repository(
                     persistenceGeneration++
                     store.save(renewed)
                     client = core
-                    _state.update { it.copy(connection = renewed, phase = Phase.Ready) }
+                    _state.update { it.copy(connection = renewed, phase = Phase.Ready, error = null) }
                     true
                 }
             }
         }
         if (!committed) return
-        enterReady()
+        enterReady(core)
     }
 
     fun login(originInput: String, account: String, password: String) {
@@ -549,7 +583,7 @@ class Repository(
         }
         pendingSms = null
         dropChoice()
-        enterReady()
+        enterReady(prepared.core)
     }
 
     /** One login step with the screen busy; a refusal is shown as Core worded it. */
@@ -605,22 +639,47 @@ class Repository(
         // Drop local authority immediately. The old client's network request must
         // never clear a new login if it finishes late.
         val previous = client
-        val ended = _state.value.connection
-        expire(clearedConnection(ended), null, endedForCleanup = ended)
+        expire(connection = null, message = null, clearAccount = true)
         if (previous != null) scope.launch { runCatching { previous.logout() } }
     }
 
-    private suspend fun enterReady() {
+    private suspend fun enterReady(expectedClient: CoreClient) {
+        if (client !== expectedClient) return
         synchronized(syncLock) { syncGeneration++ }
-        _state.update { it.copy(connected = false, error = null) }
+        _state.update {
+            if (client === expectedClient) it.copy(connected = false, error = null) else it
+        }
         if (foreground) {
             reload(forceSnapshot = true)
+            if (client !== expectedClient) return
             startStream()
         }
+        if (client !== expectedClient) return
         startPolling()
         pendingBotId?.let { botId ->
-            pendingBotId = null
-            _state.update { it.copy(selectedBotId = botId) }
+            if (client === expectedClient) {
+                pendingBotId = null
+                _state.update { it.copy(selectedBotId = botId) }
+            }
+        }
+    }
+
+    private fun captureOwnership(): SessionOwnership? = synchronized(persistenceLock) {
+        val activeClient = client ?: return@synchronized null
+        val current = _state.value
+        val activeConnection = current.connection ?: return@synchronized null
+        if (current.phase != Phase.Ready) return@synchronized null
+        SessionOwnership(activeClient, activeConnection, persistenceGeneration)
+    }
+
+    fun currentWorkspaceStorageGeneration(): Long = workspaceStorageGeneration.get()
+
+    internal fun registerActiveWorkspace(teardown: suspend () -> Unit): () -> Unit {
+        synchronized(workspaceLock) { activeWorkspaceTeardown = teardown }
+        return {
+            synchronized(workspaceLock) {
+                if (activeWorkspaceTeardown === teardown) activeWorkspaceTeardown = null
+            }
         }
     }
 
@@ -631,10 +690,12 @@ class Repository(
         val namespaces = connection?.let(::workspaceCleanupNamespaces).orEmpty()
         if (namespaces.isEmpty()) return
         val webOrigins = namespaces.map(::workspaceWebOrigin)
+        val teardown = synchronized(workspaceLock) { activeWorkspaceTeardown.also { activeWorkspaceTeardown = null } }
         val job = synchronized(cleanupLock) {
             val previous = pendingCleanupJob
             scope.launch(start = CoroutineStart.LAZY) {
                 previous?.join()
+                if (teardown != null) runCatching { teardown() }
                 runCatching { onClearWorkspaceData(namespaces, webOrigins) }
             }.also { pendingCleanupJob = it }
         }
@@ -681,9 +742,32 @@ class Repository(
         connection: StoredConnection?,
         message: String?,
         endedForCleanup: StoredConnection? = null,
-    ) {
-        val cleanupTarget = endedForCleanup ?: connection ?: _state.value.connection
-        client = null
+        clearAccount: Boolean = false,
+        expectedClient: CoreClient? = null,
+        expectedSessionId: String? = null,
+        expectedGeneration: Long? = null,
+        expectedStartingConnection: StoredConnection? = null,
+    ): Boolean {
+        val cleanupTarget = synchronized(persistenceLock) {
+            val current = _state.value
+            val active = current.connection
+            if (expectedClient != null && client !== expectedClient) return false
+            if (expectedSessionId != null && active?.sessionId != expectedSessionId) return false
+            if (expectedGeneration != null && persistenceGeneration != expectedGeneration) return false
+            if (expectedStartingConnection != null &&
+                (current.phase != Phase.Starting || active != expectedStartingConnection)
+            ) {
+                return false
+            }
+            val target = endedForCleanup ?: active ?: connection
+            persistenceGeneration++
+            workspaceStorageGeneration.incrementAndGet()
+            client = null
+            val sanitized = if (clearAccount) clearedConnection(target) else (connection ?: active)?.copy(token = "", sessionId = "")
+            _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
+            store.clear()
+            target
+        }
         synchronized(syncLock) {
             loadedSync = null
             localHistory.clear()
@@ -691,15 +775,10 @@ class Repository(
             selectedSeq = 0
             syncGeneration++
         }
-        val sanitized = connection?.copy(token = "", sessionId = "")
-        synchronized(persistenceLock) {
-            persistenceGeneration++
-            _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
-            store.clear()
-        }
         scheduleWorkspaceCleanup(cleanupTarget)
         onSessionEnd()
         stopLive()
+        return true
     }
 
     // ---- screen actions --------------------------------------------------
@@ -716,7 +795,13 @@ class Repository(
 
     fun workspaceTransport(): com.nexorai.nexbot.core.WorkspaceTransport {
         val saved = requireNotNull(_state.value.connection)
-        return com.nexorai.nexbot.core.WorkspaceTransport(saved.origin, { workspaceToken(saved) })
+        val expectedStorageGen = workspaceStorageGeneration.get()
+        return com.nexorai.nexbot.core.WorkspaceTransport(
+            origin = saved.origin,
+            token = { workspaceToken(saved) },
+            storageGeneration = { workspaceStorageGeneration.get() },
+            expectedStorageGeneration = expectedStorageGen,
+        )
     }
 
     /** Agent mode stream relay with the same bearer rule as [workspaceTransport]. */
@@ -728,8 +813,7 @@ class Repository(
     fun workspaceEvents(cursor: String?, query: String) = requireNotNull(client).events(cursor, query)
 
     fun forgetWorkspace() {
-        val ended = _state.value.connection
-        expire(clearedConnection(ended), null, endedForCleanup = ended)
+        expire(connection = null, message = null, clearAccount = true)
     }
 
     fun selectBot(botId: String) {
@@ -908,6 +992,10 @@ class Repository(
     }
 
     fun retry() {
+        if (_state.value.phase == Phase.Starting) {
+            bootstrapWake.trySend(Unit)
+            return
+        }
         requestReload(forceSnapshot = true, immediate = true)
     }
 
@@ -915,12 +1003,15 @@ class Repository(
         foreground = value
         if (value) {
             backgroundJob?.cancel()
-            if (_state.value.phase == Phase.Ready) {
-                if (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true) startStream()
-                val hasPendingSnapshot = synchronized(syncLock) { snapshotWanted }
-                if (hasPendingSnapshot) requestReload(forceSnapshot = true, immediate = true)
+            when (_state.value.phase) {
+                Phase.Starting -> bootstrapWake.trySend(Unit)
+                Phase.Ready -> {
+                    if (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true) startStream()
+                    val hasPendingSnapshot = synchronized(syncLock) { snapshotWanted }
+                    if (hasPendingSnapshot) requestReload(forceSnapshot = true, immediate = true)
+                }
+                Phase.Login -> resumeLogin()
             }
-            if (_state.value.phase == Phase.Login) resumeLogin()
             return
         }
         val pendingToPause = synchronized(syncLock) {
@@ -943,6 +1034,8 @@ class Repository(
     }
 
     fun close() {
+        bootstrapJob?.cancel()
+        bootstrapJob = null
         stopLive()
     }
 
@@ -1084,7 +1177,8 @@ class Repository(
         fromScheduler: Boolean = false,
         expectedScheduleToken: Long = 0L,
     ) {
-        val core = client ?: return
+        val snapshotOwner = captureOwnership() ?: return
+        val core = snapshotOwner.client
         var jobToCancel: Job? = null
         var deferJobToStart: Job? = null
         var shouldFetch = false
@@ -1148,7 +1242,14 @@ class Repository(
             var forceRescheduleAfter = false
             try {
                 val snapshot = core.workspaceStatus()
-                val outcome = commitSnapshot(core, snapshot, startedGen, startedDemand)
+                val outcome = commitSnapshot(
+                    expectedClient = core,
+                    expectedOrigin = snapshotOwner.connection.origin,
+                    expectedSessionId = snapshotOwner.connection.sessionId,
+                    next = snapshot,
+                    startedGen = startedGen,
+                    startedDemand = startedDemand,
+                )
                 if (outcome.replaced) {
                     if (client === core) forceRescheduleAfter = true
                     return
@@ -1173,15 +1274,21 @@ class Repository(
                 throw cancelled
             } catch (failure: CoreException) {
                 if (failure.status == 401) {
-                    expire(_state.value.connection, "登录已过期，请重新登录")
+                    expire(
+                        connection = snapshotOwner.connection,
+                        message = "登录已过期，请重新登录",
+                        expectedClient = snapshotOwner.client,
+                        expectedSessionId = snapshotOwner.connection.sessionId,
+                        expectedGeneration = snapshotOwner.generation,
+                    )
                     return
                 }
-                markLost(failure.message)
+                if (client === core) markLost(failure.message)
                 forceRescheduleAfter = synchronized(syncLock) {
                     if (client === core) recordSnapshotFailureLocked(startedDemand) else false
                 }
             } catch (failure: Exception) {
-                markLost(failure.message)
+                if (client === core) markLost(failure.message)
                 forceRescheduleAfter = synchronized(syncLock) {
                     if (client === core) recordSnapshotFailureLocked(startedDemand) else false
                 }
@@ -1201,6 +1308,7 @@ class Repository(
                 if (shouldScheduleFollowUp) schedulePendingReload()
             }
         }
+        val feedOwner = captureOwnership()?.takeIf { it.client === core } ?: return
         val botId = _state.value.selectedBotId ?: return
         if (!nativeChatVisible) return
         val after = selectedSeq
@@ -1221,12 +1329,18 @@ class Repository(
             throw cancelled
         } catch (failure: CoreException) {
             if (failure.status == 401) {
-                expire(_state.value.connection, "登录已过期，请重新登录")
+                expire(
+                    connection = feedOwner.connection,
+                    message = "登录已过期，请重新登录",
+                    expectedClient = feedOwner.client,
+                    expectedSessionId = feedOwner.connection.sessionId,
+                    expectedGeneration = feedOwner.generation,
+                )
                 return
             }
-            markLost(failure.message)
+            if (client === core) markLost(failure.message)
         } catch (failure: Exception) {
-            markLost(failure.message)
+            if (client === core) markLost(failure.message)
         }
     }
 
@@ -1255,63 +1369,81 @@ class Repository(
 
     private fun commitSnapshot(
         expectedClient: CoreClient,
+        expectedOrigin: String,
+        expectedSessionId: String,
         next: CoreState,
         startedGen: Long,
         startedDemand: Long,
-    ): SnapshotOutcome = synchronized(syncLock) {
-        if (client !== expectedClient || startedGen != syncGeneration) {
-            return@synchronized SnapshotOutcome(applied = false, replaced = true)
+    ): SnapshotOutcome {
+        val invalid: Boolean
+        synchronized(syncLock) {
+            if (client !== expectedClient || startedGen != syncGeneration) {
+                return SnapshotOutcome(applied = false, replaced = true)
+            }
+            val previousSync = loadedSync
+            invalid = previousSync != null && (
+                previousSync.coreId != next.sync.coreId ||
+                    previousSync.bootId != next.sync.bootId ||
+                    previousSync.privacyEpoch != next.sync.privacyEpoch
+                )
+            if (!invalid && previousSync != null && isStaleSync(next.sync, previousSync)) {
+                return SnapshotOutcome(applied = false, stale = true)
+            }
+            loadedSync = next.sync
+            lastSnapshotAt = clock()
+            snapshotFailureCount = 0
+            snapshotRetryAt = 0L
+            if (invalid) {
+                localHistory.clear()
+                selectedSeq = 0
+            }
+            if (snapshotDemandSeq == startedDemand) {
+                snapshotWanted = false
+                pendingCursor = null
+                pendingRevision = null
+            }
         }
-        val previousSync = loadedSync
-        val invalid = previousSync != null && (
-            previousSync.coreId != next.sync.coreId ||
-                previousSync.bootId != next.sync.bootId ||
-                previousSync.privacyEpoch != next.sync.privacyEpoch
+        return synchronized(persistenceLock) {
+            val previous = _state.value
+            val active = previous.connection
+            if (client !== expectedClient ||
+                startedGen != syncGeneration ||
+                previous.phase != Phase.Ready ||
+                active == null ||
+                active.origin != expectedOrigin ||
+                active.sessionId != expectedSessionId
+            ) {
+                return@synchronized SnapshotOutcome(applied = false, replaced = true)
+            }
+            val expectedPersistenceGen = persistenceGeneration
+            var connectionToSave: StoredConnection? = null
+            val connection = if (active.workspaceCoreId == next.sync.coreId) {
+                active
+            } else {
+                active.copy(workspaceCoreId = next.sync.coreId).also { connectionToSave = it }
+            }
+            _state.update {
+                it.copy(
+                    connection = connection,
+                    bots = next.bots,
+                    tasks = next.tasks,
+                    approvals = next.approvals,
+                    connected = true,
+                    error = null,
+                    messages = if (invalid) emptyList() else it.messages,
+                    streaming = if (invalid) emptyList() else it.streaming,
+                    hasMore = if (invalid) false else it.hasMore,
+                )
+            }
+            SnapshotOutcome(
+                applied = true,
+                invalid = invalid,
+                previousState = previous,
+                nextState = _state.value,
+                connectionToSave = connectionToSave,
+                persistenceGeneration = expectedPersistenceGen,
             )
-        if (!invalid && previousSync != null && isStaleSync(next.sync, previousSync)) {
-            return@synchronized SnapshotOutcome(applied = false, stale = true)
         }
-        val previous = _state.value
-        loadedSync = next.sync
-        lastSnapshotAt = clock()
-        snapshotFailureCount = 0
-        snapshotRetryAt = 0L
-        if (invalid) {
-            localHistory.clear()
-            selectedSeq = 0
-        }
-        if (snapshotDemandSeq == startedDemand) {
-            snapshotWanted = false
-            pendingCursor = null
-            pendingRevision = null
-        }
-        val expectedPersistenceGen = persistenceGeneration
-        var connectionToSave: StoredConnection? = null
-        val connection = previous.connection?.let { saved ->
-            if (saved.workspaceCoreId == next.sync.coreId) saved
-            else saved.copy(workspaceCoreId = next.sync.coreId).also { connectionToSave = it }
-        }
-        _state.update {
-            it.copy(
-                connection = connection,
-                bots = next.bots,
-                tasks = next.tasks,
-                approvals = next.approvals,
-                connected = true,
-                error = null,
-                messages = if (invalid) emptyList() else it.messages,
-                streaming = if (invalid) emptyList() else it.streaming,
-                hasMore = if (invalid) false else it.hasMore,
-            )
-        }
-        SnapshotOutcome(
-            applied = true,
-            invalid = invalid,
-            previousState = previous,
-            nextState = _state.value,
-            connectionToSave = connectionToSave,
-            persistenceGeneration = expectedPersistenceGen,
-        )
     }
 
     private fun matchesHistory(feed: MessageFeed): Boolean {
@@ -1413,15 +1545,18 @@ class Repository(
     }
 
     private fun startStream() {
-        val core = client ?: return
+        val initialOwner = captureOwnership() ?: return
+        val core = initialOwner.client
         streamJob?.cancel()
         lastStreamFrameAt = null
         streamJob = scope.launch {
             var attempt = 0
             android.util.Log.d("NexBotRepo", "stream starting cursor=$cursor")
             while (isActive && foreground) {
+                val streamOwner = captureOwnership()?.takeIf { it.client === core } ?: break
                 try {
                     core.events(cursor, "?incremental=1").collect { frame ->
+                        if (client !== core) return@collect
                         lastStreamFrameAt = clock()
                         when (frame) {
                             is LiveFrame.Change -> {
@@ -1433,26 +1568,38 @@ class Repository(
                             is LiveFrame.Unknown -> Unit
                         }
                     }
-                    if (!foreground) break
+                    if (!foreground || client !== core) break
                     android.util.Log.d("NexBotRepo", "stream ended, reconnecting")
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (stopped: StreamStopped) {
                     android.util.Log.d("NexBotRepo", "stream revoked")
-                    expire(_state.value.connection, "登录已过期，请重新登录")
+                    expire(
+                        connection = streamOwner.connection,
+                        message = "登录已过期，请重新登录",
+                        expectedClient = streamOwner.client,
+                        expectedSessionId = streamOwner.connection.sessionId,
+                    )
                     break
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: CoreException) {
                     android.util.Log.w("NexBotRepo", "stream refused ${failure.status}", failure)
                     if (failure.status == 401) {
-                        expire(_state.value.connection, "登录已过期，请重新登录")
+                        expire(
+                            connection = streamOwner.connection,
+                            message = "登录已过期，请重新登录",
+                            expectedClient = streamOwner.client,
+                            expectedSessionId = streamOwner.connection.sessionId,
+                            expectedGeneration = streamOwner.generation,
+                        )
                         break
                     }
+                    if (client !== core) break
                     markLost(failure.message)
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (failure: Exception) {
                     android.util.Log.w("NexBotRepo", "stream failed", failure)
-                    if (!foreground) break
+                    if (!foreground || client !== core) break
                     markLost(null)
                     delay(SyncPolicy.backoffMs(attempt++))
                 }
@@ -1474,11 +1621,12 @@ class Repository(
     }
 
     private fun refreshSessionIfNeeded() {
-        val connection = _state.value.connection ?: return
-        val expectedGeneration = persistenceGeneration
+        val owner = captureOwnership() ?: return
+        val connection = owner.connection
+        val expectedGeneration = owner.generation
+        val refreshing = owner.client
         if (refreshInFlight || connection.expiresAt <= refreshCeiling) return
         if (!SyncPolicy.shouldRefresh(clock(), connection.expiresAt)) return
-        val refreshing = client ?: return
         refreshInFlight = true
         scope.launch {
             try {
@@ -1514,7 +1662,15 @@ class Repository(
                     }
                 }
             } catch (failure: CoreException) {
-                if (client === refreshing && failure.status == 401) expire(connection, "登录已过期，请重新登录")
+                if (failure.status == 401) {
+                    expire(
+                        connection = connection,
+                        message = "登录已过期，请重新登录",
+                        expectedClient = refreshing,
+                        expectedSessionId = connection.sessionId,
+                        expectedGeneration = expectedGeneration,
+                    )
+                }
             } catch (_: Exception) {
                 // Keep the existing session; the stream will report a real loss.
             } finally {

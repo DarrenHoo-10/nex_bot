@@ -86,7 +86,9 @@ import com.nexorai.nexbot.sync.Repository
 import com.nexorai.nexbot.sync.workspaceNamespace
 import com.nexorai.nexbot.sync.workspaceWebOrigin
 import com.nexorai.nexbot.update.AppUpdater
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -96,10 +98,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
@@ -159,6 +164,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         state.selectedBotId?.let { workspace.selectBot(it) }
     }
     DisposableEffect(workspace, lifecycle) {
+        val unregisterWorkspace = repository.registerActiveWorkspace(workspace::teardownForCleanup)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> workspace.resume()
@@ -174,6 +180,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         }
         focusTree?.addOnWindowFocusChangeListener(focus)
         onDispose {
+            unregisterWorkspace()
             lifecycle.removeObserver(observer)
             if (focusTree?.isAlive == true) focusTree.removeOnWindowFocusChangeListener(focus)
             phoneAccess.dismissPicker()
@@ -240,8 +247,13 @@ internal class AndroidWorkspace(
     private val onRenderGone: (didCrash: Boolean, priority: Int) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(context, "workspace"))
+    private val storageGeneration = repository.currentWorkspaceStorageGeneration()
     private val transport = repository.workspaceTransport()
     private val imageDir = File(context.cacheDir, "cli-images/${Uri.parse(origin).host}")
+    private val diskWriteLock = Any()
+    private var activeDiskWrites = 0
+    private var diskWritesDrained: CompletableDeferred<Unit>? = null
+    @Volatile private var webDestroyed = false
     private val subscriptions = mutableMapOf<String, String>()
     private val streams = mutableMapOf<String, Job>()
     // Agent mode socket. The page owns reconnecting (see CliStreamRelay); this only
@@ -379,7 +391,8 @@ internal class AndroidWorkspace(
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
                     WorkspaceTransport.isCompactAttachment(path, uri.query)) {
                     return try {
-                        val reply = cachedImage(path)
+                        val reply = withTrackedDiskWrite { cachedImage(path) }
+                            ?: return response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
                         response(reply.status, reply.contentType, ByteArrayInputStream(reply.body))
                     } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
                 }
@@ -388,7 +401,7 @@ internal class AndroidWorkspace(
                     WorkspaceTransport.isCliImagePreview(path, uri.query)) {
                     return try {
                         if (rangeHeader.isNullOrBlank()) {
-                            transport.cachedImageOnly(path, imageDir)?.let { cached ->
+                            withTrackedDiskWrite { transport.cachedImageOnly(path, imageDir) }?.let { cached ->
                                 return response(cached.status, cached.contentType, ByteArrayInputStream(cached.body))
                             }
                         }
@@ -402,7 +415,9 @@ internal class AndroidWorkspace(
                             mediaResponse(media.status, mime, media.headers, media.stream)
                         } else if (media.status == 200 && mime.startsWith("image/")) {
                             val bytes = media.stream.use { it.readBytes() }
-                            transport.saveCachedImage(path, imageDir, mime, bytes)
+                            withTrackedDiskWrite {
+                                transport.saveCachedImage(path, imageDir, mime, bytes, storageGeneration)
+                            }
                             response(200, mime, ByteArrayInputStream(bytes))
                         } else {
                             media.stream.close()
@@ -439,7 +454,8 @@ internal class AndroidWorkspace(
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.host}" == origin &&
                     WorkspaceTransport.isBotAvatar(path)) {
                     return try {
-                        val reply = transport.botAvatar(path, imageDir)
+                        val reply = withTrackedDiskWrite { transport.botAvatar(path, imageDir) }
+                            ?: return response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
                         val mime = reply.contentType.substringBefore(';').trim()
                         if (reply.status == 200 && mime.startsWith("image/")) response(200, mime, ByteArrayInputStream(reply.body))
                         else response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
@@ -920,6 +936,55 @@ internal class AndroidWorkspace(
         val generation = relayId.substring(1, sep).toLongOrNull() ?: return null
         return generation to relayId.substring(sep + 1)
     }
+    private fun <T> withTrackedDiskWrite(block: () -> T): T? {
+        synchronized(diskWriteLock) {
+            if (closed || repository.currentWorkspaceStorageGeneration() != storageGeneration) return null
+            activeDiskWrites++
+        }
+        try {
+            return block()
+        } finally {
+            val waiter = synchronized(diskWriteLock) {
+                activeDiskWrites--
+                if (activeDiskWrites == 0) diskWritesDrained.also { diskWritesDrained = null } else null
+            }
+            waiter?.complete(Unit)
+        }
+    }
+
+    private suspend fun clearPageWebStorage() {
+        if (webDestroyed) return
+        runCatching { web.stopLoading() }
+        withTimeoutOrNull(1_000L) {
+            suspendCancellableCoroutine<Unit> { continuation ->
+                try {
+                    web.evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(_){}") {
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }
+                } catch (_: Throwable) {
+                    if (continuation.isActive) continuation.resume(Unit)
+                }
+            }
+        }
+        runCatching {
+            web.clearCache(true)
+            web.clearHistory()
+        }
+    }
+
+    suspend fun teardownForCleanup() {
+        withContext(Dispatchers.Main.immediate) {
+            closed = true
+            clearPageWebStorage()
+            scope.cancel()
+        }
+        val waiter = synchronized(diskWriteLock) {
+            if (activeDiskWrites == 0) null
+            else diskWritesDrained ?: CompletableDeferred<Unit>().also { diskWritesDrained = it }
+        }
+        if (waiter != null) withTimeoutOrNull(3_000L) { waiter.await() }
+    }
+
     private fun cachedImage(path: String): WorkspaceTransport.Reply {
         val directory = if (WorkspaceTransport.isCliImage(path)) imageDir else File(imageDir, "chat-${repository.imagePrivacyEpoch}")
         return transport.imagePreview(path, directory)
@@ -933,7 +998,9 @@ internal class AndroidWorkspace(
                     val route = path.substringBefore('?')
                     val query = path.substringAfter('?', "")
                     val compact = method == "GET" && (WorkspaceTransport.isCliImagePreview(route, query) || WorkspaceTransport.isCompactAttachment(route, query))
-                    val response = if (compact) cachedImage(route) else transport.request(path, method, body)
+                    val response = if (compact) {
+                        withTrackedDiskWrite { cachedImage(route) } ?: throw IOException("登录已失效")
+                    } else transport.request(path, method, body)
                     if (!isActivePort(generation, port)) return@withContext null
                     val preview = compact || (method == "GET" && WorkspaceTransport.isAttachmentPreview(route, query))
                     val mime = response.contentType.substringBefore(';').trim()
@@ -961,11 +1028,8 @@ internal class AndroidWorkspace(
             try {
                 when (name) {
                     "forget" -> {
-                        runCatching {
-                            web.evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(_){}", null)
-                            web.clearCache(true)
-                            web.clearHistory()
-                        }
+                        closed = true
+                        clearPageWebStorage()
                         repository.forgetWorkspace()
                     }
                     "copy" -> {
@@ -1363,6 +1427,13 @@ internal class AndroidWorkspace(
         previousPort?.let { runCatching { it.close() } }
         updater.stop()
         scope.cancel()
+        if (!webDestroyed && repository.currentWorkspaceStorageGeneration() != storageGeneration) {
+            runCatching {
+                web.clearCache(true)
+                web.clearHistory()
+            }
+        }
+        webDestroyed = true
         runCatching { (web.parent as? ViewGroup)?.removeView(web) }
         runCatching { web.resumeTimers() }
         runCatching { web.stopLoading() }

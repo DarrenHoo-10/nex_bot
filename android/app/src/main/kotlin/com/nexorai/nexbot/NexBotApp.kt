@@ -11,6 +11,7 @@ import com.nexorai.nexbot.data.PrefsConnectionStore
 import com.nexorai.nexbot.notifications.NotificationNotifier
 import com.nexorai.nexbot.sync.Repository
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,18 +53,24 @@ class NexBotApp : Application() {
                             storage.deleteAllData()
                         }
                     }
-                    withTimeoutOrNull(2_000L) {
-                        suspendCancellableCoroutine<Unit> { continuation ->
-                            try {
-                                val cookies = CookieManager.getInstance()
-                                cookies.removeAllCookies {
-                                    runCatching { cookies.flush() }
+                    if (!::repository.isInitialized || repository.state.value.phase != Repository.Phase.Ready) {
+                        val timedOut = AtomicBoolean(false)
+                        val finished = withTimeoutOrNull(10_000L) {
+                            suspendCancellableCoroutine<Unit> { continuation ->
+                                try {
+                                    val cookies = CookieManager.getInstance()
+                                    cookies.removeAllCookies {
+                                        if (!timedOut.get() && (!::repository.isInitialized || repository.state.value.phase != Repository.Phase.Ready)) {
+                                            runCatching { cookies.flush() }
+                                        }
+                                        if (continuation.isActive) continuation.resume(Unit)
+                                    }
+                                } catch (_: Throwable) {
                                     if (continuation.isActive) continuation.resume(Unit)
                                 }
-                            } catch (_: Throwable) {
-                                if (continuation.isActive) continuation.resume(Unit)
                             }
                         }
+                        if (finished == null) timedOut.set(true)
                     }
                 }
             },

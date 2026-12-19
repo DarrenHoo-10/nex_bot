@@ -139,4 +139,27 @@ class WorkspaceTransportTest {
             }
         }
     }
+    @Test fun `stale storageGeneration never recreates deleted cache directory or writes files`() {
+        val root = java.nio.file.Files.createTempDirectory("cli-gen-guard").toFile()
+        val directory = java.io.File(root, "cli-images/ns-1")
+        try {
+            MockWebServer().use { server ->
+                var generation = 1L
+                val origin = server.url("/").toString()
+                val path = "/api/cli-agents/images/12345678-0000-4000-8000-000000000000"
+                val client = WorkspaceTransport(
+                    origin = origin,
+                    token = { "fixture" },
+                    storageGeneration = { generation },
+                    expectedStorageGeneration = 1L,
+                )
+                generation = 2L
+                client.saveCachedImage(path, directory, "image/png", byteArrayOf(1, 2, 3), expectedGeneration = 1L)
+                assertFalse(directory.exists())
+                server.enqueue(MockResponse().setHeader("Content-Type", "image/webp").setBody("preview"))
+                assertFailsWith<IOException> { client.imagePreview(path, directory) }
+                assertFalse(directory.exists())
+            }
+        } finally { root.deleteRecursively() }
+    }
 }

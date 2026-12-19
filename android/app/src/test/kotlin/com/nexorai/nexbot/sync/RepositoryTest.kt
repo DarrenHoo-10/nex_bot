@@ -72,12 +72,14 @@ class RepositoryTest {
         private val queued = ArrayDeque<MockResponse>()
         val stateCalls = AtomicInteger(0)
         @Volatile var onState: ((Int, RecordedRequest) -> MockResponse?)? = null
+        @Volatile var onRequest: ((RecordedRequest) -> MockResponse?)? = null
 
         fun enqueue(response: MockResponse) {
             synchronized(queued) { queued.addLast(response) }
         }
 
         override fun dispatch(request: RecordedRequest): MockResponse {
+            onRequest?.invoke(request)?.let { return it }
             val path = request.path.orEmpty()
             if (path.startsWith("/api/events")) {
                 return MockResponse()
@@ -127,6 +129,7 @@ class RepositoryTest {
         clock: () -> Long = System::currentTimeMillis,
         tailDelayMs: Long = 1,
         snapshotMinIntervalMs: Long = 1,
+        tickMs: Long = 3_600_000,
         backgroundGraceMs: Long = 1,
         onClearWorkspaceData: suspend (List<String>, List<String>) -> Unit = { _, _ -> },
         persistDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -139,7 +142,7 @@ class RepositoryTest {
         clock = clock,
         tailDelayMs = tailDelayMs,
         snapshotMinIntervalMs = snapshotMinIntervalMs,
-        tickMs = 3_600_000,
+        tickMs = tickMs,
         backgroundGraceMs = backgroundGraceMs,
         openBrowser = openBrowser,
         onClearWorkspaceData = onClearWorkspaceData,
@@ -169,9 +172,10 @@ class RepositoryTest {
         approvals: List<String> = emptyList(),
         cursor: Long = 1,
         revision: Long? = null,
+        coreId: String = "ws-1",
     ): String {
         val rev = revision?.let { ""","revision":$it""" }.orEmpty()
-        return """{"view":"summary","sync":{"cursor":$cursor$rev,"privacyEpoch":1,"coreId":"ws-1","bootId":"boot-1"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
+        return """{"view":"summary","sync":{"cursor":$cursor$rev,"privacyEpoch":1,"coreId":"$coreId","bootId":"boot-1"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
     }
 
     private fun bot(id: String, name: String, unread: Int = 0) =
@@ -897,6 +901,7 @@ class RepositoryTest {
     fun `delayed workspaceCoreId save after logout or forgetWorkspace never writes back old token`() = runBlocking {
         for (useForget in listOf(false, true)) {
             val persist = HoldablePersistDispatcher()
+            val logoutSeen = CountDownLatch(1)
             store.saved = StoredConnection(
                 origin = origin(),
                 publicCoreId = "core-1",
@@ -905,10 +910,21 @@ class RepositoryTest {
                 sessionId = "s1",
                 expiresAt = System.currentTimeMillis() + 3_600_000,
             )
-            fixture.enqueue(json(resumeBody()))
-            fixture.onState = { _, _ ->
-                persist.hold = true
-                json(stateBody())
+            fixture.onRequest = { request ->
+                val path = request.path.orEmpty()
+                when {
+                    path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                    path.startsWith("/api/session") -> json(resumeBody())
+                    path.startsWith("/api/state") -> {
+                        persist.hold = true
+                        json(stateBody())
+                    }
+                    path.startsWith("/api/auth/logout") || path.startsWith("/api/client/logout") -> {
+                        logoutSeen.countDown()
+                        json("""{"ok":true}""")
+                    }
+                    else -> null
+                }
             }
             val repo = repository(persistDispatcher = persist)
             try {
@@ -917,7 +933,7 @@ class RepositoryTest {
                 withTimeout(5_000) { while (persist.pendingCount() < 1) delay(10) }
                 if (useForget) repo.forgetWorkspace() else repo.logout()
                 await(repo) { it.phase == Repository.Phase.Login }
-                if (!useForget) requestsFor("/api/auth/logout", 1)
+                if (!useForget) assertTrue(logoutSeen.await(5, TimeUnit.SECONDS))
                 assertNull(store.saved)
 
                 val delayedWrites = persist.drain()
@@ -925,7 +941,7 @@ class RepositoryTest {
                 delayedWrites.forEach { it.run() }
                 assertNull(store.saved)
             } finally {
-                fixture.onState = null
+                fixture.onRequest = null
                 repo.close()
             }
         }
@@ -934,6 +950,8 @@ class RepositoryTest {
     @Test
     fun `delayed workspaceCoreId save never overwrites a newer account login`() = runBlocking {
         val persist = HoldablePersistDispatcher()
+        val logoutSeen = CountDownLatch(1)
+        val firstStateSeen = AtomicInteger(0)
         store.saved = StoredConnection(
             origin = origin(),
             publicCoreId = "core-1",
@@ -942,10 +960,24 @@ class RepositoryTest {
             sessionId = "s1",
             expiresAt = System.currentTimeMillis() + 3_600_000,
         )
-        fixture.enqueue(json(resumeBody()))
-        fixture.onState = { count, _ ->
-            if (count == 1) persist.hold = true
-            json(stateBody())
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            when {
+                path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                path.startsWith("/api/session") -> json(resumeBody())
+                path.startsWith("/api/state") -> {
+                    if (firstStateSeen.incrementAndGet() == 1) persist.hold = true
+                    json(stateBody())
+                }
+                path.startsWith("/api/auth/logout") || path.startsWith("/api/client/logout") -> {
+                    logoutSeen.countDown()
+                    json("""{"ok":true}""")
+                }
+                path.startsWith("/api/client/identity") -> json(identityBody())
+                path.startsWith("/api/auth/start") -> json("""{"transactionId":"tx-2","bindingToken":"bind-2","stepId":"step-2","challenge":"password","expiresAt":0}""")
+                path.startsWith("/api/auth/respond") -> json("""{"token":"token-new","sessionId":"s2","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"protocol":"native-v1","version":1}""")
+                else -> null
+            }
         }
         val repo = repository(persistDispatcher = persist)
         try {
@@ -956,11 +988,8 @@ class RepositoryTest {
             persist.hold = false
             repo.logout()
             await(repo) { it.phase == Repository.Phase.Login }
-            requestsFor("/api/auth/logout", 1)
+            assertTrue(logoutSeen.await(5, TimeUnit.SECONDS))
 
-            fixture.enqueue(json(identityBody()))
-            fixture.enqueue(json("""{"transactionId":"tx-2","bindingToken":"bind-2","stepId":"step-2","challenge":"password","expiresAt":0}"""))
-            fixture.enqueue(json("""{"token":"token-new","sessionId":"s2","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"protocol":"native-v1","version":1}"""))
             repo.login(origin(), "second@example.test", "secret")
             await(repo) { it.phase == Repository.Phase.Ready && it.connection?.sessionId == "s2" }
 
@@ -968,7 +997,171 @@ class RepositoryTest {
             assertEquals("token-new", store.saved?.token)
             assertEquals("s2", store.saved?.sessionId)
         } finally {
-            fixture.onState = null
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `stale 401 from previous account never expires newer account`() = runBlocking {
+        val staleStateEntered = CountDownLatch(1)
+        val releaseStale401 = CountDownLatch(1)
+        val logoutSeen = CountDownLatch(1)
+        val cleared = Collections.synchronizedList(mutableListOf<List<String>>())
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "first@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            val auth = request.getHeader("Authorization").orEmpty()
+            when {
+                path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                path.startsWith("/api/session") -> json(resumeBody())
+                path.startsWith("/api/state") && auth == "Bearer token-old" -> {
+                    staleStateEntered.countDown()
+                    releaseStale401.await(5, TimeUnit.SECONDS)
+                    json("""{"error":"登录已过期"}""").setResponseCode(401)
+                }
+                path.startsWith("/api/state") -> json(stateBody())
+                path.startsWith("/api/auth/logout") || path.startsWith("/api/client/logout") -> {
+                    logoutSeen.countDown()
+                    json("""{"ok":true}""")
+                }
+                path.startsWith("/api/client/identity") -> json(identityBody())
+                path.startsWith("/api/auth/start") -> json("""{"transactionId":"tx-2","bindingToken":"bind-2","stepId":"step-2","challenge":"password","expiresAt":0}""")
+                path.startsWith("/api/auth/respond") -> json("""{"token":"token-new","sessionId":"s2","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"protocol":"native-v1","version":1}""")
+                else -> null
+            }
+        }
+        val repo = repository(onClearWorkspaceData = { namespaces, _ -> cleared.add(namespaces) })
+        try {
+            repo.start()
+            assertTrue(staleStateEntered.await(5, TimeUnit.SECONDS))
+            repo.logout()
+            await(repo) { it.phase == Repository.Phase.Login }
+            assertTrue(logoutSeen.await(5, TimeUnit.SECONDS))
+            withTimeout(5_000) { while (cleared.isEmpty()) delay(10) }
+            val cleanupsBeforeNewLogin = cleared.size
+
+            repo.login(origin(), "second@example.test", "secret")
+            await(repo) { it.phase == Repository.Phase.Ready && it.connection?.sessionId == "s2" }
+
+            releaseStale401.countDown()
+            delay(150)
+            assertEquals(Repository.Phase.Ready, repo.state.value.phase)
+            assertEquals("s2", repo.state.value.connection?.sessionId)
+            assertEquals("token-new", store.saved?.token)
+            assertEquals(cleanupsBeforeNewLogin, cleared.size)
+        } finally {
+            releaseStale401.countDown()
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `snapshot commit racing with token refresh preserves rotated token`() = runBlocking {
+        val now = System.currentTimeMillis()
+        val secondStateEntered = CountDownLatch(1)
+        val releaseSecondState = CountDownLatch(1)
+        val stateCall = AtomicInteger(0)
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            workspaceCoreId = "ws-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = now + 5 * 60_000,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            when {
+                path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                path.startsWith("/api/session") -> json("""{"authenticated":true,"protocol":"native-v1","sessionId":"s1","coreId":"core-1","expiresAt":${now + 5 * 60_000}}""")
+                path.startsWith("/api/auth/refresh") -> {
+                    secondStateEntered.await(5, TimeUnit.SECONDS)
+                    json("""{"token":"token-rotated","sessionId":"s1","coreId":"core-1","expiresAt":${now + 3_600_000},"protocol":"native-v1","version":1}""")
+                }
+                path.startsWith("/api/state") -> {
+                    if (stateCall.incrementAndGet() == 1) {
+                        json(stateBody(coreId = "ws-1"))
+                    } else {
+                        secondStateEntered.countDown()
+                        releaseSecondState.await(5, TimeUnit.SECONDS)
+                        json(stateBody(cursor = 2, coreId = "ws-2"))
+                    }
+                }
+                else -> null
+            }
+        }
+        val repo = repository(tickMs = 20)
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Ready && it.connected }
+            repo.retry()
+            assertTrue(secondStateEntered.await(5, TimeUnit.SECONDS))
+            await(repo) { it.connection?.token == "token-rotated" }
+
+            releaseSecondState.countDown()
+            await(repo) { it.connection?.workspaceCoreId == "ws-2" }
+            withTimeout(5_000) { while (store.saved?.workspaceCoreId != "ws-2") delay(10) }
+            assertEquals("token-rotated", repo.state.value.connection?.token)
+            assertEquals("token-rotated", store.saved?.token)
+        } finally {
+            secondStateEntered.countDown()
+            releaseSecondState.countDown()
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `transient bootstrap failure preserves credentials and local data and recovers on retry`() = runBlocking {
+        val cleared = Collections.synchronizedList(mutableListOf<List<String>>())
+        val sessionAttempt = AtomicInteger(0)
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            when {
+                path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                path.startsWith("/api/session") -> {
+                    if (sessionAttempt.incrementAndGet() == 1) {
+                        json("""{"error":"服务暂时不可用"}""").setResponseCode(503)
+                    } else {
+                        json(resumeBody())
+                    }
+                }
+                path.startsWith("/api/state") -> json(stateBody())
+                else -> null
+            }
+        }
+        val repo = repository(onClearWorkspaceData = { namespaces, _ -> cleared.add(namespaces) })
+        try {
+            repo.start()
+            val waiting = await(repo) { it.phase == Repository.Phase.Starting && it.error != null }
+            assertEquals("token-old", store.saved?.token)
+            assertTrue(cleared.isEmpty())
+            assertNotNull(waiting.connection)
+
+            repo.retry()
+            val ready = await(repo) { it.phase == Repository.Phase.Ready }
+            assertEquals("s1", ready.connection?.sessionId)
+            assertTrue(cleared.isEmpty())
+        } finally {
+            fixture.onRequest = null
             repo.close()
         }
     }
