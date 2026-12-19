@@ -16,6 +16,8 @@ import {
   cliQuestionToSteer,
   isHiddenQueueCommand,
   parseClaudeSettings,
+  parseCliPasteRanges,
+  type CliPasteRange,
   type ClaudeSessionSettings,
   parseCliOpArgs,
   type CliDelivery,
@@ -39,6 +41,7 @@ import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { summarizeForTopic } from "./fork.ts";
 import { CliOpError, TrackedOpError, isTeamAssignment, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { editedPastes, recordPastes } from "./pastes.ts";
 import type { CliImages } from "./images.ts";
 
 const CLAUDE_COMPACT_HINTS = new Set([
@@ -61,6 +64,7 @@ export interface WaitingSteer {
 }
 
 export interface WorkbenchSubmitInput extends WaitingSteer {
+  pasteRanges?: CliPasteRange[];
   claudeSettings?: ClaudeSessionSettings;
   text: string;
   delivery: CliDeliveryAction;
@@ -204,8 +208,8 @@ const isManagedProtocol = (session: CliSessionView): boolean =>
 const isOutsideChannel = (session: CliSessionView): boolean =>
   OUTSIDE_VIA.has(session.sendVia ?? "") || (session.sendVia === "host" && session.liveIn !== "background");
 
-const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "claudeSettings" | "revisesMessageId" | "regenerate" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
-  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, claudeSettings: input.claudeSettings, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
+const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "pasteRanges" | "claudeSettings" | "revisesMessageId" | "regenerate" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
+  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, pasteRanges: input.pasteRanges, claudeSettings: input.claudeSettings, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
 
@@ -2200,6 +2204,7 @@ export class CliAgentWorkbench {
         return null;
       }
       let text = this.images?.delivery(message, deviceId) ?? message;
+      let handoffPrefix = "";
       let targetKey = key;
       let targetRef = ref;
       let didMaterialize = false;
@@ -2219,7 +2224,8 @@ export class CliAgentWorkbench {
               throw new CliOpError("too_large", "消息过长，无法附带跨账号上下文交接摘要，请先缩短首条消息");
             }
             const trimmed = truncateUtf8(materialized.handoffContext, budget);
-            text = `${trimmed}${sep}${text}`;
+            handoffPrefix = trimmed + sep;
+            text = handoffPrefix + text;
           }
         } else {
           const latestWb = this.rowOf(String(entry.workbench_id));
@@ -2246,6 +2252,9 @@ export class CliAgentWorkbench {
         this.store.transaction(() => {
           const ch = Number(this.store.run("UPDATE cli_agent_outbox SET op_id=? WHERE id=? AND status IN ('claimed','pending')", id, entryId).changes);
           if (ch === 0) throw new CliOpError("conflict", "entry_aborted");
+          const ranges = parseCliPasteRanges(message, body.pasteRanges);
+          if (ranges) recordPastes(this.store, targetKey, id, handoffPrefix + message,
+            ranges.map(range => ({ ...range, start: range.start + handoffPrefix.length })));
           if (didMaterialize) this.recordHandoffSendOpInTx(String(entry.workbench_id), entryId, id);
         });
       };
@@ -2335,6 +2344,8 @@ export class CliAgentWorkbench {
         client_message_id: input.clientMessageId, request_id: input.requestId,
         body: this.store.encrypt(JSON.stringify({
           text: input.text,
+          pasteRanges: input.pasteRanges ?? (input.regenerate && input.revisesMessageId
+            ? this.hub.revisedPastes(key, input.revisesMessageId, input.text) : undefined),
           claudeSettings: input.claudeSettings,
           ...(extra.actor ? { actor: extra.actor } : {}),
           ...(extra.recoverTerminal ? { recoverTerminal: extra.recoverTerminal } : {}),
@@ -2420,10 +2431,13 @@ export class CliAgentWorkbench {
     const row = this.entryRow(input.entryId);
     if (isCompact(row)) throw new CliOpError("invalid");
     if (row.status !== "pending" && row.status !== "failed") throw new CliOpError("conflict", "条目已投递，可编辑后重发");
+    const body = this.entryBody(row);
+    const pasteRanges = typeof body.text === "string"
+      ? editedPastes(body.text, parseCliPasteRanges(body.text, body.pasteRanges), text) : undefined;
     this.store.transaction(() => {
       const changes = Number(this.store.run(
         "UPDATE cli_agent_outbox SET body=?,status='pending',error_code=NULL,op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status IN ('pending','failed') AND version=?",
-        this.store.encrypt(JSON.stringify({ text, claudeSettings: this.entryBody(row).claudeSettings })), now(), input.entryId, input.expectedVersion,
+        this.store.encrypt(JSON.stringify({ text, pasteRanges, claudeSettings: body.claudeSettings })), now(), input.entryId, input.expectedVersion,
       ).changes);
       if (!changes) throw this.staleEntry(input.entryId);
       const deviceId = parseCliKey(String(row.session_key))?.deviceId;
@@ -2690,6 +2704,7 @@ export class CliAgentWorkbench {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
+    if (body.pasteRanges) view.pasteRanges = parseCliPasteRanges(view.text, body.pasteRanges);
     if (row.revises_message_id !== null) view.revisesMessageId = String(row.revises_message_id);
     if (row.error_code !== null) view.errorCode = String(row.error_code) as CliErrorCode;
     if (view.command === "compact" && view.status === "failed" && !view.errorMessage) {

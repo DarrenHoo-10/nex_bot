@@ -1,4 +1,4 @@
-import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, type CliEngine, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
+import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, type CliEngine, type CliPasteRange, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
 import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
 import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
@@ -20,13 +20,14 @@ export const isPickedVideo = (file: File) => file.type.startsWith("video/") || i
 export const isPickedImage = (file: File) => !isPickedVideo(file) && (file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name));
 export const isPickedMedia = (file: File) => isPickedImage(file) || isPickedVideo(file);
 export interface AttachmentPreview {
+  pasteRanges?: CliPasteRange[];
   text: string;
   images: readonly File[];
 }
 
-export function attachmentPreview(text: string, files: readonly File[]): AttachmentPreview {
+export function attachmentPreview(text: string, files: readonly File[], pasteRanges?: CliPasteRange[]): AttachmentPreview {
   const labels = files.filter(file => !isPickedImage(file)).map(file => (isPickedVideo(file) ? "视频：" : "附件：") + file.name);
-  return { text: [text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
+  return { pasteRanges, text: [pasteRanges ? text : text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
 }
 
 const goalKey=(key:string)=>"nexagent.goal."+key;

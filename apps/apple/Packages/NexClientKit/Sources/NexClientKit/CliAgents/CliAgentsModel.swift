@@ -2165,7 +2165,7 @@ public final class CliAgentsModel {
 
     /// The launch echo: the message preview plus one line per attached file, like the session composer's.
     static func launchPreview(_ request: CliLaunchRequest, text: String) -> String {
-        ([CliLaunches.messagePreview(text, images: request.images)] + request.files.map { "附件：" + $0.name })
+        ([CliLaunches.messagePreview(text, images: request.images, preserveWhitespace: request.pasteRanges != nil)] + request.files.map { "附件：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
@@ -2298,7 +2298,7 @@ public final class CliAgentsModel {
         launches.insert(entry, at: 0)
         let preview = Self.launchPreview(request, text: request.message)
         let localImages = request.images.filter { !$0.isVideo }
-        if !preview.isEmpty || !localImages.isEmpty { echoes[entry.key] = CliLaunchEcho(text: preview, localImages: localImages) }
+        if !preview.isEmpty || !localImages.isEmpty { echoes[entry.key] = CliLaunchEcho(text: preview, pasteRanges: request.pasteRanges, localImages: localImages) }
         select(entry.key)
         runLaunch(entry.id)
         return entry.key
@@ -2372,7 +2372,7 @@ public final class CliAgentsModel {
             }
             if let target, !text.isEmpty || !request.images.isEmpty || !request.files.isEmpty {
                 updateLaunch(id) { $0.phase = .sending }
-                echoes[target] = CliLaunchEcho(text: Self.launchPreview(request, text: text),
+                echoes[target] = CliLaunchEcho(text: Self.launchPreview(request, text: text), pasteRanges: request.pasteRanges,
                                                localImages: request.images.filter { !$0.isVideo })
                 var outgoing = entry.preparedMessage
                 var tries = 0
@@ -2390,8 +2390,8 @@ public final class CliAgentsModel {
                             updateLaunch(id) { $0.preparedMessage = outgoing }
                         }
                         try Task.checkCancellation()
-                        if echoes[target]?.localImages.isEmpty == true { echoes[target] = CliLaunchEcho(text: outgoing ?? text) }
-                        let receipt = try await clientProvider().cliSendFirst(key: target, text: outgoing ?? text, launchID: sendId)
+                        if echoes[target]?.localImages.isEmpty == true { echoes[target] = CliLaunchEcho(text: outgoing ?? text, pasteRanges: request.pasteRanges) }
+                        let receipt = try await clientProvider().cliSendFirst(key: target, text: outgoing ?? text, launchID: sendId, pasteRanges: request.pasteRanges)
                         try Task.checkCancellation()
                         if receipt.dispatched { echoes[target]?.nativeQueued = receipt.nativeQueued == true }
                         else { echoes[target] = nil }

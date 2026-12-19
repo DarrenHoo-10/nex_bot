@@ -50,6 +50,7 @@ import {
   parseCoreCliMessage,
   parseDeviceCliMessage,
   parseSentAnnotations,
+  splitCliPastes,
   parseServerMessage,
   summarizeUserMessage,
   SUMMARY_MAX,
@@ -1306,6 +1307,20 @@ describe("records and permission modes", () => {
     expect(cliPermissionModes("claude", [])).toEqual([]);
     expect(cliPermissionLabel("codex", "ask")).toBe("默认");
     expect(cliPermissionLabel("claude", "plan")).toBe("计划模式");
+  });
+});
+
+describe("sent paste ranges", () => {
+  it("accepts UTF-16 ranges and leaves the full text visible for invalid metadata", () => {
+    const text = "🙂\n\n正文";
+    const item = { id: "a", kind: "user", ts: 1, text };
+    const pasteRanges = [{ start: 0, length: 2 }];
+    expect(parseCliItem({ ...item, pasteRanges })).toEqual({ ...item, pasteRanges });
+    expect(splitCliPastes(text, pasteRanges)).toEqual({ text: "正文", pastes: ["🙂"] });
+    for (const bad of [[{ start: 1, length: 2 }], [...pasteRanges, ...pasteRanges], [{ start: 2, length: 100 }]]) {
+      expect(parseCliItem({ ...item, pasteRanges: bad })).toEqual(item);
+      expect(splitCliPastes(text, bad)).toEqual({ text, pastes: [] });
+    }
   });
 });
 

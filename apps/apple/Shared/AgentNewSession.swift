@@ -2365,7 +2365,8 @@ struct AgentNewSessionPage: View {
                                                 switchDirty: targetSwitchDirty,
                                                 switchCreate: targetSwitchCreate,
                                                 files: files.map { CliLaunchFile(name: $0.name, data: $0.data) },
-                                                preserveWhitespace: !textCards.isEmpty))
+                                                preserveWhitespace: !textCards.isEmpty,
+                                                pasteRanges: PastedTextCard.ranges(after: PastedTextCard.hasNonWhitespace(message) ? [message] : [], cards: textCards)))
         AgentDrafts.recordLaunch(key: key, model: launchModel, effort: launchEffort)
         if let chosenPermissions {
             AgentDrafts.permissions[key] = (chosenPermissions, false)

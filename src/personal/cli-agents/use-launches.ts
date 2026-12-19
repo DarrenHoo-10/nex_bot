@@ -3,7 +3,7 @@
 // the computer builds the worktree and starts the CLI, and the message is sent as
 // soon as the session exists. A failure stays on the row with a retry.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MAX_SEND_TEXT, utf8ByteLength, type CliEngine, type CliErrorCode, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, utf8ByteLength, type CliEngine, type CliErrorCode, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CliApiError, cliErrorText, sendMessage, startSession, uploadAttachment } from "./api";
 import type { LaunchChoice } from "./CliModelMenu";
 import { attachmentPreview, attachmentReferences, saveApplied, saveLaunch, savePermission, type PickedFile } from "./composer-additions";
@@ -37,6 +37,7 @@ export interface LaunchRequest {
   message: string;
   /** preserve outer whitespace when `message` carries verbatim pasted-text cards (typed text is trimmed upstream) */
   preserveWhitespace?: boolean;
+  pasteRanges?: CliPasteRange[];
   /** files picked in the message box: they go to the computer once the session runs, the message names them */
   files?: File[];
   /** the computer takes uploads (`attach`); without it only small text files go inline */
@@ -61,7 +62,7 @@ export interface Launch extends LaunchRequest {
 }
 
 /** A first message the real session's pane shows until its transcript has it. */
-export interface LaunchEcho { text: string; at: number; images?: readonly File[] }
+export interface LaunchEcho { text: string; pasteRanges?: CliPasteRange[]; at: number; images?: readonly File[] }
 
 /** Ids that make a retry the same request: the device reuses the worktree, Core the message. */
 interface Attempt { requestId: string; clientMessageId: string; sendRequestId: string; files?: PickedFile[] }
@@ -196,7 +197,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
       }
       if (message || files.length) {
         patch(launch.id, { phase: "sending", error: undefined, errorCode: undefined });
-        echoes.current.set(target, { ...launchPreview(message, files, launch.preserveWhitespace), at: launch.createdAt });
+        echoes.current.set(target, { ...launchPreview(message, files, launch.preserveWhitespace), at: launch.createdAt, pasteRanges: launch.pasteRanges });
         const key = target;
         const upload = launch.attach ? (file: File) => uploadAttachment(key, file) : false;
         if (!attempt.files) attempt.files = files.map((file) => ({ id: crypto.randomUUID(), file }));
@@ -208,8 +209,8 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
             if (text.length > MAX_SEND_TEXT || utf8ByteLength(text) > MAX_SEND_TEXT) {
               throw new Error("消息和附件内容超过可发送长度");
             }
-            if (!echoes.current.get(key)?.images?.length) echoes.current.set(key, { text, at: launch.createdAt });
-            const outcome = await sendMessage(key, text, { delivery: "send", clientMessageId: attempt.clientMessageId, requestId: attempt.sendRequestId });
+            if (!echoes.current.get(key)?.images?.length) echoes.current.set(key, { text, at: launch.createdAt, pasteRanges: launch.pasteRanges });
+            const outcome = await sendMessage(key, text, { delivery: "send", clientMessageId: attempt.clientMessageId, requestId: attempt.sendRequestId, pasteRanges: launch.pasteRanges });
             // A held or failed entry already lives in the queue; show it there, not as an accepted first turn.
             if (outcome.queued) echoes.current.delete(key);
             break;
@@ -248,7 +249,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     const initialMessage = request.preserveWhitespace ? request.message : request.message.trim();
     const first = launchPreview(initialMessage, request.files ?? [], request.preserveWhitespace);
     if ((first.text || first.images.length) && initialMessage.length <= MAX_SEND_TEXT && utf8ByteLength(initialMessage) <= MAX_SEND_TEXT) {
-      echoes.current.set(entry.key, { ...first, at: entry.createdAt });
+      echoes.current.set(entry.key, { ...first, at: entry.createdAt, pasteRanges: request.pasteRanges });
     }
     saveLaunch(entry.key, request.choice);
     void run(entry);

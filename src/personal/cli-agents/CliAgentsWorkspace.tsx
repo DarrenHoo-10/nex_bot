@@ -1490,7 +1490,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 })()
                 : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/>}
+                  onSend={(text, _delivery, _retry, ranges)=>sideChats.send(sideDraft,text,ranges)} onInterrupt={async()=>{}}/>}
               </> : null}
             </aside>}
           </div>

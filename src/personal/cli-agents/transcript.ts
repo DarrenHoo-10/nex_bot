@@ -1,6 +1,6 @@
 // Pure helpers for the conversation view: merging item pages and pushes by id,
 // and grouping the flat item list into what the view renders.
-import { CLI_COMPACT_TEXT, isCliCommandRecord, isCliCompactNotice, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliEngine, type CliItem, type CliTurnInfo } from "../../../shared/cli-agents";
+import { CLI_COMPACT_TEXT, isCliCommandRecord, isCliCompactNotice, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliTurnInfo } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 
 type ToolItem = Extract<CliItem, { kind: "tool" }>;
@@ -26,7 +26,9 @@ export function sameCliItem(a: CliItem, b: CliItem): boolean {
     !sameStringList(left.pages, right.pages) || !sameStringList(left.files, right.files))) return false;
   switch (a.kind) {
     case "user":
-      return b.kind === "user" && a.text === b.text && a.queued === b.queued && a.queuedByUser === b.queuedByUser && sameStringList(a.images, b.images);
+      return b.kind === "user" && a.text === b.text && a.queued === b.queued && a.queuedByUser === b.queuedByUser && sameStringList(a.images, b.images) &&
+        (a.pasteRanges === b.pasteRanges || (a.pasteRanges?.length === b.pasteRanges?.length && !!a.pasteRanges?.every((range, i) =>
+          range.start === b.pasteRanges?.[i]?.start && range.length === b.pasteRanges?.[i]?.length)));
     case "assistant":
       return b.kind === "assistant" && a.text === b.text && a.replyPhase === b.replyPhase;
     case "thinking":
@@ -341,6 +343,7 @@ function dedupe(items: readonly CliItem[]): CliItem[] {
 /** Captured synchronously on the guide click. The tail can still grow in place
  * under the same native ID after the user speaks. */
 export interface GuideMessage {
+  pasteRanges?: CliPasteRange[];
   id: string;
   text: string;
   at: number;
@@ -418,7 +421,7 @@ export function guideTimeline(items: readonly CliItem[], guides: readonly GuideM
     const echo = items.find(item => item.kind === "user" && !history.has(item.id) && !guide.known.has(item.id) && !echoes.has(item.id) &&
       !item.id.startsWith("pending:") && plainPendingText(item.text) === text);
     if (echo) echoes.add(echo.id);
-    rows.push({ item: { ...echo, kind: "user", id: echo?.id ?? "guide:" + guide.id, ts: guide.at, text: guide.text, queued: false }, rank: 2*i+1 });
+    rows.push({ item: { ...echo, kind: "user", id: echo?.id ?? "guide:" + guide.id, ts: guide.at, text: guide.text, pasteRanges: guide.pasteRanges, queued: false }, rank: 2*i+1 });
   });
   for (const item of sources) {
     if (echoes.has(item.id)) continue;
@@ -628,7 +631,7 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
 }
 
 /** A message sent from this page that the session's records do not hold yet. */
-export interface PendingSend { id: string; text: string; at: number; known: ReadonlySet<string>; queueId?: string }
+export interface PendingSend { id: string; pasteRanges?: CliPasteRange[]; text: string; at: number; known: ReadonlySet<string>; queueId?: string }
 
 export const plainPendingText = (text: string) => privateCliImageLinks(unwrapPastedContent(text)).replace(/\s+/g, " ").trim();
 

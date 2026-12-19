@@ -274,6 +274,34 @@ public struct CliTaskEnd: Sendable, Hashable, Codable {
     public init(id: String, state: String) { self.id = id; self.state = state }
 }
 
+/// UTF-16 positions in the original message, before stripping annotations or media.
+public struct CliPasteRange: Codable, Hashable, Sendable {
+    public let start: Int
+    public let length: Int
+
+    public init(start: Int, length: Int) {
+        self.start = start
+        self.length = length
+    }
+
+    public static func split(_ text: String, ranges: [Self]?) -> (text: String, pastes: [String]) {
+        guard let ranges, !ranges.isEmpty else { return (text, []) }
+        var parts: [String] = [], pastes: [String] = []
+        var end = text.startIndex
+        let size = text.utf16.count
+        for range in ranges {
+            guard range.start >= 0, range.length > 0, range.start <= size - range.length,
+                  let span = Range(NSRange(location: range.start, length: range.length), in: text),
+                  span.lowerBound >= end else { return (text, []) }
+            parts.append(String(text[end..<span.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
+            pastes.append(String(text[span]))
+            end = span.upperBound
+        }
+        parts.append(String(text[end...]).trimmingCharacters(in: .whitespacesAndNewlines))
+        return (parts.filter { !$0.isEmpty }.joined(separator: "\n\n"), pastes)
+    }
+}
+
 /// One conversation item. Which fields are set depends on `kind`: `text` for user, assistant, thinking and notice;
 /// `name`, `input`, `status` and `output` for a tool; `level` for a notice; `phase` for a turn marker.
 public struct CliItem: Sendable, Hashable, Identifiable, Codable {
@@ -284,6 +312,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var text: String
     public var images: [String]
     public var queued: Bool
+    public var pasteRanges: [CliPasteRange]?
     public var queuedByUser: Bool?
     public var name: String
     public var input: String
@@ -297,16 +326,17 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var turnId: String?
     public var turnInfo: CliTurnInfo?
 
-    public init(id: String, ts: Int, kind: CliItemKind, text: String = "", images: [String] = [], queued: Bool = false, name: String = "",
+    public init(id: String, ts: Int, kind: CliItemKind, text: String = "", pasteRanges: [CliPasteRange]? = nil, images: [String] = [], queued: Bool = false, name: String = "",
                 input: String = "", status: CliToolStatus = .running, output: String? = nil, edits: [CliToolEdit]? = nil, level: CliNoticeLevel = .info, phase: CliTurnPhase = .started,
                 taskEnd: CliTaskEnd? = nil, seq: Int? = nil, turnId: String? = nil, turnInfo: CliTurnInfo? = nil) {
         self.id = id; self.ts = ts; self.seq = seq; self.kind = kind; self.text = text; self.images = images; self.queued = queued; self.name = name
         self.turnId = turnId; self.turnInfo = turnInfo
+        self.pasteRanges = pasteRanges
         self.queuedByUser = nil
         self.input = input; self.status = status; self.output = output; self.edits = edits; self.level = level; self.phase = phase; self.taskEnd = taskEnd
     }
 
-    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, edits, level, phase, replyPhase, taskEnd, turnId, turnInfo }
+    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, pasteRanges, images, queued, queuedByUser, name, input, status, output, edits, level, phase, replyPhase, taskEnd, turnId, turnInfo }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -322,6 +352,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
             text = try c.decode(String.self, forKey: .text)
             images = try c.decodeIfPresent([String].self, forKey: .images) ?? []
             queued = try c.decodeIfPresent(Bool.self, forKey: .queued) ?? false
+            pasteRanges = try? c.decodeIfPresent([CliPasteRange].self, forKey: .pasteRanges)
             queuedByUser = try c.decodeIfPresent(Bool.self, forKey: .queuedByUser)
             if queuedByUser != true, images.isEmpty, Self.isLegacyTaskNotification(text, queued: queued) {
                 taskEnd = Self.parseLegacyTaskEnd(text)
@@ -831,6 +862,7 @@ public struct CliForkResult: Sendable, Hashable, Decodable {
 
 public struct CliLaunchEcho: Sendable, Equatable {
     public let text: String
+    public var pasteRanges: [CliPasteRange]? = nil
     public var localImages: [CliImageUpload] = []
     public var nativeQueued = false
 }
@@ -863,6 +895,7 @@ public struct CliSendResult: Decodable, Sendable {
 struct CliOutcomeResult: Decodable, Sendable { let outcome: String? }
 
 public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
+    public var pasteRanges: [CliPasteRange]? = nil
     public let id: String
     public let version: Int
     public let text: String
