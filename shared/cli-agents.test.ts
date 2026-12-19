@@ -824,6 +824,32 @@ describe("parseCoreCliMessage", () => {
       { type: "cli.term.credit", sid: 3, bytes: 32_768 },
       { type: "cli.term.close", sid: 3 },
       { type: "cli.resync" },
+      {
+        type: "cli.team.result",
+        callId: "c1",
+        ok: true,
+        text: "ok",
+        data: {
+          unread: 0,
+          run: {
+            id: "team_1",
+            workers: [
+              {
+                id: "w1",
+                stats: {
+                  elapsedMs: 1000,
+                  changes: {
+                    files: 2,
+                    added: 10,
+                    removed: 3,
+                    committed: { files: 1, added: 5, removed: 1 },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
     ];
     for (const message of messages) expect(parseCoreCliMessage(message), message.type).toEqual(message);
   });

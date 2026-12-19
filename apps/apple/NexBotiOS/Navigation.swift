@@ -4,9 +4,9 @@ import NexClientKit
 
 /// Categories of the Settings screen (index list pushing into each category detail screen).
 enum SettingsCategory: String, CaseIterable, Hashable {
-    case account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     var icon: String {
-        switch self { case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
+        switch self { case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
     }
 }
 
@@ -86,7 +86,7 @@ final class Navigation {
     /// The account menu sheet.
     var showMenu = false
     /// The last selected Settings category (kept for deep links & debug hooks).
-    var settingsCategory = SettingsCategory.account
+    var settingsCategory = SettingsCategory.general
     /// The tab AgentDetailView shows.
     var detailTab = AgentDetailTab.work
 

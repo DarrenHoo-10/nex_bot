@@ -645,17 +645,23 @@ export class CoreIdentity {
       this.store.insert("secrets", { id: ref, ciphertext: this.store.encrypt(JSON.stringify(upstream)) });
       this.store.insert("user_sessions", { id: sessionId!, workspace_id: this.store.workspace, user_id: this.store.owner, token_hash: hash(token), protocol: "native-v1", external_identity_id: externalId!, upstream_session_ref: ref, revocation_mode: "native_status", status_checked_at: now(), created_at: now(), expires_at: expiresAt });
       this.store.insert("client_sessions", { session_id: sessionId!, name: secret.name, last_seen_at: now(), client_instance_hash: secret.instanceHash ?? null });
+      const evicted = this.clients.evictExcessSessions(sessionId!);
+      for (const session of evicted) {
+        if (session.upstream_session_ref) this.queueRevocation(session, upstream.cookie);
+        this.store.audit("identity.logout", "session", String(session.id), { reason: "session_limit" });
+      }
       this.store.run("UPDATE users SET display_name=?,version=version+1 WHERE id=?", upstream.displayName, this.store.owner);
       if (transactionId) {
         this.store.run("UPDATE login_transactions SET status='consumed',consumed_at=? WHERE id=?", now(), transactionId);
         this.untrackPending(transactionId);
       }
       this.store.audit(secret.purpose === "link" ? "identity.link" : "identity.login", "session", sessionId!, { protocol: "native-v1", providerType: "nex-user" });
-      return previous;
+      return [...previous, ...evicted];
     });
     this.checked.set(sessionId, { version: 1, wall: now(), mono: performance.now() });
     this.onAccountFlags?.({ subject: upstream.subject, isInternal: upstream.isInternal === true });
     for (const session of replaced) this.sessionLost(String(session.id));
+    if (replaced.length) void this.retryRevocations();
     return { token, sessionId, expiresAt, coreId: this.clients.coreId(), protocol: "native-v1", version: 1 };
   }
   private async verify(session: Row, fresh = false): Promise<Row | undefined> {

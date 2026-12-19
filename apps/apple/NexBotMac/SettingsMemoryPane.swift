@@ -4,7 +4,7 @@ import NexClientKit
 struct SettingsMemoryPane: View {
     let workspace: WorkspaceStore
     var active = true
-    @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.account
+    @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.general
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {

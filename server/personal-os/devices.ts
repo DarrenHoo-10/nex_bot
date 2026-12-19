@@ -261,6 +261,22 @@ export class DeviceGateway {
     });
     return next;
   }
+  /** Returns client session IDs currently attached to a live online device socket. */
+  onlineDeviceSessionIds(): ReadonlySet<string> {
+    const out = new Set<string>();
+    const rows = this.store.all(
+      "SELECT id,session_id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND session_id IS NOT NULL",
+      this.store.workspace,
+      this.store.owner,
+    );
+    for (const row of rows) {
+      const socket = this.sockets.get(String(row.id));
+      if (socket?.readyState === WebSocket.OPEN && typeof row.session_id === "string" && row.session_id) {
+        out.add(row.session_id);
+      }
+    }
+    return out;
+  }
   managedDevices(
     sessions: readonly Row[],
     currentSessionId: string,

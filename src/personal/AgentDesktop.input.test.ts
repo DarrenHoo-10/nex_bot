@@ -2499,3 +2499,65 @@ it("reopens the mention menu and resets its index on repeated identical drafts a
   expect(composer().value).toBe("@Beta ");
   expect(container.querySelector(".at-menu")).toBeNull();
 });
+
+it("hides composer companions via right-click menu with undo and syncs with General settings and 10-device cap badge", async () => {
+  const future = Date.now() + 86_400_000;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+    if (route === "clients") {
+      return {
+        currentSessionId: "s-1",
+        maxSessions: 10,
+        sessions: [
+          { session_id: "s-1", name: "MacBook Air", last_seen_at: Date.now(), expires_at: future },
+          { session_id: "s-2", name: "iPhone", last_seen_at: Date.now() - 1000, expires_at: future },
+        ],
+      };
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "companions-general-settings" })); });
+
+  const pets = container.querySelector<HTMLDivElement>(".na-pets")!;
+  expect(pets).toBeTruthy();
+
+  await act(async () => {
+    pets.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 600, clientY: 500 }));
+  });
+  const menu = container.querySelector<HTMLDivElement>(".na-pet-ctx-menu")!;
+  expect(menu).toBeTruthy();
+  expect(menu.textContent).toContain("隐藏桌宠");
+  expect(menu.textContent).toContain("通用设置…");
+
+  const hideBtn = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("隐藏桌宠"))!;
+  await act(async () => { hideBtn.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("0");
+  expect(container.querySelector(".na-pets")).toBeNull();
+  const toast = container.querySelector<HTMLDivElement>(".na-pet-undo-toast")!;
+  expect(toast).toBeTruthy();
+
+  await act(async () => { toast.querySelector<HTMLButtonElement>(".na-pet-toast-undo")!.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("1");
+  expect(container.querySelector(".na-pets")).toBeTruthy();
+  expect(container.querySelector(".na-pet-undo-toast")).toBeNull();
+
+  await act(async () => {
+    container.querySelector<HTMLDivElement>(".na-pets")!.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 600, clientY: 500 }),
+    );
+  });
+  const openGeneralBtn = [...container.querySelectorAll<HTMLButtonElement>(".na-pet-ctx-menu button")].find((b) => b.textContent?.includes("通用设置"))!;
+  await act(async () => { openGeneralBtn.click(); });
+  expect(container.querySelector(".preferences-panel-general h2")?.textContent).toBe("通用");
+
+  const companionSwitch = container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="输入框桌宠"]')!;
+  expect(companionSwitch.getAttribute("aria-checked")).toBe("true");
+  await act(async () => { companionSwitch.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("0");
+  expect(companionSwitch.getAttribute("aria-checked")).toBe("false");
+
+  const accountNav = [...container.querySelectorAll<HTMLButtonElement>(".preferences-nav button")].find((el) => el.textContent === "账号与登录设备")!;
+  await act(async () => { accountNav.click(); });
+  expect(container.querySelector(".preferences-section-heading .preferences-status")?.textContent).toBe("2 / 10");
+});

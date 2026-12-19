@@ -46,7 +46,7 @@ extension Navigation {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar(.visible, for: .navigationBar)
         case .settings: SettingsView(model: model, workspace: workspace)
-        case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, category: category)
+        case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, agents: agents, category: category)
         case .agentDetail(let id): AgentDetailView(workspace: workspace, botID: id)
         case .file(let bot, let target): ChatFileReader(workspace: workspace, botID: bot, target: target).navigationTitle("文件预览").navigationBarTitleDisplayMode(.inline)
         }

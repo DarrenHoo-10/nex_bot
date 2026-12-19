@@ -4010,7 +4010,8 @@ export class CliAgentBridge {
     const slash = !steer && /^\/[\w-]+(?:\s|$)/.test(args.text.trimStart());
     const recover = args.recoverTerminal === address && !steer && !slash && !checkQuestion && !args.regenerateFrom;
     if (!plainCodexInput(slash ? args.text.trimStart().slice(1) : args.text)) throw notReady("unsafe");
-    let receipt: Awaited<ReturnType<typeof codexReceipt>> = null;
+    type CodexReceiptHandle = Awaited<ReturnType<typeof codexReceipt>>;
+    let receipt: CodexReceiptHandle = null;
     const instance = this.terminals.get(address)?.instance;
     let activeHc: HcLike | null = null;
     let pastedIn: HcTerminal | undefined;
@@ -4122,16 +4123,25 @@ export class CliAgentBridge {
       }
       return await handle.confirmed(args.text, confirmUntil, activeThread).catch(() => false) ? "confirmed" : "unconfirmed";
     };
+    const coldStart = startup > 0;
     const sending = (async () => {
       let retryDone = false;
       for (let attempt = 0; ; attempt++) {
         try {
-          return await submit(attempt > 0 && retryDone);
+          return await submit(recover && attempt > 0 && retryDone);
         } catch (error) {
-          if (!recover || !attempted || !refusedBeforeTyping(error) || attempt >= 2 || Date.now() + 450 >= readyBy) throw error;
-          retryDone = error.kind === "status_mismatch";
+          const maxAttempts = recover ? 2 : coldStart ? 5 : 0;
+          if (expired || !maxAttempts || !attempted || !refusedBeforeTyping(error) || attempt >= maxAttempts || Date.now() + 450 >= readyBy) throw error;
+          retryDone = recover && error.kind === "status_mismatch";
           attempted = false;
-          await delay(200, undefined, { signal: recoverySignal });
+          if (!recover) {
+            pastedIn = undefined;
+            const staleReceipt = receipt as CodexReceiptHandle;
+            receipt = null;
+            await staleReceipt?.close().catch(() => {});
+          }
+          if (expired) throw error;
+          await delay(recover ? 200 : Math.min(500, Math.max(1, readyBy - Date.now())), undefined, { signal: recoverySignal });
         }
       }
     })();

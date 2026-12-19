@@ -51,7 +51,10 @@ struct SettingsView: View {
 struct SettingsDetailView: View {
     let model: AppModel
     let workspace: WorkspaceStore
+    let agents: CliAgentsModel
     let category: SettingsCategory
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+    @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var confirmLogout = false
     @State private var confirmDelete = false
     @State private var deleting = false
@@ -63,8 +66,8 @@ struct SettingsDetailView: View {
     @State private var sessionsFailed = false
     @State private var modelForm: ModelForm
 
-    init(model: AppModel, workspace: WorkspaceStore, category: SettingsCategory) {
-        self.model = model; self.workspace = workspace; self.category = category
+    init(model: AppModel, workspace: WorkspaceStore, agents: CliAgentsModel, category: SettingsCategory) {
+        self.model = model; self.workspace = workspace; self.agents = agents; self.category = category
         _modelForm = State(initialValue: ModelForm(config: workspace.state?.config))
     }
 
@@ -101,6 +104,7 @@ struct SettingsDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     switch category {
+                    case .general: general
                     case .account: account
                     case .model: SettingsModelView(workspace: workspace, form: modelForm)
                     case .team: AgentTeamSettingsView(workspace: workspace)
@@ -117,6 +121,109 @@ struct SettingsDetailView: View {
             }
             .onDebugUI { cmd, _ in
                 if cmd == "s-bottom" { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+        }
+    }
+
+    // MARK: General
+
+    private var appearanceBinding: Binding<AppAppearance> {
+        Binding(
+            get: { AppAppearance(rawValue: appearanceRaw) ?? .system },
+            set: { appearanceRaw = $0.rawValue }
+        )
+    }
+
+    private var companionsBinding: Binding<Bool> {
+        Binding(
+            get: { ComposerCompanionsPref.isEnabled(raw: companionsRaw) },
+            set: { companionsRaw = $0 ? "1" : "0" }
+        )
+    }
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("外观与界面")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 4)
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("外观")
+                            .font(.body)
+                            .foregroundStyle(Theme.foreground)
+                        IOSToneSegmentedControl(
+                            items: AppAppearance.allCases,
+                            selection: appearanceBinding,
+                            label: \.label
+                        )
+                        .accessibilityLabel("外观")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    Divider().overlay(Theme.hairline).padding(.leading, 16)
+
+                    Toggle(isOn: companionsBinding) {
+                        HStack(spacing: 10) {
+                            Text("输入框桌宠")
+                                .font(.body)
+                                .foregroundStyle(Theme.foreground)
+                            CompanionsMiniPreview(size: 18)
+                        }
+                    }
+                    .tint(Theme.nexAgentAccent)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+                .cardStyle()
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("工作区与通知")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 4)
+                VStack(spacing: 0) {
+                    if workspace.state?.todoSummary != nil {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("今日待办")
+                                    .font(.body)
+                                    .foregroundStyle(Theme.foreground)
+                                Text("每天首次打开时显示")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                            }
+                            Spacer(minLength: 8)
+                            DailyPanelToggle(workspace: workspace, inSettings: false, labelHidden: true)
+                                .tint(Theme.nexAgentAccent)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+
+                        Divider().overlay(Theme.hairline).padding(.leading, 16)
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { agents.notificationsOn },
+                        set: { next in
+                            Task {
+                                if !next { agents.setNotifications(false) }
+                                else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
+                            }
+                        }
+                    )) {
+                        Text("会话通知")
+                            .font(.body)
+                            .foregroundStyle(Theme.foreground)
+                    }
+                    .tint(Theme.nexAgentAccent)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+                .cardStyle()
             }
         }
     }
@@ -152,19 +259,6 @@ struct SettingsDetailView: View {
 
             AccountMethodsSection(workspace: workspace, refresh: methodsRefresh).id(ObjectIdentifier(workspace))
 
-            if workspace.state?.todoSummary != nil {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("今日待办")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 4)
-                    DailyPanelToggle(workspace: workspace, inSettings: false)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .cardStyle()
-                }
-            }
-
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("登录设备")
@@ -172,7 +266,7 @@ struct SettingsDetailView: View {
                         .foregroundStyle(Theme.muted)
                     Spacer()
                     if sessionsLoaded {
-                        Text("\(activeSessions.count) 个有效登录")
+                        Text("\(activeSessions.count) / \(workspace.maxClientSessions)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(Theme.muted)
                     }

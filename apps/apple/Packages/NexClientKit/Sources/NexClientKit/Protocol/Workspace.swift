@@ -767,15 +767,18 @@ public struct ClientSessionList: Codable, Sendable {
     public var sessions: [ClientSession]
     public var currentSessionId: String
     public var devices: [ManagedDevice]?
-    public init(sessions: [ClientSession] = [], currentSessionId: String = "", devices: [ManagedDevice]? = nil) {
+    public var maxSessions: Int?
+    public init(sessions: [ClientSession] = [], currentSessionId: String = "", devices: [ManagedDevice]? = nil, maxSessions: Int? = nil) {
         self.sessions = sessions
         self.currentSessionId = currentSessionId
         self.devices = devices
+        self.maxSessions = maxSessions
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         sessions = c.lenient(.init("sessions"))?.arrayValue?.compactMap(\.objectValue).map(ClientSession.init) ?? []
         currentSessionId = c.lenient(.init("currentSessionId"))?.stringValue ?? ""
         devices = try? c.decodeIfPresent([ManagedDevice].self, forKey: .init("devices"))
+        maxSessions = c.lenient(.init("maxSessions"))?.intValue
     }
 }

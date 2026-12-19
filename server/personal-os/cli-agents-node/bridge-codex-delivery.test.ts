@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { CliAgentBridge } from "./bridge.ts";
 import { FakeHc } from "./fake-hc.ts";
+import { HcError } from "./hc.ts";
 
 const id = "019a0000-0000-7000-8000-000000000037";
 const empty = "  1. first point\n  2. second point\n› Ask a follow-up question\n  GPT-6.2 · fixture\n  ? for shortcuts";
@@ -13,7 +14,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(
 
 // A restored fake terminal and an isolated rollout. No real CLI, daemon,
 // user configuration, personal hooks or external service.
-async function fixture(labelled: boolean) {
+async function fixture(labelled: boolean, codexInputReadyMs = 600) {
   const root = mkdtempSync(path.join(os.tmpdir(), "cli-codex-fallback-"));
   const home = path.join(root, "codex");
   const day = new Date().toISOString().slice(0, 10).split("-");
@@ -36,7 +37,7 @@ async function fixture(labelled: boolean) {
     env: { CODEX_HOME: home, ANTIGRAVITY_CLI_CONFIG_DIR: path.join(root, "agy") },
     pluginDir: null, screenPromptMs: 0, hibernate: false, resolveCli: async () => null,
     discovery: { codex: { writer: () => "no" }, coalesceMs: 0 }, codexDaemon: { detect: async () => false },
-    managedCodexQueue: fallback, codexQueueEmpty: async () => false, codexInputReadyMs: 600, codexReceiptMs: 100,
+    managedCodexQueue: fallback, codexQueueEmpty: async () => false, codexInputReadyMs, codexReceiptMs: 100,
     systemProxy: async () => ({}), endProcess: async pid => hc.killPid(pid),
   });
   cleanups.push(async () => { await bridge.detach(); rmSync(root, { recursive: true, force: true }); });
@@ -50,7 +51,7 @@ async function fixture(labelled: boolean) {
     await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 3000 });
     return replies.shift()!;
   };
-  return { hc, terminal, call, record, fallback };
+  return { hc, terminal, call, record, fallback, bridge };
 }
 
 describe("managed Codex terminal fallback", () => {
@@ -89,5 +90,27 @@ describe("managed Codex terminal fallback", () => {
     expect(await call("ambiguous", "later")).toMatchObject({ ok: false, error: { code: "unknown" } });
     expect(terminal.sent).toHaveLength(1);
     expect(terminal.pressed).toEqual([]);
+  });
+
+  it("retries pre-write startup refusals from herdr-core during Codex cold start", async () => {
+    const { hc, terminal, call, record, bridge } = await fixture(true, 3000);
+    const internals = bridge as unknown as { terminals: Map<string, { registeredAt: number }> };
+    internals.terminals.get(terminal.address)!.registeredAt = Date.now();
+    const guarded = hc.sendGuarded.bind(hc);
+    let attempts = 0;
+    hc.sendGuarded = async (params, options) => {
+      attempts++;
+      if (attempts === 1) {
+        await options?.beforeSend?.();
+        throw new HcError("unavailable", `${terminal.address} is still starting: its output has not settled`, `nothing was typed; check hc read ${terminal.address}, then retry`);
+      }
+      const result = await guarded(params, options);
+      record(params.text);
+      return result;
+    };
+    const reply = await call("cold-start", "review task");
+    expect(reply).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
+    expect(attempts).toBe(2);
+    expect(terminal.sent).toEqual([{ terminal: terminal.address, text: "review task", if: "idle" }]);
   });
 });

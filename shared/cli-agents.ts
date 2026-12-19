@@ -2858,7 +2858,7 @@ export function parseCliOpResult<K extends CliOp>(op: K, value: unknown): CliOpR
 
 // A cli.reply result is typed per op by parseCliOpResult once Core knows which
 // op the opId belongs to; here it only has to be bounded plain JSON.
-const RESULT_MAX_DEPTH = 6;
+const RESULT_MAX_DEPTH = 10;
 
 function plainJson(value: unknown, depth: number): unknown {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
