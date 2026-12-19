@@ -2453,11 +2453,7 @@ struct AgentSessionList: View {
 
     @ViewBuilder
     private func directoryStack<Content: View>(spacing: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        #if os(iOS)
         LazyVStack(alignment: .leading, spacing: spacing, content: content)
-        #else
-        VStack(alignment: .leading, spacing: spacing, content: content)
-        #endif
     }
 
     private typealias TeamActivity = (working: Int, waiting: Int, paused: Bool)
