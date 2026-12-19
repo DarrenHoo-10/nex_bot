@@ -329,7 +329,7 @@ struct FinanceTopicsView: View {
         .fullScreenCover(item: $videoPreview) { preview in
             ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
-        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
+        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, showWorkspaceSwitch: !embeddedInChat && onClose == nil, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
         #endif
     }
 
@@ -955,15 +955,26 @@ private struct TopicImageThumbnail: View {
 #if os(iOS)
 private struct StandaloneTopicToolbar: ViewModifier {
     let enabled: Bool
+    let showWorkspaceSwitch: Bool
     let workspace: WorkspaceStore
     let botID: String
     let onOpenDetail: (() -> Void)?
+    @Environment(Navigation.self) private var phoneNavigation: Navigation?
 
     @ViewBuilder func body(content: Content) -> some View {
         if enabled {
+            let nav = showWorkspaceSwitch ? phoneNavigation.flatMap { $0.regularWidth ? nil : $0 } : nil
             content
                 .toolbar(.visible, for: .navigationBar)
+                .toolbarRole(nav != nil ? .editor : .automatic)
                 .toolbar {
+                    if let nav {
+                        ToolbarItem(placement: .principal) {
+                            PhoneWorkspaceSwitch(active: .bot, agentWaiting: nav.agentWaitingCount) {
+                                nav.selectTab($0)
+                            }
+                        }
+                    }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         if let onOpenDetail {
                             let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)

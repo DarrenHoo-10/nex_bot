@@ -589,11 +589,9 @@ struct AgentNewSessionPage: View {
             }
         }
         .sheet(isPresented: presenting(.directory)) {
-            AgentDirectoryBrowser(model: model, deviceId: $deviceId, start: dir) { choice in
-                dir = choice; picker = nil
-            }
-            .presentationDetents([.fraction(0.62), .large])
-            .presentationDragIndicator(.visible)
+            directoryBrowser
+                .presentationDetents([.fraction(0.62), .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: presenting(.options)) {
             NavigationStack {
@@ -780,6 +778,18 @@ struct AgentNewSessionPage: View {
         }
     }
 
+    private var directoryBrowser: some View {
+        AgentDirectoryBrowser(model: model, deviceId: deviceId, start: dir) { selectedDevice, choice in
+            if selectedDevice != deviceId {
+                deviceId = selectedDevice
+                pickedEngine = false
+                if !engines.contains(engine), let first = engines.first { engine = first }
+            }
+            dir = choice
+            picker = nil
+        }
+    }
+
     private func setUp() {
         guard deviceId.isEmpty else { return }
         let preferred = target.deviceId.flatMap { model.device($0) }
@@ -862,9 +872,7 @@ struct AgentNewSessionPage: View {
             .accessibilityLabel("工作目录")
             #if os(macOS)
             .popover(isPresented: presenting(.directory), arrowEdge: .bottom) {
-                AgentDirectoryBrowser(model: model, deviceId: $deviceId, start: dir) { choice in
-                    dir = choice; picker = nil
-                }
+                directoryBrowser
             }
             #endif
 
@@ -2153,24 +2161,33 @@ struct AgentComposerModelOptions: View {
 /// Browse a computer's folders: up, breadcrumbs, into a folder, search, a typed path or a new folder name.
 struct AgentDirectoryBrowser: View {
     let model: CliAgentsModel
-    @Binding var deviceId: String
-    let start: AgentDirChoice?
-    let choose: (AgentDirChoice) -> Void
-    // Browse locally so dismissing the sheet preserves the original device and directory.
-    @State private var pendingDeviceID: String?
-    @State private var current = ""
+    let choose: (String, AgentDirChoice) -> Void
+    // Keep both values local until the user confirms the device and directory together.
+    @State private var browsingID: String
+    @State private var current: String
     @State private var listing: CliDirListing?
     @State private var loadError: String?
     @State private var retry = 0
     @State private var query = ""
     @State private var known: [String: Bool] = [:]
-    @State private var began = false
     @State private var hovered: String?
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     #endif
 
-    private var browsingID: String { pendingDeviceID ?? deviceId }
+    init(
+        model: CliAgentsModel,
+        deviceId: String,
+        start: AgentDirChoice?,
+        choose: @escaping (String, AgentDirChoice) -> Void
+    ) {
+        self.model = model
+        _browsingID = State(initialValue: deviceId)
+        self.choose = choose
+        let initial = start.map { $0.create ? (CliPaths.parent($0.path) ?? "") : $0.path } ?? ""
+        _current = State(initialValue: initial)
+    }
+
     private var online: Bool { model.device(browsingID)?.online == true }
     private var loading: Bool { listing == nil && loadError == nil }
     private var recents: [String] { CliSessions.recentCwds(model.sessions, deviceId: browsingID) }
@@ -2248,19 +2265,15 @@ struct AgentDirectoryBrowser: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             let crumbs = CliPaths.crumbs(current)
                             HStack(spacing: 3) {
-                                Button("全部") { go("") }.chatPress()
-                                    .font(Theme.font(12.5, weight: current.isEmpty ? .semibold : .medium))
-                                    .foregroundStyle(current.isEmpty ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                                crumbButton("全部", active: current.isEmpty) { go("") }
                                 ForEach(Array(crumbs.enumerated()), id: \.offset) { index, crumb in
                                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.5))
-                                    Button(crumb.label) { go(crumb.path) }.chatPress()
-                                        .font(Theme.font(12.5, weight: index == crumbs.count - 1 ? .semibold : .medium))
-                                        .foregroundStyle(index == crumbs.count - 1 ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                                    crumbButton(crumb.label, active: index == crumbs.count - 1) { go(crumb.path) }
                                         .id(index)
                                 }
                             }
                         }
-                        .onChange(of: current) { _, _ in
+                        .onChange(of: current, initial: true) { _, _ in
                             let last = CliPaths.crumbs(current).count - 1
                             if last >= 0 { proxy.scrollTo(last, anchor: .trailing) }
                         }
@@ -2274,12 +2287,27 @@ struct AgentDirectoryBrowser: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     if let loadError {
-                        HStack {
-                            Text(loadError).font(.footnote).foregroundStyle(Theme.nexAgentMuted)
-                            Spacer()
-                            Button("重试") { retry += 1 }.chatPress()
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.danger)
+                                .accessibilityHidden(true)
+                            Text(loadError)
+                                .font(.footnote)
+                                .foregroundStyle(Theme.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button("重试") { retry += 1 }
+                                .font(Theme.font(13, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentAccent)
+                                .fixedSize()
+                                .chatPress()
                         }
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Theme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 4)
                     } else if loading && rows.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding(.top, 24)
                     }
@@ -2296,6 +2324,14 @@ struct AgentDirectoryBrowser: View {
                                 .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
                         }
                         rowView(row)
+                    }
+                    if loading && !rows.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在读取目录…").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
                     }
                     if listing != nil, rows.isEmpty, !current.isEmpty, !missing {
                         Text(query.isEmpty ? "没有子文件夹" : "没有匹配的文件夹")
@@ -2347,13 +2383,27 @@ struct AgentDirectoryBrowser: View {
         #if os(macOS)
         .frame(width: 440, height: 460)
         #endif
-        .onAppear {
-            guard !began else { return }
-            began = true
-            if let start { go(start.create ? (CliPaths.parent(start.path) ?? "") : start.path) }
-        }
         .task(id: "\(browsingID)\n\(current)\n\(retry)") { await load() }
         .task(id: lookupPath) { await lookUp() }
+    }
+
+    private func crumbButton(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(Theme.font(12.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 4)
+                #if os(iOS)
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                #else
+                .padding(.vertical, 4).contentShape(Rectangle())
+                #endif
+        }
+        #if os(iOS)
+        .buttonStyle(TonePressStyle(.button, expandTarget: false))
+        #else
+        .buttonStyle(.plain)
+        #endif
     }
 
     @ViewBuilder private var devices: some View {
@@ -2363,7 +2413,7 @@ struct AgentDirectoryBrowser: View {
                     ForEach(model.devices) { d in
                         Button {
                             guard d.id != browsingID else { return }
-                            pendingDeviceID = d.id
+                            browsingID = d.id
                             known.removeAll()
                             go("")
                         } label: {
@@ -2520,8 +2570,7 @@ struct AgentDirectoryBrowser: View {
 
     private func confirm(_ choice: AgentDirChoice) {
         guard online else { return }
-        deviceId = browsingID
-        choose(choice)
+        choose(browsingID, choice)
     }
 
     private func confirmCurrent() {

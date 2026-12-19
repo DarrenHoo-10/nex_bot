@@ -51,8 +51,9 @@ struct PhoneWorkspaceSwitch: View {
                     .lineLimit(1).minimumScaleFactor(0.85)
             }
             .foregroundStyle(selected ? Theme.ink : Theme.muted)
+            .padding(.horizontal, 6)
             // Both segments keep the same footprint in a list or a navigation bar.
-            .frame(minWidth: 68, idealWidth: 92, maxWidth: 92, minHeight: 36)
+            .frame(minWidth: 74, idealWidth: 92, maxWidth: 92, minHeight: 36)
             .background {
                 if selected {
                     Capsule()

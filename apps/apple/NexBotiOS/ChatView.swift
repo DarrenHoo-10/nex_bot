@@ -264,7 +264,9 @@ struct ChatView: View {
     }
 
     private func chatShell(_ conv: ConversationStore) -> some View {
-        Group {
+        VStack(spacing: 0) {
+            // Keep assistant selection in the same place when a chat opens a topic.
+            if isPhone { titleView }
             if let topicID = openTopicID {
                 FinanceTopicsView(
                     workspace: workspace,
@@ -408,7 +410,6 @@ struct ChatView: View {
 
     private var topInsetBar: some View {
         VStack(spacing: 0) {
-            if isPhone { titleView }
             if let notice = workspace.notice { NoticeBanner(text: notice) }
             if let banner = modelBanner { noModelBanner(banner) }
             if let notice = memoryNotice { memoryPill(notice) }

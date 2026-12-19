@@ -575,11 +575,12 @@ struct AgentSessionDetail: View {
     }
 
     private func phoneSessionHeader(_ session: CliSession, attach: Bool) -> some View {
-        sessionTitle(session)
+        let hasTerminal = attach || canMaterializeTerminal(session)
+        return sessionTitle(session)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .padding(.horizontal, 52)
+            .padding(.horizontal, hasTerminal ? 56 : 16)
             .overlay(alignment: .trailing) {
-                if attach || canMaterializeTerminal(session) {
+                if hasTerminal {
                     terminalButton(session, attach: attach).padding(.trailing, 10)
                 }
             }

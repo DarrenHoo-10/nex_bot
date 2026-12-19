@@ -51,6 +51,7 @@ targetTemplates:
       - path: ../Shared/DailyTodoPanel.swift
       - path: ../Shared/TodosView.swift
       - path: ../Shared/JobViews.swift
+      - path: ../Shared/JobManagement.swift
       - path: ../Shared/NexBotPlanCard.swift
       - path: ../Shared/ConversationActionButtonStyle.swift
       - path: ../Shared/WorkspaceSurface.swift
@@ -84,7 +85,6 @@ targetTemplates:
       - path: ../Shared/AgentFileViewer.swift
       - path: ../Shared/AgentQueuedMessage.swift
       - path: ../Shared/ComposerContextControl.swift
-      - path: ../Shared/MessageComposerAppearance.swift
       - path: ../Shared/AgentNotifier.swift
       - path: ../Shared/CliTerminalView.swift
       - path: ../Shared/CliTerminalPrefs.swift
@@ -131,6 +131,7 @@ targets:
       - path: ../NexBotiOS/ChatModelSheet.swift
       - path: ../NexBotiOS/FormParts.swift
       - path: ../NexBotiOS/Navigation.swift
+      - path: ../NexBotiOS/RootTabs.swift
       - path: ../NexBotiOS/ParitySupport.swift
       - path: ../NexBotiOS/PhoneTaskList.swift
       - path: ../Shared/PlushTabIcon.swift

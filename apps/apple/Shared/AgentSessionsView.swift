@@ -1278,7 +1278,7 @@ struct AgentSessionList: View {
             if byTime {
                 if flat.isEmpty && model.loaded {
                     if archivedMode || !query.isEmpty {
-                        Text(archivedMode ? "没有已归档的会话" : "没有匹配的会话")
+                        Text(query.isEmpty ? "没有已归档的会话" : "没有匹配的会话")
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                             .frame(maxWidth: .infinity).padding(.top, 16)
                     } else {
@@ -1302,8 +1302,9 @@ struct AgentSessionList: View {
                 }
             } else if !collapsesDirectory {
                 ForEach(renderedDevices) { rendered in device(rendered, sessions: sessionsByKey, pending: pending, single: single) }
-                if archivedMode && archivedCount == 0 {
-                    Text("没有已归档的会话")
+                let noMatches = !query.isEmpty && renderedDevices.isEmpty && matchedActive.isEmpty && model.loaded
+                if noMatches || (archivedMode && archivedCount == 0) {
+                    Text(noMatches ? "没有匹配的会话" : "没有已归档的会话")
                         .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                         .frame(maxWidth: .infinity).padding(.top, 16)
                 }
@@ -1491,7 +1492,7 @@ struct AgentSessionList: View {
                 .sorted { $0.lastActivityAt > $1.lastActivityAt }
             : []
         let order = (byTime || collapsesDirectory) ? [:] : projectOrder
-        let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : groups.map { group in
+        let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : groups.compactMap { group in
             let deviceNodeId = "dev:\(group.device.id)"
             // Searching overrides collapse in isClosed. A single online device has no disclosure.
             if !single && isClosed(deviceNodeId) {
@@ -1506,6 +1507,7 @@ struct AgentSessionList: View {
                 guard !tree.rows.isEmpty else { return nil }
                 return RenderedFolder(folder: folder, nodeId: folderNodeId, rows: tree.rows, olderCount: tree.olderCount)
             }
+            if !query.isEmpty && folders.isEmpty { return nil }
             return RenderedDevice(group: group, nodeId: deviceNodeId, folders: folders)
         }
         #if os(macOS)
@@ -2182,12 +2184,8 @@ struct AgentSessionList: View {
             }
             if single || !isClosed(deviceNodeId) {
                 #if os(iOS)
-                if !archivedMode {
-                    if query.isEmpty && rendered.folders.isEmpty {
-                        emptySessions(for: group.device)
-                    } else if !query.isEmpty && group.count == 0 {
-                        Text("暂无会话").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    }
+                if !archivedMode && query.isEmpty && rendered.folders.isEmpty {
+                    emptySessions(for: group.device)
                 }
                 #endif
                 ForEach(rendered.folders) { renderedFolder in
