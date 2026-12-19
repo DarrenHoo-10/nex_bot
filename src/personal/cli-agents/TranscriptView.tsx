@@ -25,7 +25,7 @@ import { cliErrorText, fetchItems, fetchTranslationPolicy } from "./api";
 import { useCoreReply, type CoreReply } from "./use-core-reply";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
-import { localCacheScope } from "../local-content-cache";
+import { agentWorkspaceScope, localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistOlderPage, persistTranscript, readOlderPage, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
 import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, hasNewAgentItem, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
@@ -881,7 +881,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
     setError("");
     if (!promotedFromLaunch && !memory?.position) scroll.reset(true);
-    const scope = localCacheScope();
+    const scope = localCacheScope(), workspace = agentWorkspaceScope();
     localTail.current = undefined;
     let stopped = false, removed = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
     const settingsController = new AbortController();
@@ -897,7 +897,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     };
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
-      if (stopped || removed || release || scope !== localCacheScope()) return;
+      if (stopped || removed || release || workspace !== agentWorkspaceScope()) return;
+      // Call retention can rotate the disk cache while this same session is still mounted.
+      if (scope !== localCacheScope()) cached = undefined;
       if (isLaunchKey(sessionKey)) { loadingRef.current = false; setLoading(false); return; }
       localTail.current = cached;
       if (cached && !memory) {
@@ -1009,9 +1011,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     });
     return () => {
       const last = latestTranscript.current;
-      if (!removed && last.sessionKey === sessionKey && fetchedAt.current && scope === localCacheScope()) {
+      if (!removed && last.sessionKey === sessionKey && fetchedAt.current && workspace === agentWorkspaceScope()) {
         rememberTranscript(stream, sessionKey, last, localTail.current, fetchedAt.current, position.current);
-        persistTranscript(scope, sessionKey, last, localTail.current);
+        persistTranscript(localCacheScope(), sessionKey, last, localTail.current);
       }
       generation.current++;
       stopped = true;

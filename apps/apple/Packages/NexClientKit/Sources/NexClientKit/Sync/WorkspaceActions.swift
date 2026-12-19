@@ -149,6 +149,7 @@ extension WorkspaceStore {
         }.data
     }
     public func cachedTopicFeed(botID: String, conversationID: String, before: Int? = nil, at: Int? = nil) async throws -> Feed {
+        guard pendingGeneration == nil else { throw CancellationError() }
         guard let expected = sync else {
             return try await client.topicFeed(botID: botID, conversationID: conversationID, before: before, at: at)
         }
@@ -156,12 +157,11 @@ extension WorkspaceStore {
         let key = "topic:" + botID + ":" + conversationID + ":" + (before.map { String($0) } ?? "recent")
         let cached = if let scope { await LocalContentCache.shared.load(Feed.self, scope: scope, key: key) } else { nil as Feed? }
         guard scope == contentCacheScope else { throw CancellationError() }
-        if let cached, cached.sync.sameDurableStore(as: expected) {
-            if before != nil { return cached }
+        if var current = cached, current.sync.sameDurableStore(as: expected) {
             let topicHead = state?.historySeq ?? -1
-            if !topicCatchUpRequired && (cached.sync.cursor == expected.cursor || topicHead == (cached.messages.last?.seq ?? 0)) {
-                var current = cached
-                current.streaming = topicLiveReplies
+            if before != nil || (!topicCatchUpRequired && (current.sync.cursor == expected.cursor || topicHead == (current.messages.last?.seq ?? 0))) {
+                current.sync = expected
+                if before == nil { current.streaming = topicLiveReplies }
                 return current
             }
         }

@@ -2,7 +2,7 @@ import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, ty
 import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
 import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
-import { localCacheScope } from "../local-content-cache";
+import { agentWorkspaceScope } from "../local-content-cache";
 import type { PastedTextCard } from "../paste-cards";
 
 export interface PickedFile {id:string; file:File}
@@ -111,7 +111,7 @@ export function transferGoal(from:string,to:string){
  * function that puts the file on the session's computer, or false where only small text files go inline. */
 export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:boolean|((file:File)=>Promise<{path:string}>)):Promise<string>{
   const {file}=entry;
-  const scope = localCacheScope();
+  const scope = agentWorkspaceScope();
   const cached=deliveredFiles.get(file);
   if(cached?.key===key && cached.scope===scope)return cached.reference;
   if(typeof upload==="function" || (upload===false && isPickedMedia(file))){

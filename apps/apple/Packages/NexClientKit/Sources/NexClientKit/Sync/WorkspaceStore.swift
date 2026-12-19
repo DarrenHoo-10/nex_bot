@@ -39,9 +39,14 @@ public final class WorkspaceStore {
     public private(set) var state: WorkspaceState?
     private var cachedBots: [Bot] = []
     public private(set) var sync: SyncIdentity?
+    /// The newest invalidation may precede the HTTP snapshot, especially on a slow connection.
+    public private(set) var pendingGeneration: SyncIdentity?
+    public private(set) var workspaceGeneration = 0
     var cacheSessionID: String?
     var diskCacheScope: String?
     public var contentCacheScope: String? { diskCacheScope }
+    private var retainedAgentScope: String?
+    public var agentWorkspaceScope: String? { retainedAgentScope ?? diskCacheScope }
     private static let savedScopePrefix = "nexbot.lastCacheScope.v1:"
     private static let botsCacheKey = "bots-list"
     private struct StoredBots: Codable, Sendable { var bots: [Bot]; var savedAt: Int }
@@ -238,8 +243,9 @@ public final class WorkspaceStore {
         let date: String
         let todoRev: Int?
         let invalidation: Int
+        let generation: Int
 
-        func sameDay(as other: Self) -> Bool { sync.sameGeneration(as: other.sync) && date == other.date }
+        func sameDay(as other: Self) -> Bool { generation == other.generation && sync.coreId == other.sync.coreId && date == other.date }
 
         public static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.sameDay(as: rhs) && lhs.invalidation == rhs.invalidation && lhs.todoRev == rhs.todoRev
@@ -261,7 +267,7 @@ public final class WorkspaceStore {
     }
 
     private func scopeTodoDrafts(to next: SyncIdentity) {
-        if let old = todoDraftIdentity, old.coreId != next.coreId || old.privacyEpoch != next.privacyEpoch {
+        if let old = todoDraftIdentity, !next.canKeepWorkspace(after: old) {
             clearTodoDrafts()
         }
         todoDraftIdentity = next
@@ -270,7 +276,7 @@ public final class WorkspaceStore {
     public var supportsTodoInbox: Bool { state?.todoSummary != nil }
     public var todoToday: String { state?.todoSummary?.date ?? TodoDates.key(now()) }
     public var todoListRevision: TodoListRevision? {
-        sync.map { TodoListRevision(sync: $0, date: todoToday, todoRev: state?.todoSummary?.rev, invalidation: todoInvalidation) }
+        sync.map { TodoListRevision(sync: $0, date: todoToday, todoRev: state?.todoSummary?.rev, invalidation: todoInvalidation, generation: workspaceGeneration) }
     }
     private var publishedTodos: [TodoItem]?
     public private(set) var todoPublication = 0
@@ -729,12 +735,29 @@ public final class WorkspaceStore {
         }
     }
 
+    func observeGeneration(_ next: SyncIdentity, legacyReset: Bool = false) {
+        scopeTodoDrafts(to: next)
+        let previous = pendingGeneration ?? sync
+        if legacyReset || previous.map({ !next.canKeepWorkspace(after: $0) }) == true {
+            clearContent()
+            return
+        }
+        guard let previous, !previous.sameGeneration(as: next) else { return }
+        serial += 1
+        pendingGeneration = next
+        needsLiveCatchUp = true
+        topicCatchUpRequired = true
+        guard next.isCallRetention(after: previous) else { return }
+        retainedAgentScope = agentWorkspaceScope
+        invalidateContentCache()
+        for conversation in conversations.values { conversation.expireCallDetails(from: previous, to: next) }
+        topicWindows = topicWindows.filter { _, rows in
+            !rows.contains { $0.removingExpiredCallDetails(from: previous, to: next) != $0 }
+        }
+    }
+
     func handleChange(_ change: ChangeEvent) {
-        scopeTodoDrafts(to: change.sync)
-        let durableChanged = (change.reset && change.sync.revision == nil)
-            || sync.map({ !$0.sameDurableStore(as: change.sync) || $0.cursor > change.sync.cursor }) == true
-        let generationChanged = sync.map({ !$0.sameGeneration(as: change.sync) }) == true
-        if durableChanged || generationChanged { clearContent(invalidateDisk: durableChanged) }
+        observeGeneration(change.sync, legacyReset: change.reset && change.sync.revision == nil)
         let liveBot = chatVisible && activeTopic == nil ? selectedBotID : nil
         let liveReply = liveBot.map { state?.unfinishedTask(botID: $0) != nil || conversations[$0]?.streaming.isEmpty == false } ?? false
         if change.sync.revision == nil || sync != change.sync || (needsLiveCatchUp && liveReply) {
@@ -745,24 +768,34 @@ public final class WorkspaceStore {
         }
     }
 
+    private func invalidateContentCache() {
+        cachedBots = []
+        lastSavedBotsSig = nil
+        prefetchedBots.removeAll()
+        if let sessionID = cacheSessionID, !sessionID.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.savedScopePrefix + sessionID)
+        }
+        if let scope = diskCacheScope {
+            diskCacheScope = nil
+            Task { await LocalContentCache.shared.clear(scope) }
+        }
+        botsSaveTask?.cancel(); botsSaveTask = nil
+        botPrefetchTask?.cancel(); botPrefetchTask = nil
+    }
+
     /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
     func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
         serial += 1
         if invalidateDisk {
-            cachedBots = []
-            lastSavedBotsSig = nil
-            prefetchedBots.removeAll()
-            if let sessionID = cacheSessionID, !sessionID.isEmpty {
-                UserDefaults.standard.removeObject(forKey: Self.savedScopePrefix + sessionID)
-            }
-            if let scope = diskCacheScope {
-                diskCacheScope = nil
-                Task { await LocalContentCache.shared.clear(scope) }
-            }
+            retainedAgentScope = nil
+            invalidateContentCache()
         }
-        botsSaveTask?.cancel(); botsSaveTask = nil
-        botPrefetchTask?.cancel(); botPrefetchTask = nil
-        state = nil; sync = nil; sessions = []; managedDevices = []
+        else {
+            botsSaveTask?.cancel(); botsSaveTask = nil
+            botPrefetchTask?.cancel(); botPrefetchTask = nil
+        }
+        workspaceGeneration &+= 1
+        state = nil; sync = nil; pendingGeneration = nil; sessions = []; managedDevices = []
         cliTranslationState = nil
         cliNextStepState = nil
         cliNextStepReadGeneration &+= 1
@@ -821,11 +854,13 @@ public final class WorkspaceStore {
 
     private func performReload() async throws {
         serial += 1
-        let request = serial, current = selectedBotID
+        let startedAt = serial, current = selectedBotID
         let topic = activeTopic.flatMap { $0.id.isEmpty ? nil : $0 }
         let next = try await client.workspaceState(page: chatVisible ? "chat" : "tasks",
             botID: chatVisible ? topic?.bot ?? current : nil, conversationID: topic?.id, resources: visibleResources.sorted())
-        guard request == serial else { return }
+        guard startedAt == serial else { return }
+        observeGeneration(next.sync)
+        let request = serial
         let nextBot = next.bots.first(where: { $0.id == current })
         let showingChat = chatVisible && activeTopic == nil && nextBot?.startsNewTopic != true
         let conv = showingChat ? current.map(conversation(for:)) : nil
@@ -834,12 +869,11 @@ public final class WorkspaceStore {
             let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.privacyEpoch)")
             UserDefaults.standard.set(scope, forKey: Self.savedScopePrefix + sessionID)
             if diskCacheScope != scope {
-                await LocalContentCache.shared.authorize(scope)
+                await LocalContentCache.shared.authorize(scope, retainedAgentScope: retainedAgentScope)
                 guard request == serial else { return }
                 diskCacheScope = scope
             }
         }
-        scopeTodoDrafts(to: next.sync)
         let nextEpochs = Dictionary(uniqueKeysWithValues: next.bots.map { ($0.id, $0.row.int("memory_epoch") ?? 0) })
         for (id, epoch) in memoryEpochs where nextEpochs[id] != epoch {
             conversations[id]?.discardDraft()
@@ -847,23 +881,15 @@ public final class WorkspaceStore {
             discardTopicDrafts(for: id)
         }
         memoryEpochs = nextEpochs
-        if let old = sync, !old.sameGeneration(as: next.sync) {
-            clearLocalAssets()
-            topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
-            if !old.sameDurableStore(as: next.sync) {
-                topicDrafts.removeAll(); editingTopicMessageIDs.removeAll(); pendingTopicInputs.removeAll(); sendingTopicBots.removeAll()
-            }
-            for c in conversations.values { c.reset() }
-        }
         if let current, let conv {
             if nextBot == nil {
-                state = next; sync = next.sync; connection = .connected
+                state = next; sync = next.sync; pendingGeneration = nil; connection = .connected
                 conv.focusedMessageID = nil; conv.reset(); selectedBotID = next.bots.first(where: { $0.row.string("replaces_id") == current })?.id ?? next.bots.first?.id; notice = nil
                 releaseAcceptedSends(request)
                 if selectedBotID != nil { scheduleRefresh(after: 0) }
                 return
             }
-            let memoryHit = target == nil && conv.loadedSync?.sameGeneration(as: next.sync) == true
+            let memoryHit = target == nil && conv.loadedSync?.sameDurableStore(as: next.sync) == true
             let cached = !memoryHit && target == nil ? await cachedHistory(for: current) : nil
             guard request == serial, selectedBotID == current else { return }
             let cacheHit = cached?.sync.sameDurableStore(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
@@ -873,10 +899,13 @@ public final class WorkspaceStore {
             let feedAfterAccept = target == nil && conv.sendAcceptedSerial.map { request > $0 } == true
             let advanced = next.historySeq.map { $0 > (history.last?.seq ?? 0) } ?? (known?.cursor != next.sync.cursor)
             var feed: Feed?
-            if !same || target != nil || feedAfterAccept || advanced
+            let refreshFrom = memoryHit ? conv.refreshFrom : nil
+            if let refreshFrom { history.removeAll { $0.seq >= refreshFrom } }
+            if !same || target != nil || refreshFrom != nil || known?.bootId != next.sync.bootId || feedAfterAccept || advanced
                 || (needsLiveCatchUp && (next.unfinishedTask(botID: current) != nil || !conv.streaming.isEmpty)) || next.sync.revision == nil {
                 do {
-                    feed = try await client.feed(bot: current, after: same ? (history.last?.seq ?? 0) : nil, around: target,
+                    let after = refreshFrom.map { max(0, $0 - 1) } ?? (history.last?.seq ?? 0)
+                    feed = try await client.feed(bot: current, after: same ? after : nil, around: target,
                         at: target != nil || !same ? next.sync.at : history.last?.row.int("created_at") ?? 0)
                 } catch {
                     guard target != nil, CoreError.wrap(error).message == messageGoneMessage else { throw error }
@@ -889,7 +918,7 @@ public final class WorkspaceStore {
             while let page = feed {
                 guard request == serial, selectedBotID == current else { return }
                 guard page.sync.sameGeneration(as: next.sync) else {
-                    clearContent(invalidateDisk: !page.sync.sameDurableStore(as: next.sync))
+                    observeGeneration(page.sync)
                     scheduleRefresh(after: 0)
                     return
                 }
@@ -978,7 +1007,7 @@ public final class WorkspaceStore {
         if request == serial {
             let previousState = state
             needsLiveCatchUp = false
-            state = next; cachedBots = []; sync = next.sync; connection = .connected; notice = nil
+            state = next; cachedBots = []; sync = next.sync; pendingGeneration = nil; connection = .connected; notice = nil
             releaseAcceptedSends(request)
             scheduleBotsSave(next.bots)
             scheduleBotPrefetch(bots: next.bots, sync: next.sync)

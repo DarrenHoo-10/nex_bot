@@ -1,7 +1,6 @@
 import { publicDelegation, publicMessage, publicTask, publicToolFailure } from "./model-errors.ts";
 import { httpErrorText, isSwitchSignal, publicFailureText } from "../../shared/public-errors.ts";
 import { WecomModule, type WecomOptions } from "./wecom/module.ts";
-import { pruneCoreCalls } from "./call-retention.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
 import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
@@ -2178,7 +2177,7 @@ export async function createPersonalApp(options: AppOptions) {
   let archiveJob: Promise<unknown> | undefined;
   const archive = () => {
     if (closing) return;
-    try { if (pruneCoreCalls(store)) changed(); } catch { console.warn("Call retention will retry"); }
+    try { if (sync.pruneCalls()) changed(); } catch { console.warn("Call retention will retry"); }
     try { archiveUploads.sweep(); } catch { console.warn("Pending archive cleanup will retry"); }
     if (!options.attachmentObjects || archiveJob) return;
     archiveJob = (async () => {

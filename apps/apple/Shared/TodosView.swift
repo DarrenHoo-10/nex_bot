@@ -183,7 +183,7 @@ struct TodosView: View {
             if anchorKey == old || old == new { anchor = TodoDates.parse(new) ?? Date() }
         }
         .onChange(of: workspace.sync) { old, next in
-            if let old, next?.sameGeneration(as: old) != true {
+            if let old, next?.canKeepWorkspace(after: old) != true {
                 selected = nil
                 editing = nil
                 errorText = ""

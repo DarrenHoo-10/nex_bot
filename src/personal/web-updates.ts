@@ -20,7 +20,9 @@ function publish(next: ClientUpdateState): ClientUpdateState {
 async function check(): Promise<ClientUpdateState> {
   const current = readBuild(document);
   if (!current) return publish({ status: "error", error: "无法读取网页版本" });
-  publish({ status: "checking", current: current.version });
+  // Keep an existing offer in place during background checks so the conversation does not jump.
+  const offer = state?.status === "ready" ? state : undefined;
+  if (!offer) publish({ status: "checking", current: current.version });
   try {
     const response = await fetch("/", { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(12_000) });
     if (!response.ok) throw new Error("无法获取网页版本");
@@ -30,6 +32,7 @@ async function check(): Promise<ClientUpdateState> {
       ? { status: "current", current: current.version }
       : { status: "ready", current: current.version, version: latest.version });
   } catch (error) {
+    if (offer) return offer;
     return publish({ status: "error", current: current.version, error: error instanceof Error ? error.message : "无法获取网页版本" });
   }
 }

@@ -72,6 +72,18 @@ public final class ConversationStore {
 
     @ObservationIgnored let workspace: WorkspaceStore
     @ObservationIgnored var loadedSync: SyncIdentity?
+    @ObservationIgnored private(set) var refreshFrom: Int?
+
+    func expireCallDetails(from previous: SyncIdentity, to next: SyncIdentity) {
+        generation += 1
+        isLoadingOlder = false
+        let clean = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
+        if let index = messages.indices.first(where: { messages[$0] != clean[$0] }) {
+            refreshFrom = min(refreshFrom ?? Int.max, messages[index].seq)
+            messages = clean
+        }
+        loadedSync?.privacyEpoch = next.privacyEpoch
+    }
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var readPosition = 0
     @ObservationIgnored var pendingUnreadReadSeq: Int?
@@ -189,6 +201,7 @@ public final class ConversationStore {
         flushPendingDeltasNow()
         if messages != history { messages = history }
         loadedSync = sync
+        refreshFrom = nil
         if !isLoaded { isLoaded = true }
         if let nextTopics, topics != nextTopics { topics = nextTopics }
         if (pendingUnreadReadSeq != nil || pendingUnreadTopicCount > 0), focusedMessageID == nil {
@@ -318,7 +331,7 @@ public final class ConversationStore {
         lastDeltaFlushAt = .distantPast
         messages = []; topics = []; streaming = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
         optimisticMessages = keepAcceptedOptimistic ? optimisticMessages.filter(\.accepted) : []
-        loadedSync = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
+        loadedSync = nil; refreshFrom = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
     }
 
     func discardDraft() {
@@ -407,7 +420,7 @@ public final class ConversationStore {
             guard gen == generation else { return }
             let validSync = cached != nil ? feed.sync.sameDurableStore(as: sync) : feed.sync.sameGeneration(as: sync)
             guard validSync else {
-                workspace.clearContent(invalidateDisk: !feed.sync.sameDurableStore(as: sync))
+                if cached == nil, workspace.pendingGeneration == nil { workspace.observeGeneration(feed.sync) }
                 await workspace.refresh()
                 return
             }

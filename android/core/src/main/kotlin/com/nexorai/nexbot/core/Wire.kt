@@ -114,6 +114,9 @@ data class SyncState(
     val bootId: String = "",
 )
 
+@Serializable
+data class CallRetention(val since: Long, val tasks: List<String>)
+
 /** The `data` of an SSE `change` frame. */
 @Serializable
 data class SyncEvent(
@@ -123,6 +126,7 @@ data class SyncEvent(
     val bootId: String = "",
     val reset: Boolean = false,
     val revision: Long? = null,
+    val callRetention: CallRetention? = null,
 )
 
 @Serializable
