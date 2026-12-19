@@ -2215,7 +2215,11 @@ export class CliAgentHub {
         : send?.ref.startsWith("codex:") && !send.regenerateFrom ? this.codexInputKeys : this.busyKeys;
     }
     const opId = id();
-    const timeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
+    const configuredTimeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
+    // The first executors with harness management reject upgrades over 120 s before dispatch.
+    const timeout = op === "harness_upgrade" && !this.hasFeature(deviceId, "harnessUpgrade5m")
+      ? Math.min(configuredTimeout, CLI_LIMITS.deadlineMs)
+      : configuredTimeout;
     if (mutating) {
       // Message text stays out of the record: the transcript is the place for it.
       const recorded = op === "compact" ? { ref: (parsed as CliOpArgs["compact"]).ref }
