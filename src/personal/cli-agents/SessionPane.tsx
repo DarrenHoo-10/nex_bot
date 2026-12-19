@@ -13,7 +13,7 @@ import { ConversationActionButton } from "../components/ConversationActionButton
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
 import { isLaunchKey } from "./launch-key";
-import { CliApiError, cliErrorText, compactSession, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
+import { CliApiError, cliErrorText, compactSession, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry, type SendRetry } from "./api";
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
 import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type PermissionChoice} from "./composer-additions";
@@ -546,11 +546,11 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     [visibleEchoes, guidedSet, uploadPreview],
   );
 
-  async function send(text:string, delivery?:"send"|"queue"|"steer") {
+  async function send(text:string, delivery?:"send"|"queue"|"steer", retry?: SendRetry) {
     dismissLapsed();
     const known = new Set(itemsRef.current.map((item) => item.id));
     const localId = uploadId.current;
-    const echoId = localId ?? crypto.randomUUID();
+    const echoId = retry?.options.clientMessageId ?? localId ?? crypto.randomUUID();
     if (localId) showUploadPreview(null);
     const canQueue = !review && composerMode(shown).kind === "send" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox"));
     const hasPendingQueue = Boolean(effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
@@ -560,7 +560,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
       const tempId = echoId;
       const previousIds = new Set(queue?.entries.map(entry => entry.id));
       setOptimisticQueue(list => [...list, { tempId, text, createdAt: Date.now(), previousIds }]);
-      try { return await deliver(text, known, "queue", echoId, tempId); }
+      try { return await deliver(text, known, "queue", echoId, retry, tempId); }
       catch (cause) {
         setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== tempId));
         throw cause;
@@ -571,18 +571,18 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     // the message and the dots show before any request leaves
     setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
-    try { return await deliver(text, known, delivery, echoId); }
+    try { return await deliver(text, known, delivery, echoId, retry); }
     catch (cause) { dropPending(echoId); setAwaiting(current => current?.known === known ? null : current); throw cause; }
   }
 
-  async function deliver(text:string, known:ReadonlySet<string>, delivery:"send"|"queue"|"steer"|undefined, echoId:string, optimisticQueueId?:string) {
+  async function deliver(text:string, known:ReadonlySet<string>, delivery:"send"|"queue"|"steer"|undefined, echoId:string, retry?:SendRetry, optimisticQueueId?:string) {
     // Let the device report the actual failure. A workbench send could instead
     // park this message in the outbox when the device or channel is unavailable.
     const direct = !review && session.state !== "stopped" && composerMode(shown).kind === "blocked";
     const options = { ...(launch.model ? { model: launch.model } : {}), ...(launch.effort ? { effort: launch.effort } : {}) };
     const pendingMode = !review && permission?.pending ? permission.mode : undefined;
     let key = replacementKey.current ?? session.key;
-    if (session.state === "stopped" && !replacementKey.current) {
+    if (!retry && session.state === "stopped" && !replacementKey.current) {
       // the chosen model, effort and permission mode start the CLI (an older executor only takes a plain continue)
       const launchOptions = { ...(!review && features?.includes("launchOptions") ? options : {}), ...(pendingMode ? { permissions: pendingMode } : {}) };
       const continued = await continueSession(session.key, Object.keys(launchOptions).length ? launchOptions : undefined);
@@ -593,7 +593,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         if (pendingMode) tookPermission(key, pendingMode);
       }
     }
-    if (((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
+    if (!retry && ((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
       if (Object.keys(next).length) await continueSession(key, next);
       applied.current = JSON.stringify(launch);
@@ -601,7 +601,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     }
     // a Claude in a NexBot terminal takes the change at once, typed as its own commands.
     // When a handoff is still pending, update via /continue instead so config commands never consume the first handoff message.
-    if(!direct && delivery!=="steer" && !review && session.engine==="claude" && session.liveIn==="nexbot" && !!session.terminal && session.state!=="stopped" && applied.current!==JSON.stringify(launch)){
+    if(!retry && !direct && delivery!=="steer" && !review && session.engine==="claude" && session.liveIn==="nexbot" && !!session.terminal && session.state!=="stopped" && applied.current!==JSON.stringify(launch)){
       if (hasPendingHandoff) {
         const next: CliLaunchOptions = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
         if (Object.keys(next).length) {
@@ -623,12 +623,12 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     if(review&&details?.quote&&!details.quoteSent){
       result=await review.run("quoted-send",key,{text});
     } else {
-      result=await sendMessage(key, text, direct ? undefined : {
+      result=await sendMessage(retry?.key ?? key, text, retry?.options ?? (direct ? undefined : {
         delivery: delivery ?? "send",
         clientMessageId: echoId,
         requestId: crypto.randomUUID(),
         ...(delivery === "steer" ? waitingSteer : {}),
-      });
+      }));
       // Keep the local queue bubble until the outbox stream takes over.
       const outcome = result as Awaited<ReturnType<typeof sendMessage>>;
       if (outcome.queued) {

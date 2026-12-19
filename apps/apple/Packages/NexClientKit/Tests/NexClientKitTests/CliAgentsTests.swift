@@ -744,6 +744,24 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(thirdBody["requestId"] as? String, "r1")
     }
 
+    func testLostSendAcknowledgementReadsReceiptWithoutRepeatingThePost() async throws {
+        let core = StubCore()
+        core.handle { req in
+            if req.method == "POST", req.path == "/api/cli-agents/send" {
+                return .json(["error": "timeout"], status: 408)
+            }
+            if req.method == "GET", req.path == "/api/cli-agents/send-receipt" {
+                return .json(["messageId": "m1", "status": "confirmed"])
+            }
+            return .json(["error": "unhandled"], status: 404)
+        }
+        let client = core.client(token: "tok")
+        let receipt = try await client.cliSend(key: "d1:claude:s1", text: "hello", clientMessageId: "c1", requestId: "r1")
+        XCTAssertEqual(receipt.messageId, "m1")
+        XCTAssertTrue(receipt.dispatched)
+        XCTAssertEqual(core.recorded("/api/cli-agents/send").count, 1)
+    }
+
     func testDeviceBlockerAndRecentFolders() {
         let ready = CliCapability(engines: [.claude], terminal: CliTerminalCapability(ready: true))
         XCTAssertNil(CliSessions.deviceBlocker(CliDevice(id: "d", name: "n", online: true, cliAgents: ready)))

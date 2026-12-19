@@ -179,6 +179,7 @@ export interface LocalDeviceState { available: boolean; name?: string; status?: 
   cliAgents?: { available: boolean; enabled: boolean; hc: "starting" | "ready" | "error"; engines: Array<{ engine: "claude" | "codex"; version: string | null }> } }
 export interface ClientUpdateState { status: "idle" | "checking" | "current" | "downloading" | "ready" | "error" | "unsupported"; current?: string; version?: string; progress?: number; error?: string }
 type Bridge = {
+  cancelCliRequest?(id: string): void;
   platform?: "android" | "win32";
   openFloat?(key: string): Promise<void>;
   floating?: import("./cli-agents/float-bridge").FloatBridge;

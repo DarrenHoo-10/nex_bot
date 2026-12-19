@@ -2,7 +2,9 @@ import { isSwitchSignal } from "../../../shared/public-errors";
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
-import { api } from "../api";
+import { api, desktop } from "../api";
+import { cliRequestTimeoutMs } from "../../../shared/cli-request-timeouts.mjs";
+export { cliRequestTimeoutMs };
 import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ATTACH_NAME_MAX,
@@ -135,23 +137,46 @@ export function cliErrorText(error: unknown, fallback = "操作失败"): string 
   return userErrorText(error, fallback);
 }
 
-/** `body` is sent as JSON, except a Blob, which goes as it is (an attachment). */
+/** A caller can cancel any request. The deadline covers response headers and the entire body. */
 async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timeout = new CliApiError(httpErrorText(408), undefined, 408);
+  const timer = setTimeout(() => controller.abort(timeout), cliRequestTimeoutMs(path));
+  // Electron protocol.handle creates a new Request without the renderer signal.
+  // This token belongs to one HTTP attempt, independent of the durable send IDs.
+  const token = desktop?.cancelCliRequest ? crypto.randomUUID() : undefined;
+  const headers: Record<string, string> = {};
+  if (token) headers["X-Nex-Cli-Request"] = token;
+  const aborted = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => {
+      reject(controller.signal.reason);
+      if (token) {
+        try { desktop?.cancelCliRequest?.(token); } catch { /* window closed */ }
+      }
+    }, { once: true });
+  });
   let response: Response;
+  let data: unknown;
   try {
-    const init: RequestInit | undefined = body === undefined
-      ? undefined
-      : body instanceof Blob
-        ? { method, headers: { "Content-Type": body.type || "application/octet-stream" }, body }
-        : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-    response = await fetch(`/api/cli-agents${path}`, signal ? { ...init, signal } : init);
-  } catch (error) {
-    // an aborted search is the caller's own doing, not a connection failure
-    if (signal?.aborted) throw error;
+    const init: RequestInit = { signal: controller.signal, headers };
+    if (body !== undefined) {
+      init.method = method;
+      headers["Content-Type"] = body instanceof Blob ? body.type || "application/octet-stream" : "application/json";
+      init.body = body instanceof Blob ? body : JSON.stringify(body);
+    }
+    response = await Promise.race([fetch(`/api/cli-agents${path}`, init), aborted]);
+    data = await Promise.race([readJson(response), aborted]);
+    controller.signal.throwIfAborted();
+  } catch {
+    controller.signal.throwIfAborted();
     throw new CliApiError(httpErrorText(0));
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
   }
-  // empty, or a proxy's HTML page while Core restarts
-  const data: unknown = await readJson(response);
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
     if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
@@ -613,15 +638,43 @@ export interface SendOptions {
   revisesMessageId?: string;
 }
 
+/** The original dispatch identity stays with the restored draft, not all messages with the same text. */
+export interface SendRetry {
+  key: CliSessionKey;
+  text: string;
+  options: SendOptions;
+  scope: ReturnType<typeof localCacheScope>;
+}
+
+export class UncertainSendError extends CliApiError {
+  constructor(status: number, readonly retry?: SendRetry) {
+    super("发送结果待确认", "unknown", status, "发送结果待确认");
+  }
+}
+
 export async function sendMessage(key: CliSessionKey, text: string, options: SendOptions = {}): Promise<SendOutcome> {
-  const withContract = options.clientMessageId !== undefined || options.requestId !== undefined || options.delivery !== undefined;
+  const scope = localCacheScope();
+  const { requestId, clientMessageId } = options;
+  const withContract = clientMessageId !== undefined || requestId !== undefined || options.delivery !== undefined;
   const waiting = options.delivery === "steer" && (options.questionId || options.interruptWaiting);
-  const data = await call<Record<string, unknown>>(
-    options.revisesMessageId ? "/regenerate" : waiting ? "/steer-waiting" : "/send",
-    withContract
-      ? { key, text, ...options, delivery: options.delivery ?? "send" }
-      : { key, text },
-  );
+  let data: Record<string, unknown>;
+  try {
+    data = await call<Record<string, unknown>>(
+      options.revisesMessageId ? "/regenerate" : waiting ? "/steer-waiting" : "/send",
+      withContract ? { key, text, ...options, delivery: options.delivery ?? "send" } : { key, text },
+    );
+    if (!data) throw new CliApiError(httpErrorText(0));
+  } catch (error) {
+    if (!(error instanceof CliApiError) || error.code || ![0, 408, 502, 504].includes(error.status)) throw error;
+    if (!clientMessageId || !requestId || scope !== localCacheScope()) throw new UncertainSendError(error.status);
+    // A lost response can follow a successful write. Only read the receipt here.
+    const query = new URLSearchParams({ key, requestId, clientMessageId });
+    const receipt = await call<Record<string, unknown>>(`/send-receipt?${query}`, undefined, "GET").catch(() => null);
+    if (!receipt || typeof receipt.messageId !== "string" || typeof receipt.status !== "string" || scope !== localCacheScope()) {
+      throw new UncertainSendError(error.status, { key, text, options, scope });
+    }
+    data = receipt;
+  }
   return {
     turn: typeof data.turn === "number" ? data.turn : 0,
     ...(typeof data.started === "boolean" ? { started: data.started } : {}),

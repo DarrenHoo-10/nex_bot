@@ -174,6 +174,14 @@ export class CliAgentRoutes {
           case "/api/cli-agents/items": return await this.items(request);
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
+          case "/api/cli-agents/send-receipt": {
+            const key = this.key(request.search.get("key"));
+            const requestId = request.search.get("requestId");
+            const clientMessageId = request.search.get("clientMessageId");
+            if (!key || !requestId || requestId.length > 128 || !clientMessageId || clientMessageId.length > 128) return cliErrorResult("invalid");
+            const receipt = this.extras.workbench?.sendReceipt(key, requestId, clientMessageId);
+            return receipt ? { status: 200, body: receipt } : cliErrorResult("not_found");
+          }
           case "/api/cli-agents/supervision": return this.supervision();
           case "/api/cli-agents/pause": return { status: 200, body: { paused: this.hub.automationPaused() } };
           case "/api/cli-agents/board": return {
@@ -1679,6 +1687,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/items",
   "/api/cli-agents/requests",
   "/api/cli-agents/queue",
+  "/api/cli-agents/send-receipt",
   "/api/cli-agents/supervision",
   "/api/cli-agents/pause",
   "/api/cli-agents/board",

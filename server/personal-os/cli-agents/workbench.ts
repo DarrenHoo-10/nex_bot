@@ -2121,6 +2121,18 @@ export class CliAgentWorkbench {
     }));
   }
 
+  /** Read a lost HTTP receipt, including confirmed rows that have left the visible queue.
+   * Never dispatch, create a workbench, or return the stored message body. */
+  sendReceipt(key: string, requestId: string, clientMessageId: string): WorkbenchSubmitResult | null {
+    const workbench = this.find(key);
+    if (!workbench) return null;
+    const entry = this.store.get(
+      "SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND request_id=? AND client_message_id=?",
+      String(workbench.id), requestId, clientMessageId,
+    );
+    return entry ? this.submitResult(entry, null) : null;
+  }
+
   private submitResult(entry: Row, operationId: string | null): WorkbenchSubmitResult {
     const receipt = entry.status === "sent" ? this.entryBody(entry) : undefined;
     return {

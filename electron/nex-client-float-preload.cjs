@@ -11,6 +11,7 @@ if (process.isMainFrame && process.platform === "win32") {
   contextBridge.exposeInMainWorld("nex", {
     platform: "win32",
     mode: "client",
+    cancelCliRequest: id => ipcRenderer.send("client:cancel-cli-request", id),
     floating: {
       listen(callback) {
         const off = subscribe("nex:float", callback);
