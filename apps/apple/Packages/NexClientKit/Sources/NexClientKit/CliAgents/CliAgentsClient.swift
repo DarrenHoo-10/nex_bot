@@ -585,6 +585,75 @@ extension CoreClient {
         }
     }
 
+    /// A single-use OSS form has no Core bearer or read credentials. The ciphertext
+    /// has two records (4 KiB header, remainder), each with its own nonce and tag.
+    private func cliUploadPayload(key: String, kind: String, name: String, data: Data) async throws -> CliImageResult {
+        struct Prepare: Encodable { let key: String; let kind: String; let name: String; let size: Int }
+        struct Plan: Decodable, Sendable {
+            let mode: String
+            let objectUrl: String?
+            let fields: [String: String]?
+            let fileKey: String?
+            let ticket: String?
+        }
+        struct Complete: Encodable { let key: String; let ticket: String; let objectUrl: String }
+
+        func inline() async throws -> CliImageResult {
+            var upload = try request(Self.cliBase + "/" + kind, query: [("key", key), ("name", name)], body: data, timeout: 120)
+            upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            return try await send(upload, as: CliImageResult.self)
+        }
+
+        guard data.count > 1024 * 1024 else { return try await inline() }
+        let plan: Plan
+        do {
+            plan = try await post(Self.cliBase + "/uploads/prepare",
+                                  body: Prepare(key: key, kind: kind, name: name, size: data.count), timeout: 30)
+        } catch let failure as CoreError where failure.status == 404 && failure.code == nil {
+            return try await inline()
+        }
+        if plan.mode == "core" { return try await inline() }
+        guard plan.mode == "oss", let address = plan.objectUrl,
+              address.range(of: #"^https://[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com/nexbot/attachments/v1/[a-f0-9]{64}/[a-f0-9-]+\.enc$"#, options: .regularExpression) != nil,
+              let url = URL(string: address), let host = url.host, let endpoint = URL(string: "https://" + host + "/"),
+              let ticket = plan.ticket, let fields = plan.fields, fields["key"] == String(url.path.dropFirst()),
+              let secret = plan.fileKey, let material = Data(base64Encoded: secret), material.count == 32 else {
+            throw CoreError(kind: .http, message: "附件上传凭证无效")
+        }
+        let boundary = "NexBot-" + UUID().uuidString
+        var multipart = Data()
+        multipart.reserveCapacity(data.count + 4096)
+        for (field, value) in fields {
+            guard field.range(of: "^[a-z0-9_-]+$", options: .regularExpression) != nil,
+                  field != "file", !value.contains("\r"), !value.contains("\n") else {
+                throw CoreError(kind: .http, message: "附件上传凭证无效")
+            }
+            multipart.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"\r\n\r\n\(value)\r\n".utf8))
+        }
+        multipart.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.enc\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+        let fileKey = SymmetricKey(data: material)
+        for part in [data.prefix(4096), data.dropFirst(4096)] {
+            guard let sealed = try AES.GCM.seal(part, using: fileKey).combined else {
+                throw CoreError(kind: .http, message: "附件加密失败")
+            }
+            multipart.append(sealed)
+        }
+        multipart.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var upload = URLRequest(url: endpoint, timeoutInterval: 120)
+        upload.httpMethod = "POST"
+        upload.httpShouldHandleCookies = false
+        upload.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        upload.httpBody = multipart
+        try Task.checkCancellation()
+        let (_, response) = try await session.data(for: upload, delegate: Self.refuser)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw CoreError(kind: .http, message: "附件上传失败，请重试")
+        }
+        try Task.checkCancellation()
+        return try await post(Self.cliBase + "/uploads/complete",
+                              body: Complete(key: key, ticket: ticket, objectUrl: address), timeout: 210)
+    }
+
     /// Uploads a file directly to the session's computer and returns its local path for pasting into the terminal.
     public func cliAttachFile(key: CliSessionKey, name: String, data: Data) async throws -> String {
         guard !data.isEmpty else { throw CoreError(kind: .http, message: "空文件无法上传", status: 400) }
@@ -592,9 +661,7 @@ extension CoreClient {
             throw CoreError(kind: .http, message: "附件不能超过 8 MB", status: 413, code: "too_large")
         }
         let safeName = String((name.isEmpty ? "file" : name).suffix(200))
-        var upload = try request(Self.cliBase + "/attach", query: [("key", key), ("name", safeName)], body: data, timeout: 120)
-        upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let result: CliImageResult = try await send(upload, as: CliImageResult.self)
+        let result = try await cliUploadPayload(key: key, kind: "attach", name: safeName, data: data)
         guard !result.path.isEmpty else { throw CoreError(kind: .http, message: "附件上传结果格式不对") }
         return result.path
     }
@@ -608,10 +675,8 @@ extension CoreClient {
         guard !image.data.isEmpty, image.data.count <= maxBytes else {
             throw CoreError(kind: .http, message: image.isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 5 MB", status: 413)
         }
-        var upload = try request(Self.cliBase + "/images", query: [("key", key), ("name", String(image.name.suffix(200)))],
-                                 body: image.data, timeout: 120)
-        upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let result: CliImageResult = try await send(upload, as: CliImageResult.self)
+        let nameForUpload = String((image.name.isEmpty ? "file" : image.name).suffix(200))
+        let result = try await cliUploadPayload(key: key, kind: "images", name: nameForUpload, data: image.data)
         guard Self.cliImageID(result.path) != nil else {
             throw CoreError(kind: .unsupported, message: image.isVideo ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片")
         }

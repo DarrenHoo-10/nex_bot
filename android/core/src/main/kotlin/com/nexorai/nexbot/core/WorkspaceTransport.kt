@@ -1,5 +1,15 @@
 package com.nexorai.nexbot.core
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MultipartBody
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,10 +49,69 @@ class WorkspaceTransport(
 
     private val longHttp by lazy { http.newBuilder().callTimeout(120, TimeUnit.SECONDS).readTimeout(120, TimeUnit.SECONDS).build() }
 
-    fun request(path: String, method: String, body: String): Reply {
+    // The renderer cannot supply a destination. Only native code consumes the
+    // signed form returned by the authenticated Core for this upload.
+    private val uploadHttp by lazy {
+        OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            .callTimeout(120, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
+    }
+
+    private fun uploadLarge(url: HttpUrl, bytes: ByteArray, isMedia: Boolean, bearer: String): Reply? {
+        val key = url.queryParameter("key") ?: throw IOException("找不到会话")
+        val prepare = buildJsonObject {
+            put("key", key)
+            put("name", url.queryParameter("name")?.ifBlank { "file" } ?: "file")
+            put("kind", if (isMedia) "images" else "attach")
+            put("size", bytes.size)
+        }
+        val response = coreRequest("/api/cli-agents/uploads/prepare", "POST", prepare.toString(), bearer)
+        if (token() != bearer) throw IOException("登录已失效")
+        if (response.status == 404) {
+            val error = runCatching { Json.parseToJsonElement(response.body.decodeToString()).jsonObject }.getOrNull()
+            if (error?.containsKey("code") != true) return null // Core predates signed uploads.
+        }
+        if (response.status != 200) return response
+        val plan = Json.parseToJsonElement(response.body.decodeToString()).jsonObject
+        if (plan["mode"]?.jsonPrimitive?.content == "core") return null
+        val objectUrl = plan.getValue("objectUrl").jsonPrimitive.content
+        require(plan.getValue("mode").jsonPrimitive.content == "oss" && ossObject.matches(objectUrl)) { "附件上传地址无效" }
+        val target = objectUrl.toHttpUrl()
+        val fields = plan.getValue("fields").jsonObject
+        require(target.encodedPath == "/" + fields.getValue("key").jsonPrimitive.content) { "附件地址不匹配" }
+        val secret = Base64.getDecoder().decode(plan.getValue("fileKey").jsonPrimitive.content)
+        require(secret.size == 32)
+        val encrypted = ByteArray(bytes.size + 2 * 28)
+        fun seal(start: Int, count: Int, offset: Int) {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(secret, "AES"))
+            require(cipher.iv.size == 12)
+            cipher.iv.copyInto(encrypted, offset)
+            require(cipher.doFinal(bytes, start, count, encrypted, offset + 12) == count + 16)
+        }
+        // Core verifies just the first record. The receiving device verifies both.
+        seal(0, 4096, 0)
+        seal(4096, bytes.size - 4096, 4096 + 28)
+        val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+        for ((name, value) in fields) form.addFormDataPart(name, value.jsonPrimitive.content)
+        form.addFormDataPart("file", "upload.enc", encrypted.toRequestBody("application/octet-stream".toMediaType()))
+        val upload = Request.Builder().url("https://" + target.host + "/").post(form.build()).build()
+        if (token() != bearer) throw IOException("登录已失效")
+        uploadHttp.newCall(upload).execute().use { if (!it.isSuccessful) throw IOException("附件上传失败，请重试") }
+        val complete = buildJsonObject {
+            put("key", key)
+            put("ticket", plan.getValue("ticket").jsonPrimitive.content)
+            put("objectUrl", objectUrl)
+        }
+        return coreRequest("/api/cli-agents/uploads/complete", "POST", complete.toString(), bearer)
+    }
+
+    fun request(path: String, method: String, body: String): Reply = coreRequest(path, method, body, null)
+
+    private fun coreRequest(path: String, method: String, body: String, expectedToken: String?): Reply {
         validate(path, method)
         require(body.length <= 36 * 1024 * 1024) { "请求过大" }
         val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
+        if (expectedToken != null && bearer != expectedToken) throw IOException("登录已失效")
         val route = path.substringBefore('?')
         val query = path.substringAfter('?', "")
         val preview = method == "GET" && isAttachmentPreview(route, query)
@@ -69,11 +138,20 @@ class WorkspaceTransport(
                 require(body.length <= ((maxBytes + 2) / 3) * 4) { message }
                 val bytes = Base64.getDecoder().decode(body)
                 require(bytes.size in 1..maxBytes) { message }
+                if (bytes.size > 1024 * 1024) {
+                    uploadLarge(builder.build().url, bytes, isMedia, bearer)?.let { return it }
+                }
                 builder.post(bytes.toRequestBody("application/octet-stream".toMediaType()))
             }
             else -> builder.post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
         }
-        (if (usesLongTimeout(route, query.ifEmpty { null }, method)) longHttp else http).newCall(builder.build()).execute().use { response ->
+        val client = when (route) {
+            "/api/cli-agents/uploads/complete" -> longHttp.newBuilder().callTimeout(210, TimeUnit.SECONDS).readTimeout(210, TimeUnit.SECONDS).build()
+            "/api/cli-agents/harnesses/upgrade" -> longHttp.newBuilder().callTimeout(325, TimeUnit.SECONDS).readTimeout(325, TimeUnit.SECONDS).build()
+            "/api/cli-agents/send", "/api/cli-agents/sessions/switch-account" -> longHttp.newBuilder().callTimeout(180, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
+            else -> if (usesLongTimeout(route, query.ifEmpty { null }, method)) longHttp else http
+        }
+        client.newCall(builder.build()).execute().use { response ->
             if ((preview || avatar || botAvatar || cliPreview || isFileRaw(route) || route == "/api/preview") && token() != bearer) throw IOException("登录已失效")
             if (preview && response.code == 304 && old != null) return old.reply
             val source = response.body?.source() ?: return Reply(response.code, ByteArray(0))
@@ -270,7 +348,14 @@ class WorkspaceTransport(
     }
 
     companion object {
+        private val ossObject = Regex("""https://[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com/nexbot/attachments/v1/[a-f0-9]{64}/[a-f0-9-]+\.enc""")
         private val longCliRoutes = setOf(
+            "/api/cli-agents/uploads/complete",
+            "/api/cli-agents/harnesses/upgrade",
+            "/api/cli-agents/sessions/switch-account",
+            "/api/cli-agents/sessions/delete",
+            "/api/cli-agents/models",
+            "/api/cli-agents/accounts/probe",
             "/api/cli-agents/start",
             "/api/cli-agents/continue",
             "/api/cli-agents/send",

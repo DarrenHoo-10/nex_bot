@@ -19,6 +19,7 @@ import {
   type CliDispatchLink,
 } from "./cli-team.ts";
 import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem, type DispatchCheck } from "./cli-dispatch.ts";
+import { parseCliOssDownload, type CliOssDownload } from "./cli-oss.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 import { parseToolEdits, type CliToolEdit } from "./cli-tool-edits.ts";
@@ -838,10 +839,10 @@ export interface CliError {
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1243,7 +1244,7 @@ export interface CliOpArgs {
   search: { query: string; limit?: number };
   /** writes a file next to the session's other attachments; `data` is base64 */
   history_image: { ref: CliSessionRef; itemId: string; locator: string };
-  attach: { ref: CliSessionRef; name: string; data: string };
+  attach: { ref: CliSessionRef; name: string } & ({ data: string; download?: never } | { download: CliOssDownload; data?: never });
   /** the model picker rows of one CLI on the computer */
   models: { engine: CliEngine; accountId?: string };
   skills: { engine: CliEngine; cwd: string; ref?: CliSessionRef };
@@ -1487,7 +1488,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   // the device stops scanning well before this (its own budget is ~8 s)
   search: 10_000,
   history_image: 60_000,
-  attach: 20_000,
+  attach: 60_000,
   // zcode app-server cold-start allows 12 s; agy models cold-start + proxy fallback can take 15+ s
   models: 30_000,
   skills: 15_000,
@@ -2467,6 +2468,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   },
   attach: (o) => {
     const name = str(o.name, CLI_ATTACH_NAME_MAX, 1);
+    if (present(o, "download")) {
+      const download = parseCliOssDownload(o.download, CLI_ATTACH_MAX_BYTES);
+      if (!download || present(o, "data")) fail();
+      return { ref: ref(o.ref), name, download };
+    }
     const data = str(o.data, ATTACH_BASE64_MAX);
     if (base64DecodedLength(data) < 0) fail();
     return { ref: ref(o.ref), name, data };

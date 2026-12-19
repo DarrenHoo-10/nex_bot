@@ -2,6 +2,10 @@
 // terminal stream routing. Everything runs against a disposable Core in a temp
 // directory and simulated devices; nothing touches a real account or device.
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { CLI_OSS_MEDIA_TYPE, CLI_OSS_UPLOAD_THRESHOLD } from "../../../shared/cli-oss.ts";
+import { OssAttachmentObjects } from "../attachment-objects.ts";
+import { sealCliFile } from "../cli-oss.ts";
+import { downloadCliFile, downloadCliMedia } from "../cli-agents-node/attachment-download.ts";
 import { CliAgentRoutes } from "./routes.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
 import { createServer } from "node:http";
@@ -1439,6 +1443,116 @@ describe("summary", () => {
 
 describe("search, launch options and attachments", () => {
   const FULL = { ...CAP, features: ["search", "launchOptions", "attach"] };
+
+  function directFixture(f: Fixture) {
+    const objects = new Map<string, Buffer>();
+    const reads: string[] = [];
+    const etag = '"fixture-1"';
+    const storage = new OssAttachmentObjects({
+      bucket: "fixture", endpoint: "oss-cn-beijing.aliyuncs.com", accessKeyId: "test-id", accessKeySecret: "test-secret",
+    }, async (url, init) => {
+      const key = new URL(String(url)).pathname.slice(1);
+      const headers = new Headers(init?.headers);
+      if (init?.method === "PUT") {
+        objects.set(key, Buffer.from(init.body as Uint8Array));
+        return new Response(null, { headers: { etag } });
+      }
+      const data = objects.get(key);
+      if (!data) return new Response(null, { status: 404 });
+      const range = headers.get("range");
+      reads.push(range || "full");
+      if (range === "bytes=0-4123") {
+        return new Response(new Uint8Array(data.subarray(0, 4124)), {
+          status: 206, headers: { etag, "Content-Range": `bytes 0-4123/${data.length}` },
+        });
+      }
+      return new Response(new Uint8Array(data), { headers: { etag } });
+    });
+    f.app.store.attachmentObjects = storage;
+    const upload = async (key: string, kind: "attach" | "images", bytes: Buffer) => {
+      const { data, status } = await f.call("cli-agents/uploads/prepare", { key, kind, name: "fixture.bin", size: bytes.length });
+      expect(status).toBe(200);
+      expect(data.mode).toBe("oss");
+      const encrypted = sealCliFile(bytes, Buffer.from(data.fileKey, "base64"));
+      const policy = JSON.parse(Buffer.from(data.fields.policy, "base64").toString());
+      expect(policy.conditions).toEqual(expect.arrayContaining([
+        { bucket: "fixture" }, { key: data.fields.key }, { "x-oss-object-acl": "private" },
+        { "x-oss-forbid-overwrite": "true" }, ["content-length-range", encrypted.length, encrypted.length],
+      ]));
+      expect(JSON.stringify(data)).not.toContain("test-secret");
+      objects.set(data.fields.key, encrypted);
+      return { key, ticket: data.ticket, objectUrl: data.objectUrl };
+    };
+    const deviceFetch: typeof fetch = async (url, init) => {
+      if (String(url).startsWith(f.app.origin + "/")) return fetch(url, init);
+      expect(init?.redirect).toBe("error");
+      expect(init?.credentials).toBe("omit");
+      expect(new Headers(init?.headers).get("if-match")).toBe(etag);
+      const object = objects.get(new URL(String(url)).pathname.slice(1))!;
+      return new Response(new Uint8Array(object), { headers: { etag } });
+    };
+    return { reads, objects, upload, deviceFetch };
+  }
+
+  it.each([true, false])("delivers an encrypted file once, using device OSS support when available (%s)", async supported => {
+    const f = await fixture(), storage = directFixture(f);
+    const device = await connectDevice(f, "oss-file", { cap: { ...FULL, features: supported ? [...FULL.features, "ossAttach"] : FULL.features } });
+    const key = keyOf(device, "file");
+    device.sessions([wire("file"), wire("other")], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = message => message.op === "attach" ? { ok: true, result: { path: "/tmp/fixture.bin" } } : defaultOp(message);
+    const bytes = randomBytes(CLI_OSS_UPLOAD_THRESHOLD + 1);
+    const receipt = await storage.upload(key, "attach", bytes);
+    const complete = "cli-agents/uploads/complete";
+    expect((await f.call(complete, { ...receipt, key: keyOf(device, "other") })).status).toBe(400);
+    expect((await f.call(complete, { ...receipt, objectUrl: "https://other.invalid/file" })).status).toBe(400);
+    expect(storage.reads).toEqual([]);
+    expect(await f.call(complete, receipt)).toMatchObject({ status: 200, data: { path: "/tmp/fixture.bin" } });
+    expect((await f.call(complete, receipt)).data.code).toBe("conflict");
+    expect(device.ops("attach")).toHaveLength(1);
+    const args = device.ops("attach")[0].args;
+    if (supported) {
+      expect(args.data).toBeUndefined();
+      expect(storage.reads).toEqual(["bytes=0-4123"]);
+      const data = await downloadCliFile(args.download, bytes.length, new AbortController().signal, storage.deviceFetch);
+      expect(data.equals(bytes)).toBe(true);
+    } else {
+      expect(storage.reads).toEqual(["bytes=0-4123", "full"]);
+      expect(Buffer.from(args.data, "base64").equals(bytes)).toBe(true);
+    }
+    expect(f.app.store.get("SELECT count(*) AS n FROM pending_attachment_deletions")?.n).toBe(1);
+    expect(f.app.store.all("SELECT op FROM cli_agent_ops WHERE op='attach'")).toEqual([]);
+  });
+
+  it("authorizes direct media only after publication, preserving the legacy read and rejecting altered bodies", async () => {
+    const f = await fixture(), storage = directFixture(f);
+    const device = await connectDevice(f, "oss-media");
+    const key = keyOf(device, "image");
+    device.sessions([wire("image")], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    const bytes = Buffer.alloc(CLI_OSS_UPLOAD_THRESHOLD + 1);
+    bytes.set([137, 80, 78, 71, 13, 10, 26, 10]);
+    const receipt = await storage.upload(key, "images", bytes);
+    const completed = await f.call("cli-agents/uploads/complete", receipt);
+    expect(completed.status).toBe(200);
+    expect(f.app.store.all("SELECT * FROM pending_attachment_deletions")).toEqual([]);
+    const text = `![file.png](${completed.data.path})`;
+    const sent = await f.call("cli-agents/send", { key, text, delivery: "send", requestId: "oss-request", clientMessageId: "oss-message" });
+    expect(sent.status).toBe(200);
+    const prompt = String(device.ops("send").at(-1)?.args.text);
+    expect(prompt).not.toContain("aliyuncs.com");
+    const link = new URL(prompt.match(/\]\((https?:\/\/[^)]+)\)/)![1]);
+    const unsigned = new URL(link.pathname, f.app.origin);
+    expect((await fetch(unsigned, { headers: { Accept: CLI_OSS_MEDIA_TYPE } })).status).toBe(401);
+    const media = await downloadCliMedia(link, storage.deviceFetch);
+    expect(media.mimeType).toBe("image/png");
+    expect(media.bytes.equals(bytes)).toBe(true);
+    expect(storage.reads).toEqual(["bytes=0-4123"]);
+    expect(Buffer.from(await (await fetch(link)).arrayBuffer()).equals(bytes)).toBe(true);
+    const object = storage.objects.get(new URL(receipt.objectUrl).pathname.slice(1))!;
+    object[object.length - 1] ^= 1;
+    await expect(downloadCliMedia(link, storage.deviceFetch)).rejects.toThrow();
+  });
 
   it("stores chat images privately in OSS, sends only a limited link, and keeps that link out of the transcript", async () => {
     const f = await fixture(), objects = new Map<string, string>();

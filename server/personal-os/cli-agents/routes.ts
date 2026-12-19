@@ -1,3 +1,4 @@
+import { CLI_IMAGE_PREFIX } from "../../../shared/cli-images.ts";
 import { publicCliItem } from "../model-errors.ts";
 import { isSwitchSignal, publicFailureText } from "../../../shared/public-errors.ts";
 // HTTP surface of Agent mode. index.ts has already authenticated the caller
@@ -282,6 +283,29 @@ export class CliAgentRoutes {
         case "/api/cli-agents/worktrees": return this.saveWorktree(request, data);
         case "/api/cli-agents/worktrees/rename": return this.renameWorktree(request, data);
         case "/api/cli-agents/worktrees/delete": return this.deleteWorktree(request, data);
+        case "/api/cli-agents/uploads/prepare":
+        case "/api/cli-agents/uploads/complete": {
+          const key = this.key(data.key);
+          if (!key) return cliErrorResult("invalid");
+          const session = this.hub.session(key);
+          if (!session) return cliErrorResult("not_found");
+          const direct = this.extras.images?.direct;
+          if (pathname.endsWith("/prepare")) {
+            if (data.kind === "attach") {
+              if (!session.online) throw new CliOpError("device_offline");
+              this.hub.requireFeature(session.deviceId, "attach");
+            }
+            return { status: 200, body: direct?.prepare(request.sessionId, key, data) ?? { mode: "core" } };
+          }
+          if (!direct || !request.imageOrigin) return cliErrorResult("invalid");
+          const result = await direct.complete(request.sessionId, key, session.deviceId, request.imageOrigin, data);
+          if (result.kind === "images") return { status: 200, body: { path: CLI_IMAGE_PREFIX + result.fileId } };
+          if (!this.hub.session(key)?.online) throw new CliOpError("device_offline");
+          this.hub.requireFeature(session.deviceId, "attach");
+          const payload = this.hub.hasFeature(session.deviceId, "ossAttach") ? direct.download(result.file) : await direct.read(result.file);
+          this.store.audit("cli.attach", "cli_session", key, { sessionId: request.sessionId, size: result.file.size });
+          return { status: 200, body: await this.hub.attach(request.sessionId, key, result.name, payload) };
+        }
         case "/api/cli-agents/attach": return await this.attach(request);
         case "/api/cli-agents/images": return await this.uploadImage(request);
         case "/api/cli-agents/seen": return this.seen(data);
@@ -1672,6 +1696,8 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/worktrees",
   "/api/cli-agents/worktrees/rename",
   "/api/cli-agents/worktrees/delete",
+  "/api/cli-agents/uploads/prepare",
+  "/api/cli-agents/uploads/complete",
   "/api/cli-agents/attach",
   "/api/cli-agents/images",
   "/api/cli-agents/seen",

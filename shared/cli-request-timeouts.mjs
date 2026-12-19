@@ -4,6 +4,7 @@ export function cliRequestTimeoutMs(path) {
   const route = path.split("?", 1)[0];
   switch (route) {
     case "/harnesses/upgrade": return 330_000; // 5 min installer
+    case "/uploads/complete": return 210_000; // prefix, legacy full read and device dispatch
     case "/sessions/switch-account": return 180_000; // up to eight history pages + stop
     case "/send": return 150_000; // stop / start or resume / send
     case "/sessions/delete":

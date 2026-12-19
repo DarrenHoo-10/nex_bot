@@ -184,6 +184,57 @@ describe("search, launch options and attachments", () => {
     await expect(fetchBranches("dev", "/w/app")).rejects.toBeInstanceOf(CliApiError);
   });
 
+  it("uploads a 1 MiB file inline and sends only metadata to Core for a larger file", async () => {
+    const limit = 1024 * 1024;
+    const objectKey = `nexbot/attachments/v1/${"a".repeat(64)}/12345678-0000-4000-8000-000000000001.enc`;
+    const bucket = "https://fixture.oss-cn-beijing.aliyuncs.com";
+    const objectUrl = bucket + "/" + objectKey;
+    const fileKey = btoa("a".repeat(32));
+    const mock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith("/uploads/prepare")) return Response.json({
+        mode: "oss", objectUrl, fileKey, ticket: "opaque", fields: { key: objectKey, policy: "signed" },
+      });
+      if (url === bucket + "/") return new Response(null, { status: 204 });
+      return Response.json({ path: "/tmp/report.bin" });
+    });
+    vi.stubGlobal("fetch", mock);
+    const small = new File([new Uint8Array(limit)], "small.bin");
+    await uploadAttachment(key, small);
+    expect(mock).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("/attach?"), expect.objectContaining({ body: small }));
+    mock.mockClear();
+    const bytes = new Uint8Array(limit + 1).fill(42);
+    const file = new File([bytes], "report.bin");
+    expect(await uploadAttachment(key, file)).toEqual({ path: "/tmp/report.bin" });
+    const calls = mock.mock.calls as unknown as [string, RequestInit][];
+    expect(calls.map(([url]) => url)).toEqual(["/api/cli-agents/uploads/prepare", bucket + "/", "/api/cli-agents/uploads/complete"]);
+    expect(JSON.parse(String(calls[0][1].body))).toEqual({ key, kind: "attach", name: file.name, size: file.size });
+    expect(JSON.parse(String(calls[2][1].body))).toEqual({ key, ticket: "opaque", objectUrl });
+    const upload = calls[1][1];
+    expect(upload.credentials).toBe("omit");
+    expect(upload.headers).toBeUndefined();
+    const form = upload.body as FormData;
+    expect([...form.keys()].at(-1)).toBe("file");
+    expect(form.has("ticket") || form.has("fileKey")).toBe(false);
+    const encrypted = new Uint8Array(await (form.get("file") as Blob).arrayBuffer());
+    expect(encrypted.length).toBe(bytes.length + 56);
+    const aes = await crypto.subtle.importKey("raw", new TextEncoder().encode("a".repeat(32)), "AES-GCM", false, ["decrypt"]);
+    for (const record of [encrypted.slice(0, 4124), encrypted.slice(4124)]) {
+      const decoded = await crypto.subtle.decrypt({ name: "AES-GCM", iv: record.slice(0, 12) }, aes, record.slice(12));
+      expect(new Uint8Array(decoded).every(value => value === 42)).toBe(true);
+    }
+  });
+
+  it("uses the original upload if Core has no OSS and never retries a failed direct upload through Core", async () => {
+    const file = new File([new Uint8Array(1024 * 1024 + 1)], "report.bin");
+    const mock = vi.fn().mockResolvedValueOnce(Response.json({ mode: "core" })).mockResolvedValueOnce(Response.json({ path: "/tmp/report.bin" }));
+    vi.stubGlobal("fetch", mock);
+    expect(await uploadAttachment(key, file)).toEqual({ path: "/tmp/report.bin" });
+    expect(mock.mock.calls[1][1].body).toBe(file);
+    mock.mockClear().mockResolvedValueOnce(Response.json({ mode: "oss", objectUrl: "https://other.invalid/file" }));
+    await expect(uploadAttachment(key, file)).rejects.toThrow("附件上传地址无效");
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
   it("uploads images to the Core media endpoint and receives a private path", async () => {
     const fetchMock = capture({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" });
     const file = new File([new Uint8Array([1, 2, 3])], "截图 1.png", { type: "image/png" });

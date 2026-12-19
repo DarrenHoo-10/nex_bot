@@ -53,6 +53,29 @@ class WorkspaceTransportTest {
             assertEquals("hi", attachReq.body.readUtf8())
         }
     }
+    @Test fun `attachment threshold and fallback stay inside the native bridge`() {
+        MockWebServer().use { server ->
+            val transport = WorkspaceTransport(server.url("/").toString(), { "fixture" })
+            val path = "/api/cli-agents/attach?key=dev%3Aagy%3Atest&name=file.bin"
+            val limit = 1024 * 1024
+            val small = java.util.Base64.getEncoder().encodeToString(ByteArray(limit))
+            server.enqueue(MockResponse().setBody("{}"))
+            assertEquals(200, transport.request(path, "POST", small).status)
+            assertEquals(path, server.takeRequest().path)
+            val large = java.util.Base64.getEncoder().encodeToString(ByteArray(limit + 1))
+            server.enqueue(MockResponse().setBody("""{"mode":"core"}"""))
+            server.enqueue(MockResponse().setBody("{}"))
+            assertEquals(200, transport.request(path, "POST", large).status)
+            val prepare = server.takeRequest()
+            assertEquals("/api/cli-agents/uploads/prepare", prepare.path)
+            assertTrue(prepare.bodySize < 512)
+            assertEquals((limit + 1).toLong(), server.takeRequest().bodySize)
+            server.enqueue(MockResponse().setBody("""{"mode":"oss","objectUrl":"https://other.invalid/file"}"""))
+            assertFailsWith<IllegalArgumentException> { transport.request(path, "POST", large) }
+            assertEquals(4, server.requestCount)
+        }
+    }
+
     @Test fun `a second viewer uses the private disk copy and logout blocks cache access`() {
         val directory = java.nio.file.Files.createTempDirectory("cli-history").toFile()
         try {

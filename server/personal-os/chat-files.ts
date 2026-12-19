@@ -126,7 +126,7 @@ export class ChatFiles {
             // Never delete an object key that currently has an in-flight upload/retry.
             if (this.inFlightUploadKeys.has(key)) continue;
             // If an outer transaction rolled back or re-attached this object, keep OSS intact and drop the queue entry.
-            if (this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=?", key)) {
+            if (this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=? UNION ALL SELECT 1 FROM cli_agent_images WHERE object_key=? LIMIT 1", key, key)) {
               this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key);
               continue;
             }

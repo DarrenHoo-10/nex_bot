@@ -120,6 +120,37 @@ final class CliLaunchModelTests: XCTestCase {
         return (model, stub)
     }
 
+    func testAttachmentThresholdAndInlineFallback() async throws {
+        let stub = StubCore()
+        stub.handle { request in
+            if request.path == "/api/cli-agents/uploads/prepare" { return .json(["mode": "core"]) }
+            if request.path == "/api/cli-agents/attach" { return .json(["path": "/tmp/sample.bin"]) }
+            return .json(["error": "unexpected request"], status: 400)
+        }
+        let client = stub.client()
+        let limit = 1024 * 1024
+        for size in [limit, limit + 1] {
+            let path = try await client.cliAttachFile(key: "d:agy:test", name: "sample.bin", data: Data(repeating: 8, count: size))
+            XCTAssertEqual(path, "/tmp/sample.bin")
+        }
+        let plans = stub.recorded("/api/cli-agents/uploads/prepare")
+        XCTAssertEqual(plans.count, 1)
+        XCTAssertEqual(plans.first?.json["size"] as? Int, limit + 1)
+        XCTAssertEqual(stub.recorded("/api/cli-agents/attach").map(\.body.count), [limit, limit + 1])
+    }
+
+    func testRefusesUnknownUploadTargetWithoutResendingTheBodyToCore() async throws {
+        let stub = StubCore()
+        stub.handle { _ in .json(["mode": "oss", "objectUrl": "https://other.invalid/file"]) }
+        do {
+            _ = try await stub.client().cliAttachFile(key: "d:agy:test", name: "sample.bin", data: Data(repeating: 0, count: 1024 * 1024 + 1))
+            XCTFail("unexpected upload")
+        } catch {
+            XCTAssertEqual(CoreError.wrap(error).message, "附件上传凭证无效")
+        }
+        XCTAssertEqual(stub.recorded().map(\.path), ["/api/cli-agents/uploads/prepare"])
+    }
+
     func testLocalImageEchoAndUploadedPathUseTheSameBytes() async throws {
         let stub = StubCore()
         let path = "/api/cli-agents/images/12345678-0000-4000-8000-000000000000"

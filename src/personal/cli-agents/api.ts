@@ -62,6 +62,7 @@ import {
 } from "../../../shared/cli-agents";
 import { compressPickedImage } from "./image-preview";
 import { localCacheScope, rememberSentPreview } from "../local-content-cache";
+import { CLI_OSS_UPLOAD_THRESHOLD, CLI_OSS_PREFIX_BYTES, isCliOssObject } from "../../../shared/cli-oss";
 import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
 import {
   parseTeamRun,
@@ -144,7 +145,9 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
   const cancel = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", cancel, { once: true });
   const timeout = new CliApiError(httpErrorText(408), undefined, 408);
-  const timer = setTimeout(() => controller.abort(timeout), cliRequestTimeoutMs(path));
+  // The Android bridge executes prepare, OSS POST and completion as one native request.
+  const nativeUpload = desktop?.platform === "android" && body instanceof Blob && body.size > CLI_OSS_UPLOAD_THRESHOLD;
+  const timer = setTimeout(() => controller.abort(timeout), nativeUpload ? 360_000 : cliRequestTimeoutMs(path));
   // Electron protocol.handle creates a new Request without the renderer signal.
   // This token belongs to one HTTP attempt, independent of the durable send IDs.
   const token = desktop?.cancelCliRequest ? crypto.randomUUID() : undefined;
@@ -595,12 +598,56 @@ export async function searchSessions(query: string, signal?: AbortSignal): Promi
   return hits;
 }
 
+type UploadPlan = { mode: "core" } | {
+  mode: "oss"; objectUrl: string; fields: Record<string, string>; ticket: string; fileKey: string;
+};
+
+async function uploadPayload(key: CliSessionKey, kind: "images" | "attach", name: string, file: Blob): Promise<{ path?: unknown }> {
+  const route = `/${kind}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`;
+  const inline = () => call<{ path?: unknown }>(route, file);
+  // Android's isolated WebView can talk only to Core. Its native transport handles OSS.
+  if (file.size <= CLI_OSS_UPLOAD_THRESHOLD || desktop?.platform === "android" || !globalThis.crypto?.subtle) return inline();
+  const scope = localCacheScope();
+  const plan = await call<UploadPlan>("/uploads/prepare", { key, kind, name, size: file.size }).catch(error => {
+    if (error instanceof CliApiError && error.status === 404 && !error.code) return { mode: "core" as const };
+    throw error;
+  });
+  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  if (plan?.mode === "core") return inline();
+  if (plan?.mode !== "oss" || !isCliOssObject(plan.objectUrl)) {
+    throw new CliApiError("附件上传地址无效");
+  }
+  const object = new URL(plan.objectUrl);
+  if (object.pathname !== "/" + plan.fields.key) throw new CliApiError("附件地址不匹配");
+  const aes = await crypto.subtle.importKey("raw", Uint8Array.from(atob(plan.fileKey), c => c.charCodeAt(0)), "AES-GCM", false, ["encrypt"]);
+  const parts: BlobPart[] = [];
+  for (const part of [file.slice(0, CLI_OSS_PREFIX_BYTES), file.slice(CLI_OSS_PREFIX_BYTES)]) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    parts.push(iv, await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, await part.arrayBuffer()));
+  }
+  const form = new FormData();
+  for (const [field, value] of Object.entries(plan.fields)) form.append(field, value);
+  form.append("file", new Blob(parts, { type: "application/octet-stream" }), "upload.enc");
+  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  // A simple PostObject request works without granting the web origin read access
+  // to the bucket. Only Core's authenticated read can confirm the opaque response.
+  try {
+    const response = await fetch(object.origin + "/", {
+      method: "POST", body: form, credentials: "omit", mode: "no-cors",
+      referrerPolicy: "no-referrer", signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok && response.type !== "opaque") throw new Error();
+  } catch { throw new CliApiError("附件上传失败，请重试"); }
+  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  return call("/uploads/complete", { key, ticket: plan.ticket, objectUrl: plan.objectUrl });
+}
+
 /** Uploads any file (including screenshots) directly to the session's computer and returns its local path for pasting into the terminal. */
 export async function attachTerminalFile(key: CliSessionKey, file: File): Promise<{ path: string }> {
   if (file.size <= 0) throw new CliApiError("空文件无法上传", "invalid", 400);
   if (file.size > CLI_ATTACH_MAX_BYTES) throw new CliApiError("附件不能超过 8 MB", "too_large", 413);
   const name = (file.name || "file").slice(-CLI_ATTACH_NAME_MAX);
-  const data = await call<{ path?: unknown }>(`/attach?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, file);
+  const data = await uploadPayload(key, "attach", name, file);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
   return { path: data.path };
 }
@@ -616,7 +663,7 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
   const media = image || video;
   const scope = localCacheScope();
   const payload = image ? await compressPickedImage(file) : file;
-  const data = await call<{ path?: unknown }>(`/${media ? "images" : "attach"}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, payload);
+  const data = await uploadPayload(key, media ? "images" : "attach", name, payload);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
   if (media && !cliImageId(data.path)) throw new CliApiError(video ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片");
   if (image) rememberSentPreview(scope, data.path, payload);

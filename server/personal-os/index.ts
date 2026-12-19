@@ -37,6 +37,7 @@ import {
 } from "./cli-agents/tokendance-client.ts";
 import { compressImagePreview } from "./image-preview.ts";
 import { skillList } from "./skills.ts";
+import { CLI_OSS_MEDIA_TYPE } from "../../shared/cli-oss.ts";
 import { CliImages } from "./cli-agents/images.ts";
 import { cliImageId, isVideoMime, videoExtensionForMime } from "../../shared/cli-images.ts";
 import { customAvatarId } from "../../shared/personal-appearance.ts";
@@ -760,7 +761,8 @@ export async function createPersonalApp(options: AppOptions) {
       response.writeHead(410, { "Content-Type": "text/plain; charset=utf-8" });
       response.end("二维码已失效，请回到 NexBot 重新生成。"); return;
     }
-    response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' ${THEME_BOOT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
+    const uploadOrigin = options.attachmentObjects?.directUpload?.origin;
+    response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' ${THEME_BOOT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'${uploadOrigin ? ' ' + uploadOrigin : ''}; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
     if (url.pathname === '/html-preview.html' && request.method === 'GET') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': HTML_PREVIEW_CSP + "; sandbox allow-scripts; frame-ancestors 'self'" });
       response.end(htmlPreviewShell()); return;
@@ -838,6 +840,14 @@ export async function createPersonalApp(options: AppOptions) {
     async function serveCliImage(fileId: string, authorized: () => Promise<boolean>, ownerSession?: string) {
       response.setHeader("Cache-Control", "private, no-store");
       if (!await authorized()) { json(response, 401, { error: "Unauthorized" }); return; }
+      if (!ownerSession && request.method === "GET" && request.headers.accept === CLI_OSS_MEDIA_TYPE) {
+        const download = cliImages.deviceDownload(fileId);
+        if (download) {
+          response.writeHead(200, { "Content-Type": CLI_OSS_MEDIA_TYPE, "Vary": "Accept" });
+          response.end(JSON.stringify(download));
+          return;
+        }
+      }
       const previewParam = url.searchParams.get("preview") === "1";
       const downloadParam = url.searchParams.get("download") === "1";
       let image;
@@ -1841,7 +1851,12 @@ export async function createPersonalApp(options: AppOptions) {
         changed(); json(response, 200, result); return;
       }
       if (url.pathname.startsWith("/api/cli-agents")) {
-        const result = await cliRoutes.handle({ method: request.method ?? "POST", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner, data });
+        const uploadKey = url.pathname === "/api/cli-agents/uploads/complete" ? parseCliKey(data.key) : null;
+        const result = await cliRoutes.handle({
+          method: request.method ?? "POST", pathname: url.pathname, search: url.searchParams,
+          sessionId: String(session.id), owner: session.user_id === store.owner, data,
+          ...(uploadKey ? { imageOrigin: deviceImageOrigin(uploadKey.deviceId, options.publicOrigin ?? requestOrigin) } : {}),
+        });
         if (result) { json(response, result.status, result.body); return; }
       }
       if (url.pathname === "/api/todos/save") { json(response,200,todos.save(data));return; }

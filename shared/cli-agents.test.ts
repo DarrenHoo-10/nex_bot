@@ -278,7 +278,7 @@ describe("constants and tables", () => {
       answer: 10_000,
       git: 20_000,
       search: 10_000,
-      attach: 20_000,
+      attach: 60_000,
       archive: 20_000,
       delete: 20_000,
     });
@@ -1227,6 +1227,16 @@ describe("search and attach ops", () => {
     expect(base64DecodedLength("aGk=")).toBe(2);
     expect(base64DecodedLength("aGk")).toBe(-1);
     expect(base64DecodedLength("a$k=")).toBe(-1);
+    const download = {
+      url: `https://fixture.oss-cn-beijing.aliyuncs.com/nexbot/attachments/v1/${"1".repeat(64)}/${UUID}.enc?OSSAccessKeyId=fixture&Expires=1999999999&Signature=sig`,
+      size: 2048, fileKey: "A".repeat(43) + "=", etag: '"v1"',
+    };
+    const args = { ref, name: "file.txt", download };
+    expect(parseCliOpArgs("attach", args)).toEqual(args);
+    expect(parseCliOpArgs("attach", { ...args, data: "aGk=" })).toBeNull();
+    for (const patch of [{ url: "https://other.invalid/x" }, { size: -1 }, { size: 8388609 }, { etag: "*" }, { fileKey: "raw" }]) {
+      expect(parseCliOpArgs("attach", { ...args, download: { ...download, ...patch } })).toBeNull();
+    }
     expect(parseCliOpArgs("attach", { ref, name: "a.png", data: "aGk=" })).toEqual({ ref, name: "a.png", data: "aGk=" });
     expect(parseCliOpArgs("attach", { ref, name: "", data: "aGk=" })).toBeNull();
     expect(parseCliOpArgs("attach", { ref, name: "x".repeat(201), data: "aGk=" })).toBeNull();

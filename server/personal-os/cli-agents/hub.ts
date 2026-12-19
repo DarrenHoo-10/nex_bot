@@ -5,6 +5,7 @@ import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
 import { saveTurns } from "./timeline.ts";
+import type { CliOssDownload } from "../../../shared/cli-oss.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
 // Agent mode hub: what Core knows about terminal coding-agent sessions on the
 // user's devices. Devices push session rows and transcript items over the DCP
@@ -2598,11 +2599,15 @@ export class CliAgentHub {
   }
 
   /** Puts a file on the session's computer for the CLI to read; the answer is its absolute path there. */
-  async attach(actor: string, key: string, name: string, bytes: Uint8Array): Promise<{ path: string }> {
+  async attach(actor: string, key: string, name: string, bytes: Uint8Array | CliOssDownload): Promise<{ path: string }> {
     const parsed = this.requireKey(key);
-    if (bytes.length > CLI_ATTACH_MAX_BYTES) throw new CliOpError("too_large", "附件不能超过 8 MB");
+    if ((bytes instanceof Uint8Array ? bytes.length : bytes.size) > CLI_ATTACH_MAX_BYTES) throw new CliOpError("too_large", "附件不能超过 8 MB");
     const caps = this.caps.get(parsed.deviceId);
     if (caps && !hasCliFeature(caps, "attach")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    if (!(bytes instanceof Uint8Array)) {
+      this.requireFeature(parsed.deviceId, "ossAttach");
+      return this.op(actor, parsed.deviceId, key, "attach", { ref: parsed.ref, name, download: bytes });
+    }
     return this.op(actor, parsed.deviceId, key, "attach", { ref: parsed.ref, name, data: Buffer.from(bytes).toString("base64") });
   }
 
