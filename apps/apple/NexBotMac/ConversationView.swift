@@ -1275,7 +1275,7 @@ private struct MessageRow: View {
                 MoreContent(durationMs: workDurationMs(steps: steps, endedAt: message.createdAt)) {
                     if !message.streamProgress.isEmpty {
                         let firstLine = message.streamProgress.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-                        NexBotThinkingSection(preview: firstLine) {
+                        NexBotThinkingSection(preview: firstLine, initiallyOpen: false) {
                             MarkdownText(source: message.streamProgress)
                         }
                     }

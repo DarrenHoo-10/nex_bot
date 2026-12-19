@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS terminals (address TEXT PRIMARY KEY, engine TEXT NOT 
 CREATE TABLE IF NOT EXISTS ops (op_id TEXT PRIMARY KEY, op TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('running','succeeded','failed')),
   result_json TEXT, created_at INTEGER NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS client_messages (ref TEXT NOT NULL, client_message_id TEXT NOT NULL,
+  text TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (ref, client_message_id)) STRICT;
 CREATE TABLE IF NOT EXISTS accounts (
   id TEXT PRIMARY KEY,
   engine TEXT NOT NULL CHECK (engine IN ('claude','codex','agy','zcode')),
@@ -160,7 +163,27 @@ export class CliLocalStore {
   }
 
   pruneOps(): number {
-    return Number(this.db.prepare("DELETE FROM ops WHERE created_at<?").run(this.clock() - OPS_RETENTION_MS).changes);
+    const cutoff = this.clock() - OPS_RETENTION_MS;
+    const removed = Number(this.db.prepare("DELETE FROM ops WHERE created_at<?").run(cutoff).changes);
+    this.db.prepare("DELETE FROM client_messages WHERE created_at<?").run(cutoff);
+    return removed;
+  }
+
+  /** A Core outbox entry can be replayed with a new op id after a lost reply.
+   * Keep the accepted result keyed by the durable client message id so a retry
+   * never pastes the same prompt into Codex twice. */
+  clientMessage(ref: string, clientMessageId: string): StoredReply | null {
+    const row = this.db.prepare("SELECT result_json FROM client_messages WHERE ref=? AND client_message_id=?").get(ref, clientMessageId) as Row | undefined;
+    if (!row) return null;
+    try { return JSON.parse(String(row.result_json)) as StoredReply; }
+    catch { return { ok: false, error: { code: "unknown" } }; }
+  }
+
+  rememberClientMessage(ref: string, clientMessageId: string, text: string, reply: StoredReply): void {
+    this.db.prepare(
+      `INSERT INTO client_messages(ref, client_message_id, text, result_json, created_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(ref, client_message_id) DO NOTHING`,
+    ).run(ref, clientMessageId, text, JSON.stringify(reply), this.clock());
   }
 
   opCount(): number {

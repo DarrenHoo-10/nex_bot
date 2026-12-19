@@ -48,6 +48,11 @@ describe("Codex native queue for an owned terminal", () => {
     expect(run.mock.calls.filter(([, args]) => args.includes("--thread"))).toHaveLength(1);
   });
 
+  it("trusts the installed queue-capable Codex when the session recorded an older version", async () => {
+    const run = commands(() => ack, "codex-cli 0.177.3");
+    expect(await tryManagedCodexQueue({ ...target, version: "0.162.1" }, async () => 3000, run)).toBe(true);
+  });
+
   it.each(["lost reply", "wrong thread", "missing receipt"])('never retries or falls through after a possible write: %s', async (failure) => {
     const run = commands(() => { if (failure === "lost reply") throw Error("timeout"); return failure === "wrong thread" ? ack.replace(threadId, "019a0000-0000-7000-8000-000000000010") : ""; });
     await expect(tryManagedCodexQueue(target, async () => 1000, run)).rejects.toMatchObject({ code: "unknown" });
