@@ -2203,11 +2203,12 @@ struct AgentSelectionFloatingOverlay: View {
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak coord] event in
             if event.type == .keyDown {
                 guard event.keyCode == 53 else { return event }
-                return MainActor.assumeIsolated {
-                    guard let coord, coord.activeSelection != nil, coord.editingNote == nil else { return event }
+                let handled = MainActor.assumeIsolated {
+                    guard let coord, coord.activeSelection != nil, coord.editingNote == nil else { return false }
                     coord.dismissAll(clearNativeSelection: true)
-                    return nil
+                    return true
                 }
+                return handled ? nil : event
             }
             MainActor.assumeIsolated {
                 guard let coord, coord.activeSelection != nil, coord.editingNote == nil else { return }
