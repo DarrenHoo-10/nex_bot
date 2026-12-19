@@ -433,7 +433,6 @@ struct AgentSessionDetail: View {
     #endif
     @State private var editingQueue: CliQueuedEntry?
     @State private var sending = false
-    @State private var takingOver = false
     @State private var guides: [AgentGuide] = []
     @State private var pending: [AgentPendingSend] = []
     @State private var revision: AgentRevision?
@@ -1124,7 +1123,6 @@ struct AgentSessionDetail: View {
                 autoFocus: autoFocusComposer,
                 pending: $pending,
                 sending: $sending,
-                takingOver: $takingOver,
                 notes: $notes,
                 guides: $guides,
                 editingQueue: $editingQueue,
@@ -1264,14 +1262,14 @@ struct AgentSessionDetail: View {
             PastedTextPreviewPane(
                 card: card,
                 surface: .nexAgent,
-                actionsDisabled: sending || takingOver,
+                actionsDisabled: sending,
                 onShowInInput: {
-                    guard !(sending || takingOver) else { return }
+                    guard !sending else { return }
                     pastedCardAction = .expand(card.id)
                     previewingPastedCard = nil
                 },
                 onRemove: {
-                    guard !(sending || takingOver) else { return }
+                    guard !sending else { return }
                     pastedCardAction = .remove(card.id)
                 },
                 onClose: { previewingPastedCard = nil }
@@ -1582,15 +1580,15 @@ struct AgentSessionDetail: View {
                 PastedTextPreviewPane(
                     card: card,
                     surface: .nexAgent,
-                    actionsDisabled: sending || takingOver,
+                    actionsDisabled: sending,
                     onShowInInput: {
-                        guard !(sending || takingOver) else { return }
+                        guard !sending else { return }
                         pastedCardAction = .expand(card.id)
                         previewingPastedCard = nil
                         sidePaneOpen = false
                     },
                     onRemove: {
-                        guard !(sending || takingOver) else { return }
+                        guard !sending else { return }
                         pastedCardAction = .remove(card.id)
                     },
                     onClose: {
@@ -6093,7 +6091,6 @@ private struct AgentComposer: View {
     var autoFocus: Bool = false
     @Binding var pending: [AgentPendingSend]
     @Binding var sending: Bool
-    @Binding var takingOver: Bool
     @Binding var notes: [CliNote]
     @Binding var guides: [AgentGuide]
     @Binding var editingQueue: CliQueuedEntry?
@@ -6192,21 +6189,9 @@ private struct AgentComposer: View {
     private var compactInstructions: String? {
         CliCompact.instructions(in: draft, engine: session.engine)
     }
-    private var compactDisabled: Bool { sending || takingOver || model.hasCompact(session.key) }
+    private var compactDisabled: Bool { sending || model.hasCompact(session.key) }
     private var canConfigureProtocol: Bool { (session.managedProtocol || session.canTakeOverProtocol) && session.state == .idle && canSetOnResume }
     private var composerMode: CliComposerMode { CliSessions.composerMode(session) }
-    private var blockedTakeoverHint: String? {
-        guard case .blocked(let hint) = composerMode,
-              session.online,
-              session.state != .stopped,
-              !model.isTeamWorker(session),
-              CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil,
-              let forkEngines = model.device(session.deviceId)?.cliAgents?.forkEngines,
-              forkEngines.contains(session.engine) else { return nil }
-        let meta = model.workbenchMeta
-        if let parent = model.parentKey(of: session), meta[parent]?.parent != nil { return nil }
-        return hint
-    }
     private var showsQueue: Bool {
         switch composerMode {
         case .blocked: false
@@ -6357,7 +6342,7 @@ private struct AgentComposer: View {
             limit: limit
         )
         let canSend = !dictating && hasPayload && !PastedTextCard.isBareSlash(draft)
-            && !goalBlocked && !tooLong && !sending && !takingOver && compactIssue == nil
+            && !goalBlocked && !tooLong && !sending && compactIssue == nil
             && !editingRevision
         return ComposerSnapshot(
             goalBlocked: goalBlocked,
@@ -6402,7 +6387,7 @@ private struct AgentComposer: View {
     }
 
     private func expandPastedCardToInput(_ card: PastedTextCard) {
-        guard !sending, !takingOver else { return }
+        guard !sending else { return }
         guard textCards.contains(where: { $0.id == card.id }) else {
             if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
             return
@@ -6414,7 +6399,7 @@ private struct AgentComposer: View {
     }
 
     private func removePastedCard(_ card: PastedTextCard) {
-        guard !sending, !takingOver else { return }
+        guard !sending else { return }
         textCards.removeAll { $0.id == card.id }
         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
     }
@@ -6642,7 +6627,7 @@ private struct AgentComposer: View {
         .onChange(of: pastedCardAction) { _, requested in
             guard let requested else { return }
             pastedCardAction = nil
-            guard !sending, !takingOver else { return }
+            guard !sending else { return }
             switch requested {
             case .expand(let id):
                 if let card = textCards.first(where: { $0.id == id }) { expandPastedCardToInput(card) }
@@ -6886,7 +6871,7 @@ private struct AgentComposer: View {
                         surface: .nexAgent,
                         style: pastedCardStyle,
                         selectedID: previewingPastedCard?.id,
-                        disabled: sending || takingOver,
+                        disabled: sending,
                         onPreview: onPreviewPastedCard,
                         onShowInInput: expandPastedCardToInput,
                         onRemove: removePastedCard
@@ -6935,36 +6920,7 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 10).padding(.top, 8)
             }
 
-            // 3. Fork takeover bar for externally opened sessions
-            if let hint = blockedTakeoverHint {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentAccent)
-                    Text(hint)
-                        .font(Theme.font(12.5))
-                        .foregroundStyle(Theme.nexAgentInk)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    Button { Task { await takeover() } } label: {
-                        Text(takingOver ? "接管中…" : "分叉接管")
-                            .font(Theme.font(12, weight: .medium))
-                            .foregroundStyle(Theme.onInk)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Theme.nexAgentAccent, in: RoundedRectangle(cornerRadius: ToneRadius.sm, style: .continuous))
-                    }
-                    .chatPress()
-                    .disabled(sending || takingOver || state.hasCompact)
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                .padding(.horizontal, 10).padding(.top, 8)
-            }
-
-            // 4. Skill and notes chips right above the text, as on Web
+            // 3. Skill and notes chips right above the text, as on Web
             if !skill.isEmpty || !notes.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -7444,92 +7400,6 @@ private struct AgentComposer: View {
         AgentDrafts.notes[key] = notes.isEmpty ? nil : notes
     }
 
-    private func takeover() async {
-        let state = evaluateComposer()
-        guard !sending, !takingOver, !state.hasCompact else { return }
-        if state.hasPayload {
-            if state.tooLong { error = "内容和附件内容超过可发送长度"; return }
-            if state.goalBlocked { error = "请填写会话目标"; return }
-        }
-        let sourceKey = session.key
-        let rawDraft = draft
-        let submittedSkill = skill
-        let submittedBody = state.hasPayload ? composedText : ""
-        if state.hasPayload, submittedBody.utf8.count > CoreClient.cliMaxSendBytes {
-            error = "内容和附件内容超过可发送长度"
-            return
-        }
-        let submittedImages = images
-        let submittedFiles = files
-        let submittedTextCards = textCards
-        let submittedNotes = notes
-        let hasDraftPayload = state.hasPayload
-
-        // Remove only the submitted snapshot from the source session so edits/cards added while waiting stay intact.
-        func consumeSubmittedPayload() {
-            let sentImageIds = Set(submittedImages.map(\.id))
-            let sentFileIds = Set(submittedFiles.map(\.id))
-            let sentCardIds = Set(submittedTextCards.map(\.id))
-            let sentNoteIds = Set(submittedNotes.map(\.id))
-            let remainingDraft = draft == rawDraft ? "" : draft
-            let remainingImages = images.filter { !sentImageIds.contains($0.id) }
-            let remainingFiles = files.filter { !sentFileIds.contains($0.id) }
-            let remainingCards = textCards.filter { !sentCardIds.contains($0.id) }
-            let remainingNotes = notes.filter { !sentNoteIds.contains($0.id) }
-            if draft == rawDraft { setDraftProgrammatically("") }
-            if skill == submittedSkill { skill = "" }
-            images = remainingImages
-            files = remainingFiles
-            textCards = remainingCards
-            notes = remainingNotes
-            if let previewId = previewingPastedCard?.id, sentCardIds.contains(previewId) {
-                previewingPastedCard = nil
-            }
-            Self.storeDrafts(for: sourceKey, text: remainingDraft, images: remainingImages, files: remainingFiles, cards: remainingCards, notes: remainingNotes)
-        }
-
-        takingOver = true; error = ""
-        defer { takingOver = false }
-
-        var forkedKey: CliSessionKey?
-        do {
-            let level = canSetOnResume ? resolvedEffort : nil
-            let requestedModel = canSetOnResume && !chosenModel.isEmpty ? chosenModel : nil
-            let mode = pendingPermission
-            let targetKey = try await model.forkWorkbenchSession(session, model: requestedModel, effort: level, permissions: mode)
-            forkedKey = targetKey
-            if let mode { tookPermission(targetKey, mode) }
-            AgentDrafts.efforts[targetKey] = effort
-            AgentDrafts.appliedEfforts[targetKey] = level
-            AgentDrafts.models[targetKey] = requestedModel
-            AgentDrafts.appliedModels[targetKey] = requestedModel
-            if let g = goal { AgentDrafts.goals[targetKey] = g }
-
-            if hasDraftPayload {
-                let preserveWS = !submittedTextCards.isEmpty
-                let withImages = try await model.imageMessage(targetKey, text: submittedBody, images: submittedImages, preserveWhitespace: preserveWS)
-                let fileRefs = try await uploadFiles(submittedFiles, to: targetKey)
-                let message = ([withImages] + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
-                guard message.utf8.count <= CoreClient.cliMaxSendBytes else {
-                    throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
-                }
-                _ = try await model.send(targetKey, text: message, preserveWhitespace: preserveWS)
-                consumeSubmittedPayload()
-            }
-            onKeyChange(targetKey)
-        } catch {
-            if let forkedKey {
-                if hasDraftPayload, forkedKey != sourceKey {
-                    Self.storeDrafts(for: forkedKey, text: rawDraft, images: submittedImages, files: submittedFiles, cards: submittedTextCards, notes: submittedNotes)
-                    consumeSubmittedPayload()
-                }
-                onKeyChange(forkedKey)
-            } else {
-                self.error = CliErrorText.text(for: error, fallback: "没能接管会话")
-            }
-        }
-    }
-
     /// Only a successful slash submission consumes text. A popover action never owns the draft.
     private func requestCompact(instructions: String? = nil) async {
         guard supportsCompact, !compactDisabled else { return }
@@ -7683,33 +7553,53 @@ private struct AgentComposer: View {
             }
             // Another client may have requested compaction while these files were uploaded.
             let compactNow = model.compactBlocksMessages(targetKey)
+            let strategy = CliSessions.sendStrategy(for: session, queued: queued, compactBlocks: compactNow)
             if let index = pending.firstIndex(where: { $0.id == entry.id }) {
                 pending[index].text = message
                 pending[index].localImages = []
                 pending[index].uploading = false
-                pending[index].queueSubmission = queued || compactNow
+                pending[index].queueSubmission = (strategy == .workbenchQueue)
             }
 
-            let useQueue = queued || compactNow
-            let sendIds: (clientMessageId: String, requestId: String)
-            if let existing = pendingSendRetry,
-               existing.key == targetKey,
-               existing.payload == message,
-               existing.queued == useQueue {
-                sendIds = (existing.clientMessageId, existing.requestId)
-            } else {
+            func resolveSendIds(queued: Bool) -> (clientMessageId: String, requestId: String) {
+                if let existing = pendingSendRetry,
+                   existing.key == targetKey,
+                   existing.payload == message,
+                   existing.queued == queued {
+                    return (existing.clientMessageId, existing.requestId)
+                }
                 let fresh = (entry.id.uuidString, UUID().uuidString)
-                pendingSendRetry = (targetKey, message, useQueue, fresh.0, fresh.1)
-                sendIds = fresh
+                pendingSendRetry = (targetKey, message, queued, fresh.0, fresh.1)
+                return fresh
             }
 
-            if useQueue {
+            func settleNonDispatched(_ sent: CliSendResult?) {
+                if sent?.dispatched == false {
+                    if sent?.enqueued == true, let messageId = sent?.messageId,
+                       let index = pending.firstIndex(where: { $0.id == entry.id }) {
+                        pending[index].queueSubmission = true
+                        pending[index].outboxID = messageId
+                    } else {
+                        pending.removeAll { $0.id == entry.id }
+                    }
+                    model.refreshQueue(targetKey)
+                }
+                if sent?.held == true {
+                    if let index = pending.firstIndex(where: { $0.id == entry.id }) { pending[index].waitCancelled = true }
+                    self.error = CliSendResult.heldNote
+                }
+            }
+
+            switch strategy {
+            case .workbenchQueue:
+                let sendIds = resolveSendIds(queued: true)
                 let receipt = try await model.enqueue(targetKey, text: message, clientMessageId: sendIds.clientMessageId, requestId: sendIds.requestId)
                 if let index = pending.firstIndex(where: { $0.id == entry.id }) {
                     pending[index].outboxID = receipt.messageId
                     if receipt.messageId == nil { pending[index].queueSubmission = false }
                 }
-            } else {
+            case .workbenchSend:
+                let sendIds = resolveSendIds(queued: false)
                 let sent = try await model.send(
                     targetKey,
                     text: message,
@@ -7717,13 +7607,15 @@ private struct AgentComposer: View {
                     requestId: sendIds.requestId,
                     preserveWhitespace: preserveWS
                 )
-                if session.engine == .codex && sent?.dispatched == false {
-                    pending.removeAll { $0.id == entry.id }
-                }
-                if sent?.held == true {
-                    if let index = pending.firstIndex(where: { $0.id == entry.id }) { pending[index].waitCancelled = true }
-                    self.error = CliSendResult.heldNote
-                }
+                settleNonDispatched(sent)
+            case .direct:
+                pendingSendRetry = nil
+                let sent = try await model.send(
+                    targetKey,
+                    text: message,
+                    preserveWhitespace: preserveWS
+                )
+                settleNonDispatched(sent)
             }
             pendingSendRetry = nil
             // Clear only the accepted draft/attachments/cards so any new typing while sending stays intact.
@@ -7756,11 +7648,8 @@ private struct AgentComposer: View {
                 pendingSendRetry = nil
             }
             if targetKey != session.key {
-                // Stopped session promoted to targetKey before send failed: carry unsent draft & cards to targetKey.
-                AgentDrafts.texts[targetKey] = draft
-                AgentDrafts.images[targetKey] = images.isEmpty ? nil : images
-                AgentDrafts.files[targetKey] = files.isEmpty ? nil : files
-                AgentDrafts.textCards[targetKey] = textCards.isEmpty ? nil : textCards
+                // Stopped session promoted to targetKey before send failed: carry unsent draft, attachments & notes to targetKey.
+                Self.storeDrafts(for: targetKey, text: draft, images: images, files: files, cards: textCards, notes: notes)
             }
             self.error = CliErrorText.text(for: error, fallback: "没能发送")
         }

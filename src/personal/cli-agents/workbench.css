@@ -204,11 +204,6 @@
 .na-compose-pop{position:absolute;left:8px;bottom:calc(100% + 4px);z-index:15;min-width:180px;max-width:90%;max-height:240px;overflow:auto}
 .na-compose-pop label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;padding:4px}
 .na-skill-chip,.na-pin{font-size:11px!important;background:var(--na-soft);color:var(--na-ink);border:1px solid var(--na-line);border-radius:5px;padding:3px 6px}
-.na-takeover-bar{box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;min-height:34px;margin:0 0 6px;padding:4px 6px 4px 10px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-inset);color:var(--na-muted);font-size:12.5px}
-.na-takeover-bar>svg{flex:none;color:var(--na-accent)}
-.na-takeover-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--na-ink)}
-.na-stage .cli-app .na-takeover-bar .na-takeover-action{display:inline-flex;flex:none;align-items:center;height:26px;min-height:26px;padding:0 10px;border:0;border-radius:7px;background:var(--na-accent);color:#fff;font-size:12px;font-weight:500;white-space:nowrap;cursor:pointer}
-.na-stage .cli-app .na-takeover-bar .na-takeover-action:disabled{opacity:.55;cursor:default}
 .na-archive-toggle{display:flex;align-items:center;gap:8px;justify-self:start;color:var(--na-muted);font-size:12px;margin:15px 6px 0}
 .na-stage .cli-app .cli-body[data-side="open"]{grid-template-columns:minmax(0,1fr) minmax(285px,30%)}
 .na-side{border-left:1px solid var(--na-line);background:var(--na-inset);display:flex;min-height:0;min-width:0;flex-direction:column}

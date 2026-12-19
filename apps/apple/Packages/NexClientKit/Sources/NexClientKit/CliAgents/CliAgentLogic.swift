@@ -39,6 +39,15 @@ public enum CliComposerMode: Sendable, Equatable {
     case blocked(hint: String)
 }
 
+public enum CliSendStrategy: Sendable, Equatable {
+    /// Direct `/send` without outbox contract so the device delivers or reports the real rejection without parking in outbox.
+    case direct
+    /// Idempotent workbench outbox send (`delivery: "send"`).
+    case workbenchSend
+    /// Enqueue into the workbench outbox (`delivery: "queue"`).
+    case workbenchQueue
+}
+
 public enum CliSessions {
     public static func statusLabel(_ s: CliSession) -> String {
         if !s.online { return "电脑离线" }
@@ -393,13 +402,13 @@ public enum CliSessions {
 
     /// The session runs in a nex_bot terminal the app can attach to.
     public static func canAttach(_ s: CliSession) -> Bool {
-        s.online && s.state != .stopped && s.liveIn == .nexbot && s.terminal != nil
+        s.online && s.state != .stopped && s.liveIn == .nexbot && s.terminal?.isEmpty == false
     }
 
     public static func composerMode(_ s: CliSession) -> CliComposerMode {
         if !s.online { return .blocked(hint: "电脑离线") }
         if s.state == .stopped { return .stopped(hint: s.writerUnknown ? "可能在电脑上打开" : nil) }
-        if s.liveIn == .nexbot && s.terminal != nil { return .send(running: s.state == .running) }
+        if s.liveIn == .nexbot && s.terminal?.isEmpty == false { return .send(running: s.state == .running) }
         if s.sendVia == "acp" || s.sendVia == "host" { return .send(running: s.state == .running || s.state == .waiting) }
         if s.sendVia == "inbox" || s.sendVia == "daemon" {
             let canStop = s.engine == .claude && s.sendVia == "inbox" && (s.state == .running || s.state == .waiting)
@@ -409,6 +418,16 @@ public enum CliSessions {
         if s.liveIn == .desktop && s.engine == .codex { return .blocked(hint: "在 Codex 桌面应用中打开") }
         if s.liveIn == .desktop && s.engine == .zcode { return .blocked(hint: "在 ZCode 桌面应用中打开") }
         return .blocked(hint: s.writerUnknown ? "可能在电脑上打开" : "在电脑上运行")
+    }
+
+    /// How a composer send should hit `/send`: blocked non-stopped sessions bypass the outbox so deliverable
+    /// original sessions succeed directly and truly undeliverable ones surface the exact rejection without
+    /// silently parking in the outbox or wiping drafts.
+    public static func sendStrategy(for s: CliSession, queued: Bool, compactBlocks: Bool) -> CliSendStrategy {
+        if s.state != .stopped, case .blocked = composerMode(s) {
+            return .direct
+        }
+        return (queued || compactBlocks) ? .workbenchQueue : .workbenchSend
     }
 
     /// The absolute path check of the new-session sheet: a Windows drive, a UNC share or a POSIX path.
