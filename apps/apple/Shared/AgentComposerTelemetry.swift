@@ -1,11 +1,6 @@
 import SwiftUI
 import NexClientKit
 
-/// Persistent preferences shared across NexAgent composer enhancements (aligned with Web `localStorage`).
-enum NexAgentComposerPrefs {
-    static let companionsKey = "nexagent.companions"
-}
-
 struct AgentQuotaWindowInfo: Identifiable, Sendable {
     var id: String { label }
     let label: String
@@ -243,24 +238,114 @@ struct AgentComposerTelemetrySnapshot: Sendable {
     }
 }
 
-// MARK: - Pixel Companions Perched on Top of the Composer
+// MARK: - Plush Companions Perched on Top of the Composer
 
 struct ChatComposerCompanions: ViewModifier {
     let state: CompanionState
-    @AppStorage(NexAgentComposerPrefs.companionsKey) private var enabled = true
     @State private var celebrations = 0
 
     func body(content: Content) -> some View {
-        VStack(alignment: .trailing, spacing: 0) {
-            if enabled {
-                AgentPixelCompanions(running: state == .thinking || state == .working, celebrateNonce: celebrations)
-                    .padding(.trailing, 16)
-                    .onChange(of: state) { _, next in
-                        if next == .done { celebrations += 1 }
-                    }
-            }
+        VStack(alignment: .trailing, spacing: -6) {
+            AgentPixelCompanions(running: state == .thinking || state == .working, celebrateNonce: celebrations)
+                .padding(.trailing, 18)
+                .zIndex(1)
+                .onChange(of: state) { _, next in
+                    if next == .done { celebrations += 1 }
+                }
             content
         }
+    }
+}
+
+private struct PlushCompanionSlot: Identifiable, Sendable {
+    let avatar: PlushAvatar
+    let index: Int
+    let idlePhase: Double
+    let blinkPhase: Double
+    let hopPhase: Double
+    var id: PlushAvatar { avatar }
+}
+
+private struct PlushCompanionPose {
+    var lift: CGFloat = 0
+    var scaleX: CGFloat = 1
+    var scaleY: CGFloat = 1
+    var rotation: Double = 0
+    var eyeScaleY: CGFloat = 1
+    var sparkleOpacity: Double = 0
+    var sparkleLift: CGFloat = 0
+    var sparkleScale: CGFloat = 0.7
+
+    static let neutral = Self()
+
+    private static func smoothPulse(_ x: Double, center: Double, halfWidth: Double) -> Double {
+        let u = max(0, 1 - abs(x - center) / halfWidth)
+        return u * u * (3 - 2 * u)
+    }
+
+    static func sample(
+        slot: PlushCompanionSlot,
+        now: TimeInterval,
+        running: Bool,
+        burstStart: TimeInterval?
+    ) -> Self {
+        let burstElapsed = burstStart.map { now - $0 }
+        let isBursting = burstElapsed.map { $0 >= 0 && $0 < 1.1 } ?? false
+
+        var pose = Self()
+
+        if let elapsed = burstElapsed, elapsed >= 0, elapsed < 1.05 {
+            let progress = elapsed / 1.05
+            if progress < 0.22 {
+                let k = progress / 0.22
+                pose.sparkleOpacity = k
+                pose.sparkleLift = CGFloat(-6 + 8 * k)
+                pose.sparkleScale = CGFloat(0.65 + 0.47 * k)
+            } else {
+                let k = (progress - 0.22) / 0.78
+                let easeOut = 1 - (1 - k) * (1 - k)
+                pose.sparkleOpacity = max(0, 1 - easeOut)
+                pose.sparkleLift = CGFloat(2 + 13 * easeOut)
+                pose.sparkleScale = CGFloat(1.12 - 0.20 * easeOut)
+            }
+        }
+
+        if let elapsed = burstElapsed, elapsed >= 0, elapsed < 0.92 {
+            let phase = elapsed / 0.92
+            let jump = smoothPulse(phase, center: 0.44, halfWidth: 0.24)
+            let preSquash = smoothPulse(phase, center: 0.14, halfWidth: 0.11)
+            let landSquash = smoothPulse(phase, center: 0.68, halfWidth: 0.12)
+            let press = preSquash + landSquash
+            let smile = smoothPulse(phase, center: 0.46, halfWidth: 0.22)
+            pose.lift = CGFloat(7.0 * jump)
+            pose.scaleX = CGFloat(1.0 + 0.07 * press - 0.04 * jump)
+            pose.scaleY = CGFloat(1.0 - 0.11 * press + 0.04 * jump)
+            pose.rotation = -6.0 * jump + 3.0 * landSquash
+            pose.eyeScaleY = CGFloat(1.0 - 0.81 * smile)
+            return pose
+        }
+
+        let blinkRaw = (now + slot.blinkPhase).truncatingRemainder(dividingBy: 4.8)
+        let blinkCycle = blinkRaw < 0 ? blinkRaw + 4.8 : blinkRaw
+        let blinkPulse = smoothPulse(blinkCycle, center: 2.3, halfWidth: 0.11)
+        pose.eyeScaleY = CGFloat(1.0 - 0.91 * blinkPulse)
+
+        if running && !isBursting {
+            let raw = (now - slot.hopPhase).truncatingRemainder(dividingBy: 1.05)
+            let phase = (raw < 0 ? raw + 1.05 : raw) / 1.05
+            let hop = smoothPulse(phase, center: 0.35, halfWidth: 0.24)
+            let squash = smoothPulse(phase, center: 0.72, halfWidth: 0.16)
+            pose.lift = CGFloat(5.0 * hop)
+            pose.scaleX = CGFloat(1.0 - 0.04 * hop + 0.04 * squash)
+            pose.scaleY = CGFloat(1.0 + 0.05 * hop - 0.05 * squash)
+        } else {
+            let angle = (now + slot.idlePhase) * 2.0 * .pi / 4.2
+            let wave = 0.5 - 0.5 * cos(angle)
+            pose.lift = CGFloat(1.8 * wave)
+            pose.scaleX = CGFloat(1.0 - 0.008 * wave)
+            pose.scaleY = CGFloat(0.988 + 0.030 * wave)
+        }
+        return pose
     }
 }
 
@@ -268,119 +353,152 @@ struct AgentPixelCompanions: View {
     let running: Bool
     let celebrateNonce: Int
 
-    @State private var celebrating = false
-    @State private var bobbing = false
+    private static let petSize: CGFloat = 30
+    private static let spacing: CGFloat = 4
+    private static let roster: [PlushCompanionSlot] = [
+        .init(avatar: .apricot, index: 0, idlePhase: 0.0, blinkPhase: 0.2, hopPhase: 0.0),
+        .init(avatar: .iris, index: 1, idlePhase: 0.55, blinkPhase: 1.5, hopPhase: 0.16),
+        .init(avatar: .petal, index: 2, idlePhase: 1.10, blinkPhase: 2.8, hopPhase: 0.32),
+        .init(avatar: .slate, index: 3, idlePhase: 1.65, blinkPhase: 3.9, hopPhase: 0.48),
+    ]
+
+    @State private var epoch = Date().timeIntervalSinceReferenceDate
+    @State private var burstStarts: [PlushAvatar: TimeInterval] = [:]
+    @State private var hoveredAvatar: PlushAvatar?
+    @State private var pointerLocation: CGPoint?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+
     private var animate: Bool { !reduceMotion && scenePhase == .active }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 5) {
-            petButton(delay: 0.0) { miniImpSprite }
-            petButton(delay: 0.15, showSparkle: true) { cloudCatSprite }
-            petButton(delay: 0.30, showSparkle: true) { terracottaBotSprite }
-            petButton(delay: 0.45, showSparkle: true) { violetBuddySprite }
-        }
-        .task(id: animate) {
-            guard !Task.isCancelled else { return }
+        Group {
             if animate {
-                withAnimation(.easeInOut(duration: 1.7).repeatForever(autoreverses: true)) {
-                    bobbing = true
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    companionsRow(at: max(0, context.date.timeIntervalSinceReferenceDate - epoch))
                 }
             } else {
-                stopBobbing()
+                companionsRow(at: nil)
             }
         }
-        .onDisappear { stopBobbing() }
-        .onChange(of: celebrateNonce) { _, _ in
-            triggerCelebration()
+        .onContinuousHover { phase in
+            guard animate else {
+                pointerLocation = nil
+                return
+            }
+            switch phase {
+            case .active(let point): pointerLocation = point
+            case .ended: pointerLocation = nil
+            }
+        }
+        .onChange(of: celebrateNonce) { _, next in
+            guard next != 0, !reduceMotion else { return }
+            let base = max(0, Date().timeIntervalSinceReferenceDate - epoch)
+            for slot in Self.roster {
+                burstStarts[slot.avatar] = base + Double(slot.index) * 0.09
+            }
+        }
+        .onChange(of: animate) { _, active in
+            if !active {
+                pointerLocation = nil
+                hoveredAvatar = nil
+            }
         }
         .accessibilityHidden(true)
     }
 
-    private func stopBobbing() {
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { bobbing = false }
+    private func poke(_ avatar: PlushAvatar) {
+        guard !reduceMotion else { return }
+        burstStarts[avatar] = max(0, Date().timeIntervalSinceReferenceDate - epoch)
     }
 
-    private func triggerCelebration() {
-        celebrating = true
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1300))
-            celebrating = false
+    private func companionsRow(at now: TimeInterval?) -> some View {
+        HStack(alignment: .bottom, spacing: Self.spacing) {
+            ForEach(Self.roster) { slot in
+                let pose = now.map {
+                    PlushCompanionPose.sample(
+                        slot: slot,
+                        now: $0,
+                        running: running,
+                        burstStart: burstStarts[slot.avatar]
+                    )
+                } ?? .neutral
+                petButton(slot: slot, pose: pose)
+            }
         }
     }
 
-    @ViewBuilder
-    private func petButton<Content: View>(delay: Double, showSparkle: Bool = false, @ViewBuilder sprite: () -> Content) -> some View {
-        Button { triggerCelebration() } label: {
+    private func gazeOffset(for slot: PlushCompanionSlot) -> CGSize {
+        guard animate, let point = pointerLocation else { return .zero }
+        let step = Self.petSize + Self.spacing
+        let cx = CGFloat(slot.index) * step + Self.petSize / 2
+        let cy = Self.petSize / 2
+        let dx = point.x - cx
+        let dy = point.y - cy
+        let distance = max(24, hypot(dx, dy))
+        return CGSize(width: 0.11 * dx / distance, height: 0.12 * dy / distance)
+    }
+
+    private func petButton(slot: PlushCompanionSlot, pose: PlushCompanionPose) -> some View {
+        let avatar = slot.avatar
+        let hovered = !reduceMotion && hoveredAvatar == avatar
+        return Button {
+            poke(avatar)
+        } label: {
             ZStack(alignment: .top) {
-                sprite()
-                    .offset(y: reduceMotion ? 0 : (running ? (bobbing ? -4 : 0) : (bobbing ? -1.5 : 0)))
-                    .animation(
-                        animate ? .easeInOut(duration: running ? 0.55 : 1.7).repeatForever(autoreverses: true).delay(delay) : nil,
-                        value: bobbing
-                    )
-                if showSparkle && celebrating {
-                    Text("+")
-                        .font(.system(size: 12, weight: .heavy, design: .monospaced))
-                        .foregroundStyle(Color(hex: 0xF59E0B))
-                        .offset(y: -14)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                plushSprite(slot: slot, pose: pose)
+                    .scaleEffect(hovered ? 1.07 : 1.0, anchor: .bottom)
+                    .offset(y: hovered ? -2 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: hovered)
+                if pose.sparkleOpacity > 0.01 {
+                    Text("✦")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(avatar.tintColor)
+                        .shadow(color: avatar.tintColor.opacity(0.45), radius: 3, y: 1)
+                        .scaleEffect(pose.sparkleScale)
+                        .opacity(pose.sparkleOpacity)
+                        .offset(y: -12 - pose.sparkleLift)
+                        .allowsHitTesting(false)
                 }
             }
+            .frame(width: Self.petSize, height: Self.petSize, alignment: .bottom)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help("逗逗\(avatar.name)")
+        .onHover { isHovering in
+            if isHovering { hoveredAvatar = avatar }
+            else if hoveredAvatar == avatar { hoveredAvatar = nil }
+        }
     }
 
-    private func pixelSprite(cols: Int, rows: Int, pixelSize: CGFloat, rects: [(Int, Int, Int, Int, UInt32)]) -> some View {
-        Canvas { context, _ in
-            for (x, y, w, h, hex) in rects {
-                let r = CGRect(x: CGFloat(x) * pixelSize, y: CGFloat(y) * pixelSize, width: CGFloat(w) * pixelSize, height: CGFloat(h) * pixelSize)
-                context.fill(Path(r), with: .color(Color(hex: hex)))
+    private func plushSprite(slot: PlushCompanionSlot, pose: PlushCompanionPose) -> some View {
+        let avatar = slot.avatar
+        let size = Self.petSize
+        let face = avatar.face
+        let eyes = face.width * size * 1.11
+        let pointer = gazeOffset(for: slot)
+        let gazeX = size * (face.x - 0.5) + eyes * pointer.width
+        let gazeY = size * (face.y - 0.5) + eyes * 0.61 * pointer.height
+
+        return ZStack {
+            if let coat = PlushArtwork.image(avatar.rawValue, small: true),
+               let mask = PlushArtwork.image(avatar.eyesAssetName, small: true) {
+                Image(decorative: coat, scale: 1).resizable().scaledToFit()
+                Image(decorative: mask, scale: 1).resizable().scaledToFit()
+                    .frame(width: eyes)
+                    .scaleEffect(x: 1, y: pose.eyeScaleY)
+                    .rotationEffect(.degrees(face.tilt))
+                    .offset(x: gazeX, y: gazeY)
+            } else {
+                Image("NexBotMark").resizable().scaledToFit()
             }
         }
-        .frame(width: CGFloat(cols) * pixelSize, height: CGFloat(rows) * pixelSize)
-    }
-
-    private var miniImpSprite: some View {
-        pixelSprite(cols: 11, rows: 10, pixelSize: 1.7, rects: [
-            (2, 2, 2, 2, 0x7C6CF0), (7, 2, 2, 2, 0x7C6CF0),
-            (1, 4, 9, 4, 0x8B7CF6), (2, 3, 7, 1, 0xA296FF),
-            (3, 5, 1, 1, 0x18162B), (7, 5, 1, 1, 0x18162B),
-            (2, 8, 2, 2, 0x6858DC), (7, 8, 2, 2, 0x6858DC),
-        ])
-    }
-
-    private var cloudCatSprite: some View {
-        pixelSprite(cols: 16, rows: 14, pixelSize: 1.7, rects: [
-            (3, 1, 2, 2, 0xDBE6FB), (11, 1, 2, 2, 0xDBE6FB),
-            (2, 3, 12, 8, 0xEEF4FF), (1, 5, 1, 4, 0xC9D8F4), (14, 5, 1, 4, 0xC9D8F4),
-            (2, 10, 12, 1, 0xC9D8F4),
-            (5, 6, 1, 2, 0x1D243B), (10, 6, 1, 2, 0x1D243B),
-            (3, 11, 2, 2, 0xB7C8EE), (11, 11, 2, 2, 0xB7C8EE),
-        ])
-    }
-
-    private var terracottaBotSprite: some View {
-        pixelSprite(cols: 16, rows: 14, pixelSize: 1.7, rects: [
-            (2, 2, 12, 9, 0xD97745), (3, 2, 10, 1, 0xEA8F5C),
-            (1, 5, 1, 3, 0xC66535), (14, 5, 1, 3, 0xC66535),
-            (5, 5, 1, 2, 0x1D1410), (10, 5, 1, 2, 0x1D1410),
-            (3, 11, 2, 2, 0xB85A2C), (6, 11, 1, 2, 0xB85A2C),
-            (9, 11, 1, 2, 0xB85A2C), (11, 11, 2, 2, 0xB85A2C),
-        ])
-    }
-
-    private var violetBuddySprite: some View {
-        pixelSprite(cols: 16, rows: 14, pixelSize: 1.7, rects: [
-            (2, 1, 2, 2, 0x7C63E6), (12, 1, 2, 2, 0x7C63E6),
-            (2, 3, 12, 8, 0x8B73F5), (3, 3, 10, 1, 0xA794FF),
-            (1, 6, 1, 3, 0x735CD6), (14, 6, 1, 3, 0x735CD6),
-            (5, 6, 1, 2, 0x16112E), (10, 6, 1, 2, 0x16112E),
-            (4, 11, 8, 2, 0x2FB585), (3, 11, 1, 2, 0x6B52CC), (12, 11, 1, 2, 0x6B52CC),
-        ])
+        .frame(width: size, height: size)
+        .scaleEffect(x: pose.scaleX, y: pose.scaleY, anchor: .bottom)
+        .rotationEffect(.degrees(pose.rotation), anchor: .bottom)
+        .offset(y: -pose.lift)
+        .shadow(color: .black.opacity(0.14), radius: 2, y: 1.5)
     }
 }
 

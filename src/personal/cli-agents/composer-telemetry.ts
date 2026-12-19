@@ -11,24 +11,6 @@ import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-
 import { useStatsCache, useStatsRequest } from "./stats-cache";
 import { useStatsToday } from "./TokenActivityCalendar";
 
-export const NEXAGENT_COMPANIONS_KEY = "nexagent.companions";
-
-export function readCompanionsEnabled(): boolean {
-  try {
-    return localStorage.getItem(NEXAGENT_COMPANIONS_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
-
-export function writeCompanionsEnabled(enabled: boolean): void {
-  try {
-    localStorage.setItem(NEXAGENT_COMPANIONS_KEY, enabled ? "1" : "0");
-  } catch {
-    // Storage unavailable.
-  }
-}
-
 export interface QuotaWindowSummary {
   label: string;
   remainingPercent: number;

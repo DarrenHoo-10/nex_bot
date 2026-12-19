@@ -80,8 +80,6 @@ export interface SessionListProps extends Pick<DispatchActions, "onCancelDispatc
   onHideProjectSessions?(device: string, sessions: readonly CliSessionView[], hidden: boolean): Promise<void>;
   /** the list's own 新建会话 button: a new session on the computer and folder in view */
   onCreate?(): void;
-  companionsEnabled?: boolean;
-  onCompanionsChange?(enabled: boolean): void;
   reloadSessions(): Promise<void>;
   /** Android's back gesture: the open search closes first, then the archive returns to the list */
   back?: BackStep;

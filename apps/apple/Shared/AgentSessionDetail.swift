@@ -1122,6 +1122,7 @@ struct AgentSessionDetail: View {
                 refreshQuotas: { await refreshQuotas(force: true) },
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
+                hideCompanions: compact,
                 pending: $pending,
                 sending: $sending,
                 takingOver: $takingOver,
@@ -6096,6 +6097,7 @@ private struct AgentComposer: View {
     let refreshQuotas: @MainActor () async -> Void
     let celebrateNonce: Int
     var autoFocus: Bool = false
+    var hideCompanions: Bool = false
     @Binding var pending: [AgentPendingSend]
     @Binding var sending: Bool
     @Binding var takingOver: Bool
@@ -6111,7 +6113,6 @@ private struct AgentComposer: View {
     var onWillSend: (() -> Void)? = nil
     let onKeyChange: (CliSessionKey) -> Void
 
-    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     @State private var localCelebrate = 0
     @State private var editedQueueText = ""
     @State private var queueError = ""
@@ -6456,7 +6457,7 @@ private struct AgentComposer: View {
         return !trayMessages.isEmpty || queue.compactEntry?.status == "pending"
     }
     private var hasQueueTray: Bool { !trayMessages.isEmpty || queuePausedNotice || !queueError.isEmpty }
-    private var showCompanions: Bool { companionsEnabled && !hasQueueTray }
+    private var showCompanions: Bool { !hideCompanions && !hasQueueTray }
 
     private var trayPendingRequests: [CliRequestRecord] { model.cards(session.key).filter { model.cardState($0) == .pending } }
     private var traySteerQuestionId: String? {
@@ -6605,9 +6606,9 @@ private struct AgentComposer: View {
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         #if os(macOS)
-        .padding(.horizontal, 18).padding(.top, showCompanions ? 18 : 4).padding(.bottom, 14)
+        .padding(.horizontal, 18).padding(.top, showCompanions ? 24 : 4).padding(.bottom, 14)
         #else
-        .padding(.horizontal, 16).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
+        .padding(.horizontal, 16).padding(.top, showCompanions ? 22 : 4).padding(.bottom, 10)
         #endif
     }
 
@@ -7143,7 +7144,7 @@ private struct AgentComposer: View {
         .overlay(alignment: .topTrailing) {
             if showCompanions {
                 AgentPixelCompanions(running: running, celebrateNonce: celebrateNonce + localCelebrate)
-                    .offset(x: -18, y: -22)
+                    .offset(x: -18, y: -24)
             }
         }
     }

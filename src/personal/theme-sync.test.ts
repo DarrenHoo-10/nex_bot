@@ -172,7 +172,6 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
     const androidLayer = themeCss.slice(androidLayerStart);
     for (const selector of [
       ".acct-menu",
-      ".na-skin-popover",
       ".create-hub-dialog::backdrop",
       ".create-hub-vessel",
       ".create-hub-stage-btn::before",

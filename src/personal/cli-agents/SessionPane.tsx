@@ -100,7 +100,7 @@ export interface SessionPaneProps extends DispatchActions {
   permissionDetail?: TeamPanelProps["permissionDetail"];
   onTeamAnswer?: TeamPanelProps["onAnswer"];
   workspaceTelemetry?: WorkspaceTelemetryState;
-  companionsEnabled?: boolean;
+  hideCompanions?: boolean;
   /** Keep the composer focused when opening right after a new-session send. */
   autoFocusComposer?: boolean;
   /** Opens a pasted long-text card in the right-side preview window. */
@@ -131,7 +131,7 @@ function isTailTurnRunning(items: readonly CliItem[]): boolean {
   return items[first]?.turnInfo?.state === "running";
 }
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -893,7 +893,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           onInterrupt={() => review ? interruptSession(session.key) : stop()}
           steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
           telemetry={telemetry}
-          companionsEnabled={companionsEnabled !== false && !hasQueueTray}
+          hideCompanions={Boolean(hideCompanions || hasQueueTray)}
           autoFocus={!inTerminal && autoFocusComposer}
           celebrateNonce={celebrateNonce}
           onInspectPaste={onInspectPaste}

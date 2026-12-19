@@ -5,7 +5,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, Plus, X, FileText, CodeXml } from "lucide-react";
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
-import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
+import { useWorkspaceTelemetry } from "./composer-telemetry";
 import { type CliAnswerDecision, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
@@ -169,11 +169,6 @@ export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAge
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.keepAlive === next.keepAlive && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
 function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef }: CliAgentsWorkspaceProps) {
   const review=useReview();
-  const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
-  const handleCompanionsChange = useCallback((next: boolean) => {
-    setCompanionsEnabled(next);
-    writeCompanionsEnabled(next);
-  }, []);
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
@@ -887,8 +882,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         onNew={(deviceId, cwd) => create({ deviceId, cwd })}
         onHideProjectSessions={async (_device, projectSessions, hidden) => { await hideMany(projectSessions, hidden); }}
         onCreate={openComposer}
-        companionsEnabled={companionsEnabled}
-        onCompanionsChange={handleCompanionsChange}
       />
   );
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
@@ -1029,7 +1022,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   onTeamAnswer={answer}
                   permissionDetail={permissionDetail}
                   workspaceTelemetry={workspaceTelemetry}
-                  companionsEnabled={companionsEnabled}
                   autoFocusComposer={paneSession.key === autoFocusKey}
                   onInspectPaste={inspectPaste}
                 />
@@ -1118,7 +1110,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                       paneVisible={transcriptPaneVisible}
                       compact
                       workspaceTelemetry={workspaceTelemetry}
-                      companionsEnabled={companionsEnabled}
                       onBranchReply={canForkCliSession(side, sideDevice) ? (itemId, turnId) => forkCliSession(side, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
                       features={sideDevice?.cliAgents?.features}
                       onSideOpen={!isPinned && canSide(side) ? (q, m) => sideChats.open(side, q, m) : undefined}

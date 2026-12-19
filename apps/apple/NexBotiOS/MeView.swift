@@ -10,7 +10,6 @@ struct MeView: View {
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
-    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     @State private var confirmLogout = false
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
@@ -149,15 +148,6 @@ struct MeView: View {
                 HStack(spacing: 12) {
                     rowIcon("bell", danger: false)
                     Text("会话通知").font(.body).foregroundStyle(Theme.foreground)
-                }
-            }
-            .tint(Theme.nexAgentAccent)
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            Divider().overlay(Theme.hairline).padding(.leading, 58)
-            Toggle(isOn: $companionsEnabled) {
-                HStack(spacing: 12) {
-                    rowIcon("sparkles", danger: false)
-                    Text("Claude 玩宠").font(.body).foregroundStyle(Theme.foreground)
                 }
             }
             .tint(Theme.nexAgentAccent)

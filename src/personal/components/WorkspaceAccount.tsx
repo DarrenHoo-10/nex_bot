@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
-import { LogOut, Moon, Settings, Sparkles } from "lucide-react";
+import { LogOut, Moon, Settings } from "lucide-react";
 import { eventOrigin, SegmentedControl } from "../ui/motion";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -21,8 +21,6 @@ interface WorkspaceAccountProps {
   settingsSelected: boolean;
   onSettings(): void;
   onTheme(next: ThemePreference, origin?: { x: number; y: number }): void;
-  companionsEnabled?: boolean;
-  onCompanionsChange?(next: boolean): void;
   onLogout(): void;
 }
 
@@ -89,14 +87,6 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
         <span className="grow">外观</span>
         <SegmentedControl label="外观" options={THEME_OPTIONS} value={props.theme} onChange={(value, event) => props.onTheme(value, eventOrigin(event))}/>
       </div>
-      {props.onCompanionsChange ? (
-        <button type="button" role="menuitemcheckbox" aria-checked={Boolean(props.companionsEnabled)}
-          onClick={() => props.onCompanionsChange?.(!props.companionsEnabled)}>
-          <Sparkles size={16} aria-hidden="true"/>
-          <span className="grow">Claude 玩宠</span>
-          <small style={{ color: "var(--muted-foreground)" }}>{props.companionsEnabled ? "已开启" : "已关闭"}</small>
-        </button>
-      ) : null}
       <hr/>
       {confirming ? (
         <div className="acct-confirm">
