@@ -396,11 +396,16 @@ export class CliNextStepService {
 
   private pruneSessions(targetSize = MAX_SESSIONS): void {
     if (this.sessions.size <= targetSize) return;
-    // First pass: evict oldest unwatched entries outside active cooldown / pending send confirmation.
+    // First pass: evict oldest unwatched entries outside active cooldown / pending send confirmation / suspended native.
     for (const [candidateKey, candidate] of this.sessions) {
       if (this.sessions.size <= targetSize) return;
       if (candidate.inFlight || candidate.timer || candidate.pendingNativeTimer || this.hub.isWatched(candidateKey)) continue;
-      if (this.isInCooldown(candidate) || this.hasActiveRunConfirm(candidate) || candidate.supersededOnSendTurnId) continue;
+      if (
+        this.isInCooldown(candidate) ||
+        this.hasActiveRunConfirm(candidate) ||
+        candidate.supersededOnSendTurnId ||
+        candidate.suspendedNative
+      ) continue;
       this.sessions.delete(candidateKey);
     }
     // Second pass: enforce hard cap even if remaining unwatched entries are in cooldown.
@@ -598,7 +603,13 @@ export class CliNextStepService {
     if (preserveNative) {
       this.suspendVisibleNativeCache(state);
     } else {
+      const discardedNativeTurnId =
+        (state.cache?.source === "native" && state.cache.text ? state.cache.turnId : undefined) ??
+        state.suspendedNative?.turnId;
       state.suspendedNative = undefined;
+      if (discardedNativeTurnId && state.nativeCompletedTurnId === discardedNativeTurnId) {
+        state.nativeCompletedTurnId = undefined;
+      }
     }
     this.clearCacheAndBroadcast(key, state, broadcast);
   }
