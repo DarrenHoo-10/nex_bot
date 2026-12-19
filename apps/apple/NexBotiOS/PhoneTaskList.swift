@@ -265,7 +265,7 @@ struct PhoneTaskList: View {
         PhoneTaskDisclosure { expanded in
             taskLabel(run.activityLabel, "person.2", runTone(run),
                       time: run.finishedAt ?? run.updatedAt)
-            Text(run.title)
+            Text(expanded ? run.title : (run.shortTitle ?? run.title))
                 .font(.body.weight(.medium))
                 .foregroundStyle(Theme.ink)
                 .lineLimit(expanded ? nil : 2)

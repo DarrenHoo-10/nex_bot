@@ -31,6 +31,7 @@ import { parseDispatchChecks } from "../../../shared/cli-dispatch.ts";
 import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import type { CoreStore, Row } from "../store.ts";
 import { teamDispatchLink, UNCLAIMED_TEAM_RUN } from "./team-links.ts";
+import { promptTitle } from "./prompt-title.ts";
 import type { CliAttention } from "./attention.ts";
 import { CORE_REQUEST_PREFIX, type CliAgentHub } from "./hub.ts";
 
@@ -382,11 +383,13 @@ function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
     const link = teamDispatchLink(store, runId);
     const heldCount = Number(row.held_count ?? 0);
     const summary = decryptText(store, row.summary);
+    const shortTitle = promptTitle(String(row.title));
     return {
       id: runId,
       ...link,
       leadKey: String(row.lead_key) as CliSessionKey,
       title: String(row.title),
+      ...(shortTitle ? { shortTitle } : {}),
       status: String(row.status) as CliTeamRunStatus,
       ...(summary ? { summary } : {}),
       ...(heldCount > 0 ? { heldCount } : {}),
@@ -492,7 +495,7 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
     if (!wb && deletedWorkbench.has(session.key)) continue;
     const wbTitle = wb?.title ? summarizeUserMessage(wb.title).trim() : "";
     const workerTitle = workerTitles.get(session.key) ?? "";
-    const ownTitle = summarizeUserMessage(session.title).trim();
+    const ownTitle = session.shortTitle || summarizeUserMessage(session.title).trim();
     const title = wbTitle || workerTitle || ownTitle || `${ENGINE_LABEL[session.engine]} 会话`;
     eligible.set(session.key, { session, title });
   }

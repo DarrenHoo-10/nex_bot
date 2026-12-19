@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
-import { computeSessionSortUpdates } from "../../../shared/cli-agents";
-import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderRecentChildren, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { computeSessionSortUpdates, parseCliSessionView } from "../../../shared/cli-agents";
+import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, listTitle, matchesTerms, moveProject, normalizePath, orderProjects, orderRecentChildren, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
 
 describe("recent session branches", () => {
   it("retains orphans, drops ineligible ancestors and safely cuts cycles", () => {
@@ -100,6 +100,16 @@ describe("grouping", () => {
       session({ deviceId: "x", key: "x:claude:s", cwd: "/z" }),
     ];
     expect(recentCwds(rows, "dev1")).toEqual(["/b", "/a"]);
+  });
+
+  it("uses a short prompt heading only when no explicit name or worker title exists", () => {
+    const raw = session({ title: "请帮我检查两端的交互问题，参考附件里的操作录屏", shortTitle: "检查两端交互" });
+    const parsed = parseCliSessionView(raw)!;
+    expect(listTitle(parsed)).toBe("检查两端交互");
+    expect(listTitle(parsed, null, "审查导航")).toBe("审查导航");
+    expect(listTitle(parsed, "我自己的会话名", "审查导航")).toBe("我自己的会话名");
+    expect(parsed.title).toBe(raw.title);
+    expect(listTitle(parseCliSessionView({ ...raw, shortTitle: 123 })!)).toBe(raw.title);
   });
 
   it("labels folders and titles", () => {

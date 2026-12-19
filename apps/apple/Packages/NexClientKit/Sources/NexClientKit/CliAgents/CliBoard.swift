@@ -396,6 +396,7 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
     public var dispatchId: String?
     public var leadKey: CliSessionKey
     public var title: String
+    public var shortTitle: String?
     public var status: CliTeamRunStatus
     public var summary: String?
     /// Collaboration messages held back from delivery.
@@ -435,7 +436,7 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, dispatchId, leadKey, title, status, summary, heldCount, tasks, createdAt, updatedAt, finishedAt
+        case id, dispatchId, leadKey, title, shortTitle, status, summary, heldCount, tasks, createdAt, updatedAt, finishedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -451,6 +452,7 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
         leadKey = rawLeadKey
         let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines)
         title = rawTitle?.isEmpty == false ? String(rawTitle!.prefix(200)) : "协作"
+        shortTitle = c.cliShortTitle(.shortTitle)
         let rawSummary = (try? c.decodeIfPresent(String.self, forKey: .summary))?.trimmingCharacters(in: .whitespacesAndNewlines)
         summary = rawSummary?.isEmpty == false ? String(rawSummary!.prefix(4000)) : nil
         if let n = try? c.decodeIfPresent(Int.self, forKey: .heldCount), n > 0 { heldCount = n } else { heldCount = nil }

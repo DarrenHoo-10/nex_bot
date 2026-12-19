@@ -72,7 +72,7 @@ public extension CliBoardRun {
         let brief = CliTeamBriefing.buildReportBrief(
             brief: nil, body: summary, findings: [], isReview: false, outcome: nil
         ).brief.trimmingCharacters(in: .whitespacesAndNewlines)
-        return brief.isEmpty || brief == title.trimmingCharacters(in: .whitespacesAndNewlines) ? nil : brief
+        return brief.isEmpty || brief == shortTitle || brief == title.trimmingCharacters(in: .whitespacesAndNewlines) ? nil : brief
     }
 
     var hasObstacles: Bool { tasks.contains { $0.status == .failed || $0.status == .blocked } }

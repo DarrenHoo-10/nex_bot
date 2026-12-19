@@ -756,8 +756,8 @@ function RunCard({
   const activity = runActivity(run);
   const isOpen = isBoardRunOpen(run.status);
   const brief = !isOpen && run.summary ? buildTeamReportBrief({ body: run.summary }).brief : "";
-  const cleanBrief = brief && brief.trim() !== run.title.trim() ? brief : "";
-  const leadLabel = leadTitle.trim() === run.title.trim()
+  const cleanBrief = brief && brief.trim() !== run.title.trim() && brief.trim() !== run.shortTitle ? brief : "";
+  const leadLabel = leadTitle.trim() === run.title.trim() || leadTitle.trim() === run.shortTitle
     ? "打开主控会话"
     : narrow
       ? `主控 · ${leadTitle}`
@@ -778,7 +778,7 @@ function RunCard({
               </span>
               {relativeTime ? <span className="tb-meta-time">{relativeTime}</span> : null}
             </span>
-            <strong className="tb-run-title" title={run.title}>{run.title}</strong>
+            <strong className="tb-run-title" title={run.title}>{open ? run.title : run.shortTitle || run.title}</strong>
             <RunActivitySummary run={run} activity={activity} />
             {!open && cleanBrief ? (
               <span className="tb-run-summary" title={cleanBrief}>{cleanBrief}</span>

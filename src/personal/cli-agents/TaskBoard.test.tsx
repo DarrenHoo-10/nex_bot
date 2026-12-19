@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import type { CliBoard, CliBoardWaitingItem } from "../../../shared/cli-board";
 import { acceptDispatch, answerRequest, cancelDispatch, CliApiError, fetchBoard } from "./api";
-import { BOARD_SNOOZE_MS, BOARD_WAITING_SNOOZE_KEY, runActivity } from "./board";
+import { BOARD_SNOOZE_MS, BOARD_WAITING_SNOOZE_KEY, parseBoard, runActivity } from "./board";
 import { session } from "./fixtures";
 import type { CliStream, StreamEvent } from "./stream";
 import { TaskBoard, type TaskBoardProps } from "./TaskBoard";
@@ -517,6 +517,7 @@ describe("TaskBoard", () => {
 
   it("highlights ended results without progress bars, red failure titles or duplicate raw titles", async () => {
     const rawPrompt = "我需要你认真检查下现在 web 页面和 iOS App 的交互问题并逐项修复，然后同步核对静态检查";
+    const shortTitle = "检查 Web 与 iOS 交互问题";
     const board: CliBoard = {
       at: NOW,
       dispatches: [],
@@ -524,6 +525,7 @@ describe("TaskBoard", () => {
         id: "run-mixed-ended",
         leadKey: LEAD_KEY,
         title: rawPrompt,
+        shortTitle,
         status: "finished",
         summary: "已完成三项修复，其中移动端目录层级任务因冲突失败。",
         createdAt: NOW - 3 * 3_600_000,
@@ -537,8 +539,8 @@ describe("TaskBoard", () => {
         ],
       }],
     };
-    vi.mocked(fetchBoard).mockResolvedValueOnce(board);
-    await renderBoard({ titleOf: () => rawPrompt });
+    vi.mocked(fetchBoard).mockResolvedValueOnce(parseBoard(board));
+    await renderBoard({ titleOf: () => shortTitle });
 
     const tablist = container.querySelector<HTMLElement>('[role="tablist"]')!;
     await act(async () => {
@@ -550,7 +552,8 @@ describe("TaskBoard", () => {
     expect(card.querySelector(".tb-run-result")?.textContent).toBe("3 成功 · 1 失败");
     expect(card.querySelector(".tb-progress-track")).toBeNull();
     expect(card.textContent).not.toContain("重构 Web 移动端 Agent 任务树的设备、目录和会话层级");
-    expect(card.textContent?.split(rawPrompt).length).toBe(2);
+    expect(card.textContent).not.toContain(rawPrompt);
+    expect(card.querySelector(".tb-run-title")?.textContent).toBe(shortTitle);
 
     await act(async () => card.querySelector<HTMLButtonElement>(".tb-row-main")!.click());
     expect(card.querySelector(".tb-run-lead")?.textContent).toBe("打开主控会话");

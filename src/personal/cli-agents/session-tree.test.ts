@@ -240,6 +240,13 @@ describe("project grouping", () => {
     await search("登录");
     expect(folders()).toEqual(["alpha"]);
   });
+
+  it("keeps the rest of an automatically shortened prompt searchable", async () => {
+    await mount([session({ title: "请检查两端交互问题，参考附件里的操作录屏和设计稿", shortTitle: "检查两端交互问题", lastActivityAt: recent(1) })]);
+    expect(titles()).toEqual(["检查两端交互问题"]);
+    await search("操作录屏");
+    expect(titles()).toEqual(["检查两端交互问题"]);
+  });
 });
 
 describe("fork nesting", () => {

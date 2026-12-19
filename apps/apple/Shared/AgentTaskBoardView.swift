@@ -886,7 +886,7 @@ struct AgentTaskBoardView: View {
     private func runCard(_ run: CliBoardRun, drivingDispatch: CliBoardDispatch?) -> some View {
         let expanded = expandedRuns.contains(run.id)
         let rawLeadName = sessionTitle(for: run.leadKey)
-        let sameLeadTitle = rawLeadName?.trimmingCharacters(in: .whitespacesAndNewlines) == run.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sameLeadTitle = rawLeadName == run.shortTitle || rawLeadName?.trimmingCharacters(in: .whitespacesAndNewlines) == run.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let leadName = (rawLeadName == nil || sameLeadTitle) ? "主会话" : rawLeadName!
         let relative = CliBoard.relativeTime(run.finishedAt ?? run.updatedAt, now: nowMs)
         let resultText = run.resultLine ?? ""
@@ -902,7 +902,7 @@ struct AgentTaskBoardView: View {
             } label: {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .top, spacing: 8) {
-                        Text(run.title)
+                        Text(expanded ? run.title : (run.shortTitle ?? run.title))
                             .font(Theme.font(13.5, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(expanded ? nil : 2)

@@ -84,6 +84,8 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var configDir: String
     public var cwd: String
     public var title: String
+    /// Optional list heading. Keep the reported title intact for search and expanded details.
+    public var shortTitle: String?
     public var gitBranch: String?
     public var state: CliSessionState
     public var waitingFor: String?
@@ -142,7 +144,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
+        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, shortTitle, gitBranch, state, waitingFor, liveIn, terminal, model
         case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands, accountId
     }
 
@@ -158,6 +160,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         configDir = try c.decodeIfPresent(String.self, forKey: .configDir) ?? ""
         cwd = try c.decode(String.self, forKey: .cwd)
         title = try c.decode(String.self, forKey: .title)
+        shortTitle = c.cliShortTitle(.shortTitle)
         gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
         state = try c.decode(CliSessionState.self, forKey: .state)
         waitingFor = try c.decodeIfPresent(String.self, forKey: .waitingFor)
@@ -179,6 +182,14 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         permissions = try? c.decodeIfPresent(CliPermissionMode.self, forKey: .permissions)
         commands = (try c.decodeIfPresent([ChatSkill].self, forKey: .commands) ?? []).map { $0.asCommand() }
         accountId = try? c.decodeIfPresent(String.self, forKey: .accountId)
+    }
+}
+
+extension KeyedDecodingContainer {
+    func cliShortTitle(_ key: Key) -> String? {
+        guard let value = try? decode(String.self, forKey: key), value.utf16.count <= 100 else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 

@@ -4,6 +4,19 @@ import XCTest
 final class CliBoardRowsTests: XCTestCase {
     private let key = "d:codex:a"
 
+    func testShortHeadingsKeepOriginalTitlesForExpandedDetails() throws {
+        let json = #"{"id":"r","leadKey":"d:codex:a","title":"请帮我检查两端的交互问题，参考操作录屏","shortTitle":"检查两端交互","status":"finished","tasks":[],"createdAt":10,"updatedAt":20}"#
+        let run = try JSONDecoder().decode(CliBoardRun.self, from: Data(json.utf8))
+        XCTAssertEqual(run.shortTitle, "检查两端交互")
+        XCTAssertTrue(run.title.contains("操作录屏"))
+        var session = CliSession(key: key, deviceId: "d", engine: .codex, nativeId: "a", cwd: "/", title: run.title)
+        XCTAssertEqual(CliSessions.title(session), run.title)
+        session.shortTitle = run.shortTitle
+        let decoded = try JSONDecoder().decode(CliSession.self, from: JSONEncoder().encode(session))
+        XCTAssertEqual(CliSessions.title(decoded), "检查两端交互")
+        XCTAssertEqual(decoded.title, session.title)
+    }
+
     private var decision: CliBoardWaitingItem {
         CliBoardWaitingItem(id: "q", sessionKey: key, kind: .decide, text: "继续吗？", dispatchId: "d")
     }

@@ -627,8 +627,10 @@ struct AgentSessionList: View {
         guard !query.isEmpty else { return true }
         if contentHits[session.key] != nil { return true }
         let binding = model.teamIndex.workerBySession[session.key]
+        let title = model.displayTitle(for: session)
         let hay = [
-            model.displayTitle(for: session),
+            title,
+            session.shortTitle == title ? session.title : "",
             folderLabel,
             root,
             session.cwd,
@@ -983,8 +985,10 @@ struct AgentSessionList: View {
                     let sortedRuns = byRun.values.sorted {
                         ($0.run.finishedAt ?? $0.run.updatedAt) > ($1.run.finishedAt ?? $1.run.updatedAt)
                     }
+                    let lead = model.session(for: parent)
                     for bucket in sortedRuns {
-                        out.append(.teamHistoryHeader(runId: bucket.run.id, title: bucket.run.title, status: bucket.run.status.label, depth: depth))
+                        let heading = lead?.title == bucket.run.title ? (lead?.shortTitle ?? bucket.run.title) : bucket.run.title
+                        out.append(.teamHistoryHeader(runId: bucket.run.id, title: heading, status: bucket.run.status.label, depth: depth))
                         for item in bucket.items.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) where !reachable.contains(item.key) {
                             reachable.insert(item.key)
                             out.append(.session(item, depth: depth, childCount: 0, guides: [], historyStyle: true, parent: parent))

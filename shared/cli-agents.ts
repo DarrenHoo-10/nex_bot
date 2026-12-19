@@ -291,6 +291,8 @@ export interface CliSessionWire {
 /** What Core sends to browsers. */
 export interface CliSessionView extends CliSessionWire {
   key: CliSessionKey;
+  /** Core's optional display hint for a long first message. User renames take precedence. */
+  shortTitle?: string;
   deviceId: string;
   hidden: boolean;
   online: boolean;
@@ -1945,7 +1947,8 @@ function sessionView(value: unknown): CliSessionView {
   const commands = present(o, "commands") ? skillRows(o.commands) : undefined;
   const createdAt = optInt(o, "createdAt", 0, COUNTER_MAX);
   const sortOrder = optFinite(o, "sortOrder", -1e15, 1e15);
-  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), createdAt, sortOrder, permissions, commands });
+  const shortTitle = typeof o.shortTitle === "string" && o.shortTitle.length <= 100 ? o.shortTitle.trim() || undefined : undefined;
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), createdAt, sortOrder, permissions, commands, shortTitle });
 }
 
 function sessionActivity(value: unknown): CliSessionActivity {

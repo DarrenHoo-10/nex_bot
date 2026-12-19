@@ -253,6 +253,7 @@ export function parseBoardRun(value: unknown): CliBoardRun | null {
   const tasks = row.tasks.map(parseBoardTask).filter((task): task is CliBoardTask =>
     !!task && (!task.runId || task.runId === id) && (!task.dispatchId || task.dispatchId === dispatchId));
   const summary = nonEmptyString(row.summary);
+  const shortTitle = nonEmptyString(row.shortTitle);
   const heldCount = nonNegativeInt(row.heldCount);
   const finishedAt = nonNegativeNumber(row.finishedAt);
   return {
@@ -260,6 +261,7 @@ export function parseBoardRun(value: unknown): CliBoardRun | null {
     ...(dispatchId ? { dispatchId } : {}),
     leadKey: row.leadKey,
     title,
+    ...(shortTitle && shortTitle.length <= 100 ? { shortTitle } : {}),
     status: row.status,
     ...(summary ? { summary } : {}),
     ...(heldCount && heldCount > 0 ? { heldCount } : {}),

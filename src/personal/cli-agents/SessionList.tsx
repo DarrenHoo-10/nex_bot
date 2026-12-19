@@ -709,6 +709,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       </div>;
     };
     const historyExpanded=!!parent && teamHistoryOpen.has(parent);
+    const historyLead = historyExpanded && parent ? allSessionsByKey.get(parent) : undefined;
     const historyByRun:Array<{run:CliTeamRunView;items:CliSessionView[]}>=[];
     if(historical.length && historyExpanded){
       const map=new Map<string,{run:CliTeamRunView;items:CliSessionView[]}>();
@@ -729,7 +730,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         </button>
         {historyExpanded ? historyByRun.map(({run,items})=><div key={`team-history:${run.id}`} className="na-team-history-group">
           <div className="na-team-history-head">
-            <span title={run.title}>{run.title}</span>
+            <span title={run.title}>{historyLead?.title === run.title ? historyLead.shortTitle || run.title : run.title}</span>
             <small>{TEAM_RUN_STATUS_LABEL[run.status]}</small>
           </div>
           {items.map((item,i)=>renderNode(item,true,i < items.length - 1))}
@@ -908,7 +909,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const haystack=useCallback((s:CliSessionView,project:{label:string;root:string})=>{
     const binding=workerBinding(s.key);
     const checkout=review?.checkouts?.[s.cwd];
-    return [label(s),project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout?.worktree,checkout?.branch ?? s.gitBranch,binding?.worker.role,binding?.worker.name,binding?.run.title].filter(Boolean).join(" ");
+    const title = label(s);
+    return [title,s.shortTitle === title ? s.title : "",project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout?.worktree,checkout?.branch ?? s.gitBranch,binding?.worker.role,binding?.worker.name,binding?.run.title].filter(Boolean).join(" ");
   },[workerBinding,label,review]);
   // A visible result can be acknowledged as soon as it opens. Keep that row
   // selectable in the same filter until the user moves on.

@@ -4,6 +4,7 @@ import { canQueueCodexAnswer } from "../codex-delivery.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
+import { promptTitle } from "./prompt-title.ts";
 import { saveTurns } from "./timeline.ts";
 import type { CliOssDownload } from "../../../shared/cli-oss.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
@@ -2899,6 +2900,8 @@ export class CliAgentHub {
       hidden: row.hidden === 1,
       online: this.caps.has(deviceId),
     };
+    const shortTitle = promptTitle(view.title);
+    if (shortTitle) view.shortTitle = shortTitle;
     const createdAt = row.created_at != null ? Number(row.created_at) : Number(row.first_seen_at);
     if (Number.isFinite(createdAt) && createdAt > 0) view.createdAt = createdAt;
     if (row.sort_order != null) {
