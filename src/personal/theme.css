@@ -596,6 +596,26 @@
     color: var(--brand-ink);
   }
 
+  /* One conversation title on phones. Workspace tabs belong to the directory dock. */
+  @media (max-width: 720px) {
+    .rk-workspace .contact-heading.assistant-switch-trigger.who {
+      max-width: min(220px, calc(100vw - 144px));
+      min-height: 44px;
+      padding: 0 6px;
+      gap: 6px;
+      border: 0;
+      background: transparent;
+      box-shadow: none;
+      backdrop-filter: none;
+    }
+    .rk-workspace .assistant-switch-trigger.who strong { font-size: 15px; }
+    .rk-workspace .assistant-switch-trigger.who > .agent-glyph { order: -1; }
+    .rk-workspace .assistant-switch-trigger.who > svg { flex: none; opacity: .65; }
+    .rk-workspace .assistant-switch-trigger.who[aria-expanded="true"] > svg { transform: rotate(180deg); }
+    .rk-workspace :is(.header-side, .group-chat > header) .mobile-menu { position: relative; }
+    .rk-workspace :is(.header-side, .group-chat > header) .mobile-menu::after { content: ""; position: absolute; inset: -5px; }
+  }
+
   /* Override glass.css --me-a/--me-b (per-bot colour) so user bubbles are always ink */
   .app.rk-workspace,
   .app.rk-workspace[data-dark="0"],

@@ -646,6 +646,16 @@ struct AgentSessionList: View {
         return !binding.worker.isVisible
     }
 
+    // Phone directory rows share a device heading in the all-devices scope.
+    // The desktop layout keeps its compact inline device labels.
+    private func showsDeviceHeadings(single: Bool, activeDeviceID: String?) -> Bool {
+        #if os(iOS)
+        !single && activeDeviceID == nil
+        #else
+        false
+        #endif
+    }
+
     private func isClosed(_ id: String) -> Bool {
         query.isEmpty && closedNodes.contains(id)
     }
@@ -992,6 +1002,12 @@ struct AgentSessionList: View {
         return (out, visible.count, olderCount)
     }
 
+    private func closeDirectorySearch() {
+        searchFocused = false
+        searchOpen = false
+        filter = ""
+    }
+
     /// Directory title, companions, sorting, projects, notifications and search. Kept out of `body`, which is
     /// otherwise too large for the type checker.
     @ViewBuilder
@@ -1020,11 +1036,7 @@ struct AgentSessionList: View {
                     .background(Theme.secondary, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
 
-                    Button("取消") {
-                        searchOpen = false
-                        filter = ""
-                        searchFocused = false
-                    }
+                    Button("取消", action: closeDirectorySearch)
                     .font(.subheadline.weight(.medium)).foregroundStyle(Theme.muted)
                     .frame(minHeight: 38).contentShape(Rectangle())
                     .buttonStyle(.plain)
@@ -1073,11 +1085,7 @@ struct AgentSessionList: View {
                 .background(Theme.nexAgentSurface, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
 
-                Button("取消") {
-                    searchOpen = false
-                    filter = ""
-                    searchFocused = false
-                }
+                Button("取消", action: closeDirectorySearch)
                 .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.nexAgentMuted)
                 .buttonStyle(.plain)
                 #if os(macOS)
@@ -1527,7 +1535,7 @@ struct AgentSessionList: View {
             if byTime {
                 if flat.isEmpty && model.loaded {
                     if archivedMode || !query.isEmpty {
-                        Text(archivedMode ? "没有已归档的会话" : "没有匹配的会话")
+                        Text(query.isEmpty ? "没有已归档的会话" : "没有匹配的会话")
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                             .frame(maxWidth: .infinity).padding(.top, 16)
                     } else {
@@ -1594,8 +1602,9 @@ struct AgentSessionList: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if archivedMode && archivedCount == 0 {
-                    Text("没有已归档的会话")
+                let noMatches = !query.isEmpty && renderedDevices.isEmpty && matchedActive.isEmpty && model.loaded
+                if noMatches || (archivedMode && archivedCount == 0) {
+                    Text(noMatches ? "没有匹配的会话" : "没有已归档的会话")
                         .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                         .frame(maxWidth: .infinity).padding(.top, 16)
                 }
@@ -1860,11 +1869,10 @@ struct AgentSessionList: View {
                 .sorted { $0.lastActivityAt > $1.lastActivityAt }
             : []
         let order = (byTime || collapsesDirectory) ? [:] : projectOrder
-        let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : scopedGroups.map { group in
+        let deviceHeadings = showsDeviceHeadings(single: single, activeDeviceID: activeDeviceID)
+        let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : scopedGroups.compactMap { group in
             let deviceNodeId = "dev:\(group.device.id)"
-            let hideDevice = true
-            // Searching overrides collapse in isClosed. Hidden device headers stay expanded.
-            if !hideDevice && isClosed(deviceNodeId) {
+            if deviceHeadings && isClosed(deviceNodeId) {
                 return RenderedDevice(group: group, nodeId: deviceNodeId, folders: [])
             }
             let folders = projectFoldersForDevice(projectSessions[group.device.id] ?? [], order: order[group.device.id] ?? []).compactMap { folder -> RenderedFolder? in
@@ -1876,6 +1884,7 @@ struct AgentSessionList: View {
                 guard !tree.rows.isEmpty else { return nil }
                 return RenderedFolder(folder: folder, nodeId: folderNodeId, rows: tree.rows, olderCount: tree.olderCount)
             }
+            if !query.isEmpty && folders.isEmpty { return nil }
             return RenderedDevice(group: group, nodeId: deviceNodeId, folders: folders)
         }
         let orderKids: ([CliSessionKey]) -> [CliSessionKey] = { keys in
@@ -1911,7 +1920,7 @@ struct AgentSessionList: View {
                     for item in outline { add(item.id, section: "flat") }
                 }
             } else if !collapsesDirectory {
-                for dev in renderedDevices where single || activeDeviceID != nil || !isClosed(dev.nodeId) {
+                for dev in renderedDevices where !deviceHeadings || !isClosed(dev.nodeId) {
                     for f in dev.folders where !isClosed(f.nodeId) {
                         for entry in f.rows {
                             if case .session(let s, _, _, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
@@ -2036,6 +2045,7 @@ struct AgentSessionList: View {
         .scrollIndicators(.never)
         #if os(iOS)
         .refreshable { [model] in await model.refresh() }
+        .preference(key: AgentDirectorySearchOpen.self, value: searchOpen)
         #endif
         let observed = scroll
         .onChange(of: list.projectSignature, initial: true) { _, _ in
@@ -2541,7 +2551,7 @@ struct AgentSessionList: View {
     private func device(_ rendered: RenderedDevice, sessions: [CliSessionKey: CliSession], pending: [CliSessionKey: Int], single: Bool, activeDeviceID: String? = nil, defaultClosedBranches: Set<CliSessionKey> = []) -> some View {
         let group = rendered.group
         let deviceNodeId = rendered.nodeId
-        let hideHeader = true
+        let hideHeader = !showsDeviceHeadings(single: single, activeDeviceID: activeDeviceID)
         return directoryStack(spacing: 4) {
             if !hideHeader {
                 #if os(iOS)
@@ -2559,6 +2569,7 @@ struct AgentSessionList: View {
                         .padding(.leading, 6).frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .chatPress(.row)
+                    .disabled(!query.isEmpty)
                     .accessibilityValue(isClosed(deviceNodeId) ? "已折叠" : "已展开")
                     if !archivedMode {
                         Button { managingDevice = group.device.id } label: {
@@ -2592,12 +2603,8 @@ struct AgentSessionList: View {
             }
             if hideHeader || !isClosed(deviceNodeId) {
                 #if os(iOS)
-                if !archivedMode {
-                    if query.isEmpty && rendered.folders.isEmpty {
-                        emptySessions(for: group.device)
-                    } else if !query.isEmpty && group.count == 0 {
-                        Text("暂无会话").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    }
+                if !archivedMode && query.isEmpty && rendered.folders.isEmpty {
+                    emptySessions(for: group.device)
                 }
                 #endif
                 let childWaiting = childWaitingAncestors(sessions: sessions, pending: pending)
@@ -2612,7 +2619,7 @@ struct AgentSessionList: View {
                         if dropHere && dropTarget?.after == false {
                             Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                         }
-                        folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, dragPayload: dragPayload, movable: movable, showDevice: !single && activeDeviceID == nil)
+                        folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, dragPayload: dragPayload, movable: movable, showDevice: hideHeader && !single && activeDeviceID == nil)
                         if dropHere && dropTarget?.after == true {
                             Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                         }
@@ -2625,6 +2632,12 @@ struct AgentSessionList: View {
                             .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .padding(.leading, typeSize.isAccessibilitySize ? 10 : 16)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(Theme.muted.opacity(0.3))
+                                    .frame(width: 1).padding(.leading, 6)
+                                    .allowsHitTesting(false)
+                            }
                             #else
                             VStack(alignment: .leading, spacing: 0) {
                                 folderRows(renderedFolder: renderedFolder, group: group, folderNodeId: folderNodeId, sessions: sessions, pending: pending, childWaiting: childWaiting, defaultClosedBranches: defaultClosedBranches)
@@ -2632,6 +2645,7 @@ struct AgentSessionList: View {
                             #endif
                         }
                     }
+                    .padding(.leading, hideHeader ? 0 : 12)
                     .padding(.bottom, 6)
                 }
             }
@@ -2771,11 +2785,9 @@ struct AgentSessionList: View {
                 HStack(spacing: 6) {
                     Image(systemName: isClosed(folderNodeId) ? "chevron.right" : "chevron.down")
                         .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
+                    Image(systemName: "folder")
+                        .font(.footnote).foregroundStyle(Theme.muted).accessibilityHidden(true)
                     Text(folder.label).font(.footnote.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-                    if showDevice {
-                        Text("· \(group.device.name)\(group.device.online ? "" : " (离线)")")
-                            .font(.caption).foregroundStyle(Theme.muted).opacity(0.8).lineLimit(1)
-                    }
                     if query.isEmpty && isClosed(folderNodeId) {
                         Text("\(folder.sessions.count)").font(.caption).monospacedDigit()
                             .foregroundStyle(Theme.muted)
@@ -2785,9 +2797,10 @@ struct AgentSessionList: View {
                     }
                 }
                 .foregroundStyle(Theme.muted)
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
             .chatPress(.row)
+            .disabled(!query.isEmpty)
             .accessibilityValue(isClosed(folderNodeId) ? "已折叠" : "已展开")
             #else
             Button { toggleNode(folderNodeId) } label: {
@@ -3627,6 +3640,7 @@ struct AgentSessionList: View {
             Button {
                 draggingSession = nil
                 sessionDropTarget = nil
+                if searchOpen && navigation?.regularWidth == false { closeDirectorySearch() }
                 onSelect(session.key)
             } label: {
                 PhoneSessionLabel(

@@ -2169,26 +2169,6 @@ struct AgentSessionDetail: View {
     }
 
     #if os(iOS)
-    @ViewBuilder private func phoneTitle(_ session: CliSession) -> some View {
-        if let phoneNavigation, !phoneNavigation.regularWidth {
-            HStack(spacing: 0) {
-                Button { phoneNavigation.selectTab(.bot) } label: {
-                    PlushTabIcon(agent: false, size: 23, active: false)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .chatPress(.icon).accessibilityLabel("切换到 Bot")
-                sessionTitle(session)
-                    .padding(.horizontal, 10)
-                    .background(Capsule().fill(Theme.card).shadow(color: .black.opacity(0.08), radius: 2, y: 1))
-            }
-            .padding(.trailing, 3)
-            .background(Capsule().fill(Theme.secondary))
-            .frame(maxWidth: 224)
-        } else {
-            sessionTitle(session)
-        }
-    }
-
     private func sessionTitle(_ session: CliSession) -> some View {
         Button { projectSessionsOpen = true } label: {
             VStack(spacing: 2) {
@@ -2205,7 +2185,7 @@ struct AgentSessionDetail: View {
                     }
                 }
             }
-            .foregroundStyle(Theme.ink).frame(maxWidth: 208, minHeight: 40).contentShape(Rectangle())
+            .foregroundStyle(Theme.ink).frame(maxWidth: 208, minHeight: 44).contentShape(Rectangle())
         }
         .chatPress(.button)
         .accessibilityHint("切换同一项目的会话")
@@ -2221,9 +2201,11 @@ struct AgentSessionDetail: View {
                 if !workspace.bots.isEmpty {
                     actionRow("交给助手", "arrow.triangle.branch") { forking = true }
                 }
-                if let phoneNavigation, phoneNavigation.regularWidth {
+                if let phoneNavigation, phoneNavigation.regularWidth || phoneNavigation.rootTab == .agent {
                     Divider().padding(.vertical, 4)
-                    actionRow("返回 Bot", "bubble.left.and.bubble.right") { phoneNavigation.selectTab(.bot) }
+                    let count = phoneNavigation.botUnreadCount
+                    let title = count > 0 ? "切换到 Bot · \(count) 条未读" : "切换到 Bot"
+                    actionRow(title, "bubble.left.and.bubble.right") { phoneNavigation.selectTab(.bot) }
                 }
             }
             .padding(24).foregroundStyle(Theme.ink)
@@ -2877,7 +2859,7 @@ struct AgentSessionDetail: View {
                             .foregroundStyle(Theme.muted).lineLimit(1)
                     }.frame(maxWidth: 192)
                 } else {
-                    phoneTitle(session)
+                    sessionTitle(session)
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {

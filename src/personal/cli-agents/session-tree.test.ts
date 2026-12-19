@@ -141,6 +141,71 @@ describe("directory text selection", () => {
 });
 
 describe("project grouping", () => {
+  it("omits unmatched devices and shows a single empty search result", async () => {
+    await mount([session({ title: "修复登录" }), session({ deviceId: "other", cwd: "/work/beta", title: "另一台电脑" })]);
+    await search("登录");
+    expect(container.querySelectorAll(".cli-device")).toHaveLength(1);
+    expect(titles()).toEqual(["修复登录"]);
+    await search("没有这个标题");
+    expect(container.querySelectorAll(".cli-device")).toHaveLength(0);
+    expect(container.querySelector(".cli-empty")?.textContent).toBe("没有匹配的会话");
+    await search("");
+    expect(container.querySelectorAll(".cli-device")).toHaveLength(2);
+  });
+
+  it("lets phone users fold a device or project by name without triggering a session action", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const first = session({ title: "修复登录", lastActivityAt: recent(1) });
+      const other = session({ deviceId: "other", cwd: "/work/beta", title: "另一台电脑", lastActivityAt: recent(2) });
+      await mount([first, other], { selectedKey: first.key });
+      await click(container.querySelector(".na-mode-seg button:last-child"));
+      const deviceName = container.querySelector('[aria-label="收起办公室电脑"] strong')!;
+      const folderName = () => project("alpha").querySelector(".na-folder strong")!;
+
+      await click(folderName());
+      expect(titles()).toEqual(["另一台电脑"]);
+      await search("登录");
+      expect(titles()).toEqual(["修复登录"]);
+      expect(folderName().closest("button")?.disabled).toBe(true);
+      await search("");
+      expect(titles()).toEqual(["另一台电脑"]);
+      await click(folderName());
+      await click(project("alpha").querySelector(".na-folder-new"));
+      expect(onNew).toHaveBeenCalledWith(first.deviceId, first.cwd);
+      expect(titles(project("alpha"))).toEqual(["修复登录"]);
+
+      await click(deviceName);
+      expect(folders()).toEqual(["beta"]);
+      await search("登录");
+      expect(titles()).toEqual(["修复登录"]);
+      expect(deviceName.closest("button")?.disabled).toBe(true);
+      await search("");
+      expect(folders()).toEqual(["beta"]);
+      await click(deviceName);
+      expect(folders()).toEqual(["alpha", "beta"]);
+
+      // Right-side project menu and device manager actions stay separate from folding.
+      await click(project("alpha").querySelector(".na-project-more"));
+      expect(document.body.querySelector('[role="menu"][aria-label="项目操作"]')).not.toBeNull();
+      expect(titles(project("alpha"))).toEqual(["修复登录"]);
+      await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+
+      await click(container.querySelector('[aria-label="管理 办公室电脑 的项目"]'));
+      expect(document.body.querySelector('[role="dialog"][aria-label="管理项目"]')).not.toBeNull();
+      expect(folders()).toEqual(["alpha", "beta"]);
+      await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+
+      expect(onSelect).not.toHaveBeenCalled();
+      await click(project("alpha").querySelector(".cli-row-main"));
+      expect(onSelect).toHaveBeenCalledWith(first.key);
+    } finally {
+      match.mockRestore();
+    }
+  });
+
   it("folds worktrees, long-path prefixes and scratch chats into one project each", async () => {
     await mount([
       session({ nativeId: "m", title: "主线", cwd: String.raw`D:\ProgrammingProjects\nex_bot`, lastActivityAt: recent(5) }),
@@ -451,7 +516,7 @@ describe("time view", () => {
       expect(titles()).toEqual(["主任务", "实现", "检查对比度"]);
       await click(container.querySelector('[data-level="2"] .cli-row-main'));
       expect(onSelect).toHaveBeenCalledWith(review.key);
-      await search("");
+      expect(container.querySelector(".phone-inline-search")).toBeNull();
       expect(titles()).toEqual(["主任务", "独立会话"]);
       await click(modeButtons()[1]);
       expect(localStorage.getItem("nexagent.mobileTimeSort")).toBe("0");
@@ -537,7 +602,7 @@ describe("time view", () => {
     expect(titles()).toEqual(["甲", "乙"]);
     await search("分支");
     expect(titles()).toEqual(["甲", "甲的分支"]);
-    await search("");
+    await click(container.querySelector(".phone-inline-search-cancel"));
     expect(titles()).toEqual(["甲", "乙"]);
     await click(container.querySelector(".na-flat .cli-row button.na-child-count"));
     expect(titles()).toEqual(["甲", "甲的分支", "乙"]);

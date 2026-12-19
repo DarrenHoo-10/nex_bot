@@ -1,4 +1,7 @@
-import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { Check, ChevronRight, Search } from "lucide-react";
+import { Dialog } from "../ui/Dialog";
+import { PlushTabMark } from "./WorkspaceTabs";
 import { str, type RecordRow } from "../api";
 import { useAnchoredPopover } from "./anchored-popover";
 import { AgentAvatar } from "./AgentAvatar";
@@ -8,12 +11,67 @@ const copies = 9;
 const panelClearance = 28; // Viewport margin, anchor gap and panel border/padding.
 const wrap = (index: number, count: number) => (index % count + count) % count;
 
-export function AssistantSwitcher({ assistants, activeId, onSelect, children }: {
+interface SwitcherProps {
   assistants: RecordRow[];
   activeId: string;
   onSelect(id: string): void;
   children: ReactNode;
-}) {
+  phone?: boolean;
+  onAgent?(): void;
+  agentWaiting?: number;
+}
+
+export function AssistantSwitcher(props: SwitcherProps) {
+  return props.phone ? <PhoneSwitcher {...props}/> : <DesktopSwitcher {...props}/>;
+}
+
+function PhoneSwitcher({ assistants, activeId, onSelect, children, onAgent, agentWaiting = 0 }: SwitcherProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const current = assistants.find(item => item.id === activeId);
+  const list = useRef<HTMLDivElement>(null);
+  const term = query.trim().toLocaleLowerCase();
+  const close = () => { setOpen(false); setQuery(""); };
+  useEffect(() => {
+    if (!open || !list.current) return;
+    if (term) list.current.scrollTop = 0;
+    else list.current.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [open, term]);
+  const results = open ? assistants.filter(bot => str(bot.name).toLocaleLowerCase().includes(term)) : [];
+  return <>
+    <button type="button" className="contact-heading who glass assistant-switch-trigger"
+      aria-label={`${str(current?.name)}，切换助手`} aria-haspopup="dialog" aria-expanded={open}
+      onClick={() => setOpen(true)}>{children}</button>
+    <Dialog open={open} variant="sheet" title="切换助手" onClose={close}
+      className="assistant-sheet" headerClassName="assistant-sheet-head" bodyClassName="assistant-sheet-body">
+      {(assistants.length > 6 || query) && <label className="assistant-sheet-search">
+        <Search size={16} aria-hidden="true"/>
+        <input type="search" placeholder="搜索助手" aria-label="搜索助手" value={query} onChange={event => setQuery(event.target.value)}/>
+      </label>}
+      <div ref={list} className="assistant-sheet-list">
+        {results.length === 0 && <p role="status">没有匹配结果</p>}
+        {results.map(bot => {
+          const selected = bot.id === activeId;
+          const count = Number(bot.unread_count) || 0;
+          return <button key={str(bot.id)} type="button" className="assistant-sheet-row" aria-current={selected || undefined}
+            onClick={() => { close(); if (!selected) onSelect(str(bot.id)); }}>
+            <AgentAvatar bot={bot} allBots={assistants} size={34}/>
+            <span className="assistant-switch-name">{bot.name}</span>
+            {selected ? <Check size={18} aria-hidden="true"/> : count > 0 && <small aria-label={`${count} 条未读`}>{count}</small>}
+          </button>;
+        })}
+      </div>
+      {onAgent && <div className="assistant-sheet-footer">
+        <button type="button" className="assistant-sheet-row" onClick={() => { close(); onAgent(); }}>
+          <PlushTabMark variant="agent" size={26}/><span className="assistant-switch-name">切换到 Agent</span>
+          {agentWaiting > 0 && <small>{agentWaiting} 待处理</small>}<ChevronRight size={16} aria-hidden="true"/>
+        </button>
+      </div>}
+    </Dialog>
+  </>;
+}
+
+function DesktopSwitcher({ assistants, activeId, onSelect, children }: SwitcherProps) {
   const [open, setOpen] = useState(false);
   const [center, setCenter] = useState(0);
   const [availableRows, setAvailableRows] = useState(1);

@@ -337,7 +337,8 @@ struct ChatView: View {
         }
         .background(Theme.canvas.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarRole(.editor)
+        .toolbarRole(isPhone ? .automatic : .editor)
+        .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .sheet(item: activeSheetPromptBinding, onDismiss: {
@@ -359,43 +360,7 @@ struct ChatView: View {
             if next == nil { modelChooserOpen = false }
         }
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                Button { nav.openAgentDetail(botID) } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Theme.foreground)
-                        .frame(width: 34, height: 34)
-                        .overlay(alignment: .topTrailing) {
-                            if hasOpenJobs {
-                                Circle()
-                                    .fill(Theme.brand)
-                                    .frame(width: 7, height: 7)
-                                    .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
-                                    .offset(x: -4, y: 5)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
-                }
-                .chatPress(.icon)
-                .accessibilityLabel("助手详情")
-            }
-            ToolbarItem(placement: .principal) {
-                if isPhone {
-                    PhoneWorkspaceSwitch(
-                        active: .bot, agentWaiting: workspace.state?.cliAgents?.badge ?? 0,
-                        assistant: bot, selectAssistant: { switchingAssistant = true }
-                    ) { nav.selectTab($0) }
-                    .frame(maxWidth: 230)
-                    .sheet(isPresented: $switchingAssistant) {
-                        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-                            switchingAssistant = false
-                            if id != botID { nav.openChat(id) }
-                        }
-                        .modifier(PhoneWorkspaceSheet())
-                    }
-                } else { titleView }
-            }
+            BotChatToolbar(workspace: workspace, botID: botID, nav: nav, isPhone: isPhone, switchingAssistant: $switchingAssistant)
         }
     }
 
@@ -958,40 +923,6 @@ struct ChatView: View {
             follow.jump(proxy, to: "msg:\(id)", anchor: .center)
             generation = follow.generation
         }
-    }
-
-    // MARK: Header
-
-    /// The compact flat title opens the assistant switcher.
-    private var titleView: some View {
-        Button { switchingAssistant.toggle() } label: {
-            HStack(spacing: 6) {
-                if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 24) }
-                nameText
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Theme.muted)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
-        }
-        .chatPress(.button)
-        .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
-        .popover(isPresented: $switchingAssistant, arrowEdge: .top) {
-            AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-                switchingAssistant = false
-                if id != botID { nav.openChat(id) }
-            }
-            .frame(minWidth: 260, minHeight: 220)
-            .presentationCompactAdaptation(.popover)
-        }
-    }
-
-    private var nameText: some View {
-        Text(bot?.name ?? "会话")
-            .font(Theme.font(14, weight: .semibold))
-            .foregroundStyle(Theme.foreground)
-            .lineLimit(1)
     }
 
     // MARK: Banners

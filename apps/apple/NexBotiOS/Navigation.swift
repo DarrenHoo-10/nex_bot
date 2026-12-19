@@ -72,6 +72,15 @@ final class Navigation {
         self.workspace = workspace
         self.agents = agents
     }
+
+    var botUnreadCount: Int { workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) } }
+
+    var agentWaitingCount: Int {
+        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
+        let summary = workspace.state?.cliAgents
+        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+    }
+
     var agentMode: Bool {
         get { rootTab == .agent }
         set { rootTab = newValue ? .agent : .bot }
@@ -116,6 +125,15 @@ final class Navigation {
             return agents.isSessionOpen(key) && !agents.sessions.contains { $0.key == key }
         case .me: return false
         }
+    }
+
+    /// A tap on the phone dock always takes the user to the other list.
+    /// Only a conversation shortcut or a deep link should restore a detail.
+    func openDirectory(_ tab: RootTab) {
+        guard rootTab != tab else { return }
+        showMenu = false
+        // Changing the root also resets its path and releases the old Agent stack.
+        rootTab = tab
     }
 
     /// Retapping the active tab pops to its list. A notification replaces any return target.
