@@ -34,7 +34,7 @@ afterEach(() => {
 describe("agy-profile helpers", () => {
   it("keeps timeouts bounded below shared CLI_OP_TIMEOUT_MS", () => {
     expect(AGY_USAGE_TIMEOUT_MS).toBeLessThan(CLI_OP_TIMEOUT_MS.account_probe);
-    expect(AGY_MODELS_TIMEOUT_MS).toBe(Math.min(15_000, CLI_OP_TIMEOUT_MS.models - 2_000));
+    expect(AGY_MODELS_TIMEOUT_MS).toBe(Math.min(28_000, CLI_OP_TIMEOUT_MS.models - 2_000));
     expect(AGY_CREDENTIAL_FILES).toEqual([
       AGY_LEGACY_TOKEN_FILE,
       AGY_UNIFIED_TOKEN_FILE,

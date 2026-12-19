@@ -548,6 +548,7 @@ export class CliAgentBridge {
     void this.streamObserver.listen().then(() => this.scheduleStaleSweep());
     this.agy = new AgyRuntime({
       dir: agyDir, desktopDir, platform: this.platform,
+      modelCacheFile: path.join(options.dir, "agy-models-cache.json"),
       writers: options.agyWriters,
       env: options.agyDir ? { ...(options.env ?? process.env), ANTIGRAVITY_CLI_CONFIG_DIR: agyDir } : options.env ?? process.env,
       executable: () => this.cliPath("agy"),

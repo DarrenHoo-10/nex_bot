@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -40,6 +40,8 @@ const CANCEL_GRACE_MS = 6000;
 // Keep an unsaved turn intact for cursor paging; release it on native settlement.
 const MAX_RECENT_TURNS = 8;
 const MODEL_TTL = 60_000;
+const MODEL_DISK_TTL = 7 * 24 * 60 * 60_000;
+const MODEL_CACHE_MAX_BYTES = 512 * 1024;
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const MAX_IMAGE = 5 * 1024 * 1024;
 
@@ -56,6 +58,8 @@ export interface AgyAccountTarget {
 interface AgyOptions {
   dir: string;
   desktopDir?: string;
+  /** Optional JSON file persisting the last successful `agy models` catalog per account/dir. */
+  modelCacheFile?: string;
   platform: NodeJS.Platform;
   env: NodeJS.ProcessEnv;
   writers?: typeof agyWriters;
@@ -162,6 +166,31 @@ function modelsFromOutput(output: string, configured: string, configuredEffort: 
   return { models: rows, ...(current ? { current } : {}), ...(currentEffort ? { currentEffort } : {}) };
 }
 
+function parseCachedModelCatalog(raw: unknown): CliModelCatalog | null {
+  const obj = agyRecord(raw);
+  const rawModels = agyArray(obj.models);
+  const models: CliModelCatalog["models"] = [];
+  for (const item of rawModels) {
+    if (models.length >= CLI_MODEL_LIMITS.models) break;
+    const row = agyRecord(item);
+    const id = agyModelId(row.id);
+    const label = clipUnits(agyString(row.label), CLI_MODEL_LIMITS.label);
+    if (!id || !label) continue;
+    const efforts = agyArray(row.efforts)
+      .filter((effort): effort is string => typeof effort === "string" && isCliEffort("agy", effort));
+    models.push({
+      id,
+      label,
+      ...(efforts.length ? { efforts: CLI_EFFORTS.agy.filter((effort) => efforts.includes(effort)) } : { efforts: [] }),
+    });
+  }
+  if (!models.length) return null;
+  const current = agyModelId(obj.current);
+  const rawEffort = agyString(obj.currentEffort);
+  const currentEffort = isCliEffort("agy", rawEffort) ? rawEffort : undefined;
+  return { models, ...(current ? { current } : {}), ...(currentEffort ? { currentEffort } : {}) };
+}
+
 function chosenConfig(response: AgyRecord, id: string, category: string): AgyRecord {
   return agyArray(response.configOptions).map(agyRecord).find((option) => option.id === id || option.category === category) ?? {};
 }
@@ -244,6 +273,8 @@ export class AgyRuntime {
   private writersAt = 0;
   private writersRefresh?: Promise<void>;
   private readonly catalogs = new Map<string, { until: number; tokenKey?: string; result: Promise<CliModelCatalog> }>();
+  private readonly refreshingCatalogs = new Set<string>();
+  private diskCacheWrite: Promise<void> = Promise.resolve();
   private readonly connectingDirs = new Map<string, number>();
   private extraDirs: string[] = [];
   private scans?: Promise<void>;
@@ -420,6 +451,7 @@ export class AgyRuntime {
           if (id) verifiedDir = id;
         } catch (error) {
           this.catalogs.delete(cacheKey);
+          void this.deleteDiskModelCache(cacheKey);
           if (error instanceof AgyError) throw error;
           const code = error instanceof AccountConfigError ? error.code : "conflict";
           throw new AgyError(code, error instanceof Error ? error.message : "账号目录无效或发生冲突");
@@ -428,6 +460,7 @@ export class AgyRuntime {
       const token = await readAgyTokenFile(verifiedDir?.effectiveReal ?? key, this.options.env, this.options.platform);
       if (!token) {
         this.catalogs.delete(cacheKey);
+        void this.deleteDiskModelCache(cacheKey);
         throw new AgyError("invalid", "无法读取 Antigravity 模型。请检查此电脑的 agy 登录状态");
       }
       tokenKey = `${token.fileName}:${token.fingerprint}`;
@@ -437,32 +470,26 @@ export class AgyRuntime {
     if (cached && cached.until > now && (!isolated || cached.tokenKey === tokenKey)) {
       return cached.result;
     }
+    const persisted = await this.readDiskModelCache(cacheKey, isolated ? tokenKey : undefined, now);
+    if (persisted) {
+      this.catalogs.set(cacheKey, {
+        until: now + MODEL_TTL,
+        ...(tokenKey ? { tokenKey } : {}),
+        result: Promise.resolve(persisted),
+      });
+      this.scheduleModelRefresh(cacheKey, key, isolated, resolved.accountId, tokenKey, verifiedDir);
+      return persisted;
+    }
     const result = this.readModels(key, isolated, resolved.accountId, deadlineAt);
     this.catalogs.set(cacheKey, { until: now + MODEL_TTL, ...(tokenKey ? { tokenKey } : {}), result });
     try {
       const catalog = await result;
+      const stillValid = await this.validateCatalogAfterFetch(key, isolated, resolved.accountId, tokenKey, verifiedDir, catalog);
       if (this.catalogs.get(cacheKey)?.result === result) {
-        if (!catalog.models.length) {
+        if (!stillValid) {
           this.catalogs.delete(cacheKey);
-        } else if (isolated) {
-          let latestDir = verifiedDir?.effectiveReal ?? key;
-          let dirOk = true;
-          if (this.options.verifyIsolatedDir) {
-            try {
-              const afterId = await this.options.verifyIsolatedDir(key, resolved.accountId);
-              if (verifiedDir || afterId) {
-                if (!sameAgyDirIdentity(verifiedDir, afterId ?? undefined)) dirOk = false;
-                else latestDir = afterId!.effectiveReal;
-              }
-            } catch {
-              dirOk = false;
-            }
-          }
-          const latest = dirOk ? await readAgyTokenFile(latestDir, this.options.env, this.options.platform) : null;
-          const latestKey = latest ? `${latest.fileName}:${latest.fingerprint}` : undefined;
-          if (this.catalogs.get(cacheKey)?.result === result && (!latestKey || latestKey !== tokenKey)) {
-            this.catalogs.delete(cacheKey);
-          }
+        } else {
+          void this.writeDiskModelCache(cacheKey, catalog, isolated ? tokenKey : undefined);
         }
       }
       return catalog;
@@ -470,6 +497,138 @@ export class AgyRuntime {
       if (this.catalogs.get(cacheKey)?.result === result) this.catalogs.delete(cacheKey);
       throw error;
     }
+  }
+
+  private async validateCatalogAfterFetch(
+    key: string,
+    isolated: boolean,
+    accountId: string | undefined,
+    tokenKey: string | undefined,
+    verifiedDir: AgyVerifiedDirIdentity | undefined,
+    catalog: CliModelCatalog,
+  ): Promise<boolean> {
+    if (!catalog.models.length) return false;
+    if (!isolated) return true;
+    let latestDir = verifiedDir?.effectiveReal ?? key;
+    let dirOk = true;
+    if (this.options.verifyIsolatedDir) {
+      try {
+        const afterId = await this.options.verifyIsolatedDir(key, accountId);
+        if (verifiedDir || afterId) {
+          if (!sameAgyDirIdentity(verifiedDir, afterId ?? undefined)) dirOk = false;
+          else latestDir = afterId!.effectiveReal;
+        }
+      } catch {
+        dirOk = false;
+      }
+    }
+    const latest = dirOk ? await readAgyTokenFile(latestDir, this.options.env, this.options.platform) : null;
+    const latestKey = latest ? `${latest.fileName}:${latest.fingerprint}` : undefined;
+    return Boolean(latestKey && latestKey === tokenKey);
+  }
+
+  private scheduleModelRefresh(
+    cacheKey: string,
+    key: string,
+    isolated: boolean,
+    accountId: string | undefined,
+    tokenKey: string | undefined,
+    verifiedDir: AgyVerifiedDirIdentity | undefined,
+  ): void {
+    if (this.disposed || this.refreshingCatalogs.has(cacheKey)) return;
+    this.refreshingCatalogs.add(cacheKey);
+    void this.readModels(key, isolated, accountId)
+      .then(async (catalog) => {
+        if (this.disposed) return;
+        const stillValid = await this.validateCatalogAfterFetch(key, isolated, accountId, tokenKey, verifiedDir, catalog);
+        if (!stillValid) return;
+        this.catalogs.set(cacheKey, {
+          until: Date.now() + MODEL_TTL,
+          ...(tokenKey ? { tokenKey } : {}),
+          result: Promise.resolve(catalog),
+        });
+        await this.writeDiskModelCache(cacheKey, catalog, isolated ? tokenKey : undefined);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.refreshingCatalogs.delete(cacheKey);
+      });
+  }
+
+  private async readDiskCacheEntries(): Promise<Record<string, { savedAt: number; tokenKey?: string; catalog: CliModelCatalog }>> {
+    const file = this.options.modelCacheFile;
+    if (!file) return {};
+    try {
+      const info = await stat(file);
+      if (!info.isFile() || info.size > MODEL_CACHE_MAX_BYTES) return {};
+      const parsed = agyRecord(JSON.parse(await readFile(file, "utf8")));
+      const rawEntries = agyRecord(parsed.entries);
+      const out: Record<string, { savedAt: number; tokenKey?: string; catalog: CliModelCatalog }> = {};
+      for (const [k, v] of Object.entries(rawEntries)) {
+        const entry = agyRecord(v);
+        const savedAt = typeof entry.savedAt === "number" && Number.isFinite(entry.savedAt) ? entry.savedAt : 0;
+        const catalog = parseCachedModelCatalog(entry.catalog);
+        if (!savedAt || !catalog) continue;
+        const tokenKey = typeof entry.tokenKey === "string" && entry.tokenKey ? entry.tokenKey : undefined;
+        out[k] = { savedAt, ...(tokenKey ? { tokenKey } : {}), catalog };
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private async readDiskModelCache(cacheKey: string, tokenKey: string | undefined, now: number): Promise<CliModelCatalog | null> {
+    if (!this.options.modelCacheFile) return null;
+    const entries = await this.readDiskCacheEntries();
+    const entry = entries[cacheKey];
+    if (!entry) return null;
+    if (now - entry.savedAt > MODEL_DISK_TTL) return null;
+    if (tokenKey !== undefined && entry.tokenKey !== tokenKey) return null;
+    return entry.catalog;
+  }
+
+  private mutateDiskModelCache(
+    mutate: (entries: Record<string, { savedAt: number; tokenKey?: string; catalog: CliModelCatalog }>) => void,
+  ): Promise<void> {
+    const file = this.options.modelCacheFile;
+    if (!file || this.disposed) return Promise.resolve();
+    const run = async () => {
+      if (this.disposed) return;
+      const entries = await this.readDiskCacheEntries();
+      const cutoff = Date.now() - MODEL_DISK_TTL;
+      for (const [k, entry] of Object.entries(entries)) {
+        if (entry.savedAt < cutoff) delete entries[k];
+      }
+      mutate(entries);
+      const dir = path.dirname(file);
+      await mkdir(dir, { recursive: true });
+      const tmp = path.join(dir, `.agy-models-cache-${randomUUID()}.tmp`);
+      try {
+        await writeFile(tmp, JSON.stringify({ entries }), { mode: 0o600 });
+        await rename(tmp, file);
+      } catch {
+        await rm(tmp, { force: true }).catch(() => undefined);
+      }
+    };
+    this.diskCacheWrite = this.diskCacheWrite.then(run, run).catch(() => undefined);
+    return this.diskCacheWrite;
+  }
+
+  private writeDiskModelCache(cacheKey: string, catalog: CliModelCatalog, tokenKey?: string): Promise<void> {
+    return this.mutateDiskModelCache((entries) => {
+      entries[cacheKey] = {
+        savedAt: Date.now(),
+        ...(tokenKey ? { tokenKey } : {}),
+        catalog,
+      };
+    });
+  }
+
+  private deleteDiskModelCache(cacheKey: string): Promise<void> {
+    return this.mutateDiskModelCache((entries) => {
+      delete entries[cacheKey];
+    });
   }
 
   private async readModels(dir: string, isolated: boolean, accountId: string | undefined, deadlineAt?: number): Promise<CliModelCatalog> {

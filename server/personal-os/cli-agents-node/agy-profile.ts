@@ -31,8 +31,8 @@ export const AGY_CREDENTIAL_FILES = [
 
 /** Strictly below `CLI_OP_TIMEOUT_MS.account_probe` (30_000 ms). */
 export const AGY_USAGE_TIMEOUT_MS = 25_000;
-/** Bounded to leave 2 s headroom below `CLI_OP_TIMEOUT_MS.models` (16_000 ms -> 14_000 ms). */
-export const AGY_MODELS_TIMEOUT_MS = Math.min(15_000, CLI_OP_TIMEOUT_MS.models - 2_000);
+/** Bounded to leave 2 s headroom below `CLI_OP_TIMEOUT_MS.models` (30_000 ms -> 28_000 ms). */
+export const AGY_MODELS_TIMEOUT_MS = Math.min(28_000, CLI_OP_TIMEOUT_MS.models - 2_000);
 export const AGY_MAX_TOKEN_BYTES = 1024 * 1024;
 
 const DEFAULT_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
