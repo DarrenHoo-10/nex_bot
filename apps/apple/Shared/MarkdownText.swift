@@ -31,21 +31,21 @@ struct MarkdownText: View, Equatable {
         let live = pending || streaming
         let parts = live ? HTMLPreview.parts(source) : HTMLPreview.cachedParts(source)
         VStack(alignment: .leading, spacing: fontSize * 0.6) {
-            ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+            ForEach(Array(parts.enumerated()), id: \.offset) { partOffset, part in
                 switch part {
                 case .markdown(let text):
-                    MarkdownDocumentPart(source: text, live: live, fontSize: fontSize, hug: hug) { ordinary($0) }
+                    MarkdownDocumentPart(source: text, live: live, fontSize: fontSize, hug: hug) { ordinary($0, partOffset: partOffset) }
                 case .preview(let html, let complete): HTMLPreviewMessage(source: html, complete: complete, pending: pending)
                 }
             }
         }
     }
 
-    @ViewBuilder private func ordinary(_ document: ChatDocument) -> some View {
+    @ViewBuilder private func ordinary(_ document: ChatDocument, partOffset: Int) -> some View {
         if let html = document.staticHTML {
             StaticHTMLMessage(fragment: html, fontSize: fontSize, pending: pending)
         } else {
-            ChatMarkdownBlocks(blocks: document.blocks, fontSize: fontSize)
+            ChatMarkdownBlocks(blocks: document.blocks, fontSize: fontSize, selectionScope: partOffset == 0 ? "" : "m\(partOffset).")
                 .textSelection(.enabled)
                 .frame(maxWidth: hug ? nil : .infinity, alignment: .leading)
         }

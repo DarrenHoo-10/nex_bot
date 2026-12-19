@@ -628,6 +628,42 @@ describe("hand over to an assistant", () => {
     }
   });
 
+  it("shows the selection menu when a selection spans a clickable filename without opening the file", async () => {
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [
+      { id: "a1", kind: "assistant", ts: 1, text: "已修改 `src/app.ts` 文件" },
+    ] });
+    await open();
+    await flush();
+    const paragraph = container.querySelector('[data-testid="cli-assistant"] p')!;
+    const fileRef = paragraph.querySelector<HTMLElement>(".file-ref")!;
+    expect(fileRef).not.toBeNull();
+    expect(fileRef.tagName).toBe("SPAN");
+    expect(fileRef.getAttribute("role")).toBe("link");
+
+    const selection = window.getSelection()!;
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    const menu = () => document.querySelector(".na-note-editor");
+    try {
+      await act(async () => {
+        const range = document.createRange();
+        range.selectNodeContents(paragraph);
+        range.getBoundingClientRect = () => new DOMRect(10, 20, 140, 18);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        fileRef.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+        fileRef.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(menu()?.textContent).toContain("添加注释");
+      expect(container.querySelector(".na-file")).toBeNull();
+      await click([...menu()!.querySelectorAll("button")].find(button => button.textContent === "复制") ?? null);
+      expect(write).toHaveBeenCalledWith("已修改 src/app.ts 文件");
+      expect(menu()).toBeNull();
+    } finally {
+      selection.removeAllRanges();
+      write.mockRestore();
+    }
+  });
+
   it("keeps the dialog open with Core's text when the fork fails", async () => {
     fixture.forkSession.mockRejectedValueOnce(new CliApiError("x", "device_offline", 502));
     const onOpenTopic = vi.fn();

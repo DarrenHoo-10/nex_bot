@@ -24,6 +24,7 @@ struct AgentWorkbenchInspector: View {
     let session: CliSession
     @Binding var tab: AgentWorkbenchTab
     @Binding var sideChatPrefill: String?
+    var sideChatQuote: Binding<String?> = .constant(nil)
     var executionTarget: CliAgentsModel.ExecutionTarget? = nil
     let onClose: () -> Void
 
@@ -48,7 +49,7 @@ struct AgentWorkbenchInspector: View {
             Group {
                 switch tab {
                 case .sideChats:
-                    AgentSideChatsPane(model: model, session: session, prefill: $sideChatPrefill)
+                    AgentSideChatsPane(model: model, session: session, prefill: $sideChatPrefill, quote: sideChatQuote)
                 case .execution:
                     if let executionTarget {
                         AgentExecutionDetails(model: model, session: session, target: executionTarget)
@@ -586,12 +587,15 @@ private struct AgentSideChatsPane: View {
     let model: CliAgentsModel
     let session: CliSession
     @Binding var prefill: String?
+    @Binding var quote: String?
 
     @State private var selectedSideKey: CliSessionKey?
     @State private var awaitingNewSideKey: CliSessionKey?
     @State private var pendingCreateRequestId: String?
     @State private var creating = false
     @State private var drafts: [CliSessionKey: String] = [:]
+    @State private var quotes: [CliSessionKey: String] = [:]
+    @State private var focusRequestNonce = 0
     @State private var pendingSendIds: [CliSessionKey: (text: String, clientMessageId: String, requestId: String)] = [:]
     @State private var sendingKey: CliSessionKey?
     @State private var error = ""
@@ -642,10 +646,19 @@ private struct AgentSideChatsPane: View {
                     get: { drafts[side.key] ?? "" },
                     set: { drafts[side.key] = $0 }
                 )
+                let quoteBinding = Binding<String?>(
+                    get: { quotes[side.key] },
+                    set: { next in
+                        if let next, !next.isEmpty { quotes[side.key] = next }
+                        else { quotes.removeValue(forKey: side.key) }
+                    }
+                )
                 AgentSideChatBody(
                     model: model,
                     side: side,
                     draft: draftBinding,
+                    quote: quoteBinding,
+                    focusRequestNonce: focusRequestNonce,
                     error: $error,
                     sending: sendingKey == side.key,
                     onSend: { Task { await sendSide(side) } }
@@ -671,10 +684,13 @@ private struct AgentSideChatsPane: View {
         }
         .onAppear {
             if selectedSideKey == nil { selectedSideKey = sides.first?.key }
-            consumePrefill()
+            consumeIncoming()
         }
         .onChange(of: prefill) { _, _ in
-            consumePrefill()
+            consumeIncoming()
+        }
+        .onChange(of: quote) { _, _ in
+            consumeIncoming()
         }
         .onChange(of: session.key) { _, _ in
             selectedSideKey = sides.first?.key
@@ -697,24 +713,33 @@ private struct AgentSideChatsPane: View {
         }
     }
 
-    private func consumePrefill() {
-        guard let text = prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
-        prefill = nil
-        Task { await createSide(prefill: text) }
+    private func consumeIncoming() {
+        if let text = prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            prefill = nil
+            Task { await createSide(prefill: text) }
+            return
+        }
+        if let q = quote?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            quote = nil
+            Task { await createSide(quote: q) }
+        }
     }
 
-    private func createSide(prefill initialText: String? = nil) async {
+    private func createSide(prefill initialText: String? = nil, quote initialQuote: String? = nil) async {
         creating = true; error = ""
         let reqId = pendingCreateRequestId ?? UUID().uuidString
         pendingCreateRequestId = reqId
         defer { creating = false }
         do {
-            let title = initialText.map { String($0.prefix(24)) } ?? "侧聊"
+            let titleSource = initialQuote ?? initialText
+            let title = titleSource.map { String($0.prefix(24)) } ?? "侧聊"
             let key = try await model.forkWorkbenchSession(session, title: title, kind: .side, requestId: reqId)
             pendingCreateRequestId = nil
             awaitingNewSideKey = key
             selectedSideKey = key
             if let initialText { drafts[key] = initialText }
+            if let initialQuote { quotes[key] = initialQuote }
+            focusRequestNonce += 1
         } catch {
             if let status = CoreError.wrap(error).status, (400..<500).contains(status) {
                 pendingCreateRequestId = nil
@@ -737,11 +762,14 @@ private struct AgentSideChatsPane: View {
             } catch { self.error = CliErrorText.text(for: error, fallback: "没能压缩上下文") }
             return
         }
+        let rawQuote = quotes[targetKey]
+        let attachedQuote = rawQuote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let payloadText = attachedQuote.isEmpty ? text : "引用「\(attachedQuote)」\n\n\(text)"
         let ids: (text: String, clientMessageId: String, requestId: String)
-        if let existing = pendingSendIds[targetKey], existing.text == text {
+        if let existing = pendingSendIds[targetKey], existing.text == payloadText {
             ids = existing
         } else {
-            ids = (text, UUID().uuidString, UUID().uuidString)
+            ids = (payloadText, UUID().uuidString, UUID().uuidString)
             pendingSendIds[targetKey] = ids
         }
         let wasStopped = side.state == .stopped
@@ -755,16 +783,19 @@ private struct AgentSideChatsPane: View {
                     selectedSideKey = nextKey
                     if drafts[nextKey] == nil { drafts[nextKey] = drafts[oldKey] ?? raw }
                     drafts[oldKey] = nil
+                    if quotes[nextKey] == nil, let q = quotes[oldKey] { quotes[nextKey] = q }
+                    quotes[oldKey] = nil
                     pendingSendIds[nextKey] = ids
                     pendingSendIds[oldKey] = nil
                     targetKey = nextKey
                     sendingKey = nextKey
                 }
             }
-            let result = try await model.sendIdempotent(targetKey, text: text, clientMessageId: ids.clientMessageId, requestId: ids.requestId)
+            let result = try await model.sendIdempotent(targetKey, text: payloadText, clientMessageId: ids.clientMessageId, requestId: ids.requestId)
             if result.dispatched || result.enqueued {
                 pendingSendIds[targetKey] = nil
                 if drafts[targetKey] == raw { drafts[targetKey] = "" }
+                if quotes[targetKey] == rawQuote { quotes[targetKey] = nil }
                 selectedSideKey = targetKey
             } else {
                 pendingSendIds[targetKey] = nil
@@ -784,10 +815,13 @@ private struct AgentSideChatBody: View {
     let model: CliAgentsModel
     let side: CliSession
     @Binding var draft: String
+    @Binding var quote: String?
+    var focusRequestNonce: Int = 0
     @Binding var error: String
     let sending: Bool
     let onSend: () -> Void
     @State private var following = true
+    @State private var quoteExpanded = false
     @FocusState private var composerFocused: Bool
 
     private var isActiveTurn: Bool {
@@ -1008,6 +1042,61 @@ private struct AgentSideChatBody: View {
                 AgentCompactStatus(model: model, session: side, entry: entry, error: $error).disabled(sending)
             }
             if let issue, !sending, !model.hasCompact(side.key) { Text(issue).font(.caption).foregroundStyle(Theme.danger) }
+            if let activeQuote = quote, !activeQuote.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) { quoteExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: quoteExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                Image(systemName: "text.bubble")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                Text("1 个已选文本片段")
+                                    .font(Theme.font(12, weight: .medium))
+                                    .foregroundStyle(Theme.nexAgentInk)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Spacer(minLength: 4)
+                        Button {
+                            quote = nil
+                            quoteExpanded = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除引用片段")
+                    }
+                    if quoteExpanded {
+                        Text(activeQuote)
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, 9)
+                            .overlay(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                    .fill(Theme.nexAgentBorderStrong)
+                                    .frame(width: 2)
+                            }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.top, 8)
+                .background(Theme.nexAgentSurface)
+            }
             HStack(spacing: 6) {
                 TextField(side.state == .stopped ? "输入消息以继续侧聊…" : "在侧聊中提问…", text: $draft, axis: .vertical)
                     .focused($composerFocused)
@@ -1031,7 +1120,15 @@ private struct AgentSideChatBody: View {
             .background(Theme.nexAgentSurface)
         }
         .agentFileLinks(model: model, key: side.key)
-        .onAppear { model.openSession(side.key) }
+        .onAppear {
+            model.openSession(side.key)
+            if let q = quote, !q.isEmpty {
+                composerFocused = true
+            }
+        }
+        .onChange(of: focusRequestNonce) { _, _ in
+            composerFocused = true
+        }
         .onDisappear { model.closeSession(side.key) }
     }
 

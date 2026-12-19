@@ -158,7 +158,11 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     const start = before.toString().length;
     const end = start + quote.length;
     const rendered = el.textContent ?? "";
-    const box = range.getBoundingClientRect();
+    const rawBox = range.getBoundingClientRect();
+    const firstRect = typeof range.getClientRects === "function"
+      ? Array.from(range.getClientRects()).find((rect) => rect.width > 0 || rect.height > 0)
+      : undefined;
+    const box = rawBox.width > 0 || rawBox.height > 0 ? rawBox : (firstRect ?? rawBox);
     const found = own.find((n) => n.quote === quote && noteOffset(rendered, n) === start);
     setError("");
     setBody(found?.body || "");
@@ -188,12 +192,18 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     };
     const selectionChanged = () => {
       const selection = document.getSelection();
-      if (!selection?.rangeCount || selection.isCollapsed || selection.toString() !== edit.note.quote) {
+      if (!selection?.rangeCount || selection.isCollapsed) {
         setEdit(null);
         return;
       }
       const range = selection.getRangeAt(0);
-      if (!content.current?.contains(range.startContainer) || !content.current.contains(range.endContainer)) setEdit(null);
+      if (
+        !content.current?.contains(range.startContainer)
+        || !content.current.contains(range.endContainer)
+        || range.toString() !== edit.note.quote
+      ) {
+        setEdit(null);
+      }
     };
     document.addEventListener("keydown", escape);
     document.addEventListener("pointerdown", outside, true);
@@ -271,15 +281,38 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     return { left, top };
   })() : undefined;
 
+  const dragCleanup = useRef<(() => void) | null>(null);
+  const selectRef = useRef(select);
+  selectRef.current = select;
+  useEffect(() => () => {
+    dragCleanup.current?.();
+    dragCleanup.current = null;
+  }, []);
+
   const isExistingNote = edit ? own.some((n) => n.id === edit.note.id) : false;
 
   return (
     <div ref={rootRef} className="na-annotated">
       <div
         ref={content}
-        onMouseUp={select}
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          dragCleanup.current?.();
+          const finish = () => {
+            dragCleanup.current = null;
+            selectRef.current();
+          };
+          window.addEventListener("mouseup", finish, { once: true });
+          dragCleanup.current = () => window.removeEventListener("mouseup", finish);
+        }}
+        onMouseUp={() => {
+          dragCleanup.current?.();
+          dragCleanup.current = null;
+          select();
+        }}
         onContextMenu={(e) => {
-          if (getSelection()?.toString()) {
+          const selection = getSelection();
+          if (selection && selection.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).toString().trim()) {
             e.preventDefault();
             select();
           }

@@ -98,9 +98,14 @@ enum AppFonts {
         return .systemFont(ofSize: size, weight: nsWeight)
     }
     #elseif os(iOS)
-    static func platformFont(_ size: CGFloat) -> UIFont {
-        if let font = cachedCTFont(size: size, weight: .regular) { return font as UIFont }
-        return .systemFont(ofSize: size)
+    static func platformFont(_ size: CGFloat, weight: Font.Weight = .regular) -> UIFont {
+        if let font = cachedCTFont(size: size, weight: weight) { return font as UIFont }
+        let uiWeight: UIFont.Weight = switch clampedWeight(weight) {
+        case .semibold: .semibold
+        case .medium: .medium
+        default: .regular
+        }
+        return .systemFont(ofSize: size, weight: uiWeight)
     }
     #endif
 

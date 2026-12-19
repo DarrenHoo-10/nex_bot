@@ -258,45 +258,165 @@ extension View {
 
 /// Separate recursive views keep quotes and list items as real block containers across Mac and iOS.
 struct ChatMarkdownBlocks: View {
+    private enum Segment {
+        case prose(startIndex: Int, blocks: [ChatBlock])
+        case block(index: Int, block: ChatBlock)
+    }
+
     let blocks: [ChatBlock]
     let fontSize: CGFloat
     var listDepth: Int = 0
     var unorderedDepth: Int = 0
     var inList: Bool = false
+    var selectionScope: String = ""
     #if os(macOS)
     var blockPath: [Int] = []
     @Environment(\.markdownBlockExpansions) private var expansions
     #endif
+    @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.agentAnnotationMessageID) private var annotationMessageID
+    @Environment(\.markdownIsLive) private var isLive
+    @Environment(\.chatInk) private var ink
+    @Environment(\.chatOnAccent) private var onAccent
+    @Environment(\.chatLocalFileLinks) private var localFiles
+    @Environment(\.colorScheme) private var colorScheme
 
     private var blockSpacing: CGFloat {
         inList ? max(5, fontSize * 0.42) : max(8, fontSize * 0.66)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: blockSpacing) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                #if os(macOS)
-                ChatMarkdownBlock(
-                    block: block,
-                    fontSize: fontSize,
-                    index: index,
-                    listDepth: listDepth,
-                    unorderedDepth: unorderedDepth,
-                    blockPath: expansions != nil ? (blockPath + [index]) : []
-                )
-                .equatable()
-                #else
-                ChatMarkdownBlock(
-                    block: block,
-                    fontSize: fontSize,
-                    index: index,
-                    listDepth: listDepth,
-                    unorderedDepth: unorderedDepth
-                )
-                .equatable()
-                #endif
+    private func segments() -> [Segment] {
+        var result: [Segment] = []
+        var runStart: Int? = nil
+        var runBlocks: [ChatBlock] = []
+        func flushRun() {
+            if let start = runStart, !runBlocks.isEmpty {
+                result.append(.prose(startIndex: start, blocks: runBlocks))
+            }
+            runStart = nil
+            runBlocks = []
+        }
+        for (index, block) in blocks.enumerated() {
+            if AgentAttributedBuilder.isMergeableProseBlock(block, onAccent: onAccent) {
+                if runStart == nil { runStart = index }
+                runBlocks.append(block)
+            } else {
+                flushRun()
+                result.append(.block(index: index, block: block))
             }
         }
+        flushRun()
+        return result
+    }
+
+    @ViewBuilder
+    private func renderSingleBlock(_ block: ChatBlock, at index: Int) -> some View {
+        #if os(macOS)
+        ChatMarkdownBlock(
+            block: block,
+            fontSize: fontSize,
+            index: index,
+            listDepth: listDepth,
+            unorderedDepth: unorderedDepth,
+            selectionScope: "\(selectionScope)b\(index).",
+            blockPath: expansions != nil ? (blockPath + [index]) : []
+        )
+        .equatable()
+        #else
+        ChatMarkdownBlock(
+            block: block,
+            fontSize: fontSize,
+            index: index,
+            listDepth: listDepth,
+            unorderedDepth: unorderedDepth,
+            selectionScope: "\(selectionScope)b\(index)."
+        )
+        .equatable()
+        #endif
+    }
+
+    var body: some View {
+        if let coordinator = selectionCoordinator, let messageID = annotationMessageID, !isLive {
+            let grouped = segments()
+            VStack(alignment: .leading, spacing: blockSpacing) {
+                ForEach(Array(grouped.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .prose(let startIndex, let runBlocks):
+                        ChatSelectableProseRun(
+                            messageID: messageID,
+                            blockID: "\(selectionScope)r\(startIndex)",
+                            blocks: runBlocks,
+                            fontSize: fontSize,
+                            ink: ink,
+                            onAccent: onAccent,
+                            linkFiles: localFiles,
+                            inList: inList,
+                            listDepth: listDepth,
+                            unorderedDepth: unorderedDepth,
+                            isDark: colorScheme == .dark,
+                            coordinator: coordinator
+                        )
+                    case .block(let index, let block):
+                        renderSingleBlock(block, at: index)
+                    }
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: blockSpacing) {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                    renderSingleBlock(block, at: index)
+                }
+            }
+        }
+    }
+}
+
+private struct ChatSelectableProseRun: View {
+    let messageID: String
+    let blockID: String
+    let blocks: [ChatBlock]
+    let fontSize: CGFloat
+    let ink: Color
+    let onAccent: Bool
+    let linkFiles: Bool
+    let inList: Bool
+    let listDepth: Int
+    let unorderedDepth: Int
+    let isDark: Bool
+    let coordinator: AgentSelectionCoordinator
+
+    private var styleSignature: Int {
+        var hasher = Hasher()
+        hasher.combine(Double(fontSize).bitPattern)
+        hasher.combine(onAccent)
+        hasher.combine(linkFiles)
+        hasher.combine(inList)
+        hasher.combine(listDepth)
+        hasher.combine(unorderedDepth)
+        hasher.combine(isDark)
+        hasher.combine(blocks.count)
+        return hasher.finalize()
+    }
+
+    var body: some View {
+        let attributed = AgentAttributedBuilder.proseRunAttributed(
+            blocks,
+            fontSize: fontSize,
+            ink: ink,
+            onAccent: onAccent,
+            linkFiles: linkFiles,
+            inList: inList,
+            listDepth: listDepth,
+            unorderedDepth: unorderedDepth
+        )
+        AgentSelectableText(
+            messageID: messageID,
+            blockID: blockID,
+            attributed: attributed,
+            styleSignature: styleSignature,
+            hug: false,
+            coordinator: coordinator
+        )
     }
 }
 
@@ -306,11 +426,16 @@ private struct ChatMarkdownBlock: View, Equatable {
     let index: Int
     let listDepth: Int
     let unorderedDepth: Int
+    var selectionScope: String = ""
     #if os(macOS)
     let blockPath: [Int]
     #endif
     @Environment(\.chatInk) private var ink
     @Environment(\.chatOnAccent) private var onAccent
+    @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.agentAnnotationMessageID) private var annotationMessageID
+    @Environment(\.markdownIsLive) private var isLive
+    @Environment(\.colorScheme) private var colorScheme
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         #if os(macOS)
@@ -318,13 +443,14 @@ private struct ChatMarkdownBlock: View, Equatable {
         #endif
         return lhs.fontSize == rhs.fontSize && lhs.index == rhs.index
             && lhs.listDepth == rhs.listDepth && lhs.unorderedDepth == rhs.unorderedDepth
+            && lhs.selectionScope == rhs.selectionScope
             && ChatUTF8.blocksEqual(lhs.block, rhs.block)
     }
 
     @ViewBuilder var body: some View {
         switch block {
         case .paragraph(let content):
-            ChatMarkdownInline(content: content, fontSize: fontSize)
+            ChatMarkdownInline(content: content, fontSize: fontSize, selectionBlockID: "\(selectionScope)p\(index)")
         case .heading(let level, let content):
             headingView(level: level, content: content)
         case .code(let language, let text):
@@ -342,6 +468,7 @@ private struct ChatMarkdownBlock: View, Equatable {
                 fontSize: fontSize,
                 listDepth: listDepth,
                 unorderedDepth: unorderedDepth,
+                selectionScope: "\(selectionScope)q\(index).",
                 blockPath: blockPath
             )
             #else
@@ -349,7 +476,8 @@ private struct ChatMarkdownBlock: View, Equatable {
                 blocks: blocks,
                 fontSize: fontSize,
                 listDepth: listDepth,
-                unorderedDepth: unorderedDepth
+                unorderedDepth: unorderedDepth,
+                selectionScope: "\(selectionScope)q\(index)."
             )
             #endif
             quoted
@@ -375,11 +503,12 @@ private struct ChatMarkdownBlock: View, Equatable {
             ChatMarkdownTable(
                 table: table,
                 fontSize: fontSize,
+                selectionScope: "\(selectionScope)t\(index).",
                 blockKey: blockPath.isEmpty ? nil : MarkdownBlockKey(path: blockPath, subIndex: 0)
             )
             .padding(.vertical, 4)
             #else
-            ChatMarkdownTable(table: table, fontSize: fontSize)
+            ChatMarkdownTable(table: table, fontSize: fontSize, selectionScope: "\(selectionScope)t\(index).")
                 .padding(.vertical, 4)
             #endif
         case .rule:
@@ -388,12 +517,30 @@ private struct ChatMarkdownBlock: View, Equatable {
                 .frame(height: 1)
                 .padding(.vertical, 6)
         case .literal(let text):
-            Text(text)
-                .font(Theme.font(fontSize))
-                .foregroundStyle(ink)
-                .lineSpacing(fontSize * 0.46)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            if let coordinator = selectionCoordinator, let messageID = annotationMessageID, !isLive {
+                let signature: Int = {
+                    var hasher = Hasher()
+                    hasher.combine(Double(fontSize).bitPattern)
+                    hasher.combine(onAccent)
+                    hasher.combine(colorScheme == .dark)
+                    return hasher.finalize()
+                }()
+                AgentSelectableText(
+                    messageID: messageID,
+                    blockID: "\(selectionScope)lit\(index)",
+                    attributed: AgentAttributedBuilder.literalAttributed(text, fontSize: fontSize, ink: ink),
+                    styleSignature: signature,
+                    hug: false,
+                    coordinator: coordinator
+                )
+            } else {
+                Text(text)
+                    .font(Theme.font(fontSize))
+                    .foregroundStyle(ink)
+                    .lineSpacing(fontSize * 0.46)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
         }
     }
 
@@ -420,7 +567,9 @@ private struct ChatMarkdownBlock: View, Equatable {
                 fontSize: fontSize * scale,
                 strong: true,
                 boldWeight: .semibold,
-                lineSpacingFactor: 0.22
+                lineSpacingFactor: 0.22,
+                tracking: clamped <= 2 ? -0.2 : -0.1,
+                selectionBlockID: "\(selectionScope)h\(index)"
             )
             .tracking(clamped <= 2 ? -0.2 : -0.1)
             if clamped == 1 && !onAccent {
@@ -484,6 +633,7 @@ private struct ChatMarkdownBlock: View, Equatable {
                         listDepth: listDepth + 1,
                         unorderedDepth: nextUnorderedDepth,
                         inList: true,
+                        selectionScope: "\(selectionScope)l\(index).\(itemIndex).",
                         blockPath: blockPath.isEmpty ? [] : (blockPath + [itemIndex])
                     )
                     #else
@@ -492,7 +642,8 @@ private struct ChatMarkdownBlock: View, Equatable {
                         fontSize: fontSize,
                         listDepth: listDepth + 1,
                         unorderedDepth: nextUnorderedDepth,
-                        inList: true
+                        inList: true,
+                        selectionScope: "\(selectionScope)l\(index).\(itemIndex)."
                     )
                     #endif
                 }
@@ -833,6 +984,7 @@ private struct ChatMarkdownTable: View {
 
     let table: ChatTable
     let fontSize: CGFloat
+    var selectionScope: String = ""
     #if os(macOS)
     var blockKey: MarkdownBlockKey? = nil
     @Environment(\.transcriptContentResize) private var contentResize
@@ -1019,7 +1171,9 @@ private struct ChatMarkdownTable: View {
                     fontSize: tableFontSize,
                     strong: isHeader,
                     boldWeight: .semibold,
-                    lineSpacingFactor: 0.36
+                    lineSpacingFactor: 0.36,
+                    alignment: textAlignment(column),
+                    selectionBlockID: "\(selectionScope)r\(rowIndex)c\(column)"
                 )
                 .multilineTextAlignment(textAlignment(column))
                 .frame(width: max(1, colWidth - padH * 2), alignment: alignment(column))
@@ -1100,59 +1254,102 @@ private struct ChatMarkdownInline: View {
     var strong = false
     var boldWeight: Font.Weight = .semibold
     var lineSpacingFactor: CGFloat = 0.46
+    var alignment: TextAlignment = .leading
+    var tracking: CGFloat = 0
+    var selectionBlockID: String? = nil
     @Environment(\.chatInk) private var ink
     @Environment(\.chatOnAccent) private var onAccent
     @Environment(\.chatLocalFileLinks) private var localFiles
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.agentAnnotationMessageID) private var annotationMessageID
+    @Environment(\.markdownIsLive) private var isLive
+
+    private var selectableStyleSignature: Int {
+        var hasher = Hasher()
+        hasher.combine(Double(fontSize).bitPattern)
+        hasher.combine(strong)
+        hasher.combine(Self.weightTag(boldWeight))
+        hasher.combine(Double(lineSpacingFactor).bitPattern)
+        hasher.combine(onAccent)
+        hasher.combine(localFiles)
+        hasher.combine(colorScheme == .dark)
+        hasher.combine(Double(tracking).bitPattern)
+        hasher.combine(alignment == .center ? 1 : alignment == .trailing ? 2 : 0)
+        return hasher.finalize()
+    }
 
     var body: some View {
-        let rendered = Self.cachedRender(
-            content,
-            size: fontSize,
-            bold: strong,
-            boldWeight: boldWeight,
-            onAccent: onAccent,
-            files: localFiles,
-            isDark: colorScheme == .dark
-        )
-        let textView = Text(rendered.attributed)
-            .font(Theme.font(fontSize))
-            .foregroundStyle(ink)
-            .lineSpacing(fontSize * lineSpacingFactor)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-        #if os(macOS)
-        let links = rendered.links
-        if links.isEmpty {
-            textView
+        if let coordinator = selectionCoordinator, let messageID = annotationMessageID, !isLive {
+            let attributed = AgentAttributedBuilder.inlineAttributed(
+                content,
+                fontSize: fontSize,
+                bold: strong,
+                boldWeight: boldWeight,
+                ink: ink,
+                onAccent: onAccent,
+                linkFiles: localFiles,
+                lineSpacingFactor: lineSpacingFactor,
+                alignment: alignment,
+                tracking: tracking
+            )
+            AgentSelectableText(
+                messageID: messageID,
+                blockID: selectionBlockID ?? "inline:\(UTF8StringKey(Self.plainText(content)).hashValue)",
+                attributed: attributed,
+                styleSignature: selectableStyleSignature,
+                hug: false,
+                coordinator: coordinator
+            )
         } else {
-            textView.contextMenu {
-                if links.count == 1, let only = links.first {
-                    Button {
-                        Self.copyToPasteboard(only.target)
-                    } label: {
-                        Label("复制链接", systemImage: "link")
-                    }
-                } else {
-                    ForEach(links, id: \.self) { link in
+            let rendered = Self.cachedRender(
+                content,
+                size: fontSize,
+                bold: strong,
+                boldWeight: boldWeight,
+                onAccent: onAccent,
+                files: localFiles,
+                isDark: colorScheme == .dark
+            )
+            let textView = Text(rendered.attributed)
+                .font(Theme.font(fontSize))
+                .foregroundStyle(ink)
+                .lineSpacing(fontSize * lineSpacingFactor)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            #if os(macOS)
+            let links = rendered.links
+            if links.isEmpty {
+                textView
+            } else {
+                textView.contextMenu {
+                    if links.count == 1, let only = links.first {
                         Button {
-                            Self.copyToPasteboard(link.target)
+                            Self.copyToPasteboard(only.target)
                         } label: {
-                            Label("复制链接：\(Self.shortLabel(link))", systemImage: "link")
+                            Label("复制链接", systemImage: "link")
+                        }
+                    } else {
+                        ForEach(links, id: \.self) { link in
+                            Button {
+                                Self.copyToPasteboard(link.target)
+                            } label: {
+                                Label("复制链接：\(Self.shortLabel(link))", systemImage: "link")
+                            }
                         }
                     }
-                }
-                Divider()
-                Button {
-                    Self.copyToPasteboard(Self.plainText(content))
-                } label: {
-                    Label("复制文本", systemImage: "doc.on.doc")
+                    Divider()
+                    Button {
+                        Self.copyToPasteboard(Self.plainText(content))
+                    } label: {
+                        Label("复制文本", systemImage: "doc.on.doc")
+                    }
                 }
             }
+            #else
+            textView
+            #endif
         }
-        #else
-        textView
-        #endif
     }
 
     private static func weightTag(_ weight: Font.Weight) -> Int {

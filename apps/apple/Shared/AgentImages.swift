@@ -929,15 +929,51 @@ private struct AgentReplyCaption: View, Equatable {
 private struct AgentUserCaptionView: View, Equatable {
     let caption: String
     let linkSentFiles: Bool
+    #if os(macOS)
+    @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.agentAnnotationMessageID) private var annotationMessageID
+    @Environment(\.colorScheme) private var colorScheme
+    #endif
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        UTF8StringKey.equals(lhs.caption, rhs.caption) && lhs.linkSentFiles == rhs.linkSentFiles
+    }
 
     var body: some View {
         let parts = CliTranscript.parseUserMessageParts(caption)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
+            #if os(macOS)
+            if let coordinator = selectionCoordinator, let messageID = annotationMessageID {
+                let attributed = AgentAttributedBuilder.sentFileAttributed(
+                    caption,
+                    fontSize: 15,
+                    lineSpacing: 4,
+                    ink: Theme.nexAgentInk,
+                    linkSentFiles: linkSentFiles
+                )
+                let signature = (linkSentFiles ? 1 : 0) | ((colorScheme == .dark ? 1 : 0) << 1)
+                AgentSelectableText(
+                    messageID: messageID,
+                    blockID: "user:plain",
+                    attributed: attributed,
+                    styleSignature: signature,
+                    hug: true,
+                    coordinator: coordinator
+                )
+            } else {
+                Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
+                    .font(Theme.font(15))
+                    .lineSpacing(4)
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .textSelection(.enabled)
+            }
+            #else
             Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
                 .font(Theme.font(15))
                 .lineSpacing(4)
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
+            #endif
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(parts.enumerated()), id: \.offset) { index, part in

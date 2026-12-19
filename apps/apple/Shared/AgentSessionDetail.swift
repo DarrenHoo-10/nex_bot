@@ -1804,6 +1804,8 @@ struct AgentSessionDetail: View {
     @State private var sessionInfoOpen = false
     @State private var notes: [CliNote] = []
     @State private var sideChatPrefill: String?
+    @State private var sideChatQuote: String?
+    @State private var selectionCoordinator = AgentSelectionCoordinator()
     @State private var previewingPastedCard: PastedTextCard?
     @State private var pastedCardAction: PastedCardAction?
     @State private var discussionFocusRequest = 0
@@ -2021,6 +2023,10 @@ struct AgentSessionDetail: View {
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             let canonicalNext = AgentSendStore.shared.canonicalKey(for: nextKey)
             notes = AgentDrafts.notes[canonicalNext] ?? []
+            selectionCoordinator.syncNotes(notes)
+        }
+        .onChange(of: notes, initial: true) { _, currentNotes in
+            selectionCoordinator.syncNotes(currentNotes)
         }
         .onChange(of: workspace.client.statsCache.generation) { _, _ in
             statsQuotas = nil
@@ -2066,6 +2072,8 @@ struct AgentSessionDetail: View {
             teamPanelOpen = false
             confirmingCancelDispatch = nil
             actionError = ""
+            sideChatQuote = nil
+            selectionCoordinator.dismissAll(clearNativeSelection: true)
             consumePendingTerminal()
         }
         .onChange(of: reconcileToken, initial: true) { _, _ in
@@ -2525,6 +2533,7 @@ struct AgentSessionDetail: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(key)
+            .environment(\.agentSelectionCoordinator, selectionCoordinator)
             .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
                 if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version) }
             }
@@ -2607,7 +2616,7 @@ struct AgentSessionDetail: View {
                 onPreviewPastedCard: { openPastedTextPreview($0) },
                 discussionFocusRequest: discussionFocusRequest,
                 editingRevision: revision != nil,
-                onOpenInSide: !compact && usesSidePane && CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil ? { text in
+                onOpenInSide: !compact && CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil ? { text in
                     sideChatPrefill = text
                     openInspector(.sideChats)
                 } : nil,
@@ -2629,7 +2638,42 @@ struct AgentSessionDetail: View {
             #endif
         }
         .background(Theme.nexAgentCanvas)
+        .background(AgentCoordinateHostBridge(coordinator: selectionCoordinator))
         .coordinateSpace(.named(AgentConversationSpace.name))
+
+            let canSideChat = !compact && CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil
+            AgentSelectionFloatingOverlay(
+                coordinator: selectionCoordinator,
+                notes: notes,
+                canSide: canSideChat,
+                onCopy: { quote in
+                    copyAgentText(quote)
+                },
+                onSaveNote: { saved, blockID, context in
+                    if let blockID, let start = saved.start, let end = saved.end, let context {
+                        AgentNoteAnchorCache.shared.record(
+                            AgentNoteAnchorRecord(blockID: blockID, start: start, end: end, context: context),
+                            for: saved.id
+                        )
+                    }
+                    if let idx = notes.firstIndex(where: { $0.id == saved.id }) {
+                        notes[idx] = saved
+                    } else {
+                        notes.append(saved)
+                    }
+                    AgentNoteAnchorCache.shared.prune(keeping: Set(notes.map(\.id)))
+                    discussionFocusRequest += 1
+                },
+                onDeleteNote: { noteID in
+                    notes.removeAll { $0.id == noteID }
+                    AgentNoteAnchorCache.shared.remove(noteID)
+                    discussionFocusRequest += 1
+                },
+                onOpenSide: canSideChat ? { quote in
+                    sideChatQuote = quote
+                    openInspector(.sideChats)
+                } : nil
+            )
 
             if sessionInfoOpen {
                 floatingWorkspaceLayer(compact: !usesSidePane) {
@@ -2756,6 +2800,22 @@ struct AgentSessionDetail: View {
                 onClose: { previewingPastedCard = nil }
             )
             .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: Binding(
+            get: { !regular && sidePaneOpen && sidePaneMode == .inspector && inspectorTab == .sideChats },
+            set: { if !$0 { sidePaneOpen = false } }
+        )) {
+            AgentWorkbenchInspector(
+                model: model,
+                session: session,
+                tab: $inspectorTab,
+                sideChatPrefill: $sideChatPrefill,
+                sideChatQuote: $sideChatQuote,
+                executionTarget: executionTarget,
+                onClose: { sidePaneOpen = false }
+            )
+            .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
         #endif
@@ -3046,6 +3106,7 @@ struct AgentSessionDetail: View {
                     session: session,
                     tab: $inspectorTab,
                     sideChatPrefill: $sideChatPrefill,
+                    sideChatQuote: $sideChatQuote,
                     executionTarget: executionTarget,
                     onClose: { sidePaneOpen = false }
                 )
@@ -5749,6 +5810,7 @@ private struct AgentBlockView: View, Equatable {
                 let text = item.userMessageText
                 let bubble = AgentImageMessage(text: text, linkSentFiles: sent, messageID: item.id, load: loadImage,
                                                loadOriginal: loadOriginalImage, loadVideo: loadVideo)
+                    .environment(\.agentAnnotationMessageID, item.id)
                 HStack {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 2) {
@@ -5790,6 +5852,7 @@ private struct AgentBlockView: View, Equatable {
                     unsettledReply: unsettledReply, actions: actions, branching: branching, branch: branch,
                     footer: footer
                 )
+                    .environment(\.agentAnnotationMessageID, item.id)
                     .id(translationVersion)
             }
         case .activity: EmptyView()
