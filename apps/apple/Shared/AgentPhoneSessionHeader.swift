@@ -50,14 +50,14 @@ struct AgentPhoneSessionHeader: View {
             .accessibilityHint("切换同一项目的会话")
             .padding(.horizontal, 4)
 
-            HStack(spacing: 0) {
-                segment(terminal: false)
-                segment(terminal: true)
-                    .disabled(!terminalAvailable)
-                    .opacity(terminalAvailable ? 1 : 0.45)
+            if terminalAvailable {
+                HStack(spacing: 0) {
+                    segment(terminal: false)
+                    segment(terminal: true)
+                }
+                .background { Capsule().fill(Theme.trough).frame(height: 34) }
+                .chatFeedback(.selection, trigger: terminalVisible)
             }
-            .background { Capsule().fill(Theme.trough).frame(height: 34) }
-            .chatFeedback(.selection, trigger: terminalVisible)
             if let teamLabel {
                 Button(action: toggleTeam) {
                     LucideIcon(glyph: .network, size: 18)

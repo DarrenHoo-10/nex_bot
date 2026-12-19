@@ -2500,6 +2500,20 @@ describe("main session terminal", () => {
     expect(closes()).toContainEqual({ type: "term.close", sid: 10 });
   });
 
+  it("returns to chat if the session loses its terminal while it is visible", async () => {
+    const row = session();
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    await click(segment("terminal"));
+    await waitForOpen(1);
+    await accept(12);
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, terminal: undefined, state: "stopped" }], removes: [] }));
+    await flush();
+    expect(container.querySelector(".cli-view-switch")).toBeNull();
+    expect(container.querySelector(".cli-term")).toBeNull();
+    expect(container.querySelector(".cli-chat-view")?.getAttribute("aria-hidden")).toBe("false");
+  });
+
   it("abandons a pending open when switching sessions and closes a late acknowledgment", async () => {
     await mount({ devices: [device()], sessions: [session(), session({ nativeId: "s2", title: "写测试" })] }, session().key);
     await act(async () => socket.open());
@@ -2541,14 +2555,15 @@ describe("main session terminal", () => {
   });
 
   it.each([
-    [session({ online: false }), "电脑离线"],
-    [session({ state: "stopped" }), "会话已停止"],
-    [session({ terminal: undefined }), "这个会话不在 NexBot 管理的终端里运行"],
-  ] as const)("disables unavailable sessions %o with reason %s", async (row, reason) => {
+    session({ online: false }),
+    session({ state: "stopped" }),
+    session({ terminal: undefined }),
+    session({ engine: "agy", liveIn: "background", sendVia: "acp", terminal: undefined }),
+  ])("hides both terminal entry points when unavailable: $key ($state)", async row => {
     await mount({ devices: [device()], sessions: [row] }, row.key);
-    expect(segment("terminal").disabled).toBe(true);
-    expect(segment("terminal").title).toBe(reason);
-    await click(segment("terminal"));
+    expect(container.querySelector(".cli-view-switch")).toBeNull();
+    await click(button("Git 工作区"));
+    expect(container.querySelector(".na-info-card footer")).toBeNull();
     expect(container.querySelector(".cli-term")).toBeNull();
   });
 });
@@ -3307,6 +3322,54 @@ describe("Git workspace card", () => {
     expect(offlineRow?.querySelector("b")?.textContent).toBe("darren-win-1");
     expect(offlineRow?.querySelector(".na-info-dot")?.getAttribute("data-online")).toBe("false");
     expect(offlineRow?.querySelector("small")?.textContent).toBe("离线");
+  });
+
+  it("keeps the short SHA separate and lets the user reveal the full branch name", async () => {
+    const branch = "nexagent/isolde-long-term-opt";
+    fixture.fetchGit.mockResolvedValue({ source: "worktree", branch, head: "f2391da33", files: [] });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    await click(button("Git 工作区"));
+    const name = container.querySelector<HTMLButtonElement>(".na-info-branch")!;
+    expect(name.title).toBe(branch);
+    expect(name.getAttribute("aria-expanded")).toBe("false");
+    expect(name.nextElementSibling?.textContent).toBe("f2391da33");
+    await click(name);
+    expect(name.getAttribute("aria-expanded")).toBe("true");
+    expect(name.textContent).toBe(branch);
+    await click(name);
+    expect(name.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("polls Git only while visible, never overlaps reads and aborts on close", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    vi.useFakeTimers();
+    try {
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      fixture.fetchGit.mockResolvedValueOnce({ source: "worktree", head: "aaaaaaa", files: [] })
+        .mockResolvedValueOnce({ source: "worktree", head: "bbbbbbb", files: [] })
+        .mockImplementation(() => new Promise(() => {}));
+      await click(button("Git 工作区"));
+      expect(container.querySelector(".na-info-row code")?.textContent).toBe("aaaaaaa");
+      await advance(10_000);
+      expect(container.querySelector(".na-info-row code")?.textContent).toBe("bbbbbbb");
+      visibility.mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(2);
+      visibility.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(3);
+      const signal = fixture.fetchGit.mock.calls[2][1] as AbortSignal;
+      await click(button("Git 工作区"));
+      expect(signal.aborted).toBe(true);
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(3);
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("distinguishes linked worktrees from the main worktree, including fallback for older executors", async () => {

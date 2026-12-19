@@ -45,8 +45,8 @@ export function useSessionView(key: CliSessionKey, available: boolean, visible: 
   const starting = useRef(false);
   const [prepared, setPrepared] = useState<CliSessionKey>();
   // A resumed session may change its key without remounting the composer.
-  // Never restore the previous account's terminal during a pending handoff.
-  if (state.key !== key || (prepareTerminal && state.mounted)) {
+  // Never leave chat inaccessible when the terminal disappears or changes accounts.
+  if (state.key !== key || (state.mounted && (!available || prepareTerminal))) {
     setState(initialView(key, available && !prepareTerminal));
   }
   useEffect(() => {

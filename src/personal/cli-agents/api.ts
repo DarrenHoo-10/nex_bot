@@ -914,8 +914,8 @@ export async function compactSession(key: CliSessionKey, options: { instructions
   return queueResponse(await call("/compact", { key, requestId: crypto.randomUUID(), ...options }));
 }
 
-export async function fetchGit(key: CliSessionKey): Promise<CliGitInfo> {
-  const data = await call<Record<string, unknown>>(`/sessions/git?key=${encodeURIComponent(key)}`, undefined, "GET");
+export async function fetchGit(key: CliSessionKey, signal?: AbortSignal): Promise<CliGitInfo> {
+  const data = await call<Record<string, unknown>>(`/sessions/git?key=${encodeURIComponent(key)}`, undefined, "GET", signal);
   const source = data.source;
   if (source !== "worktree" && source !== "folder" && source !== "none" && source !== "failed") throw new CliApiError("Git 状态读取失败");
   return {
