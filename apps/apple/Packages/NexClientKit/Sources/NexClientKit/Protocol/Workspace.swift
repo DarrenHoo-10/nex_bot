@@ -93,6 +93,17 @@ public struct Approval: RowBacked {
     public var canRemember: Bool { !rememberDisabled && !isPlanProposal && rememberLabel != nil }
     /// True when this pending approval is a task plan proposal (`plan.propose`).
     public var isPlanProposal: Bool { toolName == "plan.propose" }
+    /// Root conversation ID (resolves child jobs/delegations back to their root topic when present).
+    public var rootConversationID: String? {
+        row.string("root_conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+            ?? row.string("conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// Bot that owns the root topic (equals ``botID`` unless a topic/group delegated to another bot).
+    public var rootBotID: String {
+        row.string("root_bot_id").flatMap { $0.isEmpty ? nil : $0 } ?? botID
+    }
+    /// True when this pending approval originated inside a silent external group chat (Feishu / WeCom group).
+    public var isExternalGroup: Bool { row.int("external_group") == 1 || row.bool("external_group") == true }
 }
 
 public struct ApprovalRule: RowBacked {
@@ -128,6 +139,13 @@ public struct AgentTask: RowBacked {
     /// Nil while the task is unfinished.
     public var endedAt: Date? { dateFromMilliseconds(row.double("ended_at")) }
     public var isUnfinished: Bool { row["ended_at"].map { $0 == .null } ?? true }
+    /// Root conversation ID (resolves child jobs/delegations back to their root topic when present).
+    public var rootConversationID: String? {
+        row.string("root_conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+            ?? row.string("conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// True when this task runs inside a silent external group chat (Feishu / WeCom group).
+    public var isExternalGroup: Bool { row.int("external_group") == 1 || row.bool("external_group") == true }
     /// Short Chinese status phrase, e.g. 执行中 / 等你批准.
     public var phrase: String { ToolLabels.taskPhrase(self) }
 }
@@ -276,16 +294,23 @@ public struct WorkspaceState: Codable, Sendable {
     /// Newest unfinished main-chat task of a bot (tasks arrive unfinished-first, newest first). Background jobs, routines and
     /// delegated children have their own state and are never the chat's work.
     public func unfinishedTask(botID: String) -> AgentTask? { tasks.first { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
+    /// Unfinished owner task excluding silent external group chats (for contact previews and main-chat status).
+    public func mainUnfinishedTask(botID: String) -> AgentTask? { tasks.first { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished && !$0.isExternalGroup } }
     /// All unfinished main-chat tasks of a bot, newest first.
     public func unfinishedTasks(botID: String) -> [AgentTask] { tasks.filter { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
     /// Task statuses eligible for the live computer-preview entry bar.
     public static let activeComputerTaskStatuses: Set<String> = ["queued", "running", "awaiting_approval"]
-    /// Most recently started active task of `botID` that has a non-empty `computerDeviceId`.
-    public func activeComputerTask(botID: String) -> AgentTask? {
+    /// Most recently started active task of `botID` (or rooted in `conversationID`) that has a non-empty `computerDeviceId`.
+    /// Main-chat calls (`conversationID == nil`) exclude silent external-group tasks so group objectives never leak into private chat.
+    public func activeComputerTask(botID: String, conversationID: String? = nil) -> AgentTask? {
         var best: AgentTask?
         for task in tasks {
-            guard task.botID == botID,
-                  task.isUnfinished,
+            if let conversationID {
+                guard task.rootConversationID == conversationID else { continue }
+            } else {
+                guard task.botID == botID, !task.isExternalGroup else { continue }
+            }
+            guard task.isUnfinished,
                   Self.activeComputerTaskStatuses.contains(task.status),
                   task.computerDeviceId != nil else { continue }
             if let current = best {
@@ -331,11 +356,13 @@ public struct WorkspaceState: Codable, Sendable {
     }
     /// Jobs that still need the assistant or the user.
     public func openJobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID && $0.isOpen } }
+    /// Open jobs eligible to light up the inspector toggle indicator (excludes silent external-group jobs).
+    public func badgeOpenJobs(botID: String) -> [Job] { openJobs(botID: botID).filter { !$0.isExternalGroup } }
     public func job(_ id: String) -> Job? { jobs.first { $0.id == id } }
-    /// What a contact row says while the assistant works: its main-chat task, else a running background job.
+    /// What a contact row says while the assistant works: its main-chat task, else a non-group running background job.
     public func workingPhrase(botID: String) -> String? {
-        if let task = unfinishedTask(botID: botID) { return task.phrase }
-        return jobs.first { $0.botID == botID && $0.isBusy }.map { "后台任务：\($0.title)" }
+        if let task = mainUnfinishedTask(botID: botID) { return task.phrase }
+        return jobs.first { $0.botID == botID && !$0.isExternalGroup && $0.isBusy }.map { "后台任务：\($0.title)" }
     }
     public func routines(botID: String) -> [Routine] { routines.filter { $0.botID == botID } }
     /// Up to `limit` newest occurrences of a bot's routines (web 工作 tab: 10).

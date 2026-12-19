@@ -28,10 +28,11 @@ struct ConversationView: View {
     @State private var memoryDetail: MemoryUpdateNotice?
     @State private var imagePreview: ChatImagePreview?
     @State private var videoPreview: ChatVideoPreview?
-    @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
     @State private var scrollPillVisible = false
     @State private var computerPreviewTarget: ComputerPreviewMacTarget?
+
+    private var openTopicID: String? { ui.openTopics[botID] }
 
     private var dropHighlight: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.brand, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -46,7 +47,7 @@ struct ConversationView: View {
     }
     private var isActive: Bool { activeState == .key && scenePhase == .active }
     private var isMainChatActive: Bool { isActive && openTopicID == nil }
-    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
+    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal && !$0.isExternalGroup } }
     private var activeComputerTask: AgentTask? { workspace.state?.activeComputerTask(botID: botID) }
 
     /// `version:updated_at` of every memory this agent can see; a change makes the 已更新记忆 pill appear.
@@ -65,7 +66,8 @@ struct ConversationView: View {
                     botID: botID,
                     conversationID: topicID,
                     embeddedInChat: true,
-                    onBackToChat: { openTopicID = nil }
+                    onBackToChat: { ui.closeTopic(botID: botID) },
+                    onSelectTopic: { ui.openTopic(botID: botID, topicID: $0) }
                 )
                 .id(topicID)
             } else {
@@ -78,7 +80,7 @@ struct ConversationView: View {
                     scrollPillVisible: $scrollPillVisible,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
-                    onOpenTopic: { openTopicID = $0 }
+                    onOpenTopic: { ui.openTopic(botID: botID, topicID: $0) }
                 )
                 VStack(spacing: 10) {
                     if let task = activeComputerTask, let deviceID = task.computerDeviceId {
@@ -99,7 +101,12 @@ struct ConversationView: View {
                     }
                     ForEach(pendingApprovals) { approval in
                         let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
-                        ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
+                        ApprovalCard(
+                            workspace: workspace,
+                            approval: approval,
+                            jobTitle: jobTitle,
+                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id
+                        )
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
                     if messageSelection != nil {
@@ -214,7 +221,7 @@ struct ConversationView: View {
                     .accessibilityHint("点按查看更新详情")
                 }
                 if showsInspectorToggle {
-                    let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                    let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
                     RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
                 }
             }
@@ -233,6 +240,7 @@ struct ConversationView: View {
             .popover(isPresented: $switchingAssistant, arrowEdge: .bottom) {
                 AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                     switchingAssistant = false
+                    ui.closeTopic(botID: id)
                     if id != botID { workspace.select(id) }
                 }
             }
@@ -269,7 +277,7 @@ struct ConversationView: View {
             Circle().fill(Theme.approval).frame(width: 6, height: 6)
             Text("\(workspace.bot(peerID)?.name ?? "同伴") 等待你的批准").font(Theme.font(11)).foregroundStyle(Theme.muted)
             Spacer()
-            Button { workspace.select(peerID) } label: {
+            Button { ui.closeTopic(botID: peerID); workspace.select(peerID) } label: {
                 Text("前往处理").font(Theme.font(11)).foregroundStyle(Theme.brand).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -339,16 +347,22 @@ private struct MessageList: View {
     private var botID: String { conversation.botID }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
     private var livePlans: [NexBotPlan] {
-        var list = botPlans.filter(\.isLive)
+        let stateTasks = workspace.state?.tasks ?? []
+        var list = botPlans.filter { plan in
+            guard plan.isLive else { return false }
+            if stateTasks.first(where: { $0.id == plan.taskID })?.isExternalGroup == true { return false }
+            if let approvalID = plan.approvalID, workspace.approvals.first(where: { $0.id == approvalID })?.isExternalGroup == true { return false }
+            return true
+        }
         let covered = Set(list.compactMap(\.approvalID))
-        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !covered.contains(approval.id) {
+        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !approval.isExternalGroup && !covered.contains(approval.id) {
             if let fallback = NexBotPlan.fromApproval(approval) { list.append(fallback) }
         }
         return list
     }
     private var tasks: [AgentTask] {
         let excluded = conversation.topicActiveTaskIDs
-        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
+        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup && !excluded.contains($0.id) }
     }
     private var focusedID: String? { conversation.focusedMessageID }
 
@@ -1364,7 +1378,7 @@ private struct MessageRow: View {
     private func marker(_ direction: String) -> some View {
         HStack(spacing: 8) {
             Text(direction == "received" ? "消息来自" : "已发消息给").font(Theme.font(12)).foregroundStyle(Theme.muted)
-            Button { if let peer { workspace.select(peer.id) } } label: {
+            Button { if let peer { ui.closeTopic(botID: peer.id); workspace.select(peer.id) } } label: {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 20) }
                     Text(peer?.name ?? "Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground)

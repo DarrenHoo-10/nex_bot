@@ -23,6 +23,8 @@ final class Navigation {
     var composerFocusBotID: String?
     /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
     var libraryItemID: String?
+    /// Active in-place topic / external group conversation per Bot, shared between `ChatView` and `AgentDetailView`.
+    var openTopics: [String: String] = [:]
     var path: [Route] = []
     // Keep at most the most recent ordinary phone chat mounted. Inactive tabs
     // cannot mutate the active navigation path during a transition.
@@ -137,9 +139,12 @@ final class Navigation {
             if let id = history.resume(.bot, scope: scope, explicit: target, available: { id in
                 workspace.bot(id) != nil || (target != nil && workspace.state == nil)
             }) {
-                if target != nil { workspace.showLatest(botID: id) }
+                if target != nil {
+                    closeTopic(botID: id)
+                    workspace.showLatest(botID: id)
+                }
                 workspace.select(id)
-                openChat(id)
+                openChat(id, clearTopic: target != nil)
             }
         case .agent:
             let explicit = target ?? agents.pendingNavigationKey
@@ -162,16 +167,42 @@ final class Navigation {
     func resetConversations() {
         history = ConversationTabHistory()
         parkedChat = nil
+        openTopics.removeAll()
         path = []
         stackID = UUID()
         agents.pendingNavigationKey = nil
         composerFocusBotID = nil
     }
 
+    func openTopic(botID: String, topicID: String) {
+        openTopics[botID] = topicID
+        if regularWidth {
+            onSelectSplitBot?(botID)
+            if path.last == .agentDetail(botID) {
+                path.removeLast()
+            } else if !path.isEmpty {
+                path = []
+            }
+        } else {
+            let previousRoute = path.count >= 2 ? path[path.count - 2] : nil
+            if path.last == .agentDetail(botID), previousRoute == .chat(botID) {
+                path.removeLast()
+            } else {
+                workspace.select(botID)
+                path = [.chat(botID)]
+            }
+        }
+    }
+
+    func closeTopic(botID: String) {
+        openTopics.removeValue(forKey: botID)
+    }
+
     /// Pushes a route unless it is already on top.
     func push(_ route: Route) { showMenu = false; if path.last != route { path.append(route) } }
-    func openChat(_ botID: String) {
+    func openChat(_ botID: String, clearTopic: Bool = true) {
         showMenu = false
+        if clearTopic { closeTopic(botID: botID) }
         rootTab = .bot
         if regularWidth {
             onSelectSplitBot?(botID)

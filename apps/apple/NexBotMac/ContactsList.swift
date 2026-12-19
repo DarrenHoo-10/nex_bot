@@ -395,6 +395,7 @@ struct ContactsList: View {
             ForEach(bots) { bot in
                 let selected = ui.page == .conversation && workspace.selectedBotID == bot.id
                 Button {
+                    ui.closeTopic(botID: bot.id)
                     ui.page = .conversation
                     preferences.selectedAgentID = bot.id
                     workspace.showLatest(botID: bot.id)

@@ -12,7 +12,7 @@ struct InspectorView: View {
 
     private var bot: Bot? { workspace.bot(botID) }
     private var state: CompanionState { workspace.companionState(botID) }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
 
     /// 在线, the current task phrase, or the avatar state's label.
     private var heroState: String {
@@ -120,17 +120,26 @@ struct InspectorSectionTitle: View {
 struct InspectorWorkTab: View {
     let workspace: WorkspaceStore
     let botID: String
+    @Environment(UIState.self) private var ui
     @State private var selectedOccurrence: RoutineOccurrence?
     @State private var selectedRoutine: Routine?
 
     private var routineList: [Routine] { workspace.state?.routines(botID: botID) ?? [] }
 
-    // Open background jobs and scheduled routines live in the work tab; the running chat task stops from the composer.
+    // Open background jobs, silent external group chats and scheduled routines live in the work tab.
     var body: some View {
         Group {
             if let item = AgentUI.shared.preview, AgentUI.shared.previewBotID == botID { PreviewCard(item: item) { AgentUI.shared.preview = nil } }
             AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
             JobWorkPanel(workspace: workspace, botID: botID) { AgentUI.shared.job = JobSheetItem(id: $0) }.id(botID)
+            InspectorGroupChatsView(
+                workspace: workspace,
+                botID: botID,
+                activeTopicID: ui.openTopics[botID]
+            ) { topicID in
+                ui.openTopic(botID: botID, topicID: topicID)
+            }
+            .id("groups:\(botID)")
             if !routineList.isEmpty { routines }
         }
         .onAppear { workspace.setResourceVisible("work", true) }

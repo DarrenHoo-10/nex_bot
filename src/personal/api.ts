@@ -57,7 +57,7 @@ export interface Job {
   latestReport: { id: string; state: string; summary: string; question: string | null; messageId: string | null; createdAt: number } | null;
   createdAt: number; endedAt: number | null;
   archivedAt?: number | null; version?: number; activityAt?: number;
-  canArchive?: boolean; canRestore?: boolean; canStop?: boolean;
+  canArchive?: boolean; canRestore?: boolean; canStop?: boolean; externalGroup?: boolean;
 }
 export type JobStage = "approval" | "question" | "review" | "blocked" | "failed" | "queued" | "running" | "done" | "dropped" | "stopped";
 export interface JobDetail { job: Job; task: RecordRow | null; tasks: RecordRow[]; messages: RecordRow[]; steps: ToolStep[]; reports: RecordRow[]; streaming: string }

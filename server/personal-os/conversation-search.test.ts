@@ -86,3 +86,22 @@ it('exports in sequence order, forwards once per request and hides a deleted sel
   expect((await request('delete',groupBatch)).status).toBe(202);
   expect(app.groups.handle('history',{groupId:group.id},actor)).toMatchObject({messages:[],group:{unread:0,preview:''}});
 });
+
+it('excludes external group chats from main-chat search and isolates messagesAround by conversation',async()=>{
+  const {app,a}=await fixture();
+  const mainId=app.agents.publish(a,'assistant','message','主聊关键字 alpha','main:alpha')!;
+  const groupTopic=app.agents.createTopic(a,{
+    title:'反馈群',
+    audience:'public',
+    sourceContext:{channel:'feishu',chatType:'group',chatId:'oc_fb',chatName:'反馈群',inline:true},
+  });
+  const groupMsgId=app.agents.publish(a,'assistant','message','群聊关键字 alpha 秘密内容','group:alpha',null,null,undefined,groupTopic.conversationId)!;
+  const mainAfterId=app.agents.publish(a,'assistant','message','主聊后续消息','main:after')!;
+
+  const found=app.agents.searchConversations('alpha');
+  expect(found.results.map(r=>r.id)).toEqual([mainId]);
+  expect(()=>app.agents.messagesAround(a,groupMsgId)).toThrow();
+
+  const around=app.agents.messagesAround(a,mainId);
+  expect(around.map(m=>m.id)).toEqual([mainId,mainAfterId]);
+});
