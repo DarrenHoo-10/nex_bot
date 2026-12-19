@@ -216,11 +216,23 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   paneVisibleRef.current = paneVisible;
   const pendingStreamTelemetryRef = useRef<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
   const [streamTelemetry, setStreamTelemetry] = useState<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
+  const [streamSuggestion, setStreamSuggestion] = useState<{ key: CliSessionKey; text: string } | null>(null);
   useEffect(() => {
     pendingStreamTelemetryRef.current = null;
     setStreamTelemetry(prev => (prev === null ? prev : null));
+    setStreamSuggestion(prev => (prev === null ? prev : null));
     return stream.on((event) => {
-      if (event.type !== "message" || event.message.type !== "telemetry" || event.message.key !== session.key) return;
+      if (event.type === "status") {
+        if (event.status !== "open") setStreamSuggestion(prev => (prev === null ? prev : null));
+        return;
+      }
+      if (event.type !== "message") return;
+      if (event.message.type === "suggestion" && event.message.key === session.key) {
+        const nextText = event.message.text;
+        setStreamSuggestion(nextText ? { key: session.key, text: nextText } : null);
+        return;
+      }
+      if (event.message.type !== "telemetry" || event.message.key !== session.key) return;
       const next = { key: session.key, value: event.message.telemetry };
       if (!paneVisibleRef.current) {
         pendingStreamTelemetryRef.current = next;
@@ -243,6 +255,9 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   useEffect(() => {
     const prev = prevStateRef.current;
     prevStateRef.current = session.state;
+    if (session.state === "running") {
+      setStreamSuggestion(current => (current === null ? current : null));
+    }
     if (prev === "running" && session.state === "idle") {
       setCelebrateNonce((n) => n + 1);
       workspaceTelemetry?.refresh();
@@ -563,6 +578,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
     dismissLapsed();
+    setStreamSuggestion(null);
     const known = new Set(itemsRef.current.map((item) => item.id));
     const localId = uploadId.current;
     const echoId = localId ?? crypto.randomUUID();
@@ -694,6 +710,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     features?.includes("regenerate") && (managedTerminal || managedProtocol || shown.sendVia === "daemon" ||
       (shown.engine === "claude" && shown.sendVia === "inbox"));
   async function regenerate(messageId: string, text: string, requestId: string) {
+    setStreamSuggestion(null);
     if (effectiveQueue?.entries.some(entry => entry.revisesMessageId === messageId &&
       ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("发送结果待确认");
     const known = new Set(itemsRef.current.map(item => item.id));
@@ -709,6 +726,23 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     setScrollPinNonce(n => n + 1);
     setAwaiting({ known, resuming: false });
   }
+  const dismissSuggestion = useCallback(() => {
+    setStreamSuggestion(null);
+  }, []);
+  const composerSuggestion =
+    streamSuggestion?.key === session.key &&
+    !inTerminal &&
+    shown.online &&
+    shown.state !== "running" &&
+    !projectedRunning &&
+    !awaitingActive &&
+    !compactBlocksMessages &&
+    !startFailure &&
+    pendingRequests.length === 0 &&
+    !activeModalCard
+      ? streamSuggestion.text
+      : "";
+
   const canSteer = shown.online && !compactBlocksMessages && !effectiveQueue?.paused && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) ||
     (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
@@ -902,6 +936,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}
           modelMenuSignal={modelMenuSignal}
+          suggestion={composerSuggestion}
+          onDismissSuggestion={dismissSuggestion}
         />
       </div>
     </>

@@ -695,6 +695,18 @@ extension WorkspaceStore {
         return settings
     }
 
+    public func cliNextStepSettings() async throws -> CliNextStepSettings {
+        let settings = try await act(refresh: false) { try await client.cliNextStepSettings() }
+        cliNextStepState = settings
+        return settings
+    }
+
+    public func saveCliNextStepSettings(enabled: Bool) async throws -> CliNextStepSettings {
+        let settings = try await act(refresh: false) { try await client.saveCliNextStepSettings(enabled: enabled) }
+        cliNextStepState = settings
+        return settings
+    }
+
     /// Saves which models a provider offers (`nil` = every model). `version` is the one the edit started from.
     @discardableResult
     public func saveModelVisibility(connectionID: String, models: [String]?, version: Int) async throws -> ModelVisibility {

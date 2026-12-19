@@ -272,7 +272,11 @@
   box-shadow:0 3px 16px #17271b08,0 1px 3px #17271b05;
 }
 .na-stage .cli-app form.na-message-box:focus-within{border-color:var(--na-line);box-shadow:0 3px 16px #17271b08,0 1px 3px #17271b05}
+.na-stage .cli-app .na-message-box .na-input-wrap{flex:1 0 100%;width:100%;min-width:0}
 .na-stage .cli-app .na-message-box textarea{box-sizing:border-box;min-height:60px;line-height:1.55;padding:2px 4px 7px;font-size:15px}
+.na-stage .cli-app .na-message-box .na-suggestion-layer{padding:2px 4px 7px;font-size:15px;line-height:1.55;color:var(--na-muted)}
+.na-stage .cli-app .na-message-box .na-suggestion-tab{border-color:var(--na-line);background:var(--na-inset);color:var(--na-muted)}
+.na-stage .cli-app .na-message-box .na-suggestion-tab:hover{background:var(--na-hover);color:var(--na-ink)}
 .na-stage .cli-app form.na-message-box textarea:focus,.na-stage .cli-app form.na-message-box textarea:focus-visible{outline:none;box-shadow:none;border:0}
 .na-message-box textarea::placeholder{color:var(--na-muted)}
 .na-stage .cli-app .na-message-box .cli-composer-actions{gap:4px;min-height:32px}

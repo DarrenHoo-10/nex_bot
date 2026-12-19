@@ -30,6 +30,7 @@ struct ChatComposerField: View {
     @Binding var text: String
     let focus: FocusState<Bool>.Binding
     let input: ComposerInput
+    var minHeight: CGFloat = 24
 
     var body: some View {
         TextField(prompt, text: $text, axis: .vertical)
@@ -40,7 +41,7 @@ struct ChatComposerField: View {
             // The vertical field scrolls its own text past line six. Keep room
             // for the idle dictation overlay without forcing two lines of text.
             .lineLimit(1...6)
-            .frame(minHeight: 24, alignment: .leading)
+            .frame(minHeight: minHeight, alignment: .leading)
             .padding(.horizontal, 14).padding(.vertical, 10)
             .layoutPriority(1)
             .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidBeginEditingNotification)) { note in
@@ -52,7 +53,7 @@ struct ChatComposerField: View {
             #else
             .font(Theme.font(14.5))
             .lineLimit(1...6)
-            .frame(minHeight: 24, alignment: .topLeading)
+            .frame(minHeight: minHeight, alignment: .topLeading)
             .padding(.horizontal, 17).padding(.top, 14).padding(.bottom, 10)
             #endif
     }
@@ -73,6 +74,8 @@ struct IOSComposerTextView: UIViewRepresentable {
     var minimumHeight: CGFloat = 24
     var disabled: Bool = false
     var onSubmit: (() -> Void)? = nil
+    var onTab: (() -> Bool)? = nil
+    var onEscape: (() -> Bool)? = nil
     var onPasteLongText: ((String) -> Bool)? = nil
     var onPasteImage: ((Data, String) -> Void)? = nil
 
@@ -127,6 +130,8 @@ struct IOSComposerTextView: UIViewRepresentable {
         view.minLayoutHeight = m.minHeight
         view.maxLayoutHeight = m.maxHeight
         view.onSubmit = onSubmit
+        view.onTab = onTab
+        view.onEscape = onEscape
         view.onPasteLongText = onPasteLongText
         view.onPasteImage = onPasteImage
         view.delegate = context.coordinator
@@ -184,6 +189,8 @@ struct IOSComposerTextView: UIViewRepresentable {
         }
 
         view.onSubmit = onSubmit
+        view.onTab = onTab
+        view.onEscape = onEscape
         view.onPasteLongText = onPasteLongText
         view.onPasteImage = onPasteImage
 
@@ -339,6 +346,8 @@ struct IOSComposerTextView: UIViewRepresentable {
             cancelPendingFocus()
             uiView.onWindowReady = nil
             uiView.onSubmit = nil
+            uiView.onTab = nil
+            uiView.onEscape = nil
             uiView.onPasteLongText = nil
             uiView.onPasteImage = nil
             if parent.input.responder === uiView {
@@ -409,6 +418,8 @@ final class ComposerUITextView: UITextView {
     var maxLayoutHeight: CGFloat = 109
     var onWindowReady: (() -> Void)?
     var onSubmit: (() -> Void)?
+    var onTab: (() -> Bool)?
+    var onEscape: (() -> Bool)?
     var onPasteLongText: ((String) -> Bool)?
     var onPasteImage: ((Data, String) -> Void)?
 
@@ -618,27 +629,48 @@ final class ComposerUITextView: UITextView {
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         // Soft-keyboard Return never invokes `pressesBegan` and keeps inserting newlines.
-        // Forward Return to UIKit during active IME composition or system dictation; otherwise plain Return
-        // submits once the 150ms post-IME confirmation window passes, while Shift+Return inserts a newline.
-        guard isEditable, onSubmit != nil, markedTextRange == nil,
+        // Forward Return/Tab/Escape to UIKit during active IME composition or system dictation; otherwise plain Return
+        // submits once the 150ms post-IME confirmation window passes, plain Tab adopts an inline suggestion when the
+        // draft is empty, and plain Escape dismisses the suggestion when empty.
+        guard isEditable, (onSubmit != nil || onTab != nil || onEscape != nil), markedTextRange == nil,
               textInputMode?.primaryLanguage != "dictation" else {
             super.pressesBegan(presses, with: event)
             return
         }
-        let canSubmit = ProcessInfo.processInfo.systemUptime - imeEndedAt >= 0.15
+        let canAct = ProcessInfo.processInfo.systemUptime - imeEndedAt >= 0.15
         var unhandled = Set<UIPress>()
         var submitted = false
+        var tabbed = false
+        var escaped = false
         for press in presses {
             if let key = press.key,
-               key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter,
                key.modifierFlags.intersection([.shift, .control, .alternate, .command]).isEmpty {
-                if canSubmit, !submitted {
-                    submitted = true
-                    onSubmit?()
+                if onSubmit != nil,
+                   (key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter) {
+                    if canAct, !submitted {
+                        submitted = true
+                        onSubmit?()
+                    }
+                    continue
                 }
-            } else {
-                unhandled.insert(press)
+                if let onTab,
+                   key.keyCode == .keyboardTab,
+                   (text ?? "").isEmpty {
+                    if canAct, !tabbed, onTab() {
+                        tabbed = true
+                        continue
+                    }
+                }
+                if let onEscape,
+                   key.keyCode == .keyboardEscape,
+                   (text ?? "").isEmpty {
+                    if canAct, !escaped, onEscape() {
+                        escaped = true
+                        continue
+                    }
+                }
             }
+            unhandled.insert(press)
         }
         if !unhandled.isEmpty {
             super.pressesBegan(unhandled, with: event)

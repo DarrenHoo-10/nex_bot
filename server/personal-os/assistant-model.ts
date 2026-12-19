@@ -21,12 +21,19 @@ const spent = "COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL AND output_tokens
 /** Tokens an assistant's background memory work has used since local midnight (what its daily budget is counted against). */
 export function memoryUsage(store: CoreStore, botId: string): number {
   const start = new Date(); start.setHours(0, 0, 0, 0);
-  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank','cli-session-summary') AND created_at>=?`, botId, start.getTime())!.n);
+  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank','cli-session-summary','cli-next-step') AND created_at>=?`, botId, start.getTime())!.n);
 }
 export function checkSummaryBudget(store: CoreStore, reserve: number) {
   const usage = store.get(`SELECT count(*) calls, ${spent} n FROM assistant_usage
     WHERE purpose='cli-session-summary' AND created_at>=?`, dayStart(shanghaiDate(now())))!;
   if (Number(usage.calls) >= 600 || Number(usage.n) + reserve > 400_000) throw new BudgetSpent('今日会话摘要预算已用完');
+}
+export const NEXT_STEP_DAILY_CALLS = 600;
+export const NEXT_STEP_DAILY_TOKENS = 400_000;
+export function checkNextStepBudget(store: CoreStore, reserve: number) {
+  const usage = store.get(`SELECT count(*) calls, ${spent} n FROM assistant_usage
+    WHERE purpose='cli-next-step' AND created_at>=?`, dayStart(shanghaiDate(now())))!;
+  if (Number(usage.calls) >= NEXT_STEP_DAILY_CALLS || Number(usage.n) + reserve > NEXT_STEP_DAILY_TOKENS) throw new BudgetSpent('今日下一步指令提示预算已用完');
 }
 /** Maintenance tokens one conversation has used since local midnight. */
 export function maintainUsage(store: CoreStore, conversationId: string): number {
@@ -41,7 +48,7 @@ export class TruncatedOutput extends Error {
 export class BudgetSpent extends Error {}
 /** The backup memory model: where a memory or tidy-up call goes once more when its own model fails. */
 export interface FallbackModel { connectionId?: string; model: string }
-interface CompletionArgs { botId: string; taskId?: string; conversationId?: string; purpose: string; connectionId?: string; model?: string; fallback?: FallbackModel; chatFallback?: FallbackModel; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number; maintainBudget?: number }
+interface CompletionArgs { botId: string; taskId?: string; conversationId?: string; purpose: string; connectionId?: string; model?: string; fallback?: FallbackModel; chatFallback?: FallbackModel; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number; maintainBudget?: number; lowReasoningEffort?: boolean; timeoutMs?: number }
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated: true }): Promise<{ text: string; truncated: boolean }>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: false }): Promise<string>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }): Promise<string | { text: string; truncated: boolean }> {
@@ -88,20 +95,32 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     // Memory work (task_id IS NULL) is budgeted per assistant per day; background context maintenance has no task
     // either but has its own per-conversation cap, so it neither consumes nor is blocked by the memory budget.
     // Embedding and rerank calls (retrieval.ts) are tracked in the same table but have their own, separate cap.
-    const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank','cli-session-summary') AND created_at>=?`, args.botId, start.getTime())!.n);
+    const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank','cli-session-summary','cli-next-step') AND created_at>=?`, args.botId, start.getTime())!.n);
     if (args.dailyBudget !== undefined && used + reserved > effectiveDailyBudget(args.dailyBudget)) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
     if (args.maintainBudget !== undefined && maintainUsage(store, args.conversationId ?? '') + reserved > args.maintainBudget) throw new BudgetSpent('今日后台整理预算已用完');
     if (args.purpose === 'cli-session-summary') checkSummaryBudget(store, reserved);
+    if (args.purpose === 'cli-next-step') checkNextStepBudget(store, reserved);
     store.insert('assistant_usage', { id: invoice, bot_id: args.botId, task_id: args.taskId ?? null, conversation_id: args.conversationId ?? null, purpose: args.purpose, model: model.model, status: 'running', reserved_tokens: reserved, created_at: now() });
   });
   try {
-    let payload: Record<string, unknown> = { model: model.model, messages: [{ role: 'system', content: args.instruction }, { role: 'user', content: args.content }], max_tokens: maximum, stream: false };
+    const lowEffort = Boolean(
+      args.lowReasoningEffort &&
+      (store.modelOptions(model.connectionId, model.model).reasoning.includes('low') || /(?:^|[/])MiniMax-M3\.1-Flash$/i.test(model.model)),
+    );
+    let payload: Record<string, unknown> = {
+      model: model.model,
+      messages: [{ role: 'system', content: args.instruction }, { role: 'user', content: args.content }],
+      max_tokens: maximum,
+      stream: false,
+      ...(lowEffort && model.provider !== 'anthropic' ? { reasoning_effort: 'low' } : {}),
+    };
     let suffix = '/chat/completions', headers: Record<string, string> = { 'Content-Type': 'application/json', Authorization: `Bearer ${model.apiKey}` };
     if (model.provider === 'anthropic') {
       payload = toAnthropic(payload); suffix = new URL(model.endpoint).pathname.replace(/\/$/, '').endsWith('/v1') ? '/messages' : '/v1/messages';
+      if (lowEffort) payload.output_config = { effort: 'low' };
       headers = { 'Content-Type': 'application/json', 'x-api-key': model.apiKey, 'anthropic-version': '2023-06-01' };
     }
-    const response = await fetch((model.provider === 'anthropic' ? model.endpoint.replace(/\/$/, '') : openAiBase(model.endpoint)) + suffix, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(90000), ...(args.signal ? [args.signal] : [])]) });
+    const response = await fetch((model.provider === 'anthropic' ? model.endpoint.replace(/\/$/, '') : openAiBase(model.endpoint)) + suffix, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(args.timeoutMs ?? 90000), ...(args.signal ? [args.signal] : [])]) });
     if (!response.ok) { await response.body?.cancel(); throw new Error(`模型服务返回 ${response.status}`); }
     const body = await response.text(); if (body.length > 2_000_000) throw new Error('模型响应过大');
     const raw = JSON.parse(body);

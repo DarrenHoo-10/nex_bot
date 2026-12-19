@@ -157,6 +157,20 @@ extension CoreClient {
         try await get(Self.cliBase + (summary ? "/summary-settings" : "/translation-settings"))
     }
 
+    public func cliNextStepSettings() async throws -> CliNextStepSettings {
+        try await get(Self.cliBase + "/next-step/settings")
+    }
+
+    public func saveCliNextStepSettings(enabled: Bool) async throws -> CliNextStepSettings {
+        struct Body: Encodable {
+            let enabled: Bool
+        }
+        return try await send(
+            request(Self.cliBase + "/next-step/settings", query: [], body: JSONEncoder().encode(Body(enabled: enabled)), method: "PUT"),
+            as: CliNextStepSettings.self
+        )
+    }
+
     public func cliDispatchDefaults() async throws -> CliDispatchDefaults {
         try await get(Self.cliBase + "/dispatch-defaults")
     }

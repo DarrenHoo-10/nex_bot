@@ -36,6 +36,7 @@ import {
   type CliErrorCode,
   type CliItem,
   type CliLaunchOptions,
+  type CliSessionKey,
   type CliSessionRef,
 } from "../../../shared/cli-agents.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -51,6 +52,7 @@ import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
+import type { CliNextStepService } from "./next-step.ts";
 import {
   resolveOwnerNexIdentity,
   type CoreDeviceEntry,
@@ -128,6 +130,7 @@ export interface CliRouteExtras {
   hostDeviceId?: () => string | undefined;
   attention?: CliAttention;
   inputGuard?: CliInputGuard;
+  nextStep?: CliNextStepService;
 }
 
 export class CliAgentRoutes {
@@ -171,6 +174,7 @@ export class CliAgentRoutes {
             return { status: 200, body: this.hub.summaries.detail(key) };
           }
           case "/api/cli-agents/translation-settings": return { status: 200, body: this.translation.settings() };
+          case "/api/cli-agents/next-step/settings": return { status: 200, body: this.extras.nextStep?.settings() ?? { enabled: false } };
           case "/api/cli-agents/items": return await this.items(request);
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
@@ -219,6 +223,11 @@ export class CliAgentRoutes {
       const data = request.data ?? {};
       if (put) {
         if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
+        if (pathname === "/api/cli-agents/next-step/settings") {
+          if (!this.extras.nextStep) return cliErrorResult("not_found");
+          if (typeof data.enabled !== "boolean") return cliErrorResult("invalid");
+          return { status: 200, body: this.extras.nextStep.saveSettings(data.enabled) };
+        }
         if (pathname === "/api/cli-agents/team-settings") return this.putTeamSettings(data);
         if (pathname === "/api/cli-agents/dispatch-defaults") return this.putDispatchDefaults(data);
         if (pathname === "/api/cli-agents/pause") return this.putPause(request, data);
@@ -444,6 +453,7 @@ export class CliAgentRoutes {
         }
       }
       if (action === "delete") {
+        if (sessionKey && parseCliKey(sessionKey)) this.extras.nextStep?.invalidate(sessionKey as CliSessionKey, true);
         if (!existing) return { status: 200, body: { session: null, deleted: true } };
         const latest = workbench.find(String(existing.id));
         if (!latest) return { status: 200, body: { session: null, deleted: true } };
@@ -451,6 +461,9 @@ export class CliAgentRoutes {
         return { status: 200, body: { session: workbench.viewOf(row) } };
       }
       const wantArchived = action === "archive";
+      if (wantArchived && sessionKey && parseCliKey(sessionKey)) {
+        this.extras.nextStep?.invalidate(sessionKey as CliSessionKey, true);
+      }
       const current = existing ? (workbench.find(String(existing.id)) ?? existing) : workbench.resolve(ref);
       const updatedRow = (current.archived === 1) === wantArchived
         ? current
@@ -1696,6 +1709,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/session-summary",
   "/api/cli-agents/summary-settings",
   "/api/cli-agents/translation-settings",
+  "/api/cli-agents/next-step/settings",
   "/api/cli-agents",
   "/api/cli-agents/items",
   "/api/cli-agents/requests",
@@ -1726,6 +1740,7 @@ const GET_ROUTES = new Set([
 
 const PUT_ROUTES = new Set([
   "/api/cli-agents/summary-settings",
+  "/api/cli-agents/next-step/settings",
   "/api/cli-agents/supervision",
   "/api/cli-agents/pause",
   "/api/cli-agents/team-settings",

@@ -513,3 +513,13 @@ CREATE TABLE IF NOT EXISTS cli_dispatch_defaults (
   updated_at INTEGER NOT NULL
 ) STRICT;
 `;
+
+/** Workspace toggle for automatic next-step prompt suggestions in Agent sessions (migration 108). */
+export const cliNextStepSchema = `
+CREATE TABLE IF NOT EXISTS cli_next_step_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  updated_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS assistant_usage_next_step_day ON assistant_usage(created_at) WHERE purpose='cli-next-step';
+`;

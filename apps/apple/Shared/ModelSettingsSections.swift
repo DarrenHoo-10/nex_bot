@@ -25,6 +25,10 @@ struct ModelSettingsSections<Providers: View>: View {
     @State private var defaultOpen = false
     @State private var savingDefault = false
     @State private var defaultError = ""
+    @State private var nextStepLoaded = false
+    @State private var nextStepEnabled = false
+    @State private var savingNextStep = false
+    @State private var nextStepError = ""
 
     private var connections: [ModelConnection] { workspace.state?.connections ?? [] }
     private var usable: [ModelConnection] { connections.filter(\.usable) }
@@ -62,6 +66,19 @@ struct ModelSettingsSections<Providers: View>: View {
         .onChange(of: active) { _, shown in
             if !shown { route = .root }
         }
+        .onChange(of: workspace.cliNextStepState) { _, settings in
+            if let settings {
+                nextStepEnabled = settings.enabled
+                nextStepLoaded = true
+            } else {
+                nextStepEnabled = false
+                nextStepLoaded = false
+            }
+        }
+        .task(id: active && route == .root) {
+            guard active && route == .root else { return }
+            await loadNextStepSettings()
+        }
     }
 
     private var root: some View {
@@ -95,6 +112,68 @@ struct ModelSettingsSections<Providers: View>: View {
                         : (imageTotal > 0 ? "已选 \(imageTotal) 个" : "未启用"),
                     disabled: imageProviders.isEmpty
                 ) { route = .images }
+                Divider().padding(.leading, 52)
+                nextStepRow
+            }
+            if !nextStepError.isEmpty { Text(nextStepError).font(.caption).foregroundStyle(Theme.danger) }
+        }
+    }
+
+    private var nextStepRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 28, height: 28)
+                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text("下一步指令提示").font(.subheadline.weight(.medium)).foregroundStyle(Theme.foreground)
+            Spacer(minLength: 8)
+            Toggle("", isOn: Binding(
+                get: { nextStepEnabled },
+                set: { toggleNextStep($0) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .tint(Theme.brand)
+            .disabled(!nextStepLoaded || savingNextStep)
+            .accessibilityLabel("下一步指令提示")
+        }
+        .padding(.horizontal, 14).frame(minHeight: 50)
+    }
+
+    private func loadNextStepSettings() async {
+        if let cached = workspace.cliNextStepState {
+            nextStepEnabled = cached.enabled
+            nextStepLoaded = true
+        }
+        nextStepError = ""
+        do {
+            let settings = try await workspace.cliNextStepSettings()
+            guard !Task.isCancelled else { return }
+            nextStepEnabled = settings.enabled
+            nextStepLoaded = true
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            nextStepError = (error as? CoreError)?.message ?? error.localizedDescription
+        }
+    }
+
+    private func toggleNextStep(_ next: Bool) {
+        guard !savingNextStep, nextStepLoaded else { return }
+        let previous = nextStepEnabled
+        nextStepEnabled = next
+        savingNextStep = true
+        nextStepError = ""
+        Task {
+            defer { savingNextStep = false }
+            do {
+                let saved = try await workspace.saveCliNextStepSettings(enabled: next)
+                nextStepEnabled = saved.enabled
+            } catch {
+                nextStepEnabled = previous
+                nextStepError = (error as? CoreError)?.message ?? error.localizedDescription
             }
         }
     }

@@ -59,6 +59,7 @@ public final class WorkspaceStore {
     /// Changing a model can leave translation enabled while invalidating its result text.
     public internal(set) var cliTranslationState: CliTranslationSettings?
     public var cliTranslationEnabled: Bool? { cliTranslationState.map { $0.version > 0 && $0.available } }
+    public internal(set) var cliNextStepState: CliNextStepSettings?
     var pendingAgentModels: [String: AgentModelChoice] = [:]
     var savedAgentModels: [String: AgentModelReceipt] = [:]
     /// Called once when the session ends (expired, revoked, identity unavailable).
@@ -689,6 +690,7 @@ public final class WorkspaceStore {
         botPrefetchTask?.cancel(); botPrefetchTask = nil
         state = nil; sync = nil; sessions = []; managedDevices = []
         cliTranslationState = nil
+        cliNextStepState = nil
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
         for c in conversations.values { c.reset(keepAcceptedOptimistic: preserveAcceptedOptimistic) }

@@ -68,6 +68,8 @@ extension View {
         draft: Binding<String>,
         focused: Bool,
         disabled: Bool = false,
+        suggestion: String? = nil,
+        onAcceptSuggestion: (() -> Void)? = nil,
         onTapToType: @escaping () -> Void,
         onSend: (() -> Void)? = nil,
         onInsert: (() -> Void)? = nil,
@@ -80,6 +82,8 @@ extension View {
             draft: draft,
             focused: focused,
             disabled: disabled,
+            suggestion: suggestion,
+            onAcceptSuggestion: onAcceptSuggestion,
             onTapToType: onTapToType,
             onSend: onSend,
             onInsert: onInsert,
@@ -98,6 +102,8 @@ private struct DictationHoldFieldModifier: ViewModifier {
     @Binding var draft: String
     let focused: Bool
     let disabled: Bool
+    let suggestion: String?
+    let onAcceptSuggestion: (() -> Void)?
     let onTapToType: () -> Void
     let onSend: (() -> Void)?
     /// Called right before the transcript lands in the draft, so the composer does not take it for a paste.
@@ -114,62 +120,116 @@ private struct DictationHoldFieldModifier: ViewModifier {
         client != nil && draft.isEmpty && !focused && !disabled && !controller.isActive
     }
 
+    private var activeSuggestion: String? {
+        guard let trimmed = suggestion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
     func body(content: Content) -> some View {
+        let currentSuggestion = activeSuggestion
         content
             .opacity(showBar ? 0 : 1)
-            .overlay(alignment: .leading) {
+            .overlay(alignment: currentSuggestion == nil ? .leading : .topLeading) {
                 if showBar || holding {
-                    HStack(spacing: 8) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 24, height: 24)
-                            .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
-                        Text("输入消息，或按住说话")
-                            .font(Theme.font(15))
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .opacity(showBar ? 1 : 0)
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .updating($gestureActive) { _, state, _ in state = true }
-                            .onChanged { value in
-                                if pressOrigin == nil {
-                                    pressOrigin = value.startLocation
-                                    cancelledByMove = false
-                                    armHold()
+                    HStack(alignment: currentSuggestion == nil ? .center : .top, spacing: 8) {
+                        ZStack(alignment: currentSuggestion == nil ? .leading : .topLeading) {
+                            if let currentSuggestion {
+                                Text(currentSuggestion)
+                                    .font(Theme.font(14))
+                                    .foregroundStyle(Theme.muted.opacity(0.85))
+                                    .lineLimit(2)
+                                    .truncationMode(.tail)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            } else {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .frame(width: 24, height: 24)
+                                        .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
+                                    Text("输入消息，或按住说话")
+                                        .font(Theme.font(15))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
                                 }
-                                if holding {
-                                    controller.updateDrag(translation: value.translation, location: value.location)
-                                } else if hypot(value.translation.width, value.translation.height) >= DictationController.shortTapMove {
-                                    cancelledByMove = true
+                                .foregroundStyle(Theme.muted)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                                .updating($gestureActive) { _, state, _ in state = true }
+                                .onChanged { value in
+                                    if pressOrigin == nil {
+                                        pressOrigin = value.startLocation
+                                        cancelledByMove = false
+                                        armHold()
+                                    }
+                                    if holding {
+                                        controller.updateDrag(translation: value.translation, location: value.location)
+                                    } else if hypot(value.translation.width, value.translation.height) >= DictationController.shortTapMove {
+                                        cancelledByMove = true
+                                        armTask?.cancel()
+                                        armTask = nil
+                                    }
+                                }
+                                .onEnded { value in
                                     armTask?.cancel()
                                     armTask = nil
+                                    pressOrigin = nil
+                                    let tapAction: () -> Void = {
+                                        if activeSuggestion != nil, let onAcceptSuggestion {
+                                            onAcceptSuggestion()
+                                        } else {
+                                            onTapToType()
+                                        }
+                                    }
+                                    if holding {
+                                        holding = false
+                                        controller.endHold(
+                                            translation: value.translation,
+                                            location: value.location,
+                                            onShortTap: tapAction
+                                        )
+                                    } else if !cancelledByMove {
+                                        tapAction()
+                                    }
+                                    cancelledByMove = false
                                 }
+                        )
+                        .accessibilityLabel(currentSuggestion.map { "填入下一步建议：\($0)" } ?? "按住转文字，轻点输入文字")
+                        .accessibilityAction {
+                            if activeSuggestion != nil, let onAcceptSuggestion {
+                                onAcceptSuggestion()
+                            } else {
+                                onTapToType()
                             }
-                            .onEnded { value in
-                                armTask?.cancel()
-                                armTask = nil
-                                pressOrigin = nil
-                                if holding {
-                                    holding = false
-                                    controller.endHold(
-                                        translation: value.translation,
-                                        location: value.location,
-                                        onShortTap: onTapToType
+                        }
+                        if currentSuggestion != nil, showBar {
+                            Button {
+                                if let onAcceptSuggestion { onAcceptSuggestion() } else { onTapToType() }
+                            } label: {
+                                Text("Tab")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Theme.muted)
+                                    .padding(.horizontal, 9)
+                                    .frame(minWidth: 40, minHeight: 26)
+                                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(Theme.border)
                                     )
-                                } else if !cancelledByMove {
-                                    onTapToType()
-                                }
-                                cancelledByMove = false
                             }
-                    )
-                    .accessibilityLabel("按住转文字，轻点输入文字")
-                    .accessibilityAction { onTapToType() }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("填入下一步建议")
+                        }
+                    }
+                    .padding(.horizontal, currentSuggestion == nil ? 8 : 14)
+                    .padding(.vertical, currentSuggestion == nil ? 0 : 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: currentSuggestion == nil ? .leading : .topLeading)
+                    .opacity(showBar ? 1 : 0)
                     .accessibilityHidden(!showBar)
                 }
             }

@@ -122,6 +122,8 @@ export const CLI_LIMITS = {
   turnError: 1000,
   answerMessage: 2000,
   requestsPerSession: 50,
+  /** single-line next-step suggestion shown in the composer */
+  suggestion: 240,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -643,6 +645,19 @@ export function canOfferManualCliTranslation(source: string): boolean {
 
 export type CliTurnReason = "end" | "error" | "interrupted";
 export const CLI_TURN_REASONS: readonly CliTurnReason[] = ["end", "error", "interrupted"];
+
+export type CliSuggestionSource = "native" | "core";
+export const CLI_SUGGESTION_SOURCES: readonly CliSuggestionSource[] = ["native", "core"];
+
+/** Normalizes a next-step suggestion into a single trimmed line capped to `CLI_LIMITS.suggestion` UTF-16 units. */
+export function normalizeCliSuggestion(value: string): string {
+  const singleLine = value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").replace(/\s+/g, " ").trim();
+  if (singleLine.length <= CLI_LIMITS.suggestion) return singleLine;
+  let clipped = singleLine.slice(0, CLI_LIMITS.suggestion);
+  const lastCode = clipped.charCodeAt(clipped.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) clipped = clipped.slice(0, -1);
+  return clipped.trimEnd();
+}
 
 export type CliRequestKind = "permission" | "question" | "secret-fill" | "secret-reveal";
 export const CLI_REQUEST_KINDS: readonly CliRequestKind[] = ["permission", "question", "secret-fill", "secret-reveal"];
@@ -1610,6 +1625,7 @@ export type DeviceCliMessage =
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
   | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean }
   | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string }
+  | { type: "cli.suggestion"; ref: CliSessionRef; text: string; turnId?: string }
   | ({ type: "cli.request" } & CliRequestWire)
   | { type: "cli.request.resolved"; id: string; by: CliRequestResolvedBy }
   | { type: "cli.reply"; opId: string; ok: boolean; result?: Record<string, unknown>; error?: CliError }
@@ -1673,6 +1689,8 @@ export type ServerMessage =
   | { type: "cli.team"; runs?: CliTeamRunView[]; run?: CliTeamRunView }
   /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
+  /** session-scoped next-step prompt suggestion (empty text clears it) */
+  | { type: "suggestion"; key: CliSessionKey; text: string; turnId?: string; source?: CliSuggestionSource }
   | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
   | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView }
@@ -2919,6 +2937,13 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           reason: oneOf(o.reason, CLI_TURN_REASONS),
           error: optStr(o, "error", CLI_LIMITS.turnError),
         });
+      case "cli.suggestion":
+        return pick({
+          type: "cli.suggestion" as const,
+          ref: ref(o.ref),
+          text: normalizeCliSuggestion(str(o.text, 4096)),
+          turnId: optStr(o, "turnId", CLI_LIMITS.itemId, 1),
+        });
       case "cli.request": {
         const fields = requestFields(o);
         return pick({ type: "cli.request" as const, ref: ref(o.ref), ...fields });
@@ -3213,6 +3238,14 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           type: "telemetry" as const,
           key: key(o.key),
           telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
+        });
+      case "suggestion":
+        return pick({
+          type: "suggestion" as const,
+          key: key(o.key),
+          text: normalizeCliSuggestion(str(o.text, 4096)),
+          turnId: optStr(o, "turnId", CLI_LIMITS.itemId, 1),
+          source: present(o, "source") ? oneOf(o.source, CLI_SUGGESTION_SOURCES) : undefined,
         });
       case "term.opened":
         return {

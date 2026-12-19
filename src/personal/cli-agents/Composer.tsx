@@ -260,9 +260,13 @@ export interface ComposerProps {
   onSwitchAccount?(accountId: string): void;
   onManageAccounts?(): void;
   modelMenuSignal?: number;
+  /** Auto-suggested next-step prompt shown as ghost text when the draft is empty. */
+  suggestion?: string;
+  /** Called when the user adopts or dismisses the current suggestion. */
+  onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, suggestion, onDismissSuggestion }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -374,6 +378,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
+  const [composing, setComposing] = useState(false);
+  const [dismissedSuggestionToken, setDismissedSuggestionToken] = useState("");
   const imeEndedAt = useRef(0);
   const mounted = useRef(true);
   // outside the review fixture: the CLI's own models and effort levels
@@ -468,6 +474,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     setTakingOver(false);
     setError("");
     setNote("");
+    setComposing(false);
+    setDismissedSuggestionToken("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
@@ -623,6 +631,45 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (syncedKeyRef.current !== originKey) return;
     onInspectPasteRef.current?.(card, () => expandPasteCard(card, originKey), () => removePasteCard(card, originKey));
   }, [expandPasteCard, removePasteCard]);
+  const normalizedSuggestion = suggestion?.trim() ?? "";
+  const suggestionToken = normalizedSuggestion ? `${key}\0${normalizedSuggestion}` : "";
+  const showSuggestion = Boolean(
+    normalizedSuggestion &&
+    dismissedSuggestionToken !== suggestionToken &&
+    text === "" &&
+    !composing &&
+    !starter &&
+    !draft &&
+    !dictating &&
+    session.online &&
+    session.state !== "running" &&
+    mode.kind !== "blocked" &&
+    !sending &&
+    !busy &&
+    !takingOver &&
+    !fieldReadOnly &&
+    !failedDraft &&
+    !hasPastes &&
+    !hasAttachments &&
+    !skill &&
+    notes.length === 0 &&
+    extra.goal === null,
+  );
+  const dismissSuggestion = useCallback(() => {
+    if (!suggestionToken) return;
+    setDismissedSuggestionToken(suggestionToken);
+    onDismissSuggestion?.();
+  }, [suggestionToken, onDismissSuggestion]);
+  const acceptSuggestion = useCallback(() => {
+    if (!showSuggestion || !normalizedSuggestion) return;
+    const activeKey = keyRef.current;
+    if (syncedKeyRef.current !== activeKey) return;
+    if (textStateRef.current !== "" || drafts.get(activeKey)?.text) return;
+    pendingSelectionRef.current = { caret: normalizedSuggestion.length, scrollEnd: true };
+    change(normalizedSuggestion);
+    dismissSuggestion();
+    draftRef.current?.focus({ preventScroll: true });
+  }, [showSuggestion, normalizedSuggestion, change, dismissSuggestion, draftRef]);
   // a new session may start without a message: it only opens the CLI in that folder
   const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : (hasBody || hasAttachments)) && (extra.goal===null || !!goal);
   const stopOnly = mode.kind==="send" && mode.running && !sending && !(hasBody || hasAttachments || compactCommand);
@@ -963,48 +1010,86 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           ) : null}
         </div>
       )}
-      <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={fieldReadOnly}
-        aria-label="发送给 Agent 的消息"
-        placeholder={onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
-        rows={1}
-        value={text}
-        onChange={(event) => {
-          const nextValue = event.target.value;
-          change(nextValue);
-          const slash = !!(canListSkills || commands?.length) && nextValue.startsWith("/") && /^\/\S{0,128}$/u.test(nextValue);
-          setSlashSearch(slash);
-          setPanel(slash ? "skill" : null);
-        }}
-        onCompositionEnd={() => { imeEndedAt.current = Date.now(); }}
-        onPaste={(event) => {
-          if (event.defaultPrevented || event.currentTarget.readOnly || event.currentTarget.disabled) return;
-          // a pasted screenshot or video file becomes an attachment, as in the assistant's composer
-          const media = mediaFilesFromClipboard(event.clipboardData);
-          if (media.length) {
+      <div className="na-input-wrap" data-has-suggestion={showSuggestion ? "1" : undefined}>
+        <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={fieldReadOnly}
+          aria-label="发送给 Agent 的消息"
+          placeholder={showSuggestion ? "" : onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
+          rows={1}
+          value={text}
+          onChange={(event) => {
+            const nextValue = event.target.value;
+            change(nextValue);
+            const slash = !!(canListSkills || commands?.length) && nextValue.startsWith("/") && /^\/\S{0,128}$/u.test(nextValue);
+            setSlashSearch(slash);
+            setPanel(slash ? "skill" : null);
+          }}
+          onCompositionStart={() => { setComposing(true); }}
+          onCompositionEnd={() => { imeEndedAt.current = Date.now(); setComposing(false); }}
+          onPaste={(event) => {
+            if (event.defaultPrevented || event.currentTarget.readOnly || event.currentTarget.disabled) return;
+            // a pasted screenshot or video file becomes an attachment, as in the assistant's composer
+            const media = mediaFilesFromClipboard(event.clipboardData);
+            if (media.length) {
+              event.preventDefault();
+              addFiles(media);
+              return;
+            }
+            if (hasClipboardFiles(event.clipboardData)) return;
+            const pastedText = event.clipboardData?.getData?.("text/plain") ?? "";
+            if (!isLongTextPaste(pastedText)) return;
             event.preventDefault();
-            addFiles(media);
-            return;
-          }
-          if (hasClipboardFiles(event.clipboardData)) return;
-          const pastedText = event.clipboardData?.getData?.("text/plain") ?? "";
-          if (!isLongTextPaste(pastedText)) return;
-          event.preventDefault();
-          const currentExtras = getExtras(key);
-          changeExtra({ ...currentExtras, pastes: [...currentExtras.pastes, createPastedTextCard(pastedText)] });
-        }}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return;
-          if ((event.key === "ArrowDown" || event.key === "ArrowUp") && panel === "skill" && slashSearch) {
-            const rows = formRef.current?.querySelectorAll<HTMLButtonElement>("button[data-skill-result]:not(:disabled)");
-            const target = rows?.[event.key === "ArrowDown" ? 0 : rows.length - 1];
-            if (target) { event.preventDefault(); target.focus(); }
-          }
-          if (event.key === "Enter" && !event.shiftKey && event.nativeEvent.keyCode !== 229) {
-            event.preventDefault();
-            if (!event.repeat) void submit();
-          }
-        }}
-      />
+            const currentExtras = getExtras(key);
+            changeExtra({ ...currentExtras, pastes: [...currentExtras.pastes, createPastedTextCard(pastedText)] });
+          }}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || composing || Date.now() - imeEndedAt.current < 150) return;
+            if (
+              event.key === "Tab" &&
+              !event.shiftKey &&
+              !event.ctrlKey &&
+              !event.altKey &&
+              !event.metaKey &&
+              showSuggestion &&
+              panel !== "skill"
+            ) {
+              event.preventDefault();
+              if (!event.repeat) acceptSuggestion();
+              return;
+            }
+            if (event.key === "Escape" && showSuggestion && !panel) {
+              event.preventDefault();
+              dismissSuggestion();
+              return;
+            }
+            if ((event.key === "ArrowDown" || event.key === "ArrowUp") && panel === "skill" && slashSearch) {
+              const rows = formRef.current?.querySelectorAll<HTMLButtonElement>("button[data-skill-result]:not(:disabled)");
+              const target = rows?.[event.key === "ArrowDown" ? 0 : rows.length - 1];
+              if (target) { event.preventDefault(); target.focus(); }
+            }
+            if (event.key === "Enter" && !event.shiftKey && event.nativeEvent.keyCode !== 229) {
+              event.preventDefault();
+              if (!event.repeat) void submit();
+            }
+          }}
+        />
+        {showSuggestion ? (
+          <div className="na-suggestion-layer">
+            <span className="na-suggestion-text">{normalizedSuggestion}</span>
+            <button
+              type="button"
+              className="na-suggestion-tab"
+              tabIndex={-1}
+              aria-label="填入下一步建议"
+              title="按 Tab 填入建议"
+              onMouseDown={(event) => event.preventDefault()}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={acceptSuggestion}
+            >
+              Tab
+            </button>
+          </div>
+        ) : null}
+      </div>
       {panel === "context" && <div ref={contextPanel} className="na-compose-pop" data-panel="context"
         popover="manual" role="dialog" aria-label="上下文窗口" tabIndex={-1}>
         <ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}

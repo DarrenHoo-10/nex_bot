@@ -4548,7 +4548,8 @@
 
   /* NexAgent Composer — Clean Elevated Surface (Zero Blurred Aura) */
   /* the box itself shows focus; a second ring around the text inside it is noise */
-  .rk-workspace form.message-composer > textarea:focus-visible {
+  .rk-workspace form.message-composer > textarea:focus-visible,
+  .rk-workspace form.message-composer > .na-input-wrap > textarea:focus-visible {
     outline: none;
   }
   .na-stage .cli-app .cli-content {
@@ -4597,7 +4598,8 @@
     box-shadow: none;
   }
 
-  .rk-workspace form.message-composer > textarea {
+  .rk-workspace form.message-composer > textarea,
+  .rk-workspace form.message-composer > .na-input-wrap > textarea {
     min-height: 60px;
     max-height: 140px;
     padding: 2px 4px 7px;
@@ -4605,7 +4607,8 @@
     line-height: 1.55;
   }
   @media (max-width: 720px) {
-    .rk-workspace form.message-composer > textarea { min-height: 54px; }
+    .rk-workspace form.message-composer > textarea,
+    .rk-workspace form.message-composer > .na-input-wrap > textarea { min-height: 54px; }
   }
 
   /* ==========================================================================

@@ -16,7 +16,7 @@ import { readdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import path from "node:path";
-import { CLI_LIMITS, SKILL_LIMIT, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
@@ -871,6 +871,17 @@ export class CodexDaemons {
       for (const tracked of this.requests.values()) {
         if (tracked.home === home && tracked.rpcId === rpcId) this.resolve(tracked, "terminal");
       }
+    } else if (method === "thread/prediction/updated" && threadId && isCliNativeId(threadId)) {
+      const result = rec(params.result);
+      if (result?.type !== "completed") return;
+      const turnId = str(params.sourceTurnId);
+      const text = typeof result.text === "string" ? normalizeCliSuggestion(result.text) : "";
+      this.options.emit({
+        type: "cli.suggestion",
+        ref: cliRef("codex", threadId),
+        text,
+        ...(turnId && turnId.length <= CLI_LIMITS.itemId ? { turnId } : {}),
+      });
     } else if (method === "thread/closed" && threadId) {
       this.forgetThread(home, threadId);
     }

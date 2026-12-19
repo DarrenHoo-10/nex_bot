@@ -4,7 +4,7 @@
    gliding highlight. NexBot's `.composer` and NexAgent's `.na-message-box` share it. */
 
 /* The composer's own edge shows focus; a ring around the field inside it doubles it. */
-:is(.rk-workspace .composer, .na-stage .cli-app .na-message-box) > textarea:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
+:is(.rk-workspace .composer, .na-stage .cli-app .na-message-box, .na-stage .cli-app .na-message-box > .na-input-wrap) > textarea:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
 
 /* ---------- Controls: 32px squares; ink send ---------- */
 :is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger) {

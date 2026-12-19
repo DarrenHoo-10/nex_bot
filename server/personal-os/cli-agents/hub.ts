@@ -82,6 +82,7 @@ import {
   type CliWorkbenchSessionView,
   type CliSessionView,
   type CliSessionWire,
+  type CliSuggestionSource,
   type CliTeamDeviceConfig,
   type CliTeamRunView,
   type CliTeamStartMeta,
@@ -387,8 +388,11 @@ export class CliAgentHub {
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
   onSendObserver: ((actor: string, key: CliSessionKey) => void) | null = null;
+  /** Set by CliNextStepService; returns the cached next-step suggestion to replay on session subscribe. */
+  suggestionProvider: ((key: CliSessionKey) => { text: string; turnId?: string; source?: CliSuggestionSource } | null) | null = null;
   private readonly sendListeners = new Set<(actor: string, key: CliSessionKey) => void>();
   private readonly watchListeners = new Set<(key: CliSessionKey, watched: boolean) => void>();
+  private readonly deviceSuggestionListeners = new Set<(key: CliSessionKey, text: string, turnId?: string) => void>();
   private readonly coreAnswerHandlers = new Map<string, CoreAnswerHandler>();
   private teamCallHandler: TeamCallHandler | null = null;
   private secretCallHandler: SecretCallHandler | null = null;
@@ -490,8 +494,10 @@ export class CliAgentHub {
     this.kbCallHandler = null;
     this.secretRequestsProvider = null;
     this.onSendObserver = null;
+    this.suggestionProvider = null;
     this.sendListeners.clear();
     this.watchListeners.clear();
+    this.deviceSuggestionListeners.clear();
     this.teamSnapshot = null;
     this.requestHiddenFromUser = null;
     this.onRequestCreated = null;
@@ -637,6 +643,13 @@ export class CliAgentHub {
       case "cli.items": this.onItems(deviceId, message); break;
       case "cli.reply": this.onReply(deviceId, message); break;
       case "cli.turn": this.onTurn(deviceId, message); break;
+      case "cli.suggestion": {
+        const key = asKey(cliKey(deviceId, message.ref));
+        for (const listener of [...this.deviceSuggestionListeners]) {
+          try { listener(key, message.text, message.turnId); } catch { /* ignore */ }
+        }
+        break;
+      }
       case "cli.request": this.onRequest(deviceId, message); break;
       case "cli.request.resolved": this.onRequestResolved(deviceId, message); break;
       case "cli.term.opened": {
@@ -2753,6 +2766,16 @@ export class CliAgentHub {
     if (queue) listener({ type: "queue", queue });
     const telemetry = this.telemetries.get(key);
     if (telemetry) listener({ type: "telemetry", key: asKey(key), telemetry });
+    const suggestion = this.suggestionProvider?.(asKey(key));
+    if (suggestion && suggestion.text) {
+      listener({
+        type: "suggestion",
+        key: asKey(key),
+        text: suggestion.text,
+        ...(suggestion.turnId ? { turnId: suggestion.turnId } : {}),
+        ...(suggestion.source ? { source: suggestion.source } : {}),
+      });
+    }
     return () => {
       const current = this.watchers.get(key);
       const mode = this.watchView(parsed.deviceId, key);
@@ -3074,6 +3097,33 @@ export class CliAgentHub {
   /** Whether any client is currently subscribed to live updates for `key`. */
   isWatched(key: string): boolean {
     return (this.watchers.get(key)?.size ?? 0) > 0;
+  }
+
+  /** Session keys that currently have at least one active subscriber. */
+  watchedKeys(): CliSessionKey[] {
+    return [...this.watchers.keys()].map(asKey);
+  }
+
+  /** Pushes a next-step suggestion (or empty text to clear it) to subscribers of `key`. */
+  publishSuggestion(
+    key: CliSessionKey,
+    text: string,
+    options?: { turnId?: string; source?: CliSuggestionSource },
+  ): void {
+    if (this.closed) return;
+    this.notify(key, {
+      type: "suggestion",
+      key,
+      text,
+      ...(options?.turnId ? { turnId: options.turnId } : {}),
+      ...(options?.source ? { source: options.source } : {}),
+    });
+  }
+
+  /** Observes native prompt suggestions pushed by connected devices (e.g. Codex daemon). */
+  onDeviceSuggestion(listener: (key: CliSessionKey, text: string, turnId?: string) => void): () => void {
+    this.deviceSuggestionListeners.add(listener);
+    return () => { this.deviceSuggestionListeners.delete(listener); };
   }
 
   /** Observes every send/steer op reaching the hub with its actor and session key. */

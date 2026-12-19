@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Brain, ChevronLeft, ChevronRight, Cpu, Image, Server } from "lucide-react";
+import { Brain, ChevronLeft, ChevronRight, Cpu, Image, Server, Sparkles } from "lucide-react";
 import { userErrorText } from "../lib/http-errors";
 import { api, modelName, str, type Connection, type State } from "./api";
+import { fetchNextStepSettings, saveNextStepSettings } from "./cli-agents/api";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
 import { ImageModelSettings } from "./ImageModelSettings";
 import { GlobalDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
@@ -61,6 +62,44 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
 
   const [savingDefault, setSavingDefault] = useState(false);
   const [defaultError, setDefaultError] = useState("");
+  const [nextStepEnabled, setNextStepEnabled] = useState(false);
+  const [nextStepLoaded, setNextStepLoaded] = useState(false);
+  const [savingNextStep, setSavingNextStep] = useState(false);
+  const [nextStepError, setNextStepError] = useState("");
+
+  useEffect(() => {
+    if (!active || route !== "root") return;
+    const controller = new AbortController();
+    void fetchNextStepSettings(controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setNextStepEnabled(res.enabled);
+        setNextStepLoaded(true);
+        setNextStepError("");
+      })
+      .catch((failure) => {
+        if (controller.signal.aborted) return;
+        setNextStepError(userErrorText(failure, "读取失败"));
+      });
+    return () => controller.abort();
+  }, [active, route]);
+
+  const toggleNextStep = async (enabled: boolean) => {
+    if (savingNextStep) return;
+    const prev = nextStepEnabled;
+    setNextStepEnabled(enabled);
+    setSavingNextStep(true);
+    setNextStepError("");
+    try {
+      const saved = await saveNextStepSettings(enabled);
+      setNextStepEnabled(saved.enabled);
+    } catch (failure) {
+      setNextStepEnabled(prev);
+      setNextStepError(userErrorText(failure, "保存失败"));
+    } finally {
+      setSavingNextStep(false);
+    }
+  };
   const selectDefault = async ({ connectionId, model }: ModelChoice) => {
     const target = connections.find(item => item.id === connectionId);
     if (!target || savingDefault) return;
@@ -178,7 +217,23 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
               <ChevronRight size={15} className="ms-row-chev" aria-hidden="true"/>
             </span>
           </button>
+
+          <label className="ms-row has-icon ms-row-toggle preferences-toggle" data-model-entry="next-step">
+            <span className="ms-row-left">
+              <span className="ms-row-ico" aria-hidden="true"><Sparkles size={15}/></span>
+              <span className="ms-row-title">下一步指令提示</span>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              name="cliNextStepEnabled"
+              checked={nextStepEnabled}
+              disabled={!nextStepLoaded || savingNextStep}
+              onChange={event => void toggleNextStep(event.target.checked)}
+            />
+          </label>
         </div>
+        {nextStepError && <p role="alert" className="model-error">{nextStepError}</p>}
       </div>
     </div>}
 
