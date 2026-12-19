@@ -1051,20 +1051,20 @@ private struct AgentPinLayout: Identifiable, Equatable {
                 container.size = CGSize(width: maxW, height: CGFloat.greatestFiniteMagnitude)
                 layoutManager.ensureLayout(for: container)
                 let wrapped = layoutManager.usedRect(for: container)
-                return CGSize(width: maxW, height: max(1, ceil(wrapped.height)))
+                return CGSize(width: maxW, height: max(1, ceil(max(wrapped.height, wrapped.maxY))))
             }
-            return CGSize(width: max(1, natW), height: max(1, ceil(natural.height)))
+            return CGSize(width: max(1, natW), height: max(1, ceil(max(natural.height, natural.maxY))))
         }
         if let width = proposedWidth, width.isFinite, width > 1 {
             container.size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
             layoutManager.ensureLayout(for: container)
             let used = layoutManager.usedRect(for: container)
-            return CGSize(width: width, height: max(1, ceil(used.height)))
+            return CGSize(width: width, height: max(1, ceil(max(used.height, used.maxY))))
         }
         container.size = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
-        return CGSize(width: max(1, ceil(used.width)), height: max(1, ceil(used.height)))
+        return CGSize(width: max(1, ceil(used.width)), height: max(1, ceil(max(used.height, used.maxY))))
     }
 }
 
@@ -1313,7 +1313,7 @@ private struct AgentSelectableTextRepresentable: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableMessageNSTextView, context: Context) -> CGSize? {
-        context.coordinator.fittingSize(proposal: proposal)
+        context.coordinator.fittingSize(proposal: proposal, for: self)
     }
 
     static func dismantleNSView(_ nsView: SelectableMessageNSTextView, coordinator: Coordinator) {
@@ -1401,15 +1401,22 @@ private struct AgentSelectableTextRepresentable: NSViewRepresentable {
             recomputePins()
         }
 
-        func fittingSize(proposal: ProposedViewSize) -> CGSize {
+        func fittingSize(proposal: ProposedViewSize, for current: AgentSelectableTextRepresentable) -> CGSize {
             let width = proposal.width.flatMap { $0.isFinite && $0 > 1 ? $0 : nil }
-            if let cache = sizes.last(where: { $0.width == width && $0.hug == parent.hug }) {
+            let textKey = UTF8StringKey(current.attributed.string)
+            let isStale = lastTextKey != textKey
+                || lastStyleSignature != current.styleSignature
+                || lastHighlights != current.highlights
+                || lastIsDark != current.isDark
+            if !isStale, let cache = sizes.last(where: { $0.width == width && $0.hug == current.hug }) {
                 return cache.size
             }
-            let source = cachedDisplay.length > 0 ? cachedDisplay : parent.attributed
-            let measured = AgentTextMeasurer.measure(source, proposedWidth: width, hug: parent.hug)
-            if sizes.count == 4 { sizes.removeFirst() }
-            sizes.append((width, parent.hug, measured))
+            let source: NSAttributedString = (!isStale && cachedDisplay.length > 0) ? cachedDisplay : current.attributed
+            let measured = AgentTextMeasurer.measure(source, proposedWidth: width, hug: current.hug)
+            if !isStale {
+                if sizes.count == 4 { sizes.removeFirst() }
+                sizes.append((width, current.hug, measured))
+            }
             return measured
         }
 
@@ -1686,7 +1693,7 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectableMessageUITextView, context: Context) -> CGSize? {
-        context.coordinator.fittingSize(proposal: proposal)
+        context.coordinator.fittingSize(proposal: proposal, for: self)
     }
 
     static func dismantleUIView(_ uiView: SelectableMessageUITextView, coordinator: Coordinator) {
@@ -1773,21 +1780,29 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
             sizes.removeAll(keepingCapacity: true)
 
             view.textStorage.setAttributedString(display)
+            view.invalidateIntrinsicContentSize()
             if preservedSelection.length > 0, NSMaxRange(preservedSelection) <= display.length {
                 view.selectedRange = preservedSelection
             }
             recomputePins()
         }
 
-        func fittingSize(proposal: ProposedViewSize) -> CGSize {
+        func fittingSize(proposal: ProposedViewSize, for current: AgentSelectableTextRepresentable) -> CGSize {
             let width = proposal.width.flatMap { $0.isFinite && $0 > 1 ? $0 : nil }
-            if let cache = sizes.last(where: { $0.width == width && $0.hug == parent.hug }) {
+            let textKey = UTF8StringKey(current.attributed.string)
+            let isStale = lastTextKey != textKey
+                || lastStyleSignature != current.styleSignature
+                || lastHighlights != current.highlights
+                || lastIsDark != current.isDark
+            if !isStale, let cache = sizes.last(where: { $0.width == width && $0.hug == current.hug }) {
                 return cache.size
             }
-            let source = cachedDisplay.length > 0 ? cachedDisplay : parent.attributed
-            let measured = AgentTextMeasurer.measure(source, proposedWidth: width, hug: parent.hug)
-            if sizes.count == 4 { sizes.removeFirst() }
-            sizes.append((width, parent.hug, measured))
+            let source: NSAttributedString = (!isStale && cachedDisplay.length > 0) ? cachedDisplay : current.attributed
+            let measured = AgentTextMeasurer.measure(source, proposedWidth: width, hug: current.hug)
+            if !isStale {
+                if sizes.count == 4 { sizes.removeFirst() }
+                sizes.append((width, current.hug, measured))
+            }
             return measured
         }
 

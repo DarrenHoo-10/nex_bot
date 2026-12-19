@@ -878,6 +878,7 @@ struct AgentTelemetryPopover: View {
             popoverContent.fixedSize(horizontal: false, vertical: true)
             // Short on room (keyboard up, a phone in landscape): scroll instead of shrinking the numbers.
             ScrollView { popoverContent.fixedSize(horizontal: false, vertical: true) }
+                .scrollBounceBehavior(.basedOnSize)
         }
         #if os(macOS)
         .frame(width: 448)

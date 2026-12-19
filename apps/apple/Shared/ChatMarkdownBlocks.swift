@@ -347,6 +347,7 @@ struct ChatMarkdownBlocks: View {
                             messageID: messageID,
                             blockID: "\(selectionScope)r\(startIndex)",
                             blocks: runBlocks,
+                            startsAfterBlock: startIndex > 0,
                             fontSize: fontSize,
                             hug: hug,
                             ink: ink,
@@ -377,6 +378,7 @@ private struct ChatSelectableProseRun: View {
     let messageID: String
     let blockID: String
     let blocks: [ChatBlock]
+    let startsAfterBlock: Bool
     let fontSize: CGFloat
     let hug: Bool
     let ink: Color
@@ -388,6 +390,31 @@ private struct ChatSelectableProseRun: View {
     let isDark: Bool
     let coordinator: AgentSelectionCoordinator
 
+    private static func hashStructure(_ blocks: [ChatBlock], into hasher: inout Hasher) {
+        hasher.combine(blocks.count)
+        for block in blocks {
+            switch block {
+            case .paragraph:
+                hasher.combine(1)
+            case .heading(let level, _):
+                hasher.combine(2)
+                hasher.combine(level)
+            case .literal:
+                hasher.combine(3)
+            case .list(let start, let items):
+                hasher.combine(4)
+                hasher.combine(start)
+                hasher.combine(items.count)
+                for item in items {
+                    hasher.combine(item.checked)
+                    hashStructure(item.blocks, into: &hasher)
+                }
+            default:
+                hasher.combine(0)
+            }
+        }
+    }
+
     private var styleSignature: Int {
         var hasher = Hasher()
         hasher.combine(Double(fontSize).bitPattern)
@@ -397,8 +424,20 @@ private struct ChatSelectableProseRun: View {
         hasher.combine(listDepth)
         hasher.combine(unorderedDepth)
         hasher.combine(isDark)
-        hasher.combine(blocks.count)
+        Self.hashStructure(blocks, into: &hasher)
         return hasher.finalize()
+    }
+
+    /// TextKit ignores `paragraphSpacingBefore` on paragraph 0, so a heading that starts a prose
+    /// run right after a table/code/quote/rule needs explicit top padding matching `headingView`.
+    private var leadingTopPadding: CGFloat {
+        guard startsAfterBlock, case .heading(let level, _) = blocks.first else { return 0 }
+        let clamped = max(1, min(6, level))
+        switch clamped {
+        case 1: return fontSize * 0.9
+        case 2: return fontSize * 0.8
+        default: return fontSize * 0.6
+        }
     }
 
     var body: some View {
@@ -420,6 +459,7 @@ private struct ChatSelectableProseRun: View {
             hug: hug,
             coordinator: coordinator
         )
+        .padding(.top, leadingTopPadding)
     }
 }
 
@@ -509,10 +549,10 @@ private struct ChatMarkdownBlock: View, Equatable {
                 selectionScope: "\(selectionScope)t\(index).",
                 blockKey: blockPath.isEmpty ? nil : MarkdownBlockKey(path: blockPath, subIndex: 0)
             )
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
             #else
             ChatMarkdownTable(table: table, fontSize: fontSize, selectionScope: "\(selectionScope)t\(index).")
-                .padding(.vertical, 4)
+                .padding(.vertical, 6)
             #endif
         case .rule:
             Rectangle()
@@ -997,6 +1037,7 @@ private struct ChatMarkdownTable: View {
     @Environment(\.chatOnAccent) private var onAccent
     @Environment(\.markdownIsLive) private var isLive
     @State private var availableWidth: CGFloat = 0
+    @State private var scrollContentHeight: CGFloat = 0
 
     private var tableFontSize: CGFloat {
         max(11.5, fontSize - 1)
@@ -1023,28 +1064,39 @@ private struct ChatMarkdownTable: View {
         )
         let totalWidth = widths.reduce(0, +)
         let needsScroll = totalWidth > effectiveWidth + 1
+        #if os(iOS)
+        let scrollBottomInset: CGFloat = 6
+        #else
+        let scrollBottomInset: CGFloat = 2
+        #endif
 
         VStack(alignment: .leading, spacing: 0) {
             Color.clear
                 .frame(height: 0)
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear
-                            .onAppear { recordWidth(proxy.size.width) }
-                            .onChange(of: proxy.size.width) { _, width in recordWidth(width) }
-                    }
-                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    recordWidth(width)
+                }
 
             if !widths.isEmpty {
                 let card = tableCard(columnWidths: widths, totalWidth: totalWidth, shownRows: shownRows)
+                    .fixedSize(horizontal: false, vertical: true)
                 if needsScroll {
+                    // Track the card's natural height explicitly so horizontal ScrollView inside
+                    // vertical LazyVStack never under-reports height or bleeds over adjacent text.
                     ScrollView(.horizontal, showsIndicators: true) {
                         card
-                            .padding(.bottom, 2)
+                            .padding(.bottom, scrollBottomInset)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { height in
+                                if height > 0, abs(height - scrollContentHeight) >= 0.5 {
+                                    scrollContentHeight = height
+                                }
+                            }
                     }
-                    #if os(macOS)
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                    #endif
+                    .frame(height: scrollContentHeight > 0 ? scrollContentHeight : nil, alignment: .top)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .clipped()
                 } else {
                     card
                 }
@@ -1091,6 +1143,11 @@ private struct ChatMarkdownTable: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: needsScroll) { _, scrolling in
+            if !scrolling && scrollContentHeight != 0 {
+                scrollContentHeight = 0
+            }
+        }
         #if os(macOS)
         .onChange(of: totalRows) { _, count in
             if count <= Self.previewRowLimit && currentLimit != Self.previewRowLimit {
@@ -1185,6 +1242,7 @@ private struct ChatMarkdownTable: View {
             }
         }
         .background(rowFill)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func alignment(_ column: Int) -> Alignment {
@@ -1279,6 +1337,7 @@ private struct ChatMarkdownInline: View {
         hasher.combine(colorScheme == .dark)
         hasher.combine(Double(tracking).bitPattern)
         hasher.combine(alignment == .center ? 1 : alignment == .trailing ? 2 : 0)
+        hasher.combine(content)
         return hasher.finalize()
     }
 

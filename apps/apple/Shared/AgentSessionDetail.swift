@@ -1602,6 +1602,22 @@ private final class AgentDetailMountState {
 }
 
 /// The session chat, workspace inspector and persistent remote terminal.
+@MainActor
+private final class IOSContextAnchorCache {
+    #if os(iOS)
+    var composerTopY: CGFloat = 0
+    #endif
+}
+
+private struct AgentIOSContextOverlay {
+    #if os(iOS)
+    let open: Binding<Bool>
+    let anchorCache: IOSContextAnchorCache
+    let composerTopY: Binding<CGFloat>
+    let compactRequestNonce: Int
+    #endif
+}
+
 struct AgentSessionDetail: View {
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
@@ -1629,6 +1645,11 @@ struct AgentSessionDetail: View {
     @State private var pendingPhoneAction: (() -> Void)?
     @State private var projectSessionsOpen = false
     @State private var teamSwitcher = AgentTeamSwitchState()
+    @State private var contextPanelOpen = false
+    @State private var contextAccountID: String?
+    @State private var contextComposerTopY: CGFloat = 0
+    @State private var contextAnchorCache = IOSContextAnchorCache()
+    @State private var contextCompactRequestNonce = 0
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var composerFocusBridge = IOSKeyboardDismissBridge()
@@ -2014,6 +2035,10 @@ struct AgentSessionDetail: View {
         .onDisappear {
             detailVisible = false
             mountState.mounted = false
+            #if os(iOS)
+            contextPanelOpen = false
+            composerFocusBridge.overlayOpen = false
+            #endif
             if let session {
                 let t = model.transcript(key)
                 AgentSendStore.shared.pruneIfIdle(for: key, items: t.items, engine: session.engine, currentEpoch: t.epoch)
@@ -2076,6 +2101,9 @@ struct AgentSessionDetail: View {
             }
             sessionInfoOpen = false
             teamPanelOpen = false
+            #if os(iOS)
+            contextPanelOpen = false
+            #endif
             confirmingCancelDispatch = nil
             actionError = ""
             sideChatQuote = nil
@@ -2120,7 +2148,7 @@ struct AgentSessionDetail: View {
         }
         #if os(iOS)
         .background {
-            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !teamSwitcher.coversDetail && confirmingCancelDispatch == nil {
+            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !contextPanelOpen && !teamSwitcher.coversDetail && confirmingCancelDispatch == nil {
                 Group {
                     Button("") { stepDetailSession(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
@@ -2454,10 +2482,14 @@ struct AgentSessionDetail: View {
         }
         let inlineCards = visibleCards.filter { $0.view.id != activeModalCard?.view.id }
         let modalMinimized = activeModalCard.map { minimizedRequestID == $0.view.id } ?? false
-        let keyboardDismissBlocked = sessionInfoOpen || teamPanelOpen
-            || (activeModalCard != nil && !modalMinimized)
-            || (!usesSidePane && (executionTarget != nil || (attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal)))
         #if os(iOS)
+        let contextPanelBlocked = sessionInfoOpen
+            || teamPanelOpen
+            || hideComposer
+            || phoneTerminalVisible
+            || phoneExecutionVisible
+            || (activeModalCard != nil && !modalMinimized)
+        let keyboardDismissBlocked = contextPanelOpen || contextPanelBlocked
         let companionsHidden = compact
             || !usesSidePane
             || hideComposer
@@ -2466,11 +2498,36 @@ struct AgentSessionDetail: View {
             || sidePaneOverlayVisible
             || modalMinimized
             || transcriptScrollPillVisible
+            || contextPanelOpen
         #else
+        let keyboardDismissBlocked = sessionInfoOpen || teamPanelOpen
+            || (activeModalCard != nil && !modalMinimized)
+            || (!usesSidePane && (executionTarget != nil || (attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal)))
         let companionsHidden = compact
             || sidePaneOverlayVisible
             || modalMinimized
             || transcriptScrollPillVisible
+        #endif
+        let sessionTelemetry = AgentComposerTelemetrySnapshot.build(
+            context: session.context,
+            quotas: statsQuotas,
+            quotaReadFailed: quotaReadFailed,
+            quotaDenied: workspace.client.statsCache.accessDenied,
+            isRunning: session.online && session.state == .running,
+            engine: session.engine,
+            deviceId: session.deviceId,
+            sessionTelemetry: model.telemetry(for: key) ?? session.telemetry
+        )
+
+        #if os(iOS)
+        let contextOverlay = AgentIOSContextOverlay(
+            open: $contextPanelOpen,
+            anchorCache: contextAnchorCache,
+            composerTopY: $contextComposerTopY,
+            compactRequestNonce: contextCompactRequestNonce
+        )
+        #else
+        let contextOverlay = AgentIOSContextOverlay()
         #endif
 
         let conversationColumn = ZStack {
@@ -2639,16 +2696,7 @@ struct AgentSessionDetail: View {
                 client: workspace.client,
                 model: model,
                 session: session,
-                telemetry: AgentComposerTelemetrySnapshot.build(
-                    context: session.context,
-                    quotas: statsQuotas,
-                    quotaReadFailed: quotaReadFailed,
-                    quotaDenied: workspace.client.statsCache.accessDenied,
-                    isRunning: session.online && session.state == .running,
-                    engine: session.engine,
-                    deviceId: session.deviceId,
-                    sessionTelemetry: model.telemetry(for: key) ?? session.telemetry
-                ),
+                telemetry: sessionTelemetry,
                 refreshQuotas: { await refreshQuotas(force: true) },
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
@@ -2673,6 +2721,7 @@ struct AgentSessionDetail: View {
                             || AgentSendStore.shared.canonicalKey(for: mountState.activeKey) == fromKey)
                 },
                 focusBridge: composerFocusBridge,
+                contextOverlay: contextOverlay,
                 onKeyChange: { next in onKeyChange(next) }
             )
             .disabled(revision != nil)
@@ -2725,12 +2774,36 @@ struct AgentSessionDetail: View {
             if !phoneTerminal {
                 sessionPanels(session, teamRuns: teamRuns, attach: attach)
             }
+            #if os(iOS)
+            if !phoneTerminal && !hideComposer && contextPanelOpen {
+                floatingContextLayer(session: session, telemetry: sessionTelemetry)
+            }
+            #endif
             }
             // The iPhone file sheet must outlive the floating card that opened it.
             .agentFileLinks(model: model, key: key)
         }
         .animation(.easeOut(duration: 0.16), value: sessionInfoOpen)
         .animation(.easeOut(duration: 0.16), value: teamPanelOpen)
+        #if os(iOS)
+        .animation(.easeOut(duration: 0.16), value: contextPanelOpen)
+        .onChange(of: contextPanelOpen) { _, open in
+            composerFocusBridge.overlayOpen = open
+            if open {
+                sessionInfoOpen = false
+                teamPanelOpen = false
+                selectionCoordinator.dismissAll(clearNativeSelection: false)
+                if contextComposerTopY != contextAnchorCache.composerTopY {
+                    contextComposerTopY = contextAnchorCache.composerTopY
+                }
+            }
+        }
+        .onChange(of: contextPanelBlocked) { _, blocked in
+            if blocked && contextPanelOpen {
+                contextPanelOpen = false
+            }
+        }
+        #endif
 
         if let activeModalCard, !modalMinimized {
             #if os(iOS)
@@ -3027,6 +3100,79 @@ struct AgentSessionDetail: View {
     }
 
     #if os(iOS)
+    /// Bottom-right floating context window card rendered inside `conversationColumn`'s outer `ZStack`
+    /// (matching `floatingWorkspaceLayer` and Web/Android), so it stays above the transcript `UIScrollView`,
+    /// never overflows outside `composerCard`'s bounds, and scrolls cleanly when the keyboard is up.
+    private func floatingContextLayer(session: CliSession, telemetry: AgentComposerTelemetrySnapshot?) -> some View {
+        let horizontalInset: CGFloat = AgentSessionLayout.isPhone ? 9 : 16
+        let topInset: CGFloat = 10
+        let fallbackBottomInset: CGFloat = AgentSessionLayout.isPhone ? 120 : 108
+        let supportsCompact = model.supportsCompact(session)
+        let compactDisabled = sending || model.hasCompact(session.key)
+        let savedModel = AgentDrafts.savedModel(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? ""
+        let rawModel = savedModel.isEmpty ? (session.model ?? "") : savedModel
+        let modelName: String? = rawModel.isEmpty ? nil : rawModel
+        return GeometryReader { geo in
+            let _ = contextComposerTopY
+            let measuredTopY = contextAnchorCache.composerTopY
+            let rawBottom: CGFloat = (measuredTopY > 0 && measuredTopY < geo.size.height)
+                ? (geo.size.height - measuredTopY + 8)
+                : fallbackBottomInset
+            let bottomInset = min(max(rawBottom, 12), max(12, geo.size.height - topInset - 150))
+            let cardWidth = min(448, max(240, geo.size.width - horizontalInset * 2))
+            let maxCardHeight = max(140, geo.size.height - bottomInset - topInset)
+            ZStack(alignment: .bottomTrailing) {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
+                    }
+                    .accessibilityHidden(true)
+
+                AgentTelemetryPopover(
+                    usage: session.context,
+                    modelName: modelName,
+                    telemetry: telemetry,
+                    selectedAccountID: $contextAccountID,
+                    refreshQuotas: { await refreshQuotas(force: true) },
+                    contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
+                    onCompact: supportsCompact ? {
+                        contextPanelOpen = false
+                        contextCompactRequestNonce &+= 1
+                    } : nil,
+                    compactDisabled: compactDisabled,
+                    onClose: {
+                        withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
+                    }
+                )
+                .frame(width: cardWidth)
+                .frame(maxHeight: maxCardHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Theme.nexAgentBorderStrong)
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+                .padding(.bottom, bottomInset)
+                .padding(.trailing, horizontalInset)
+                .padding(.top, topInset)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        }
+        .background {
+            Button("") {
+                withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .bottomTrailing)))
+    }
+
     private func teamPanel(_ teamRuns: [CliTeamRunView], embedded: Bool = false) -> some View {
         let liveRuns = model.liveTeamRuns(forLead: key)
         return AgentTeamPanel(
@@ -5151,6 +5297,7 @@ private struct AgentTranscript: View {
                     if let message = entry.queuedMessage { queuedBubble(message) }
                     if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
                     rendered(entry, conclusions: display.conclusions, translatable: translatable,
+                             loaded: t.loaded,
                              translate: t.loaded && t.translationEnabled && model.isSessionOpen(key),
                              autoTranslate: t.translationAuto, target: revisable)
                 }
@@ -5530,8 +5677,8 @@ private struct AgentTranscript: View {
     #endif
 
     @ViewBuilder
-    private func rendered(_ row: DisplayRow, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
-                          autoTranslate: Bool, target: AgentRevisionTarget?) -> some View {
+    private func rendered(_ row: DisplayRow, conclusions: Set<String>, translatable: Set<String>, loaded: Bool,
+                          translate: Bool, autoTranslate: Bool, target: AgentRevisionTarget?) -> some View {
         let footer = row.footer.map { data in
             AgentTurnFooter(pages: data.pages, duration: data.duration, target: data.target, open: data.target.map { target in
                 { openExecution(target) }
@@ -5547,13 +5694,14 @@ private struct AgentTranscript: View {
                 onSelectSession: onSelectSession
             )
         } else if let block = row.block {
-            messageBlock(block, conclusions: conclusions, translatable: translatable, translate: translate, autoTranslate: autoTranslate, target: target, footer: footer)
+            messageBlock(block, conclusions: conclusions, translatable: translatable, loaded: loaded,
+                         translate: translate, autoTranslate: autoTranslate, target: target, footer: footer)
                 .id(block.id == row.id ? "content:" + block.id : block.id)
         } else if let footer { footer }
     }
 
-    private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
-                              autoTranslate: Bool, target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
+    private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, loaded: Bool,
+                              translate: Bool, autoTranslate: Bool, target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
         let guideStatus: String? = guide.map { guide in
             let state = model.queueState(for: key).queue?.entries.first { $0.id == guide.id }?.status
@@ -5588,6 +5736,7 @@ private struct AgentTranscript: View {
             translationVersion: model.translationVersion,
             autoTranslate: autoCore && settled,
             unsettledReply: autoCore && !settled && running,
+            streamingReply: loaded && !settled && running,
             actions: conclusions.contains(block.id),
             selectedMessageID: $selectedMessageID,
             isSelected: selectedMessageID == block.id,
@@ -5821,6 +5970,7 @@ private struct AgentBlockView: View, Equatable {
     let translationVersion: Int
     let autoTranslate: Bool
     let unsettledReply: Bool
+    let streamingReply: Bool
     let actions: Bool
     @Binding var selectedMessageID: String?
     let isSelected: Bool
@@ -5847,6 +5997,7 @@ private struct AgentBlockView: View, Equatable {
         translationVersion: Int = 0,
         autoTranslate: Bool = false,
         unsettledReply: Bool = false,
+        streamingReply: Bool = false,
         actions: Bool = true,
         selectedMessageID: Binding<String?>,
         isSelected: Bool,
@@ -5868,6 +6019,7 @@ private struct AgentBlockView: View, Equatable {
         self.translationVersion = translationVersion
         self.autoTranslate = autoTranslate
         self.unsettledReply = unsettledReply
+        self.streamingReply = streamingReply
         self.actions = actions
         self._selectedMessageID = selectedMessageID
         self.isSelected = isSelected
@@ -5891,6 +6043,7 @@ private struct AgentBlockView: View, Equatable {
             && lhs.translationVersion == rhs.translationVersion
             && lhs.autoTranslate == rhs.autoTranslate
             && lhs.unsettledReply == rhs.unsettledReply
+            && lhs.streamingReply == rhs.streamingReply
             && lhs.actions == rhs.actions
             && lhs.isSelected == rhs.isSelected
             && lhs.revisionTag == rhs.revisionTag
@@ -5950,8 +6103,8 @@ private struct AgentBlockView: View, Equatable {
                 AgentReplyText(
                     item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo,
                     translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate,
-                    unsettledReply: unsettledReply, actions: actions, branching: branching, branch: branch,
-                    footer: footer
+                    unsettledReply: unsettledReply, streamingReply: streamingReply, actions: actions,
+                    branching: branching, branch: branch, footer: footer
                 )
                     .environment(\.agentAnnotationMessageID, item.id)
                     .id(translationVersion)
@@ -5976,6 +6129,7 @@ private struct AgentReplyText: View {
     var persistedVerdict: CliTranslationVerdict? = nil
     var autoTranslate = false
     var unsettledReply = false
+    var streamingReply = false
     var actions = true
     var branching = false
     var branch: ((String) -> Void)?
@@ -6086,7 +6240,7 @@ private struct AgentReplyText: View {
         let showTranslation = translation != nil || currentStatus != .idle || (translate != nil && resolvedOfferManual)
         VStack(alignment: .leading, spacing: 4) {
             AgentImageMessage(
-                text: displayedText, markdown: true, streaming: unsettledReply, messageID: item.id,
+                text: displayedText, markdown: true, streaming: streamingReply, messageID: item.id,
                 load: load, loadOriginal: loadOriginal, loadVideo: loadVideo
             )
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -8012,9 +8166,16 @@ private struct AgentComposer: View {
     var onWillSend: (() -> Void)? = nil
     let shouldFollowRekey: @MainActor (CliSessionKey) -> Bool
     let focusBridge: IOSKeyboardDismissBridge
+    let contextOverlay: AgentIOSContextOverlay
     let onKeyChange: (CliSessionKey) -> Void
 
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
+    #if os(iOS)
+    private var contextOpen: Bool {
+        get { contextOverlay.open.wrappedValue }
+        nonmutating set { contextOverlay.open.wrappedValue = newValue }
+    }
+    #endif
     @State private var localCelebrate = 0
     @State private var composerWideEnough = false
     @State private var editedQueueText = ""
@@ -8043,19 +8204,6 @@ private struct AgentComposer: View {
     @State private var lastLocalPublishedFingerprint: AgentSubmissionFingerprint? = nil
     @State private var lastLocalPublishedDraftVersion: Int? = nil
     @State private var showingSkills = false
-    #if os(iOS)
-    @MainActor
-    private final class GeometryCache {
-        var roomAbove: CGFloat = 0
-    }
-
-    /// The context window card, drawn above the box like Web's (Android, Windows) instead of an arrowed popover.
-    @State private var contextOpen = false
-    @State private var contextAccountID: String?
-    /// How far the box's top is below the conversation's top: the card's room (only publishes while open).
-    @State private var roomAbove: CGFloat = 0
-    @State private var geometryCache = GeometryCache()
-    #endif
     /// The picked skill as a removable chip (`/name`, Codex `$name`), sent ahead of the message as on Web.
     @State private var skill = ""
     @State private var skillQuery = ""
@@ -8690,18 +8838,11 @@ private struct AgentComposer: View {
                     .iosKeyboardDismissScope(bridge: focusBridge)
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(AgentConversationSpace.name)).minY } action: { value in
                         let rounded = value.rounded()
-                        geometryCache.roomAbove = rounded
-                        if contextOpen, roomAbove != rounded {
-                            roomAbove = rounded
+                        contextOverlay.anchorCache.composerTopY = rounded
+                        if contextOpen, contextOverlay.composerTopY.wrappedValue != rounded {
+                            contextOverlay.composerTopY.wrappedValue = rounded
                         }
                     }
-                    .onChange(of: contextOpen) { _, open in
-                        focusBridge.overlayOpen = open
-                        if open, roomAbove != geometryCache.roomAbove {
-                            roomAbove = geometryCache.roomAbove
-                        }
-                    }
-                    .overlay(alignment: .topTrailing) { contextCard }
                     #endif
                     .zIndex(2)
             }
@@ -8986,6 +9127,11 @@ private struct AgentComposer: View {
             if syncedKey == session.key && text == syncedDraft {
                 return
             }
+            #if os(iOS)
+            if composerFocused && contextOpen && text != previous {
+                contextOpen = false
+            }
+            #endif
             publishLocalDraftSnapshot(previousText: previous)
             if !composing && (canListSkills || !session.commands.isEmpty) && previous.isEmpty && text.hasPrefix("/") &&
                 text.prefix(130).count <= 129 && !text.contains(where: \.isWhitespace) && !showingSkills && composerFocused {
@@ -9134,6 +9280,11 @@ private struct AgentComposer: View {
         .onChange(of: draftPresence, initial: true) { _, state in
             syncDraftPresence(state)
         }
+        #if os(iOS)
+        .onChange(of: contextOverlay.compactRequestNonce) { _, _ in
+            Task { await requestCompact() }
+        }
+        #endif
         .onDisappear {
             #if os(iOS)
             focusBridge.unregister(owner: composerInput)
@@ -9145,49 +9296,13 @@ private struct AgentComposer: View {
 
     private var contextPanel: Binding<Bool>? {
         #if os(iOS)
-        return $contextOpen
+        return contextOverlay.open
         #else
         return nil
         #endif
     }
 
     #if os(iOS)
-    /// Web's context card (Android, Windows): no arrow, right edge on the box's right edge, just above the box, as wide
-    /// as 448pt. Too tall for the room above the box (keyboard up), it scrolls. A touch anywhere above closes it, like a
-    /// click outside does on Web.
-    @ViewBuilder private var contextCard: some View {
-        if contextOpen {
-            let _ = roomAbove
-            let room = max(200, geometryCache.roomAbove - 10)
-            ZStack(alignment: .bottomTrailing) {
-                Color.black.opacity(0.001)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in contextOpen = false })
-                    .accessibilityHidden(true)
-                AgentTelemetryPopover(
-                    usage: session.context,
-                    modelName: effectiveChosenModel.isEmpty ? session.model : effectiveChosenModel,
-                    telemetry: telemetry,
-                    selectedAccountID: $contextAccountID,
-                    refreshQuotas: refreshQuotas,
-                    contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
-                    onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
-                    compactDisabled: compactDisabled,
-                    onClose: { contextOpen = false }
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
-                .padding(.bottom, 8)
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .bottomTrailing)))
-            }
-            .frame(height: room, alignment: .bottomTrailing)
-            .frame(maxWidth: .infinity, alignment: .bottomTrailing)
-            // the whole layer sits on top of the box: its bottom edge on the box's top edge
-            .alignmentGuide(.top) { $0[.bottom] }
-        }
-    }
-
     /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
     private var modelOptions: some View {
         let regular = horizontalSizeClass == .regular
