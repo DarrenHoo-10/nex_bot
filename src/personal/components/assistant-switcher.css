@@ -62,3 +62,40 @@
   from { opacity: 0; transform: translateY(-4px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* Use the same hierarchy as the iPhone picker. Scroll only the assistant list. */
+dialog.assistant-sheet {
+  width: min(100%, 520px);
+  max-width: 100%;
+  max-height: min(84dvh, 640px);
+  margin: auto auto 0;
+  padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  overflow: hidden;
+  border: 0;
+  border-radius: 24px 24px 0 0;
+  color: var(--foreground);
+  background: var(--background);
+  text-align: left;
+  white-space: normal;
+}
+.assistant-sheet::backdrop { background: rgb(0 0 0 / 48%); }
+.assistant-sheet[open], .assistant-sheet-body { display: flex; flex-direction: column; min-height: 0; }
+.assistant-sheet-head { flex: none; min-height: 48px; padding: 0 0 4px 12px; }
+.assistant-sheet-head button { min-width: 44px; min-height: 44px; }
+.assistant-sheet-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.assistant-sheet-list p { text-align: center; padding: 28px 0; color: var(--muted-foreground); }
+.assistant-sheet-row, .assistant-sheet-search {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  min-height: 56px; padding: 0 12px; border-radius: 16px;
+  text-align: left; font-size: 16px; color: var(--foreground);
+}
+.assistant-sheet-row .assistant-switch-name { font-weight: 500; }
+.assistant-sheet-row small { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.assistant-sheet-row[aria-current], .assistant-sheet-row:active, .assistant-sheet-search { background: var(--secondary); }
+.assistant-sheet-search { min-height: 44px; margin-bottom: 8px; }
+.assistant-sheet-search input { flex: 1; min-width: 0; background: transparent; }
+.assistant-sheet-footer { margin-top: 10px; border-top: 1px solid var(--border); }
+.assistant-sheet-footer .assistant-switch-name { font-size: 15px; }
+@media (prefers-reduced-motion: no-preference) {
+  .assistant-sheet[open] { animation: me-sheet-up 180ms ease-out; }
+}

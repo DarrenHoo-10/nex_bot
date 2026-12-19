@@ -2642,7 +2642,8 @@ export function AgentDesktop() {
       <header>
         <div className="header-side"><button type="button" className="icon-button mobile-menu" aria-label="返回助手列表" onClick={() => setSidebarOpen(true)}><ChevronLeft size={22} aria-hidden="true"/></button></div>
         {page === "agent" && displayBot
-          ? <AssistantSwitcher key={botId} assistants={bot ? state.bots : [...state.bots, displayBot]} activeId={botId} onSelect={select}>
+          ? <AssistantSwitcher key={botId} assistants={bot ? state.bots : [...state.bots, displayBot]} activeId={botId} onSelect={select}
+              phone={!wide} agentWaiting={agentWaiting} onAgent={agentSection ? () => selectTab("agent") : undefined}>
               <strong>{displayBot.name}</strong>
               <Avatar bot={displayBot} allBots={state.bots} size={wide ? 30 : 24} state={avatarState} animate/>
               {!wide && <ChevronDown size={14} aria-hidden="true"/>}

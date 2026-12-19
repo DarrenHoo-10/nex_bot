@@ -300,6 +300,40 @@ it("restores the phone directory and its dock after opening a Bot or a search hi
   }
 });
 
+it("switches phone assistants only on selection and dismisses their sheet before leaving the chat", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    fixture.desktop = { platform: "android", minimize: vi.fn() };
+    state = { ...state, bots: [...state.bots, ...Array.from({ length: 6 }, (_, i) => ({ id: `bot${i}`, name: `助手${i}` }))] };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-assistants" })); });
+    await press('.contact-item[data-agent="agent"]');
+    const title = () => container.querySelector(".assistant-switch-trigger strong")?.textContent;
+    await press(".assistant-switch-trigger");
+    expect(container.querySelector("dialog.assistant-sheet[open]")).toBeTruthy();
+    expect(container.querySelector(".assistant-sheet-row[aria-current]")?.textContent).toBe("Fixture");
+    expect(container.querySelector(".assistant-sheet-footer")?.textContent).toContain("切换到 Agent");
+    const input = container.querySelector<HTMLInputElement>('.assistant-sheet input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "助手5");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelectorAll(".assistant-sheet-list button")).toHaveLength(1);
+    expect(title()).toBe("Fixture");
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(container.querySelector(".assistant-sheet")).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeNull();
+    await press(".assistant-switch-trigger");
+    expect(container.querySelectorAll(".assistant-sheet-list button")).toHaveLength(7);
+    await press(".assistant-sheet-list button:last-child");
+    expect(title()).toBe("助手5");
+    expect(container.querySelector(".assistant-sheet")).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
 it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
   const originalMatchMedia = mockPhoneWidth();
   try {
