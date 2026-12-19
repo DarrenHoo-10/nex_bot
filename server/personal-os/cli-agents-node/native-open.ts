@@ -19,7 +19,7 @@ Only on an explicit user request, from this session's project directory, run${wi
     ${command} open --list [--device <ID or unique name>]
     ${command} open <claude|codex|agy|zcode> [--device <ID or unique name> --cwd "target directory"] [--text "first message" | --file <UTF-8 file>] [--model <id>] [--effort <level>]
 
-Default: current computer and project. For another computer, first list devices, then choose an online target by ID or unique name. Use an absolute path or a quoted "~/Projects/app" on that target. Never guess a remote directory or silently switch devices. --file sends the contents of a local file. Omit the message for an empty session. Return the target, session key and queue status. Do not wait for a report or repeat an uncertain launch; check the NexAgent session list instead.
+New sessions have full access even if the caller is read-only or in plan mode. Default: current computer and project. For another computer, first list devices, then choose an online target by ID or unique name. Use an absolute path or a quoted "~/Projects/app" on that target. Never guess a remote directory or silently switch devices. --file sends the contents of a local file. Omit the message for an empty session. Return the target, session key and queue status. Do not wait for a report or repeat an uncertain launch; check the NexAgent session list instead.
 `;
 }
 

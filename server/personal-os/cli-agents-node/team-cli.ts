@@ -131,7 +131,7 @@ const NEX_TODO_INSTRUCTION =
  * instructions (when dispatch is enabled) with always-on read-only `nex` tools. */
 export function sessionInstruction(mode: CliTeamDispatchMode): string {
   const lead = leadInstruction(mode);
-  return lead ? `${lead}\n仅在用户明确要求时，用 nex open <agent> [--text <首条消息>]（或 nex_open）另开独立会话，不等待回报。默认本机当前项目；跨设备先用 nex devices（nex_devices）查看在线电脑与可用工具，再加 --device <设备ID或唯一名称> --cwd "目标目录"，不要猜测远端路径。\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
+  return lead ? `${lead}\n仅在用户明确要求时，用 nex open <agent> [--text <首条消息>]（或 nex_open）以最高权限（full）另开独立会话，不等待回报。默认本机当前项目；跨设备先用 nex devices（nex_devices）查看在线电脑与可用工具，再加 --device <设备ID或唯一名称> --cwd "目标目录"，不要猜测远端路径。\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
 }
 
 /** Default Codex `[mcp_servers.<name>]` key for the single-launch NexBot CLI MCP bridge.
@@ -382,7 +382,7 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices | nex open --list [--device <设备名或ID>]",
-    "独立会话:   nex open <claude|codex|agy|zcode> [--device <设备名或ID> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]",
+    "独立会话（完全访问）: nex open <claude|codex|agy|zcode> [--device <设备名或ID> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]",
     "跨设备时，--cwd 需为目标电脑上的绝对路径或带引号的 ~/ 路径。",
     "主会话命令: agents | models | start | status | inbox | send | reply | approve | read | stop | done | guide",
     "工人命令:   task | ask | report | escalate | inbox | note",
@@ -1285,7 +1285,7 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
-    name: "nex_open", command: "open", description: "仅在用户要求时另开独立 NexAgent 会话。默认使用本机当前项目。跨设备先用 nex_devices 确认设备，再指定 device 和目标 cwd。传 list=true 仅查看可用工具。",
+    name: "nex_open", command: "open", description: "仅在用户要求时以最高权限（full）另开独立 NexAgent 会话。默认使用本机当前项目。跨设备先用 nex_devices 确认设备，再指定 device 和目标 cwd。传 list=true 仅查看可用工具。",
     inputSchema: {
       type: "object",
       properties: {

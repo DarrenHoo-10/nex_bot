@@ -62,7 +62,7 @@ import {
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
-import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, DISPATCH_PERMISSIONS, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import { openTargets, remoteOpenCwd, selectOpenTarget } from "./open-target.ts";
 import { prependTeamSenderHeader } from "./sender-label.ts";
 import { teamDispatchLink } from "./team-links.ts";
@@ -1167,7 +1167,7 @@ export class CliAgentTeamScheduler {
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
-      "- 用户要求另开独立会话时，用 `nex open <agent> [--text <首条消息> | --file <本机文件>] [--model <模型ID>] [--effort <强度>]`。默认本机当前项目，不派工人、不自动回报。",
+      "- 用户要求另开独立会话时，用 `nex open <agent> [--text <首条消息> | --file <本机文件>] [--model <模型ID>] [--effort <强度>]`。以最高权限（full）启动，不继承来源会话的权限限制。默认本机当前项目，不派工人、不自动回报。",
       "- 跨设备先用 `nex devices` 查看同账号电脑，`nex open --list --device <ID或唯一名称>` 确认可用工具。创建时加 `--device <ID或唯一名称> --cwd \"目标电脑上的绝对路径或 ~/ 路径\"`，不要猜测路径。",
       "- `nex agents` — 查看本机可派活的 Agent 与各引擎当前可用模型 ID",
       "- `nex models [agent]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
@@ -1293,7 +1293,7 @@ export class CliAgentTeamScheduler {
     const device = this.hub.list().devices.find((entry) => entry.id === deviceId);
     const installed = new Set(device?.cliAgents?.engines ?? []);
     const features = device?.cliAgents?.features ?? [];
-    const teamSupported = features.includes("team");
+    const teamSupported = features.includes("team") && features.includes("permissions");
     const catalogs = await Promise.all(
       SUPPORTED_TEAM_ENGINES.map(async (engine) => {
         const hasEngine = installed.has(engine);
@@ -1307,8 +1307,8 @@ export class CliAgentTeamScheduler {
       label: ENGINE_DISPLAY[engine],
       installed: hasEngine,
       enabled,
-      permissions: ["full"] as CliPermissionMode[],
-      defaultPermission: "full" as CliPermissionMode,
+      permissions: [DISPATCH_PERMISSIONS],
+      defaultPermission: DISPATCH_PERMISSIONS,
       ...(catalog?.current ? { currentModel: catalog.current } : {}),
       ...(catalog?.models.length
         ? {
@@ -1352,12 +1352,10 @@ export class CliAgentTeamScheduler {
     if (this.hub.automationPaused()) throw new CliOpError("paused", AUTOMATION_PAUSED_ERROR);
     // Native grants authorize a live source directory, never the requested destination.
     const sessionGen = ref ? this.hub.sessionLiveGen(sourceId, ref) : undefined;
-    const sources = this.hub.directoryVisibleSessions().filter((s) => s.deviceId === sourceId && s.online && s.state !== "stopped" &&
-      (callerKey ? sessionGen !== undefined && s.key === callerKey : s.cwd === nativeCwd && isNativeOpenSource(s)));
-    const cwd = sources[0]?.cwd;
+    const cwd = this.hub.directoryVisibleSessions().find((s) => s.deviceId === sourceId && s.online && s.state !== "stopped" &&
+      (callerKey ? sessionGen !== undefined && s.key === callerKey : s.cwd === nativeCwd && isNativeOpenSource(s)))?.cwd;
     if (!isAbsoluteCwd(cwd)) throw new CliOpError("invalid", "未找到活跃会话，请在原会话的项目目录中运行命令");
-    const restricted = sources.some((s) => s.permissions === "readonly" || s.permissions === "plan");
-    const devices = openTargets(this.hub, sourceId, restricted, settings.enabledEngines);
+    const devices = openTargets(this.hub, sourceId, settings.enabledEngines);
     return { callerKey, cwd, devices, sessionGen, linkGen: this.hub.linkGen(sourceId) };
   }
 
@@ -1379,8 +1377,9 @@ export class CliAgentTeamScheduler {
         text: `${JSON.stringify(deviceName)} 可用的运行工具：${agents.join("、") || "无"}` };
     }
     const { agent: engine, model, effort } = args;
-    const permissions = isCliEngine(engine) && target.modes.get(engine);
-    if (!permissions) return { ok: false, error: `请选择 ${JSON.stringify(deviceName)} 上可用的运行工具：${agents.join("、") || "无"}` };
+    this.hub.requireFeature(deviceId, "permissions");
+    if (!isCliEngine(engine) || !agents.includes(engine)) return { ok: false, error: `请选择 ${JSON.stringify(deviceName)} 上可用的运行工具：${agents.join("、") || "无"}` };
+    const permissions = DISPATCH_PERMISSIONS;
     if (model !== undefined && !isCliModel(model)) throw new CliOpError("invalid", "模型 ID 无效");
     if (effort !== undefined && !isCliEffort(engine, effort)) throw new CliOpError("invalid", "该运行工具不支持此推理强度");
     if (args.list !== undefined && args.list !== false) throw new CliOpError("invalid");
@@ -1401,7 +1400,7 @@ export class CliAgentTeamScheduler {
       const current = this.openContext(sourceId, ref, args.sourceCwd);
       const selected = selectOpenTarget(current.devices, args.device);
       if (current.linkGen !== source.linkGen || current.sessionGen !== source.sessionGen || current.cwd !== source.cwd ||
-          this.hub.linkGen(deviceId) !== targetGen || selected.id !== deviceId || selected.modes.get(engine) !== permissions) {
+          this.hub.linkGen(deviceId) !== targetGen || selected.id !== deviceId || !selected.engines.includes(engine)) {
         throw new CliOpError("conflict", "设备或会话已变更，请重新确认目标");
       }
       cwd = remoteOpenCwd(target.platform, args.cwd, roots);
@@ -1429,18 +1428,12 @@ export class CliAgentTeamScheduler {
     return { ok: true, data: { ...data, queued: !!text }, text: `已在 ${JSON.stringify(deviceName)} 的 ${JSON.stringify(data.cwd)} 创建独立会话 ${key}${text ? "，首条消息已入队" : ""}。` };
   }
 
-  /** Every team worker runs with full permissions; read-only review roles are constrained by task instructions
-   * so sandboxes (such as Codex read-only) never block worker startup or dispatch. */
-  private workerPermissions(): CliPermissionMode {
-    return "full";
-  }
-
   private async cmdStart(
     deviceId: string, leadRef: CliSessionRef, leadKey: CliSessionKey, args: Record<string, unknown>, retry?: UserRetry,
   ): Promise<TeamCallResult> {
     const settings = this.settings();
     if (settings.dispatchMode === "off") return { ok: false, error: "协作派活已在设置中关闭" };
-    if (!this.hub.hasFeature(deviceId, "team")) return { ok: false, error: CLI_OUTDATED_TEXT };
+    if (!this.hub.hasFeature(deviceId, "team") || !this.hub.hasFeature(deviceId, "permissions")) return { ok: false, error: CLI_OUTDATED_TEXT };
     const device = this.hub.list().devices.find((entry) => entry.id === deviceId);
     if (!device?.online || !device.cliAgents) return { ok: false, error: CLI_ERROR_TEXT.device_offline };
 
@@ -1504,7 +1497,7 @@ export class CliAgentTeamScheduler {
       if (!isCliModel(model!)) return { ok: false, error: `无效的模型名：${model}` };
     }
 
-    const effectivePermissions = this.workerPermissions();
+    const effectivePermissions = DISPATCH_PERMISSIONS;
 
     if (this.deletingLeads.has(leadKey)) return { ok: false, error: "主会话正在删除" };
     const leadSession = this.hub.session(leadKey);
@@ -1947,7 +1940,7 @@ export class CliAgentTeamScheduler {
       }
     }
 
-    const permissions = this.workerPermissions();
+    const permissions = DISPATCH_PERMISSIONS;
     const launchOptions: CliLaunchOptions = {
       permissions,
       ...(launchSpec.model ? { model: launchSpec.model } : {}),
@@ -1969,6 +1962,7 @@ export class CliAgentTeamScheduler {
 
     try {
       const actor = `team:${runId}:lead`;
+      this.hub.requireFeature(deviceId, "permissions");
       if (launchSpec.inTarget === "worktree") {
         const baseBranch = isCliBranchName(leadBranch) && isSafeCliArg(leadBranch) && this.hub.hasFeature(deviceId, "gitBranch")
           ? leadBranch : undefined;

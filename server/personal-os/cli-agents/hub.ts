@@ -317,6 +317,7 @@ function privateImageItem(item: CliItem): CliItem {
 /** Scope row in `cli_agent_supervision` holding the workspace-wide automation pause toggle (no schema migration). */
 export const AUTOMATION_PAUSE_SCOPE = "__pause__";
 export const AUTOMATION_PAUSED_ERROR = "用户已暂停所有自动派活，请等用户恢复";
+export const DISPATCH_PERMISSIONS = "full";
 
 /** Reports back to a lead are not assignments and remain deliverable during a pause. */
 export function isTeamAssignment(actor: string): boolean {
