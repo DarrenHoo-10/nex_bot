@@ -338,7 +338,7 @@ export interface CliTurnInfo {
 }
 
 export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
-  | { kind: "user"; id: string; ts: number; seq?: number; text: string; images?: string[]; queued?: boolean; queuedByUser?: boolean }
+  | { kind: "user"; id: string; ts: number; seq?: number; text: string; pasteRanges?: CliPasteRange[]; images?: string[]; queued?: boolean; queuedByUser?: boolean }
   | { kind: "assistant"; id: string; ts: number; seq?: number; text: string; replyPhase?: "commentary" | "final" | "artifact" }
   | { kind: "thinking"; id: string; ts: number; seq?: number; text: string }
   | {
@@ -1615,6 +1615,7 @@ export interface CliQueueEntryView {
   delivery?: CliDeliveryAction;
   seq: number;
   text: string;
+  pasteRanges?: CliPasteRange[];
   status: CliQueueStatus;
   version: number;
   createdAt: number;
@@ -2034,6 +2035,7 @@ function itemBody(o: Rec): CliItem {
         ts,
         seq,
         text: str(o.text, ITEM_TEXT_MAX),
+        pasteRanges: parseCliPasteRanges(o.text, o.pasteRanges),
         images,
         queued: optBool(o, "queued"),
         queuedByUser: optBool(o, "queuedByUser"),
@@ -2192,6 +2194,7 @@ function queueEntry(value: unknown): CliQueueEntryView {
     id: str(o.id, 128, 1),
     seq: int(o.seq, 0, COUNTER_MAX),
     text: str(o.text, MAX_SEND_TEXT),
+    pasteRanges: parseCliPasteRanges(o.text, o.pasteRanges),
     clientMessageId: optStr(o, "clientMessageId", 128, 1),
     delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY_ACTIONS) : undefined,
     command: present(o, "command") ? oneOf(o.command, ["compact"] as const) : undefined,
@@ -3383,6 +3386,43 @@ export function unwrapPastedContent(text: string): string {
   if (!text.includes("pasted_content")) return text;
   const unwrapped = text.replace(PASTED_CONTENT_TAG, "");
   return unwrapped === text ? text : unwrapped.trim();
+}
+
+/** UTF-16 offsets into the unmodified message, before parsing media or annotations. */
+export interface CliPasteRange { start: number; length: number }
+
+export function parseCliPasteRanges(text: unknown, value: unknown): CliPasteRange[] | undefined {
+  if (typeof text !== "string" || !Array.isArray(value) || !value.length || value.length > 200) return;
+  const ranges: CliPasteRange[] = [];
+  let end = 0;
+  const splitsPair = (at: number) => at > 0 && at < text.length &&
+    text.charCodeAt(at - 1) >= 0xd800 && text.charCodeAt(at - 1) <= 0xdbff &&
+    text.charCodeAt(at) >= 0xdc00 && text.charCodeAt(at) <= 0xdfff;
+  for (const row of value) {
+    if (!row || !Number.isSafeInteger(row.start) || !Number.isSafeInteger(row.length)) return;
+    const { start, length } = row as CliPasteRange;
+    if (start < end || length < 1 || start + length > text.length || splitsPair(start) || splitsPair(start + length)) return;
+    ranges.push({ start, length });
+    end = start + length;
+  }
+  return ranges;
+}
+
+export function splitCliPastes(text: string, ranges?: CliPasteRange[]): { text: string; pastes: string[] } {
+  const valid = parseCliPasteRanges(text, ranges);
+  if (!valid) return { text, pastes: [] };
+  const pastes: string[] = [];
+  const parts: string[] = [];
+  let end = 0;
+  for (const { start, length } of valid) {
+    const part = text.slice(end, start).trim();
+    if (part) parts.push(part);
+    end = start + length;
+    pastes.push(text.slice(start, end));
+  }
+  const rest = text.slice(end).trim();
+  if (rest) parts.push(rest);
+  return { text: parts.join("\n\n"), pastes };
 }
 
 export type CliUserInlineSegment =

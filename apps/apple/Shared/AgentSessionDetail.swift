@@ -311,6 +311,7 @@ private enum AgentSidePaneMode: Hashable {
 struct AgentPendingSend: Identifiable, Equatable {
     let id: UUID
     var text: String
+    var pasteRanges: [CliPasteRange]?
     var localImages: [CliImageUpload]
     var uploading: Bool
     var queueSubmission: Bool
@@ -337,6 +338,7 @@ struct AgentPendingSend: Identifiable, Equatable {
     init(
         id: UUID = UUID(),
         text: String,
+        pasteRanges: [CliPasteRange]? = nil,
         localImages: [CliImageUpload] = [],
         uploading: Bool = false,
         queueSubmission: Bool = false,
@@ -354,6 +356,7 @@ struct AgentPendingSend: Identifiable, Equatable {
     ) {
         self.id = id
         self.text = text
+        self.pasteRanges = pasteRanges
         self.localImages = localImages
         self.uploading = uploading
         self.queueSubmission = queueSubmission
@@ -762,6 +765,7 @@ struct AgentFailedSubmission: Equatable, Identifiable {
     let images: [CliImageUpload]
     let files: [CliFileUpload]
     let textCards: [PastedTextCard]
+    var pasteRanges: [CliPasteRange]? = nil
     let notes: [CliNote]
     let goal: String?
     let preserveWhitespace: Bool
@@ -4242,7 +4246,7 @@ struct AgentGuide: Equatable {
             let echo = items.first { $0.kind == .user && !history.contains($0.id) && !guide.known.contains($0.id) && !echoes.contains($0.id)
                 && !$0.id.hasPrefix("pending:") && CliQueuedEntry.echoText($0.text) == text }
             if let echo { echoes.insert(echo.id) }
-            var row = echo ?? CliItem(id: "guide:" + guide.id, ts: guide.at, kind: .user, text: guide.text)
+            var row = echo ?? CliItem(id: "guide:" + guide.id, ts: guide.at, kind: .user, text: guide.text, pasteRanges: guide.entry.pasteRanges)
             row.id = "guide:" + guide.id
             row.ts = guide.at
             row.queued = false
@@ -4461,7 +4465,7 @@ struct AgentGuide: Equatable {
                 consumedInlineUsers.insert(matched)
             }
             if eval.showInline {
-                let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text)
+                let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text, pasteRanges: entry.pasteRanges)
                 timeline.insert(synthetic, at: entry.insertIndex(in: timeline, currentEpoch: t.epoch) ?? timeline.count)
             }
         }
@@ -5337,8 +5341,8 @@ private struct AgentTranscript: View {
                     }
                 }
             }
-            if let echo { AgentEchoBubble(text: echo.text, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-            ForEach(sent) { AgentEchoBubble(text: $0.text, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+            if let echo { AgentEchoBubble(text: echo.text, pasteRanges: echo.pasteRanges, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+            ForEach(sent) { AgentEchoBubble(text: $0.text, pasteRanges: $0.pasteRanges, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             if progressBefore == nil { progress }
             Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
         }
@@ -5589,7 +5593,7 @@ private struct AgentTranscript: View {
         let load = model.downloadImage
         let loadOriginal = model.downloadOriginalImage
 
-        func appendImages(messageID: String, text: String, localImages: [CliImageUpload] = []) {
+        func appendImages(messageID: String, text: String, pasteRanges: [CliPasteRange]? = nil, localImages: [CliImageUpload] = []) {
             for local in localImages where !local.isVideo {
                 let localPath = local.id.uuidString
                 let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && localPath == clickedPath
@@ -5604,7 +5608,7 @@ private struct AgentTranscript: View {
                     load: { _ in bytes }
                 ))
             }
-            let (_, images) = AgentImageMessage.contents(of: text)
+            let (_, images) = AgentImageMessage.contents(of: CliPasteRange.split(text, ranges: pasteRanges).text)
             for item in images where !ChatAttachment.isVideoFileName(item.name) {
                 let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && item.path == clickedPath
                 if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
@@ -5622,13 +5626,13 @@ private struct AgentTranscript: View {
 
         for row in displayList {
             if let queued = row.queuedMessage {
-                appendImages(messageID: "queue:\(queued.id)", text: queued.text, localImages: queued.localImages)
+                appendImages(messageID: "queue:\(queued.id)", text: queued.text, pasteRanges: queued.pasteRanges, localImages: queued.localImages)
             }
             if let block = row.block {
                 switch block {
                 case .user(let item):
                     if CliTeamCard.parse(item.text) == nil {
-                        appendImages(messageID: item.id, text: item.userMessageText)
+                        appendImages(messageID: item.id, text: item.userMessageText, pasteRanges: item.pasteRanges)
                     }
                 case .assistant(let item):
                     if CliTeamCard.parse(item.text) == nil {
@@ -5640,10 +5644,10 @@ private struct AgentTranscript: View {
             }
         }
         if let echo {
-            appendImages(messageID: "echo", text: echo.text, localImages: echo.localImages)
+            appendImages(messageID: "echo", text: echo.text, pasteRanges: echo.pasteRanges, localImages: echo.localImages)
         }
         for pendingItem in sent {
-            appendImages(messageID: "sent:\(pendingItem.id.uuidString)", text: pendingItem.text, localImages: pendingItem.localImages)
+            appendImages(messageID: "sent:\(pendingItem.id.uuidString)", text: pendingItem.text, pasteRanges: pendingItem.pasteRanges, localImages: pendingItem.localImages)
         }
 
         if galleryItems.isEmpty {
@@ -6059,12 +6063,12 @@ private struct AgentBlockView: View, Equatable {
     var body: some View {
         switch block {
         case .user(let item):
-            if let teamCard = CliTeamCard.parse(item.text) {
+            if item.pasteRanges == nil, let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
             } else {
                 let sent = !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:")
                 let text = item.userMessageText
-                let bubble = AgentImageMessage(text: text, linkSentFiles: sent, messageID: item.id, load: loadImage,
+                let bubble = AgentImageMessage(text: text, pasteRanges: item.pasteRanges, linkSentFiles: sent, messageID: item.id, load: loadImage,
                                                loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                     .environment(\.agentAnnotationMessageID, item.id)
                 HStack {
@@ -8572,7 +8576,7 @@ private struct AgentComposer: View {
         )
     }
 
-    private var composedText: String {
+    private var composedText: (String, [CliPasteRange]?) {
         let trimmedGoal = goal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var parts: [String] = []
         if let prefix = skillPrefix() {
@@ -8581,13 +8585,14 @@ private struct AgentComposer: View {
         if !trimmedGoal.isEmpty { parts.append("当前目标：" + trimmedGoal) }
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { parts.append(textCards.isEmpty ? trimmed : draft) }
+        let ranges = PastedTextCard.ranges(after: parts, cards: textCards)
         for card in textCards {
             parts.append(card.text)
         }
         for n in notes {
             parts.append("引用「\(n.quote)」\n注释：\(n.body)")
         }
-        return parts.joined(separator: "\n\n")
+        return (parts.joined(separator: "\n\n"), ranges)
     }
 
     private func markProgrammaticDraftInsert() {
@@ -10151,6 +10156,7 @@ private struct AgentComposer: View {
         clientMessageId: String? = nil,
         requestId: String? = nil,
         preserveWhitespace: Bool = false,
+        pasteRanges: [CliPasteRange]? = nil,
         claudeSettings: CliClaudeSettings? = nil
     ) async throws -> CliSendResult? {
         let payload = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -10158,7 +10164,7 @@ private struct AgentComposer: View {
         guard payload.utf8.count <= CoreClient.cliMaxSendBytes else {
             throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large")
         }
-        return try await client.cliSend(key: key, text: payload, clientMessageId: clientMessageId, requestId: requestId, claudeSettings: claudeSettings)
+        return try await client.cliSend(key: key, text: payload, clientMessageId: clientMessageId, requestId: requestId, claudeSettings: claudeSettings, pasteRanges: pasteRanges)
     }
 
     private static func storeDrafts(
@@ -10546,7 +10552,7 @@ private struct AgentComposer: View {
         let rawDraft = draft
         let originalEditedAt = AgentDrafts.editedAt[sourceKey] ?? (rawDraft.isEmpty ? nil : Date())
         let submittedSkill = skill
-        let submittedBody = composedText
+        let (submittedBody, pasteRanges) = composedText
         guard submittedBody.utf8.count <= CoreClient.cliMaxSendBytes else {
             setSessionError("内容和附件内容超过可发送长度", for: sourceKey)
             return
@@ -10573,7 +10579,7 @@ private struct AgentComposer: View {
             && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || hasActiveDirect)
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
-        let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages)]
+        let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages, preserveWhitespace: preserveWS)]
             + submittedFiles.map { "附件：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
         let entryUUID = UUID()
@@ -10590,6 +10596,7 @@ private struct AgentComposer: View {
         let entry = AgentPendingSend(
             id: entryUUID,
             text: preview,
+            pasteRanges: pasteRanges,
             localImages: submittedImages.filter { !$0.isVideo },
             uploading: !submittedImages.isEmpty || !submittedFiles.isEmpty,
             queueSubmission: queued,
@@ -10708,6 +10715,7 @@ private struct AgentComposer: View {
         let entry = AgentPendingSend(
             id: entryUUID,
             text: hasCachedUpload ? (resolvedMessage ?? failed.preview) : failed.preview,
+            pasteRanges: failed.pasteRanges,
             localImages: hasCachedUpload ? [] : failed.images.filter { !$0.isVideo },
             uploading: !hasCachedUpload && (!failed.images.isEmpty || !failed.files.isEmpty),
             queueSubmission: queued,
@@ -11202,7 +11210,7 @@ private struct AgentComposer: View {
                     text: message,
                     clientMessageId: attempt.clientMessageId,
                     requestId: attempt.requestId,
-                    claudeSettings: claudeSettings
+                    claudeSettings: claudeSettings, pasteRanges: entry.pasteRanges
                 )
             case .workbenchSend:
                 let shape = AgentSendRequestShape(key: targetKey, queued: false, message: message, claudeSettings: claudeSettings)
@@ -11219,6 +11227,7 @@ private struct AgentComposer: View {
                     clientMessageId: attempt.clientMessageId,
                     requestId: attempt.requestId,
                     preserveWhitespace: attempt.preserveWhitespace,
+                    pasteRanges: entry.pasteRanges,
                     claudeSettings: claudeSettings
                 )
             case .direct:
@@ -11232,7 +11241,8 @@ private struct AgentComposer: View {
                     text: message,
                     clientMessageId: nil,
                     requestId: nil,
-                    preserveWhitespace: attempt.preserveWhitespace
+                    preserveWhitespace: attempt.preserveWhitespace,
+                    pasteRanges: entry.pasteRanges
                 )
             }
             guard isAttemptAlive() else { return }
@@ -11378,6 +11388,7 @@ private struct AgentComposer: View {
                 images: attempt.images,
                 files: attempt.files,
                 textCards: attempt.textCards,
+                pasteRanges: entry.pasteRanges,
                 notes: attempt.notes,
                 goal: attempt.goal,
                 preserveWhitespace: attempt.preserveWhitespace,

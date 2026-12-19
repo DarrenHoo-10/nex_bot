@@ -25,6 +25,7 @@ import {
   isCliEngine,
   isCliModel,
   parseClaudeSettings,
+  parseCliPasteRanges,
   parseCliAccountUpsertInput,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
@@ -1431,6 +1432,8 @@ export class CliAgentRoutes {
     const text = data.text;
     if (!key || typeof text !== "string" || text.length < 1) return cliErrorResult("invalid");
     if (text.length > MAX_SEND_TEXT || utf8ByteLength(text) > MAX_SEND_TEXT) return cliErrorResult("too_large");
+    const pasteRanges = parseCliPasteRanges(text, data.pasteRanges);
+    if (data.pasteRanges !== undefined && !pasteRanges) return cliErrorResult("invalid");
     // The audit row records how much was sent, never the text itself.
     this.store.audit("cli.send", "cli_session", key, { sessionId: request.sessionId, length: text.length });
     this.extras.teams?.recordUserInput(key);
@@ -1452,6 +1455,7 @@ export class CliAgentRoutes {
       if (attachments !== undefined && (!Array.isArray(attachments) || attachments.length > 20 || attachments.some((entry) => typeof entry !== "string" || entry.length > 4096))) return cliErrorResult("invalid");
       const result = await workbench.submit(request.sessionId, key, {
         text,
+        pasteRanges,
         delivery,
         clientMessageId,
         requestId,
@@ -1467,6 +1471,7 @@ export class CliAgentRoutes {
     if (!contract && workbench?.hasPendingHandoff(key)) {
       const result = await workbench.submit(request.sessionId, key, {
         text,
+        pasteRanges,
         delivery: "send",
         clientMessageId: randomUUID(),
         requestId: randomUUID(),
@@ -1477,7 +1482,7 @@ export class CliAgentRoutes {
     const legacyTargetKey = workbench?.activeSessionKeyFor(key) ?? key;
     const deviceId = parseCliKey(legacyTargetKey)!.deviceId;
     this.extras.images?.publish(text, deviceId);
-    const result = await this.hub.send(request.sessionId, legacyTargetKey, this.extras.images?.delivery(text, deviceId) ?? text);
+    const result = await this.hub.send(request.sessionId, legacyTargetKey, this.extras.images?.delivery(text, deviceId) ?? text, pasteRanges && { text, pasteRanges });
     this.touchWorktreeForSession(legacyTargetKey);
     return {
       status: 200,

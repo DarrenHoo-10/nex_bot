@@ -11,7 +11,7 @@ import { terminalLabels } from "./terminal-i18n";
 import { useSessionView, type SessionView } from "./session-view";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { CLI_OUTDATED_TEXT, isHiddenQueueCommand, type ClaudeSessionSettings, canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_OUTDATED_TEXT, isHiddenQueueCommand, type ClaudeSessionSettings, canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
 import { isLaunchKey } from "./launch-key";
 import { CliApiError, cliErrorText, compactSession, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry, type SendRetry } from "./api";
 import { useReview } from "./WorkbenchReview";
@@ -352,7 +352,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const compactClaimed = compactEntry?.status === "claimed";
   const compactPaused = (compactEntry?.status === "uncertain" && queue?.pauseReason === "uncertain") ||
     (compactEntry?.status === "failed" && queue?.pauseReason === "failed" && !queue.entries.some(isVisibleQueueEntry));
-  const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number; previousIds: ReadonlySet<string> }>>([]);
+  const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; pasteRanges?: CliPasteRange[]; createdAt: number; previousIds: ReadonlySet<string> }>>([]);
   const effectiveQueue = useMemo<CliQueue | null>(() => {
     if (!optimisticQueue.length) return queue;
     const realEntries = queue?.entries ?? [];
@@ -373,6 +373,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         delivery: "queue",
         seq: (realEntries.at(-1)?.seq ?? 0) + idx + 1,
         text: entry.text,
+        pasteRanges: entry.pasteRanges,
         status: "pending",
         version: 0,
         createdAt: entry.createdAt,
@@ -444,7 +445,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     if (!entry) return;
     const at = Date.now();
     const currentItems = itemsRef.current;
-    const guide = { id, text: entry.text, at, known: new Set(currentItems.map(item => item.id)),
+    const guide = { id, text: entry.text, pasteRanges: entry.pasteRanges, at, known: new Set(currentItems.map(item => item.id)),
       tail: guideTail(currentItems, id, at, guides) };
     setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
@@ -585,7 +586,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     [visibleEchoes, guidedSet, uploadPreview],
   );
 
-  async function send(text:string, delivery?:"send"|"queue"|"steer", retry?: SendRetry) {
+  async function send(text:string, delivery?:"send"|"queue"|"steer", retry?: SendRetry, pasteRanges = retry?.options.pasteRanges) {
     dismissLapsed();
     setStreamSuggestion(null);
     const known = new Set(itemsRef.current.map((item) => item.id));
@@ -599,8 +600,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
       // The stream and HTTP receipt may arrive in either order; place directly in the tray without flashing in the transcript.
       const tempId = echoId;
       const previousIds = new Set(queue?.entries.map(entry => entry.id));
-      setOptimisticQueue(list => [...list, { tempId, text, createdAt: Date.now(), previousIds }]);
-      try { return await deliver(text, known, "queue", echoId, retry, tempId); }
+      setOptimisticQueue(list => [...list, { tempId, text, pasteRanges, createdAt: Date.now(), previousIds }]);
+      try { return await deliver(text, known, "queue", echoId, retry, pasteRanges, tempId); }
       catch (cause) {
         setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== tempId));
         throw cause;
@@ -609,13 +610,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     if (!localId) setScrollPinNonce(n => n + 1);
     noteTurnSend();
     // the message and the dots show before any request leaves
-    setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
+    setEchoes((list) => [...list, { id: echoId, text, pasteRanges, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
-    try { return await deliver(text, known, delivery, echoId, retry); }
+    try { return await deliver(text, known, delivery, echoId, retry, pasteRanges); }
     catch (cause) { dropPending(echoId); setAwaiting(current => current?.known === known ? null : current); throw cause; }
   }
 
-  async function deliver(text:string, known:ReadonlySet<string>, delivery:"send"|"queue"|"steer"|undefined, echoId:string, retry?:SendRetry, optimisticQueueId?:string) {
+  async function deliver(text:string, known:ReadonlySet<string>, delivery:"send"|"queue"|"steer"|undefined, echoId:string, retry?:SendRetry, pasteRanges?: CliPasteRange[], optimisticQueueId?:string) {
     // Let the device report the actual failure. A workbench send could instead
     // park this message in the outbox when the device or channel is unavailable.
     const direct = !review && session.state !== "stopped" && composerMode(shown).kind === "blocked";
@@ -666,7 +667,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     if(review&&details?.quote&&!details.quoteSent){
       result=await review.run("quoted-send",key,{text});
     } else {
-      result=await sendMessage(retry?.key ?? key, text, retry?.options ?? (direct ? undefined : {
+      result=await sendMessage(retry?.key ?? key, text, retry?.options ?? (direct ? (pasteRanges ? { pasteRanges } : undefined) : {
+        pasteRanges,
         delivery: delivery ?? "send",
         clientMessageId: echoId,
         requestId: crypto.randomUUID(),
@@ -700,7 +702,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
             const previousIds = new Set(queue?.entries.map(entry => entry.id));
             setOptimisticQueue((list) => list.some((entry) => entry.tempId === echoId || entry.messageId === messageId)
               ? list
-              : [...list, { tempId: echoId, messageId, text, createdAt: Date.now(), previousIds }]);
+              : [...list, { tempId: echoId, messageId, text, pasteRanges, createdAt: Date.now(), previousIds }]);
           }
         }
         const refreshed = refreshQueue();
@@ -714,7 +716,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         // Only a send originally expected to queue needs to start waiting here.
         // A late direct-send receipt must not restart an already finished wait.
         setOptimisticQueue(list => list.filter(entry => entry.tempId !== optimisticQueueId));
-        setEchoes(list => settlePending([...list, { id: echoId, text, at: Date.now(), known }], itemsRef.current));
+        setEchoes(list => settlePending([...list, { id: echoId, text, pasteRanges, at: Date.now(), known }], itemsRef.current));
         setAwaiting({ known, resuming: false });
       } else if (outcome.held) {
         setAwaiting(current => current?.known === known ? null : current);

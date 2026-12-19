@@ -126,6 +126,16 @@ struct PastedTextCard: Identifiable, Equatable, Hashable, Sendable {
     var charCount: Int { text.count }
     var lineCount: Int { max(1, text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count) }
 
+    static func ranges(after prefix: [String], cards: [PastedTextCard]) -> [CliPasteRange]? {
+        guard !cards.isEmpty else { return nil }
+        var start = prefix.reduce(0) { $0 + $1.utf16.count + 2 }
+        return cards.map { card in
+            let length = card.text.utf16.count
+            defer { start += length + 2 }
+            return CliPasteRange(start: start, length: length)
+        }
+    }
+
     /// Combines typed draft text with the full original text of all pasted cards (preserving newlines and indentation).
     static func combine(draft: String, cards: [PastedTextCard]) -> String {
         guard !cards.isEmpty else { return draft }

@@ -2,7 +2,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ComponentProps } from "react";
 import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
-import { parseSentAnnotations, unwrapPastedContent } from "../../../shared/cli-agents";
+import { parseSentAnnotations, splitCliPastes, unwrapPastedContent } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { extractRestoredAttachments, type RestoredAttachment } from "./composer-additions";
 import { UserMessageContent } from "./UserMessageContent";
@@ -58,8 +58,9 @@ function QueueIcon({ size = 15 }: { size?: number }) {
 }
 
 /** Single-line readable summary of a queued message (unwrapping pasted cards, annotations, and media URLs). */
-export function queuePreviewText(raw: string): string {
-  const unwrapped = unwrapPastedContent(raw);
+export function queuePreviewText(raw: string, pasteRanges?: CliQueueEntry["pasteRanges"]): string {
+  const { text, pastes } = splitCliPastes(raw, pasteRanges);
+  const unwrapped = unwrapPastedContent(text);
   const { text: mediaText, images } = parseMessageMedia(unwrapped, true);
   const caption = images.length ? mediaText : unwrapped;
   const { text: bodyText, annotations } = caption ? parseSentAnnotations(caption) : { text: "", annotations: [] };
@@ -72,6 +73,7 @@ export function queuePreviewText(raw: string): string {
   }
   const cleanText = (annotations.length ? bodyText : caption).replace(/\s+/g, " ").trim();
   if (cleanText) parts.push(cleanText);
+  if (pastes.length) parts.push(`${pastes.length} 段粘贴文本`);
   if (annotations.length) parts.push(`${annotations.length} 条注释`);
   return parts.join(" ") || raw.replace(/\s+/g, " ").trim();
 }
@@ -90,7 +92,7 @@ export function QueuedMessage({ entry }: QueuedMessageProps) {
   if (entry.status === "withdrawn") return null;
   return (
     <article className="na-queue-delivered cli-msg is-user" data-testid={entry.version === 0 ? "cli-user-echo" : undefined}>
-      <UserMessageContent text={entry.text} messageKey={`queue:${entry.id}`} />
+      <UserMessageContent text={entry.text} pasteRanges={entry.pasteRanges} messageKey={`queue:${entry.id}`} />
     </article>
   );
 }
@@ -280,7 +282,7 @@ function QueueTrayRow({
 
   if (!editing && entry.status === "withdrawn") return null;
 
-  const preview = queuePreviewText(entry.text);
+  const preview = queuePreviewText(entry.text, entry.pasteRanges);
   const draftText = draft ? composeDraftText(draft) : "";
   const showStatusBadge = entry.status !== "pending" && !terminal;
   const warning = entry.status === "uncertain" || entry.status === "failed";

@@ -12,7 +12,7 @@ export interface MessageSelection {
   edit?: { text: string; turnId?: string; ts: number; epoch: number };
 }
 
-function CopyMessage({ text, draft = false }: { text: string; draft?: boolean }) {
+export function CopyMessage({ text, draft = false }: { text: string; draft?: boolean }) {
   const { state, copy } = useCopyFeedback(text);
   const Icon = state === "copied" ? Check : state === "failed" ? X : Copy;
   const label = state === "copied" ? "已复制" : state === "failed" ? "复制失败" : draft ? "复制草稿" : "复制";
@@ -21,12 +21,16 @@ function CopyMessage({ text, draft = false }: { text: string; draft?: boolean })
   </button>;
 }
 
+export function EditMessageButton({ onEdit }: { onEdit(): void }) {
+  return <button type="button" className="na-sent-icon" aria-label="编辑并重新生成" title="编辑并重新生成" onClick={onEdit}>
+    <RotateCcw size={16} strokeWidth={1.7} aria-hidden="true"/>
+  </button>;
+}
+
 export function SentMessageActions({ text, onEdit }: { text: string; onEdit?: () => void }) {
   return <div className="na-sent-actions">
     <CopyMessage text={unwrapPastedContent(text)}/>
-    {onEdit && <button type="button" className="na-sent-icon" aria-label="编辑并重新生成" title="编辑并重新生成" onClick={onEdit}>
-      <RotateCcw size={16} strokeWidth={1.7} aria-hidden="true"/>
-    </button>}
+    {onEdit && <EditMessageButton onEdit={onEdit}/>}
   </div>;
 }
 

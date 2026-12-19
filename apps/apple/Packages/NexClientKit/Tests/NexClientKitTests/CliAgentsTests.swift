@@ -25,6 +25,17 @@ func cliRequest(_ id: String = "r1", key: String = "d1:claude:s1", kind: CliRequ
 }
 
 final class CliAgentsTests: XCTestCase {
+    func testSentPasteRangesRoundTripAndSplitBeforeAnnotations() throws {
+        let text = "🙂\n\n  粘贴\n\n引用「段落」\n注释：检查"
+        let item = try decode(CliItem.self, ["id": "user", "ts": 1, "kind": "user", "text": text,
+                                             "pasteRanges": [["start": 4, "length": 4]]])
+        let cached = try JSONDecoder().decode(CliItem.self, from: JSONEncoder().encode(item))
+        let result = CliPasteRange.split(cached.text, ranges: cached.pasteRanges)
+        XCTAssertEqual(result.pastes, ["  粘贴"])
+        XCTAssertEqual(CliTranscript.parseSentAnnotations(result.text).text, "🙂")
+        XCTAssertEqual(CliPasteRange.split(text, ranges: [.init(start: 1, length: 3)]).text, text)
+    }
+
     func testCommandCatalogKeepsCommandAndSkillInvocationSeparate() throws {
         let old = try JSONDecoder().decode(ChatSkillCatalog.self, from: Data(#"{"skills":[]}"#.utf8))
         XCTAssertNil(old.commands)

@@ -658,6 +658,7 @@ extension EnvironmentValues {
 
 struct AgentImageMessage: View {
     let text: String
+    var pasteRanges: [CliPasteRange]? = nil
     var markdown = false
     var streaming = false
     var linkSentFiles = false
@@ -809,7 +810,8 @@ struct AgentImageMessage: View {
     }
 
     var body: some View {
-        let (caption, images) = Self.contents(of: text)
+        let split = CliPasteRange.split(text, ranges: pasteRanges)
+        let (caption, images) = Self.contents(of: split.text)
         // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
         Group {
             let videos = images.filter { ChatAttachment.isVideoFileName($0.name) }
@@ -838,8 +840,19 @@ struct AgentImageMessage: View {
                         }
                     }
                     photoQueueStrip(for: images, trailing: true)
-                    if !parsedAnn.annotations.isEmpty {
-                        AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
+                    if !split.pastes.isEmpty || !parsedAnn.annotations.isEmpty {
+                        OutlineFlow(spacing: 6, trailing: true) {
+                            if !split.pastes.isEmpty {
+                                AgentSentDetailsPill(symbol: "doc.text", label: "\(split.pastes.count) 段粘贴文本", count: split.pastes.count) { index in
+                                    AgentSentPasteRow(text: split.pastes[index])
+                                }
+                            }
+                            if !parsedAnn.annotations.isEmpty {
+                                AgentSentDetailsPill(symbol: "text.bubble", label: "\(parsedAnn.annotations.count) 条注释", count: parsedAnn.annotations.count) { index in
+                                    AgentSentAnnotationRow(ann: parsedAnn.annotations[index])
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -850,8 +863,62 @@ struct AgentImageMessage: View {
     }
 }
 
-private struct AgentSentAnnotationsPill: View {
-    let annotations: [CliSentAnnotation]
+private struct AgentSentAnnotationRow: View {
+    let ann: CliSentAnnotation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("所选文本:")
+                .font(Theme.font(12))
+                .foregroundStyle(Theme.nexAgentMuted)
+            Text(ann.quote)
+                .font(Theme.font(13.5))
+                .foregroundStyle(Theme.nexAgentInk)
+                .lineLimit(4)
+                .textSelection(.enabled)
+            Text("用户评论:")
+                .font(Theme.font(12))
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.top, 8)
+            Text(ann.body)
+                .font(Theme.font(13.5))
+                .foregroundStyle(Theme.nexAgentInk)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private struct AgentSentPasteRow: View {
+    let text: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Text(verbatim: text)
+                .font(Theme.font(13.5))
+                .foregroundStyle(Theme.nexAgentInk)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                copyAgentText(text)
+                copied = true
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copied ? "已复制" : "复制")
+        }
+    }
+}
+
+private struct AgentSentDetailsPill<Row: View>: View {
+    let symbol: String
+    let label: String
+    let count: Int
+    @ViewBuilder let row: (Int) -> Row
     @State private var open = false
 
     var body: some View {
@@ -859,10 +926,10 @@ private struct AgentSentAnnotationsPill: View {
             open.toggle()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "text.bubble")
+                Image(systemName: symbol)
                     .font(.system(size: 13))
                     .foregroundStyle(Theme.nexAgentMuted)
-                Text("\(annotations.count) 条注释")
+                Text(label)
                     .font(Theme.font(13.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
             }
@@ -875,7 +942,7 @@ private struct AgentSentAnnotationsPill: View {
         .buttonStyle(.plain)
         .popover(isPresented: $open, arrowEdge: .bottom) {
             let rows = VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(annotations.enumerated()), id: \.offset) { index, ann in
+                ForEach(0..<count, id: \.self) { index in
                     if index > 0 {
                         Divider().overlay(Theme.nexAgentBorder)
                     }
@@ -884,25 +951,8 @@ private struct AgentSentAnnotationsPill: View {
                             .font(Theme.font(13, weight: .medium).monospacedDigit())
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(minWidth: 18, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("所选文本:")
-                                .font(Theme.font(12))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                            Text(ann.quote)
-                                .font(Theme.font(13.5))
-                                .foregroundStyle(Theme.nexAgentInk)
-                                .lineLimit(4)
-                                .textSelection(.enabled)
-                            Text("用户评论:")
-                                .font(Theme.font(12))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.top, 8)
-                            Text(ann.body)
-                                .font(Theme.font(13.5))
-                                .foregroundStyle(Theme.nexAgentInk)
-                                .textSelection(.enabled)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        row(index)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)

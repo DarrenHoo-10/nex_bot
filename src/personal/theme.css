@@ -3633,13 +3633,15 @@
     cursor: default;
   }
 
-  .na-sent-annotations {
+  .na-sent-pills {
     position: relative;
+    flex-wrap: wrap;
+    gap: 6px;
     display: inline-flex;
     justify-content: flex-end;
     max-width: 100%;
   }
-  .cli-bubble + .na-sent-annotations {
+  .cli-bubble + .na-sent-pills {
     margin-top: 4px;
   }
   .na-stage .cli-app .cli-msg.is-user .na-sent-notes-pill,

@@ -62,6 +62,7 @@ import {
   type CliGitInfo,
   type CliFileRead,
   type CliItem,
+  type CliPasteRange,
   type CliLaunchOptions,
   type CliModelCatalog,
   type CliContextUsage,
@@ -94,6 +95,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
+import { editedPastes, recordPastes, withRecordedPastes } from "./pastes.ts";
 import { ConversationCache } from "./conversation-cache.ts";
 
 /** What the hub needs from the device gateway. Both throw a CliOpError-like
@@ -608,6 +610,7 @@ export class CliAgentHub {
     this.store.transaction(() => {
       this.store.run("DELETE FROM cli_agent_sessions WHERE device_id=?", deviceId);
       this.store.run("DELETE FROM cli_agent_ops WHERE device_id=?", deviceId);
+      this.store.run("DELETE FROM cli_agent_pastes WHERE substr(session_key,1,?)=?", deviceId.length + 1, deviceId + ":");
       this.store.run("DELETE FROM cli_agent_accounts WHERE device_id=?", deviceId);
       this.store.run("DELETE FROM cli_agent_requests WHERE substr(session_key,1,?)=?", deviceId.length + 1, deviceId + ":");
     });
@@ -1349,7 +1352,10 @@ export class CliAgentHub {
       return CLI_IMAGE_PREFIX + imageId;
     };
     const text = item.text.replace(/(!\[[^\]\n]*\]\()\b(history:\d{1,16}:[a-f0-9]{64})\)/g, (_, prefix: string, locator: string) => prefix + resolve(locator) + ")");
-    if (item.kind === "user" && item.images?.length) return { ...item, text, images: item.images.map(resolve) };
+    if (item.kind === "user") {
+      const resolved = item.images?.length ? { ...item, text, images: item.images.map(resolve) } : { ...item, text };
+      return withRecordedPastes(this.store, key, resolved);
+    }
     return text === item.text ? item : { ...item, text };
   }
 
@@ -2059,6 +2065,7 @@ export class CliAgentHub {
   }
 
   private markOp(opId: string, status: "succeeded" | "failed" | "unknown", errorCode?: string, sessionKey?: CliSessionKey | null) {
+    if (status === "failed") this.store.run("DELETE FROM cli_agent_pastes WHERE op_id=? AND item_id IS NULL", opId);
     if (sessionKey) {
       this.store.run("UPDATE cli_agent_ops SET status=?,error_code=?,session_key=COALESCE(?,session_key),finished_at=? WHERE id=?", status, errorCode ?? null, sessionKey, now(), opId);
     } else {
@@ -2202,9 +2209,9 @@ export class CliAgentHub {
   /** Sends one operation to a device and waits for its answer. A mutating
    * operation is sent once: a timeout or a dropped link ends as `unknown` and
    * is never retried, so a retry can only be the user's decision. */
-  async op<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<CliOpResult[K]> {
+  async op<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown, onOpId?: (opId: string) => void): Promise<CliOpResult[K]> {
     const prepared = await this.prepareSendArgs(actor, deviceId, sessionKey, op, args);
-    const result = await this.beginOp(actor, deviceId, sessionKey, op, prepared.args).promise;
+    const result = await this.beginOp(actor, deviceId, sessionKey, op, prepared.args, onOpId).promise;
     if (prepared.consumedFreshKey) this.freshAutoContextKeys.delete(prepared.consumedFreshKey);
     return result;
   }
@@ -2678,9 +2685,10 @@ export class CliAgentHub {
     return this.op(actor, deviceId, key, "dispatch_checks", { ref, items });
   }
 
-  send(actor: string, key: string, text: string) {
+  send(actor: string, key: string, text: string, paste?: { text: string; pasteRanges: CliPasteRange[] }) {
     const parsed = this.requireKey(key);
-    return this.op(actor, parsed.deviceId, key, "send", { ref: parsed.ref, text });
+    return this.op(actor, parsed.deviceId, key, "send", { ref: parsed.ref, text },
+      paste ? opId => recordPastes(this.store, key, opId, paste.text, paste.pasteRanges) : undefined);
   }
 
   interrupt(actor: string, key: string) {
@@ -2774,6 +2782,13 @@ export class CliAgentHub {
   private cachedItem(key: string, itemId: string) {
     return this.store.get(`SELECT body,seq,ts,rowid,1 AS compact FROM cli_agent_conversation WHERE session_key=? AND item_id=?
       UNION ALL SELECT body,seq,ts,rowid,0 AS compact FROM cli_agent_items WHERE session_key=? AND item_id=? LIMIT 1`, key, itemId, key, itemId);
+  }
+
+  revisedPastes(key: string, itemId: string, text: string) {
+    const row = this.cachedItem(key, itemId);
+    if (!row) return;
+    const item = this.decodeCachedItem(row.body);
+    if (item.kind === "user") return editedPastes(item.text, item.pasteRanges, text);
   }
 
   cachedReply(key: string, itemId: string): Extract<CliItem, { kind: "assistant" }> | undefined {

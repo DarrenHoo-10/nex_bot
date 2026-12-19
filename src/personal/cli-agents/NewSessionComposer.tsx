@@ -15,6 +15,7 @@ import {
   type CliGitBranches,
   type CliNamedWorktree,
   type CliPermissionMode,
+  type CliPasteRange,
   type CliSessionKey,
   type CliSessionView,
 } from "../../../shared/cli-agents";
@@ -264,14 +265,14 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     ...(activeAccount ? { accountId: activeAccount.id } : {}),
   }), [draftKey, deviceId, engine, launchCwd, device?.online, activeAccount]);
 
-  const start = (message: string, files: File[], preserveWhitespace?: boolean) => {
+  const start = (message: string, files: File[], preserveWhitespace?: boolean, pasteRanges?: CliPasteRange[]) => {
     if (!dir || !ready) return;
     if (canChoosePermissions && selectedPermissions) saveNewSessionPermission(engine, selectedPermissions);
     const trimmedWorktreeName = newWorktreeName.trim();
     onLaunch({
       deviceId, engine, cwd: launchCwd, repoRoot: selectedNamed?.repoRoot ?? gitRoot,
       ...(activeAccount ? { accountId: activeAccount.id } : {}),
-      message, ...(preserveWhitespace ? { preserveWhitespace: true } : {}), files, attach: features.includes("attach"),
+      message, ...(preserveWhitespace ? { preserveWhitespace: true, pasteRanges } : {}), files, attach: features.includes("attach"),
       ...(dir.create && !selectedNamed && !creatingNewWorktree ? { createDir: true } : {}),
       ...(creatingNewWorktree
         ? {
@@ -296,7 +297,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const startRef = useRef(start);
   startRef.current = start;
   const starter = useMemo<ComposerStarter>(
-    () => ({ ready, onStart: (message, files, preserveWhitespace) => startRef.current(message, files, preserveWhitespace) }),
+    () => ({ ready, onStart: (message, files, preserveWhitespace, pasteRanges) => startRef.current(message, files, preserveWhitespace, pasteRanges) }),
     [ready],
   );
 

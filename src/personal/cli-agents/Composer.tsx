@@ -4,7 +4,7 @@ import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
-import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendResult, type SendRetry } from "./api";
 import { localCacheScope } from "../local-content-cache";
@@ -25,7 +25,6 @@ import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
 import {
-  combineTextAndPasteCards,
   createPastedTextCard,
   exceedsPasteBodyLimit,
   hasClipboardFiles,
@@ -204,7 +203,7 @@ export interface ComposerStarter {
   /** the folder, CLI and computer are set */
   ready: boolean;
   /** `text` already carries the goal, skill and notes; files go up once the session runs */
-  onStart(text: string, files: File[], preserveWhitespace?: boolean): void;
+  onStart(text: string, files: File[], preserveWhitespace?: boolean, pasteRanges?: CliPasteRange[]): void;
 }
 
 /** Biggest attachment the computer accepts. */
@@ -231,7 +230,7 @@ export interface ComposerProps {
   notes?:Note[];
   onNotes?(notes:Note[]):void;
   session: CliSessionView;
-  onSend(text: string, delivery?: "send"|"queue"|"steer", retry?: SendRetry): Promise<unknown>;
+  onSend(text: string, delivery?: "send"|"queue"|"steer", retry?: SendRetry, pasteRanges?: CliPasteRange[]): Promise<unknown>;
   /** Present only in the Windows floating conversation. */
   onFloatSent?(): void;
   /** Only an existing session with native compaction support supplies this action. */
@@ -584,8 +583,17 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   );
   const hasPastes = useMemo(() => extra.pastes.some((card) => card.content.length > 0), [extra.pastes]);
   const buildBody = () => {
-    const combinedText = combineTextAndPasteCards(text, extra.pastes);
-    return [invocation, goal ? "当前目标：" + goal : "", combinedText, ...notes.map((n) => "引用「" + n.quote + "」\n注释：" + n.body)].filter(Boolean).join("\n\n");
+    const parts = [invocation, goal ? "当前目标：" + goal : "", text.trim()].filter(Boolean);
+    let start = parts.reduce((length, part) => length + part.length + 2, 0);
+    const ranges: CliPasteRange[] = [];
+    for (const { content } of extra.pastes) {
+      if (!content) continue;
+      parts.push(content);
+      ranges.push({ start, length: content.length });
+      start += content.length + 2;
+    }
+    for (const note of notes) parts.push("引用「" + note.quote + "」\n注释：" + note.body);
+    return { body: parts.join("\n\n"), pasteRanges: ranges.length ? ranges : undefined };
   };
   // Only these transports already have a guarded native compaction operation.
   // A command advertised by another protocol (e.g. ACP) belongs to that protocol.
@@ -718,7 +726,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       }
       return;
     }
-    const body = buildBody();
+    const { body, pasteRanges } = buildBody();
     if (utf8ByteLength(body) > MAX_SEND_TEXT) {
       setError("内容太长");
       return;
@@ -727,7 +735,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       submitting.current = true;
       try {
         const pickedFiles = extra.files.map(entry=>entry.file);
-        if (hasPastes) starter.onStart(body, pickedFiles, true);
+        if (hasPastes) starter.onStart(body, pickedFiles, true, pasteRanges);
         else starter.onStart(body, pickedFiles);
         drafts.delete(key);saveExtras(key,{files:[],pastes:[],goal:null});
         if(mounted.current){skillRef.current="";setExtra(getExtras(key));change("");setSkill("");setPanel(null);onNotes?.([])}
@@ -754,7 +762,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     const uploads=kept.files.length>0;
     setSending(true);
     notifyListeners(sendKey);
-    if (uploads && !queuesWhileBusy) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
+    if (uploads && !queuesWhileBusy) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file), pasteRanges));
     let result:unknown;
     try {
       // Images use Core storage even when the executor cannot upload device files.
@@ -767,6 +775,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       restoredRetries.delete(sendKey);
       result = active&&review ? await review.run("queue",targetSessionKey,{text:value})
         : retry && retry.text === value && retry.scope === localCacheScope() ? await onSend(value, retry.options.delivery, retry)
+        : pasteRanges ? await onSend(value, queuesWhileBusy ? "queue" : undefined, undefined, pasteRanges)
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {
       floatFailures.set(sendKey, {

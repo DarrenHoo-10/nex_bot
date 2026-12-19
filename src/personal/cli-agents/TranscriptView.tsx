@@ -8,7 +8,7 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
+import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, splitCliPastes, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
 import { ImageGalleryContext, MessageImages, toLightboxImageItem, type ImageGalleryController } from "../components/MessageImages";
 import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightbox";
 import { parseMessageMedia } from "../message-media";
@@ -41,7 +41,7 @@ import { RegenerationEditor, SentMessageActions, type MessageSelection, type Reg
 import { PageCards } from "./PageCard";
 import { hasTurnPlan, LiveTurnPlan, SettledTurnPlan, TurnPlanToggle, turnPlanTitle } from "./TurnPlan";
 
-type MessageEcho = { text: string; images?: readonly File[] };
+type MessageEcho = { text: string; pasteRanges?: CliPasteRange[]; images?: readonly File[] };
 const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
 const NO_NOTES: Note[] = [];
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
@@ -447,9 +447,11 @@ const BlockView = memo(function BlockView({
   switch (block.kind) {
     case "user": {
       if (isInterruptRecord(block.item.text)) return wrapAnnotated(<div className="cli-notice">你已中断本次请求</div>);
-      const teamCard = parseTeamCard(block.item.text);
+      const teamCard = block.item.pasteRanges ? null : parseTeamCard(block.item.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
+      const edit = editableEpoch === undefined ? undefined : () =>
+        selectMessage?.({ id: block.id, edit: { text: fullUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } });
       const toggle = selectMessage && !block.item.queued ? () => {
         if (!window.getSelection()?.toString()) selectMessage(selected ? null : { id: block.id });
       } : undefined;
@@ -460,9 +462,8 @@ const BlockView = memo(function BlockView({
             // Image-only prompts have no text bubble. Keep preview as the primary action.
             if (event.target instanceof Element && event.target.closest(".message-media") && !event.currentTarget.querySelector(".cli-bubble")) toggle?.();
           }}>
-          <UserMessageContent text={fullUserText} messageKey={block.id} toggle={toggle} expanded={!!selected}/>
-          {selected && <SentMessageActions text={fullUserText} onEdit={editableEpoch === undefined ? undefined : () =>
-            selectMessage?.({ id: block.id, edit: { text: fullUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } })}/>}
+          <UserMessageContent text={fullUserText} pasteRanges={block.item.pasteRanges} messageKey={block.id} toggle={toggle} expanded={!!selected} onEdit={edit}/>
+          {selected && <SentMessageActions text={fullUserText} onEdit={edit}/>}
           {guideStatus && <small>{guideStatus}</small>}
           {block.item.queued ? <small>排队中</small> : null}
         </div>,
@@ -640,13 +641,13 @@ export function HarnessWorking({ engine, label }: { engine?: CliEngine; label: s
 }
 
 /** A message the user sent that the session's records do not hold yet. */
-export function EchoMessage({ text, images, messageKey }: MessageEcho & { messageKey?: string }) {
+export function EchoMessage({ text, images, messageKey, pasteRanges }: MessageEcho & { messageKey?: string }) {
   const local = images?.map((file, index) => ({
     id: `local-${index}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
   }));
   return (
     <div className="cli-msg is-user" data-testid="cli-user-echo">
-      <UserMessageContent text={text} localImages={local} messageKey={messageKey}/>
+      <UserMessageContent text={text} pasteRanges={pasteRanges} localImages={local} messageKey={messageKey}/>
     </div>
   );
 }
@@ -1315,7 +1316,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const merged: CliItem[] = [...items];
     for (const entry of inline) {
       const insertAt = findPendingInsertIndex(merged, entry.known, entry.at);
-      const synthetic: CliItem = { kind: "user", id: "pending:" + entry.id, ts: entry.at ?? 0, text: entry.text };
+      const synthetic: CliItem = { kind: "user", id: "pending:" + entry.id, ts: entry.at ?? 0, text: entry.text, pasteRanges: entry.pasteRanges };
       if (insertAt < 0) merged.push(synthetic);
       else merged.splice(insertAt, 0, synthetic);
     }
@@ -1856,9 +1857,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   // Only the trailing queue belongs below the current stream. An explicit guide
   // or a later reply ends that suffix. Keep one keyed indicator across handoffs.
   const streamEnd = liveTurn && !directEcho ? pendingStart ?? renderedRows.length : undefined;
-  if (echoShown && echo) renderedRows.push(<EchoMessage key="local:echo" text={echo.text} images={echo.images} messageKey="echo"/>);
+  if (echoShown && echo) renderedRows.push(<EchoMessage key="local:echo" text={echo.text} pasteRanges={echo.pasteRanges} images={echo.images} messageKey="echo"/>);
   for (const entry of tailPending) {
-    renderedRows.push(<EchoMessage key={`pending:${entry.id}`} text={entry.text} images={entry.images} messageKey={`pending:${entry.id}`}/>);
+    renderedRows.push(<EchoMessage key={`pending:${entry.id}`} text={entry.text} pasteRanges={entry.pasteRanges} images={entry.images} messageKey={`pending:${entry.id}`}/>);
   }
   // A running turn with a task list shows it as the plan card, which carries the harness's own
   // working mark and the current activity, so the working row steps aside.
@@ -1899,13 +1900,13 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         for (const row of turn.blocks) {
           const queued = bubbles.get(row.id);
           if (queued) {
-            pushImages(`queue:${queued.id}`, parseMessageMedia(unwrapPastedContent(queued.text), true).images);
+            pushImages(`queue:${queued.id}`, parseMessageMedia(unwrapPastedContent(splitCliPastes(queued.text, queued.pasteRanges).text), true).images);
             continue;
           }
           if (row.kind === "user") {
             if (isInterruptRecord(row.item.text) || parseTeamCard(row.item.text)) continue;
             const fullUserText = [row.item.text, ...(row.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !row.item.text.includes(path))].filter(Boolean).join("\n");
-            pushImages(row.id, parseMessageMedia(unwrapPastedContent(fullUserText), true).images);
+            pushImages(row.id, parseMessageMedia(unwrapPastedContent(splitCliPastes(fullUserText, row.item.pasteRanges).text), true).images);
           } else if (row.kind === "assistant") {
             if (parseTeamCard(row.item.text)) continue;
             const shown = (trans && Object.hasOwn(trans, row.item.text) ? trans[row.item.text] : undefined) || row.item.text;
@@ -1917,7 +1918,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         const local = (entry.images ?? []).map((file, idx) => ({
           id: `local-${idx}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
         }));
-        const parsed = parseMessageMedia(unwrapPastedContent(entry.text), true).images;
+        const parsed = parseMessageMedia(unwrapPastedContent(splitCliPastes(entry.text, entry.pasteRanges).text), true).images;
         pushImages(key, local.length ? [...local, ...parsed] : parsed);
       };
       if (activeEcho) pushEcho("echo", activeEcho);

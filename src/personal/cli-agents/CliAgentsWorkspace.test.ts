@@ -2286,6 +2286,49 @@ describe("session pane", () => {
     expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "引用「原文片段」\n注释：请核对", expect.objectContaining({ delivery: "queue" }));
   });
 
+  it("keeps a paste-only send collapsed before and after its native echo", async () => {
+    const row = session({ state: "idle" });
+    const content = "  代码\n" + "🙂".repeat(210);
+    const pasteRanges = [{ start: 0, length: content.length }];
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    const composer = container.querySelector<HTMLElement>("[data-testid=cli-composer]")!;
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [], items: [], getData: () => content } });
+    await act(async () => { composer.querySelector("textarea")!.dispatchEvent(paste); });
+    await click(button("发送", composer));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, content, expect.objectContaining({ pasteRanges }));
+    const pill = () => button("1 段粘贴文本", transcript());
+    expect(pill()).not.toBeNull();
+    expect(transcript().querySelector(".cli-bubble")).toBeNull();
+    await act(async () => socket.push({ type: "items", key: row.key, reset: true, items: [
+      { ...userItem("u", Date.now(), content), pasteRanges },
+    ] }));
+    expect(transcript().querySelectorAll(".na-sent-notes-pill")).toHaveLength(1);
+    expect(transcript().textContent).not.toContain("代码");
+    await click(pill());
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe(content);
+    expect(button("复制", transcript())).not.toBeNull();
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(transcript().querySelector(".na-sent-notes-popover")).toBeNull();
+  });
+
+  it("separates multiple pasted blocks from typed text and real annotations on history load", async () => {
+    const a = "引用「不是注释」\n注释：只是原文" + "甲".repeat(220);
+    const b = "乙".repeat(230);
+    const body = `检查🙂\n\n${a}\n\n${b}\n\n引用「原文」\n注释：真的注释`;
+    const pasteRanges = [a, b].map(part => ({ start: body.indexOf(part), length: part.length }));
+    fixture.fetchItems.mockResolvedValue({ items: [{ ...userItem("u", 1, body), pasteRanges }, userItem("u2", 2, b)], more: false });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const bubbles = transcript().querySelectorAll(".cli-bubble");
+    expect([...bubbles].map(node => node.textContent)).toEqual(["检查🙂", b]);
+    await click(button("2 段粘贴文本", transcript()));
+    expect([...transcript().querySelectorAll(".na-note-comment")].map(node => node.textContent)).toEqual([a, b]);
+    await click(button("1 条注释", transcript()));
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe("真的注释");
+    expect(transcript().textContent).not.toContain("只是原文");
+  });
+
   it("closes sent annotations on blank space but keeps the detail and trigger interactive", async () => {
     fixture.fetchItems.mockResolvedValue({ items: [userItem("u", 1, "请检查\n\n引用「原文片段」\n注释：查看版本")], more: false });
     await mount({ devices: [device()], sessions: [session()] }, session().key);

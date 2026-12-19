@@ -24,6 +24,8 @@ import {
   parseCliDeviceView,
   parseCliGitBranches,
   parseCliItems,
+  parseCliPasteRanges,
+  type CliPasteRange,
   parseCliSessionActivity,
   MAX_ITEMS_PER_MESSAGE,
   parseCliNamedWorktree,
@@ -705,6 +707,7 @@ export interface WorkbenchSendResult { messageId: string; operationId?: string; 
 export type SendOutcome = SendResult & Partial<WorkbenchSendResult>;
 
 export interface SendOptions {
+  pasteRanges?: CliPasteRange[];
   claudeSettings?: ClaudeSessionSettings;
   delivery?: "send" | "queue" | "steer";
   clientMessageId?: string;
@@ -738,7 +741,7 @@ export async function sendMessage(key: CliSessionKey, text: string, options: Sen
   try {
     data = await call<Record<string, unknown>>(
       options.revisesMessageId ? "/regenerate" : waiting ? "/steer-waiting" : "/send",
-      withContract ? { key, text, ...options, delivery: options.delivery ?? "send" } : { key, text },
+      withContract ? { key, text, ...options, delivery: options.delivery ?? "send" } : { key, text, pasteRanges: options.pasteRanges },
     );
     if (!data) throw new CliApiError(httpErrorText(0));
   } catch (error) {
@@ -817,6 +820,7 @@ export interface CliWorkbenchSession {
 }
 
 export interface CliQueueEntry {
+  pasteRanges?: CliPasteRange[];
   id: string;
   command?: "compact";
   clientMessageId?: string;
@@ -892,6 +896,7 @@ function queueResponse({ queue: value }: { queue: unknown }): CliQueue {
         id: String(entry.id),
         seq: Number(entry.seq) || 0,
         command: entry.command === "compact" ? "compact" : undefined,
+        pasteRanges: parseCliPasteRanges(entry.text, entry.pasteRanges),
         clientMessageId: typeof entry.clientMessageId === "string" ? entry.clientMessageId : undefined,
         delivery: entry.delivery === "queue" || entry.delivery === "send" || entry.delivery === "steer" ? entry.delivery : undefined,
         text: typeof entry.text === "string" ? entry.text : "",

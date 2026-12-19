@@ -1102,6 +1102,15 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliNextStepUsageSchema);
       this.insert("schema_migrations", { version: 109, checksum: hash(cliNextStepUsageSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=111")) this.transaction(() => {
+      const schema = `CREATE TABLE cli_agent_pastes (
+        op_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, sent_at INTEGER NOT NULL,
+        item_id TEXT, layout TEXT NOT NULL, UNIQUE(session_key, item_id)
+      ) STRICT;
+      CREATE INDEX cli_agent_pending_pastes ON cli_agent_pastes(session_key, sent_at) WHERE item_id IS NULL;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 111, checksum: hash(schema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
