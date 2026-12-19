@@ -791,10 +791,7 @@ private struct AgentSideChatBody: View {
     @FocusState private var composerFocused: Bool
 
     #if os(iOS)
-    private func dismissSideComposerKeyboard() {
-        composerFocused = false
-        resignActiveIOSKeyboardTextInput()
-    }
+    @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
     #endif
 
     private var isActiveTurn: Bool {
@@ -947,7 +944,9 @@ private struct AgentSideChatBody: View {
                         }
                         .defaultScrollAnchor(.bottom)
                         .scrollDismissesKeyboard(.interactively)
-                        .iosDismissKeyboardOnTapAndSwipeDown(onDismiss: dismissSideComposerKeyboard)
+                        .iosDismissKeyboardOnTapAndSwipeDown(bridge: keyboardDismissBridge) {
+                            composerFocused = false
+                        }
                         .onAppear { following = true; proxy.scrollTo("side-bottom", anchor: .bottom) }
                         .onChange(of: scrollToken) { _, _ in
                             if following { proxy.scrollTo("side-bottom", anchor: .bottom) }
@@ -1055,6 +1054,9 @@ private struct AgentSideChatBody: View {
             }
             .padding(10)
             .background(Theme.nexAgentSurface)
+            #if os(iOS)
+            .iosKeyboardDismissScope(bridge: keyboardDismissBridge)
+            #endif
         }
         .agentFileLinks(model: model, key: side.key)
         .onAppear { model.openSession(side.key) }

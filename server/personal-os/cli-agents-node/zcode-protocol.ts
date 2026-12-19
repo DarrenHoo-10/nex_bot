@@ -86,19 +86,30 @@ export class ZcodeAppServer {
 
   call(method: string, params?: ZcodeRecord, timeout = 15_000): { written: Promise<void>; result: Promise<ZcodeRecord> } {
     const id = ++this.nextId;
+    let rejectWriteDeadline: ((error: ZcodeProtocolError) => void) | undefined;
+    const writeDeadline = new Promise<never>((_resolve, reject) => {
+      rejectWriteDeadline = reject;
+    });
+    void writeDeadline.catch(() => {});
     const result = new Promise<ZcodeRecord>((resolve, reject) => {
+      const failBoth = (error: ZcodeProtocolError) => {
+        rejectWriteDeadline?.(error);
+        reject(error);
+      };
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new ZcodeProtocolError(undefined, "ZCode 响应超时"));
+        failBoth(new ZcodeProtocolError(undefined, "ZCode 响应超时"));
       }, timeout);
       timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject: failBoth, timer });
     });
     const envelope: ZcodeRecord = params === undefined ? { id, method } : { id, method, params };
-    const written = this.write(envelope).catch((error: ZcodeProtocolError) => {
+    const rawWrite = this.write(envelope).catch((error: ZcodeProtocolError) => {
       this.complete(id)?.reject(error);
       throw error;
     });
+    const written = Promise.race([rawWrite, writeDeadline]);
+    void rawWrite.catch(() => {});
     void written.catch(() => {});
     void result.catch(() => {});
     return { written, result };

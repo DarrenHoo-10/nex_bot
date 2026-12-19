@@ -261,6 +261,9 @@ struct JobDetailView: View {
     @State private var manager = JobManagement()
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
+    #if os(iOS)
+    @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
+    #endif
     @State private var pendingSend: (text: String, clientID: String)?
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
@@ -427,46 +430,63 @@ struct JobDetailView: View {
                 .background(Theme.danger.opacity(0.08))
             }
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if let brief {
-                            DisclosureGroup("任务书") {
-                                Text(brief.content)
-                                    .font(Theme.font(13))
-                                    .foregroundStyle(Theme.muted)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.top, 6)
-                            }
-                            .font(.caption.weight(.semibold))
-                            .tint(Theme.muted)
-                            .padding(.horizontal, 14).padding(.vertical, 10)
-                            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                let jobContent = LazyVStack(alignment: .leading, spacing: 14) {
+                    if let brief {
+                        DisclosureGroup("任务书") {
+                            Text(brief.content)
+                                .font(Theme.font(13))
+                                .foregroundStyle(Theme.muted)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 6)
                         }
-
-                        ForEach(entries) { entry in
-                            entryRow(entry)
-                        }
-
-                        if working {
-                            workingRow
-                        }
-
-                        if detail == nil && loading {
-                            HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
-                        }
-
-                        Color.clear.frame(height: 1).id("job-chat-bottom")
+                        .font(.caption.weight(.semibold))
+                        .tint(Theme.muted)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .frame(maxWidth: Theme.readingWidth)
-                    .padding(.horizontal, 16).padding(.vertical, 16)
-                    .frame(maxWidth: .infinity)
+
+                    ForEach(entries) { entry in
+                        entryRow(entry)
+                    }
+
+                    if working {
+                        workingRow
+                    }
+
+                    if detail == nil && loading {
+                        HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
+                    }
+
+                    Color.clear.frame(height: 1).id("job-chat-bottom")
                 }
-                #if os(iOS)
-                .scrollDismissesKeyboard(.interactively)
-                #endif
-                .defaultScrollAnchor(.bottom)
-                .refreshable { await refresh() }
+                .frame(maxWidth: Theme.readingWidth)
+                .padding(.horizontal, 16).padding(.vertical, 16)
+
+                Group {
+                    #if os(iOS)
+                    GeometryReader { area in
+                        ScrollView {
+                            jobContent
+                                .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: .top)
+                                .contentShape(Rectangle())
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                        .defaultScrollAnchor(.bottom)
+                        .refreshable { await refresh() }
+                        .iosDismissKeyboardOnTapAndSwipeDown(bridge: keyboardDismissBridge) {
+                            composerFocused = false
+                        }
+                    }
+                    #else
+                    ScrollView {
+                        jobContent
+                            .frame(maxWidth: .infinity)
+                    }
+                    .defaultScrollAnchor(.bottom)
+                    .refreshable { await refresh() }
+                    #endif
+                }
                 .onChange(of: entries.count) { _, _ in
                     proxy.scrollTo("job-chat-bottom", anchor: .bottom)
                 }
@@ -475,6 +495,9 @@ struct JobDetailView: View {
                 }
             }
             composerBar
+                #if os(iOS)
+                .iosKeyboardDismissScope(bridge: keyboardDismissBridge)
+                #endif
         }
         .background(Theme.background)
         .task(id: "\(jobID):\(refreshNonce):\(manager.revision):\(workspace.state?.job(jobID)?.archiveVersion ?? -1)") {

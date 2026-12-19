@@ -236,11 +236,21 @@ public final class CliAgentsModel {
     @ObservationIgnored private let streamFactory: (@MainActor (CliAgentsModel) -> CliAgentStream)?
     private struct InflightCatalog {
         let token: UUID
+        let invalidationGeneration: Int
         let task: Task<CliModelCatalog, Error>
+    }
+    private static let accountCatalogEngines: Set<CliEngine> = [.codex, .claude, .agy]
+    private struct AccountCatalogFingerprint: Equatable {
+        let id: String
+        let isDefault: Bool
+        let status: CliAccountStatus
+        let continuationKey: String
     }
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogs: [String: (at: Int, catalog: CliModelCatalog)] = [:]
     @ObservationIgnored private var catalogInflight: [String: InflightCatalog] = [:]
+    private var deviceCatalogInvalidations: [String: Int] = [:]
+    private var engineCatalogInvalidations: [String: Int] = [:]
     /// How long a send waits between tries while a just-started session is not listed yet.
     @ObservationIgnored var launchRetryNanos: UInt64 = 500_000_000
 
@@ -514,7 +524,9 @@ public final class CliAgentsModel {
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         for entry in catalogInflight.values { entry.task.cancel() }
-        catalogInflight.removeAll(); catalogs.removeAll(); supervision = nil
+        catalogInflight.removeAll(); catalogs.removeAll()
+        deviceCatalogInvalidations.removeAll(); engineCatalogInvalidations.removeAll()
+        supervision = nil
         automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
     }
 
@@ -1728,13 +1740,49 @@ public final class CliAgentsModel {
         if let device, let index = devices.firstIndex(where: { $0.id == device.id }) { devices[index] = device }
     }
 
-    private func invalidateCatalogs(forDevice deviceId: String) {
+    /// Observable invalidation counter for `(deviceId, engine)` model catalogs so views automatically
+    /// re-fetch after a genuine reprobe or account change without being disrupted by unrelated broadcasts.
+    public func catalogInvalidationGeneration(deviceId: String, engine: CliEngine) -> Int {
+        (deviceCatalogInvalidations[deviceId] ?? 0) &+ (engineCatalogInvalidations["\(deviceId)\n\(engine.rawValue)"] ?? 0)
+    }
+
+    private func invalidateCatalogs(forDevice deviceId: String, engines: Set<CliEngine>? = nil) {
         let prefix = "\(deviceId)\n"
-        for (key, entry) in catalogInflight where key.hasPrefix(prefix) {
+        func matches(_ key: String) -> Bool {
+            guard key.hasPrefix(prefix) else { return false }
+            guard let engines else { return true }
+            let rest = key.dropFirst(prefix.count)
+            let engineRaw = rest.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            guard let engine = CliEngine(rawValue: engineRaw) else { return false }
+            return engines.contains(engine)
+        }
+        for (key, entry) in catalogInflight where matches(key) {
             entry.task.cancel()
             catalogInflight.removeValue(forKey: key)
         }
-        catalogs = catalogs.filter { !$0.key.hasPrefix(prefix) }
+        catalogs = catalogs.filter { !matches($0.key) }
+        if let engines {
+            for engine in engines {
+                let scopeKey = "\(deviceId)\n\(engine.rawValue)"
+                engineCatalogInvalidations[scopeKey] = (engineCatalogInvalidations[scopeKey] ?? 0) &+ 1
+            }
+        } else {
+            deviceCatalogInvalidations[deviceId] = (deviceCatalogInvalidations[deviceId] ?? 0) &+ 1
+        }
+    }
+
+    private static func changedAccountEngines(previous: [CliAccountView]?, next: [CliAccountView]) -> Set<CliEngine> {
+        guard let previous else { return accountCatalogEngines }
+        func fingerprint(_ list: [CliAccountView], engine: CliEngine) -> [AccountCatalogFingerprint] {
+            list.filter { $0.engine == engine }
+                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey) }
+                .sorted { $0.id < $1.id }
+        }
+        var changed: Set<CliEngine> = []
+        for engine in accountCatalogEngines where fingerprint(previous, engine: engine) != fingerprint(next, engine: engine) {
+            changed.insert(engine)
+        }
+        return changed
     }
 
     public func branches(deviceId: String, cwd: String) async -> CliGitBranches? {
@@ -1785,8 +1833,9 @@ public final class CliAgentsModel {
         guard device(deviceId)?.cliAgents?.features.contains("models") == true else { return fallback }
         let id = "\(deviceId)\n\(engine.rawValue)\n\(accountId ?? "")"
         if let cached = catalogs[id], Self.currentMs() - cached.at < 60_000 { return cached.catalog }
+        let invalidationGen = catalogInvalidationGeneration(deviceId: deviceId, engine: engine)
         let entry: InflightCatalog
-        if let existing = catalogInflight[id] {
+        if let existing = catalogInflight[id], existing.invalidationGeneration == invalidationGen {
             entry = existing
         } else {
             let token = UUID()
@@ -1798,7 +1847,12 @@ public final class CliAgentsModel {
                     }
                 }
                 let catalog = try await client.cliModels(deviceId: deviceId, engine: engine, accountId: accountId)
-                guard !Task.isCancelled, let self, self.catalogInflight[id]?.token == token else { return catalog }
+                guard !Task.isCancelled,
+                      let self,
+                      self.catalogInflight[id]?.token == token,
+                      self.catalogInvalidationGeneration(deviceId: deviceId, engine: engine) == invalidationGen else {
+                    throw CancellationError()
+                }
                 if !catalog.models.isEmpty {
                     self.catalogs[id] = (Self.currentMs(), catalog)
                 } else {
@@ -1806,11 +1860,14 @@ public final class CliAgentsModel {
                 }
                 return catalog
             }
-            entry = InflightCatalog(token: token, task: task)
+            entry = InflightCatalog(token: token, invalidationGeneration: invalidationGen, task: task)
             catalogInflight[id] = entry
         }
         let catalog = try await entry.task.value
         try Task.checkCancellation()
+        guard catalogInvalidationGeneration(deviceId: deviceId, engine: engine) == invalidationGen else {
+            throw CancellationError()
+        }
         return catalog
     }
 
@@ -2305,12 +2362,19 @@ public final class CliAgentsModel {
             else if let run { mergeTeamRun(run) }
             scheduleBoardRefresh()
         case .accounts(let deviceId, let accounts):
+            let previousAccounts: [CliAccountView]?
             if let idx = devices.firstIndex(where: { $0.id == deviceId }) {
+                previousAccounts = devices[idx].accounts
                 var copy = devices
                 copy[idx].accounts = accounts
                 devices = copy
+            } else {
+                previousAccounts = nil
             }
-            invalidateCatalogs(forDevice: deviceId)
+            let affectedEngines = Self.changedAccountEngines(previous: previousAccounts, next: accounts)
+            if !affectedEngines.isEmpty {
+                invalidateCatalogs(forDevice: deviceId, engines: affectedEngines)
+            }
         case .auth(let flow):
             activeAuthFlows[flow.flowId] = flow
         case .listFragment(let devices, let sessions):

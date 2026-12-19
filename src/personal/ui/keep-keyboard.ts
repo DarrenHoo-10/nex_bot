@@ -2,9 +2,30 @@ const NON_TEXT_INPUT_TYPES = new Set([
   "button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit",
 ]);
 const EDITABLE_OR_NATIVE = 'textarea, input, select, option, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]';
+const CHAT_COMPOSER_ZONE = [
+  ".message-composer",
+  ".cli-composer",
+  ".group-compose",
+].join(", ");
+const CHAT_CONTENT_ZONE = [
+  ".cli-transcript",
+  ".na-new-body",
+  ".transcript",
+  ".group-history",
+].join(", ");
+const CHAT_PANEL_CONTAINER = [
+  ".cli-pane",
+  ".group-chat",
+  "main",
+].join(", ");
 const KEEP_KEYBOARD_ZONE = [
   ".message-composer",
   ".cli-composer",
+  ".group-compose",
+  ".na-new-options",
+  ".na-new-status",
+  ".na-composer-dock",
+  ".composer-dock",
   "[popover]",
   ".composer-popover",
   ".na-compose-pop",
@@ -13,23 +34,27 @@ const KEEP_KEYBOARD_ZONE = [
   ".model-menu",
   ".cli-term-keybar",
   ".terminal-keybar",
+  "[data-keep-keyboard]",
 ].join(", ");
-const TRANSCRIPT_BLANK_ZONE = ".cli-transcript, .na-new-body, .transcript";
-const TOUCH_IGNORE_TARGET = [
-  EDITABLE_OR_NATIVE,
-  KEEP_KEYBOARD_ZONE,
+const KEEP_KEYBOARD_CONTROL = [
   "button",
-  "a[href]",
   "summary",
-  "label",
   '[role="button"]',
-  '[role="link"]',
   '[role="menuitem"]',
   '[role="menuitemradio"]',
   '[role="option"]',
   '[role="tab"]',
-  '[role="slider"]',
   '[role="switch"]',
+  "[data-keep-keyboard]",
+].join(", ");
+const TOUCH_IGNORE_TARGET = [
+  EDITABLE_OR_NATIVE,
+  KEEP_KEYBOARD_ZONE,
+  KEEP_KEYBOARD_CONTROL,
+  "a[href]",
+  "label",
+  '[role="link"]',
+  '[role="slider"]',
   '[role="checkbox"]',
   '[role="radio"]',
   '[role="menu"]',
@@ -55,12 +80,35 @@ function resolveElement(raw: EventTarget | null): Element | null {
   return raw instanceof Element ? raw : raw instanceof Node ? raw.parentElement : null;
 }
 
+function resolveChatPanel(node: Element | null): Element | null {
+  return node?.closest(CHAT_PANEL_CONTAINER) ?? null;
+}
+
 function isInKeepKeyboardZone(target: Element): boolean {
   const keepZone = target.closest(KEEP_KEYBOARD_ZONE);
   if (!keepZone) return false;
-  const blankZone = target.closest(TRANSCRIPT_BLANK_ZONE);
+  const blankZone = target.closest(CHAT_CONTENT_ZONE);
   if (blankZone && keepZone.contains(blankZone)) return false;
   return true;
+}
+
+function isSamePanelInteractiveControl(active: HTMLElement, target: Element): boolean {
+  if (!target.closest(KEEP_KEYBOARD_CONTROL)) return false;
+  const composerZone = active.closest(CHAT_COMPOSER_ZONE);
+  if (!composerZone) return false;
+  const composerPanel = resolveChatPanel(composerZone);
+  const targetPanel = resolveChatPanel(target);
+  return Boolean(composerPanel && composerPanel === targetPanel);
+}
+
+function isSamePanelChatContent(active: HTMLElement, target: Element): boolean {
+  const composerZone = active.closest(CHAT_COMPOSER_ZONE);
+  if (!composerZone) return false;
+  const contentZone = target.closest(CHAT_CONTENT_ZONE);
+  if (!contentZone) return false;
+  const composerPanel = resolveChatPanel(composerZone);
+  const contentPanel = resolveChatPanel(contentZone);
+  return Boolean(composerPanel && composerPanel === contentPanel);
 }
 
 function hasActiveTranscriptSelection(doc: Document, activeInput: HTMLElement): boolean {
@@ -105,11 +153,11 @@ export function shouldPreserveKeyboard(doc: Document = document, recentTouch = f
 }
 
 /**
- * On touch devices, tapping composer controls or composer popovers (such as the `+` button,
- * popover items, or terminal keybar) dispatches a compatibility `mousedown` that blurs the active
- * text field. Preventing default only inside those composer/popover zones keeps the IME open
- * while allowing taps or downward swipes on blank transcript areas to dismiss the keyboard
- * cleanly without clearing the draft.
+ * On touch devices, tapping composer controls, adjacent option bars, popovers, or message action
+ * buttons dispatches a compatibility `mousedown` that blurs the active text field. Preventing
+ * default only inside those protected zones/controls keeps the IME open while allowing taps or
+ * downward swipes on blank areas of the matching chat content pane to dismiss the keyboard cleanly
+ * without clearing the draft or interfering with other inputs (such as sidebar rename fields).
  */
 export function installKeepKeyboard(doc: Document = document): void {
   if (installed.has(doc)) return;
@@ -124,12 +172,14 @@ export function installKeepKeyboard(doc: Document = document): void {
   const onMouseDown = (event: MouseEvent) => {
     if (event.button !== 0) return;
     if (!shouldPreserveKeyboard(doc, Date.now() - lastTouchAt < 1000)) return;
+    const active = doc.activeElement;
+    if (!isTextInput(active)) return;
     const target = resolveElement(event.target);
     if (!target) return;
     if (target.closest(EDITABLE_OR_NATIVE)) return;
     const label = target.closest("label");
-    if (label?.control && label.control !== doc.activeElement && isTextInput(label.control)) return;
-    if (!isInKeepKeyboardZone(target)) return;
+    if (label?.control && label.control !== active && isTextInput(label.control)) return;
+    if (!isInKeepKeyboardZone(target) && !isSamePanelInteractiveControl(active, target)) return;
     event.preventDefault();
   };
 
@@ -140,7 +190,9 @@ export function installKeepKeyboard(doc: Document = document): void {
     const active = doc.activeElement;
     if (!isTextInput(active)) return;
     const target = resolveElement(event.target);
-    if (!target || target.closest(TOUCH_IGNORE_TARGET)) return;
+    if (!target || !isSamePanelChatContent(active, target)) return;
+    if (target.closest(TOUCH_IGNORE_TARGET)) return;
+    if (hasActiveTranscriptSelection(doc, active)) return;
     const point = event.touches[0];
     if (!point) return;
     touchState = {
@@ -158,6 +210,14 @@ export function installKeepKeyboard(doc: Document = document): void {
   const onTouchMove = (event: TouchEvent) => {
     if (!touchState || touchState.dismissed) return;
     if (event.touches.length !== 1) {
+      touchState = null;
+      return;
+    }
+    if (hasActiveTranscriptSelection(doc, touchState.targetInput)) {
+      touchState = null;
+      return;
+    }
+    if (touchState.maxDist < TAP_MAX_MOVE_PX && Date.now() - touchState.startedAt > TAP_MAX_DURATION_MS) {
       touchState = null;
       return;
     }

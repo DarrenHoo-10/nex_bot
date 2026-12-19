@@ -10,9 +10,14 @@ import UniformTypeIdentifiers
     #if os(iOS)
     fileprivate weak var responder: UIResponder?
     fileprivate var cancelPendingFocusHandler: (() -> Void)?
+    fileprivate var hasPendingFocusHandler: (() -> Bool)?
     var composing: Bool {
         guard let responder, responder.isFirstResponder else { return false }
         return (responder as? any UITextInput)?.markedTextRange != nil
+    }
+
+    var hasPendingFocus: Bool {
+        hasPendingFocusHandler?() ?? false
     }
 
     /// Commits any active IME marked text before an explicit programmatic draft replacement.
@@ -147,6 +152,9 @@ struct IOSComposerTextView: UIViewRepresentable {
         input.cancelPendingFocusHandler = { [weak coordinator] in
             coordinator?.cancelPendingFocus()
         }
+        input.hasPendingFocusHandler = { [weak coordinator] in
+            coordinator?.pendingFocus ?? false
+        }
         view.onWindowReady = { [weak coordinator, weak view] in
             guard let coordinator, let view, coordinator.pendingFocus else { return }
             coordinator.requestFocus(on: view)
@@ -165,6 +173,9 @@ struct IOSComposerTextView: UIViewRepresentable {
         coordinator.parent = self
         input.cancelPendingFocusHandler = { [weak coordinator] in
             coordinator?.cancelPendingFocus()
+        }
+        input.hasPendingFocusHandler = { [weak coordinator] in
+            coordinator?.pendingFocus ?? false
         }
         let m = metrics
         let editable = !disabled && context.environment.isEnabled
@@ -669,48 +680,59 @@ private extension UIResponder {
     }
 }
 
-/// Synchronously resigns first responder when an editable text input owns the keyboard,
-/// without disrupting read-only text selection or edit menus when no keyboard is open.
+/// Probes the active UIKit first responder and returns it only when it is an editable keyboard text input,
+/// avoiding disruption of read-only text selection or edit menus when no keyboard is open.
 @MainActor
-func resignActiveIOSKeyboardTextInput() {
+private func probeActiveIOSKeyboardResponder() -> UIResponder? {
     IOSFirstResponderProbe.current = nil
     UIApplication.shared.sendAction(#selector(UIResponder.nexCaptureFirstResponder), to: nil, from: nil, for: nil)
-    guard let responder = IOSFirstResponderProbe.current else { return }
+    let responder = IOSFirstResponderProbe.current
     IOSFirstResponderProbe.current = nil
-    let isEditableInput: Bool
+    guard let responder else { return nil }
     if let textView = responder as? UITextView {
-        isEditableInput = textView.isEditable
-    } else if responder is UITextField {
-        isEditableInput = true
-    } else {
-        isEditableInput = responder is (any UITextInput) || responder is (any UIKeyInput)
+        return textView.isEditable ? textView : nil
     }
-    if isEditableInput {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    if responder is UITextField {
+        return responder
     }
+    return (responder is (any UITextInput) || responder is (any UIKeyInput)) ? responder : nil
 }
 #endif
 
-/// Lightweight non-`@Observable` bridge so transcript gestures can dismiss composer focus on iOS
-/// without lifting focus `@State` into the parent view and triggering full transcript redraws.
+/// Lightweight non-`@Observable` bridge so transcript gestures can dismiss only the owning panel/window's
+/// composer focus on iOS without lifting focus `@State` into the parent view and triggering full redraws.
 @MainActor
 final class IOSKeyboardDismissBridge {
     #if os(iOS)
     private var owner: ObjectIdentifier?
+    private weak var composerInput: ComposerInput?
+    private weak var scopeAnchorView: UIView?
     private var onDismissFocus: (() -> Void)?
     private var suppressUntilUptime: TimeInterval = -.infinity
     var overlayOpen = false
 
-    func register(owner: AnyObject, handler: @escaping () -> Void) {
+    func register(owner: AnyObject, input: ComposerInput? = nil, handler: @escaping () -> Void) {
         self.owner = ObjectIdentifier(owner)
+        self.composerInput = input ?? (owner as? ComposerInput)
         onDismissFocus = handler
     }
 
     func unregister(owner: AnyObject) {
         guard self.owner == ObjectIdentifier(owner) else { return }
         self.owner = nil
+        self.composerInput = nil
         onDismissFocus = nil
         overlayOpen = false
+    }
+
+    fileprivate func bindScopeView(_ view: UIView) {
+        scopeAnchorView = view
+    }
+
+    fileprivate func unbindScopeView(_ view: UIView) {
+        if scopeAnchorView === view {
+            scopeAnchorView = nil
+        }
     }
 
     /// Prevents a simultaneous background tap gesture from undoing a button inside the scroll area
@@ -723,46 +745,142 @@ final class IOSKeyboardDismissBridge {
         !overlayOpen && ProcessInfo.processInfo.systemUptime >= suppressUntilUptime
     }
 
-    func dismiss(force: Bool = false) {
+    func hasOwnedActiveKeyboard(in expectedWindow: UIWindow? = nil) -> Bool {
+        ownedActiveResponder(in: expectedWindow) != nil || composerInput?.hasPendingFocus == true
+    }
+
+    private func ownedActiveResponder(in expectedWindow: UIWindow? = nil) -> UIResponder? {
+        guard let responder = probeActiveIOSKeyboardResponder() else { return nil }
+        let targetWindow = expectedWindow ?? scopeAnchorView?.window ?? (composerInput?.responder as? UIView)?.window
+        if let responderView = responder as? UIView {
+            if let targetWindow, responderView.window !== targetWindow {
+                return nil
+            }
+            if let inputResponder = composerInput?.responder, responder === inputResponder {
+                return responder
+            }
+            if let anchor = scopeAnchorView, let anchorWindow = anchor.window, responderView.window === anchorWindow {
+                if responderView.isDescendant(of: anchor) {
+                    return responder
+                }
+                let responderFrame = responderView.convert(responderView.bounds, to: anchorWindow)
+                let anchorFrame = anchor.convert(anchor.bounds, to: anchorWindow).insetBy(dx: -6, dy: -6)
+                return anchorFrame.intersects(responderFrame) ? responder : nil
+            }
+            return targetWindow != nil ? responder : nil
+        }
+        if let inputResponder = composerInput?.responder {
+            return responder === inputResponder ? responder : nil
+        }
+        return scopeAnchorView == nil ? responder : nil
+    }
+
+    func dismiss(in expectedWindow: UIWindow? = nil, force: Bool = false, beforeResign: (() -> Void)? = nil) {
         guard force || canDismiss else { return }
+        let owned = ownedActiveResponder(in: expectedWindow)
+        let pending = composerInput?.hasPendingFocus == true
+        guard force || owned != nil || pending else { return }
         onDismissFocus?()
-        resignActiveIOSKeyboardTextInput()
+        beforeResign?()
+        if let owned {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: owned, from: nil, for: nil)
+        }
     }
     #endif
 }
 
 #if os(iOS)
-/// Non-blocking UIKit pan gesture probe attached to the enclosing host view so downward drags
-/// (`dy > 12pt && dy > |dx|`) anywhere inside the target region dismiss the keyboard even when
-/// SwiftUI's `.scrollDismissesKeyboard(.interactively)` is broken by a sibling `VStack` composer
-/// or when content is empty / shorter than the viewport.
-private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
+/// Zero-interaction UIKit anchor placed behind a panel's composer so `IOSKeyboardDismissBridge`
+/// can verify that the active keyboard responder belongs to this exact panel and `UIWindow`.
+private struct IOSKeyboardScopeAnchor: UIViewRepresentable {
+    let bridge: IOSKeyboardDismissBridge
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.bridge = bridge
+        bridge.bindScopeView(view)
+        return view
+    }
+
+    func updateUIView(_ view: AnchorView, context: Context) {
+        view.bridge = bridge
+        bridge.bindScopeView(view)
+    }
+
+    static func dismantleUIView(_ view: AnchorView, coordinator: ()) {
+        view.bridge?.unbindScopeView(view)
+        view.bridge = nil
+    }
+
+    final class AnchorView: UIView {
+        weak var bridge: IOSKeyboardDismissBridge?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isOpaque = false
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) is not supported")
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                bridge?.bindScopeView(self)
+            }
+        }
+    }
+}
+
+/// Non-blocking UIKit tap + downward-pan gesture probe attached to the enclosing host view so
+/// blank taps and downward drags (`dy > 12pt && dy > |dx|`) dismiss only the owning panel/window's
+/// keyboard without intercepting buttons, Markdown links, text selection, or pull-to-refresh.
+private struct IOSKeyboardDismissProbe: UIViewRepresentable {
+    let bridge: IOSKeyboardDismissBridge
     let enabled: Bool
     var trailingExclusion: CGFloat = 0
-    let onSwipeDown: @MainActor () -> Void
+    let onDismiss: @MainActor (UIWindow?) -> Void
 
     func makeUIView(context: Context) -> ProbeView {
         ProbeView()
     }
 
     func updateUIView(_ view: ProbeView, context: Context) {
+        view.bridge = bridge
         view.dismissEnabled = enabled && context.environment.isEnabled
         view.trailingExclusion = trailingExclusion
-        view.onSwipeDown = onSwipeDown
+        view.onDismiss = onDismiss
         view.attachIfNeeded()
     }
 
     static func dismantleUIView(_ view: ProbeView, coordinator: ()) {
         view.detach()
-        view.onSwipeDown = nil
+        view.bridge = nil
+        view.onDismiss = nil
     }
 
     final class ProbeView: UIView, UIGestureRecognizerDelegate {
+        weak var bridge: IOSKeyboardDismissBridge?
         var dismissEnabled = true
         var trailingExclusion: CGFloat = 0
-        var onSwipeDown: (@MainActor () -> Void)?
+        var onDismiss: (@MainActor (UIWindow?) -> Void)?
 
         private weak var attachedHost: UIView?
+        private lazy var tapRecognizer: UITapGestureRecognizer = {
+            let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+            recognizer.numberOfTapsRequired = 1
+            recognizer.numberOfTouchesRequired = 1
+            recognizer.cancelsTouchesInView = false
+            recognizer.delaysTouchesBegan = false
+            recognizer.delaysTouchesEnded = false
+            recognizer.delegate = self
+            return recognizer
+        }()
         private lazy var panRecognizer: UIPanGestureRecognizer = {
             let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
             recognizer.cancelsTouchesInView = false
@@ -773,6 +891,8 @@ private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
         }()
         private var dismissedCurrentPan = false
         private var lockedHorizontal = false
+        private var panTouchDownUptime: TimeInterval = 0
+        private var panMoved = false
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -810,17 +930,20 @@ private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
             guard let host = resolvedHostView() else { return }
             guard attachedHost !== host else { return }
             detach()
+            host.addGestureRecognizer(tapRecognizer)
             host.addGestureRecognizer(panRecognizer)
             attachedHost = host
         }
 
         func detach() {
             if let host = attachedHost {
+                host.removeGestureRecognizer(tapRecognizer)
                 host.removeGestureRecognizer(panRecognizer)
                 attachedHost = nil
             }
             dismissedCurrentPan = false
             lockedHorizontal = false
+            panMoved = false
         }
 
         private func resolvedHostView() -> UIView? {
@@ -847,12 +970,29 @@ private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
             return true
         }
 
-        private static func isInteractiveInputView(_ view: UIView?) -> Bool {
+        private static func textViewHitsLinkOrSelection(_ textView: UITextView, touch: UITouch) -> Bool {
+            if textView.selectedRange.length > 0 { return true }
+            guard let attributed = textView.attributedText, attributed.length > 0 else { return false }
+            let point = touch.location(in: textView)
+            guard let position = textView.closestPosition(to: point) else { return false }
+            let offset = textView.offset(from: textView.beginningOfDocument, to: position)
+            for candidate in [offset, offset - 1] where candidate >= 0 && candidate < attributed.length {
+                if attributed.attribute(.link, at: candidate, effectiveRange: nil) != nil {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private static func isInteractiveUIView(_ view: UIView?, touch: UITouch) -> Bool {
             var current = view
             while let v = current {
                 if let textView = v as? UITextView {
-                    if textView.isEditable { return true }
-                } else if v is UITextField || v is UISearchBar || v is UIControl {
+                    if textView.isEditable || textViewHitsLinkOrSelection(textView, touch: touch) {
+                        return true
+                    }
+                } else if v is UITextField || v is UISearchBar || v is UIControl
+                    || v is UINavigationBar || v is UITabBar || v is UIToolbar {
                     return true
                 }
                 current = v.superview
@@ -860,11 +1000,83 @@ private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
             return false
         }
 
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard dismissEnabled, window != nil, bounds.width > 0, bounds.height > 0, isVisibleInHierarchy() else {
+        private static let interactiveTraits: UIAccessibilityTraits = [.button, .link, .adjustable, .searchField, .keyboardKey]
+
+        private static func hasLinkAttribute(_ attributed: NSAttributedString) -> Bool {
+            guard attributed.length > 0 else { return false }
+            var found = false
+            attributed.enumerateAttribute(.link, in: NSRange(location: 0, length: attributed.length)) { value, _, stop in
+                if value != nil {
+                    found = true
+                    stop.pointee = true
+                }
+            }
+            return found
+        }
+
+        private static func hitsInteractiveAccessibilityControl(in view: UIView?, touch: UITouch) -> Bool {
+            guard let view, view.window != nil else { return false }
+            let screenPoint = UIAccessibility.convertToScreenCoordinates(
+                CGRect(origin: touch.location(in: view), size: .zero),
+                in: view
+            ).origin
+            var remainingBudget = 256
+            func inspect(_ object: Any, depth: Int) -> Bool {
+                guard remainingBudget > 0, depth < 10 else { return false }
+                remainingBudget -= 1
+                if let uiView = object as? UIView, uiView.isHidden || uiView.alpha <= 0.01 {
+                    return false
+                }
+                guard let node = object as? NSObject else { return false }
+                if node.isAccessibilityElement {
+                    let frame = node.accessibilityFrame
+                    if frame.contains(screenPoint) {
+                        if !node.accessibilityTraits.isDisjoint(with: interactiveTraits) {
+                            return true
+                        }
+                        if let attributed = node.accessibilityAttributedLabel, hasLinkAttribute(attributed) {
+                            return true
+                        }
+                    }
+                }
+                if let elements = node.accessibilityElements {
+                    for child in elements {
+                        if inspect(child, depth: depth + 1) { return true }
+                    }
+                } else {
+                    let count = node.accessibilityElementCount()
+                    if count != NSNotFound && count > 0 {
+                        let limit = min(count, 128)
+                        for index in 0..<limit {
+                            if let child = node.accessibilityElement(at: index), inspect(child, depth: depth + 1) {
+                                return true
+                            }
+                        }
+                    } else if let uiView = object as? UIView {
+                        for subview in uiView.subviews.reversed() {
+                            if subview.bounds.contains(touch.location(in: subview)), inspect(subview, depth: depth + 1) {
+                                return true
+                            }
+                        }
+                    }
+                }
                 return false
             }
-            if Self.isInteractiveInputView(touch.view) {
+            return inspect(view, depth: 0)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard dismissEnabled,
+                  let currentWindow = window,
+                  bounds.width > 0,
+                  bounds.height > 0,
+                  isVisibleInHierarchy() else {
+                return false
+            }
+            if let bridge, !(bridge.canDismiss && bridge.hasOwnedActiveKeyboard(in: currentWindow)) {
+                return false
+            }
+            if Self.isInteractiveUIView(touch.view, touch: touch) {
                 return false
             }
             let location = touch.location(in: self)
@@ -874,11 +1086,24 @@ private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
             if trailingExclusion > 0, location.x > bounds.width - trailingExclusion {
                 return false
             }
+            if gestureRecognizer === tapRecognizer {
+                if Self.hitsInteractiveAccessibilityControl(in: touch.view, touch: touch) {
+                    return false
+                }
+            } else if gestureRecognizer === panRecognizer {
+                panTouchDownUptime = ProcessInfo.processInfo.systemUptime
+                panMoved = false
+            }
             return true
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             true
+        }
+
+        @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, dismissEnabled else { return }
+            onDismiss?(window)
         }
 
         @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
@@ -892,6 +1117,7 @@ private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
             case .ended, .cancelled, .failed:
                 dismissedCurrentPan = false
                 lockedHorizontal = false
+                panMoved = false
             default:
                 break
             }
@@ -900,38 +1126,47 @@ private struct IOSKeyboardSwipeDownProbe: UIViewRepresentable {
         private func evaluatePan(_ recognizer: UIPanGestureRecognizer) {
             guard dismissEnabled, !dismissedCurrentPan, !lockedHorizontal else { return }
             let translation = recognizer.translation(in: self)
+            if !panMoved && ProcessInfo.processInfo.systemUptime - panTouchDownUptime > 0.45 {
+                lockedHorizontal = true
+                return
+            }
+            if hypot(translation.x, translation.y) >= 10 {
+                panMoved = true
+            }
             if abs(translation.x) > 12 && abs(translation.x) >= abs(translation.y) {
                 lockedHorizontal = true
                 return
             }
             if translation.y > 12 && translation.y > abs(translation.x) {
                 dismissedCurrentPan = true
-                onSwipeDown?()
+                onDismiss?(window)
             }
         }
     }
 }
 
 extension View {
+    func iosKeyboardDismissScope(bridge: IOSKeyboardDismissBridge) -> some View {
+        background(IOSKeyboardScopeAnchor(bridge: bridge))
+    }
+
     func iosDismissKeyboardOnTapAndSwipeDown(
+        bridge: IOSKeyboardDismissBridge,
         enabled: Bool = true,
         trailingExclusion: CGFloat = 0,
-        onDismiss: @escaping @MainActor () -> Void
+        onDismiss: (@MainActor () -> Void)? = nil
     ) -> some View {
-        self
-            .simultaneousGesture(
-                TapGesture().onEnded {
+        background(
+            IOSKeyboardDismissProbe(
+                bridge: bridge,
+                enabled: enabled,
+                trailingExclusion: trailingExclusion,
+                onDismiss: { window in
                     guard enabled else { return }
-                    onDismiss()
+                    bridge.dismiss(in: window, beforeResign: onDismiss)
                 }
             )
-            .background(
-                IOSKeyboardSwipeDownProbe(
-                    enabled: enabled,
-                    trailingExclusion: trailingExclusion,
-                    onSwipeDown: onDismiss
-                )
-            )
+        )
     }
 }
 #endif

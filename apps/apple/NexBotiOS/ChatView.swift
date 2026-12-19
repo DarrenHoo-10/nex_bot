@@ -264,12 +264,6 @@ struct ChatView: View {
             }
     }
 
-    private func dismissComposerKeyboard() {
-        guard composerMenu == nil, keyboardDismissGuard.canDismiss else { return }
-        composerFocused = false
-        resignActiveIOSKeyboardTextInput()
-    }
-
     private func focusComposerFromWelcome() {
         keyboardDismissGuard.suppressBriefly()
         composerFocused = true
@@ -304,9 +298,11 @@ struct ChatView: View {
                                 .scrollBounceBehavior(.basedOnSize)
                                 .scrollDismissesKeyboard(.interactively)
                                 .iosDismissKeyboardOnTapAndSwipeDown(
-                                    enabled: composerMenu == nil && messageSelection == nil,
-                                    onDismiss: dismissComposerKeyboard
-                                )
+                                    bridge: keyboardDismissGuard,
+                                    enabled: composerMenu == nil && messageSelection == nil
+                                ) {
+                                    composerFocused = false
+                                }
                                 .overlay {
                                     if composerMenu != nil {
                                         Color.black.opacity(0.001).onTapGesture { composerMenu = nil }
@@ -317,6 +313,7 @@ struct ChatView: View {
                             transcriptReader(conv)
                         }
                         bottomInsetBar(conv)
+                            .iosKeyboardDismissScope(bridge: keyboardDismissGuard)
                             .background(Theme.canvas.ignoresSafeArea(edges: .bottom))
                     }
                     .chatFileLinks { openFileTarget($0) }
@@ -665,9 +662,11 @@ struct ChatView: View {
                 paused: focusedID != nil || messageSelection != nil
             )
             .iosDismissKeyboardOnTapAndSwipeDown(
-                enabled: composerMenu == nil && messageSelection == nil,
-                onDismiss: dismissComposerKeyboard
-            )
+                bridge: keyboardDismissGuard,
+                enabled: composerMenu == nil && messageSelection == nil
+            ) {
+                composerFocused = false
+            }
         }
         .overlay {
             if composerMenu != nil { Color.black.opacity(0.001).onTapGesture { composerMenu = nil } }

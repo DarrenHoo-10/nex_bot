@@ -464,6 +464,7 @@ export class ZcodeRuntime {
   private server: ZcodeAppServer | null = null;
   private connecting: Promise<ZcodeAppServer> | null = null;
   private serverIdle: NodeJS.Timeout | null = null;
+  private readonly serverLeases = new WeakMap<ZcodeAppServer, number>();
   private readonly processes = new Set<ZcodeAppServer>();
   private readonly requests = new Map<string, Request>();
   private modelMeta = new Map<string, ModelMeta>();
@@ -697,15 +698,29 @@ export class ZcodeRuntime {
       });
   }
 
+  private borrowServer(server: ZcodeAppServer): void {
+    this.serverLeases.set(server, (this.serverLeases.get(server) ?? 0) + 1);
+  }
+
+  private releaseServerBorrow(server: ZcodeAppServer): void {
+    const next = (this.serverLeases.get(server) ?? 1) - 1;
+    if (next <= 0) this.serverLeases.delete(server);
+    else this.serverLeases.set(server, next);
+  }
+
+  private activeBorrowCount(server: ZcodeAppServer): number {
+    return this.serverLeases.get(server) ?? 0;
+  }
+
   private armServerIdle(): void {
     clearTimeout(this.serverIdle ?? undefined);
     this.serverIdle = null;
-    if (this.disposed || this.sessions.size > 0 || !this.server) return;
+    if (this.disposed || this.sessions.size > 0 || !this.server || this.activeBorrowCount(this.server) > 0) return;
+    const target = this.server;
     this.serverIdle = setTimeout(() => {
-      if (this.sessions.size === 0 && this.server) {
-        const proc = this.server;
+      if (this.sessions.size === 0 && this.server === target && this.activeBorrowCount(target) === 0) {
         this.server = null;
-        void proc.close().catch(() => {});
+        void target.close().catch(() => {});
       }
     }, IDLE_MS);
     this.serverIdle.unref();
@@ -794,9 +809,11 @@ export class ZcodeRuntime {
 
   private async readModels(): Promise<CliModelCatalog> {
     const server = await this.ensureServer();
-    const workspacePath = await canonicalCwd(this.options.homedir ?? os.homedir());
+    this.borrowServer(server);
+    let failed = false;
     let response: ZcodeRecord;
     try {
+      const workspacePath = await canonicalCwd(this.options.homedir ?? os.homedir());
       response = await server.request(
         "session/create",
         {
@@ -806,13 +823,14 @@ export class ZcodeRuntime {
         12_000,
       );
     } catch (error) {
-      if (this.sessions.size === 0 && this.server === server) {
-        this.server = null;
-        void server.close().catch(() => {});
-      }
+      failed = true;
       throw operationError(error);
     } finally {
-      if (this.server === server && !server.isClosed) {
+      this.releaseServerBorrow(server);
+      if (failed && this.sessions.size === 0 && this.activeBorrowCount(server) === 0 && this.server === server) {
+        this.server = null;
+        void server.close().catch(() => {});
+      } else if (this.server === server && !server.isClosed) {
         this.armServerIdle();
       }
     }
@@ -938,63 +956,71 @@ export class ZcodeRuntime {
     if (!this.enabled || !this.launchable) {
       throw new ZcodeError("cli_missing", "找不到可用的 ZCode，请先在本机安装 ZCode");
     }
-    const server = await this.ensureServer();
     const safeCwd = await canonicalCwd(cwd);
     if ((settings.model || settings.effort) && this.modelMeta.size === 0) {
       await this.models().catch(() => {});
     }
-    const resolved = this.resolveSelection(settings.model, settings.effort);
-    const params: ZcodeRecord = {
-      workspace: { workspacePath: safeCwd, workspaceKey: safeCwd },
-      mode: toZcodeMode(settings.permissions ?? "full"),
-      persistence: "immediate",
-    };
-    if (resolved.selection) params.model = this.toWireModelParam(resolved.selection);
-    if (resolved.thoughtLevel) params.thoughtLevel = resolved.thoughtLevel;
-
-    let response: ZcodeRecord;
+    const server = await this.ensureServer();
+    this.borrowServer(server);
     try {
-      response = await server.request("session/create", params, 20_000);
-    } catch (error) {
-      throw operationError(error);
-    }
-    const sessionObj = asZcodeRecord(response.session);
-    const id = asZcodeString(sessionObj.sessionId);
-    if (!isCliNativeId(id)) throw new ZcodeError("invalid", "ZCode 返回了无效会话");
+      const resolved = this.resolveSelection(settings.model, settings.effort);
+      const params: ZcodeRecord = {
+        workspace: { workspacePath: safeCwd, workspaceKey: safeCwd },
+        mode: toZcodeMode(settings.permissions ?? "full"),
+        persistence: "immediate",
+      };
+      if (resolved.selection) params.model = this.toWireModelParam(resolved.selection);
+      if (resolved.thoughtLevel) params.thoughtLevel = resolved.thoughtLevel;
 
-    const session: Session = {
-      id,
-      cwd: safeCwd,
-      configDir: this.primaryHome,
-      at: Date.now(),
-      settings: { ...settings, permissions: settings.permissions ?? "full" },
-      title: clipUnits(asZcodeString(sessionObj.title), CLI_LIMITS.title),
-      tails: [],
-      allowed: new Set(),
-      count: 0,
-      subscribed: false,
-    };
-    const responseSettings = asZcodeRecord(response.settings);
-    this.absorbSettings(session, responseSettings);
-    if (!settings.model && (!session.model || !this.modelMeta.has(session.model))) {
-      const available = parseAvailableModels(responseSettings, this.providerMeta()).catalog;
-      const fallback = this.pickFallbackModel(available, session.model);
-      if (fallback) {
-        await this.applySettings(server, session, { model: fallback, ...(settings.effort ? { effort: settings.effort } : {}) });
+      let response: ZcodeRecord;
+      try {
+        response = await server.request("session/create", params, 20_000);
+      } catch (error) {
+        throw operationError(error);
+      }
+      const sessionObj = asZcodeRecord(response.session);
+      const id = asZcodeString(sessionObj.sessionId);
+      if (!isCliNativeId(id)) throw new ZcodeError("invalid", "ZCode 返回了无效会话");
+
+      const session: Session = {
+        id,
+        cwd: safeCwd,
+        configDir: this.primaryHome,
+        at: Date.now(),
+        settings: { ...settings, permissions: settings.permissions ?? "full" },
+        title: clipUnits(asZcodeString(sessionObj.title), CLI_LIMITS.title),
+        tails: [],
+        allowed: new Set(),
+        count: 0,
+        subscribed: false,
+      };
+      const responseSettings = asZcodeRecord(response.settings);
+      this.absorbSettings(session, responseSettings);
+      if (!settings.model && (!session.model || !this.modelMeta.has(session.model))) {
+        const available = parseAvailableModels(responseSettings, this.providerMeta()).catalog;
+        const fallback = this.pickFallbackModel(available, session.model);
+        if (fallback) {
+          await this.applySettings(server, session, { model: fallback, ...(settings.effort ? { effort: settings.effort } : {}) });
+        }
+      }
+      try {
+        await server.request("session/subscribe", { sessionId: id, deliveryKind: "desktop-continuous", includeSnapshot: false }, 10_000);
+        session.subscribed = true;
+      } catch (error) {
+        void server.request("session/close", { sessionId: id }, 5000).catch(() => {});
+        throw operationError(error);
+      }
+
+      this.sessions.set(id, session);
+      this.armSessionIdle(session);
+      this.options.changed();
+      return id;
+    } finally {
+      this.releaseServerBorrow(server);
+      if (this.server === server && !server.isClosed) {
+        this.armServerIdle();
       }
     }
-    try {
-      await server.request("session/subscribe", { sessionId: id, deliveryKind: "desktop-continuous", includeSnapshot: false }, 10_000);
-      session.subscribed = true;
-    } catch (error) {
-      void server.request("session/close", { sessionId: id }, 5000).catch(() => {});
-      throw operationError(error);
-    }
-
-    this.sessions.set(id, session);
-    this.armSessionIdle(session);
-    this.options.changed();
-    return id;
   }
 
   private isOpenElsewhere(id: string): boolean {
@@ -1007,38 +1033,54 @@ export class ZcodeRuntime {
     const known = this.sessions.get(row.nativeId);
     if (known) {
       const server = await this.ensureServer();
-      if (!known.subscribed) {
-        await this.attachExisting(server, known, { ...known.settings, ...settings });
-      } else if (Object.keys(settings).length > 0) {
-        if (known.active) throw new ZcodeError("busy", "等当前轮结束后再更改 ZCode 设置");
-        await this.applySettings(server, known, settings);
+      this.borrowServer(server);
+      try {
+        if (!known.subscribed) {
+          await this.attachExisting(server, known, { ...known.settings, ...settings });
+        } else if (Object.keys(settings).length > 0) {
+          if (known.active) throw new ZcodeError("busy", "等当前轮结束后再更改 ZCode 设置");
+          await this.applySettings(server, known, settings);
+        }
+        this.armSessionIdle(known);
+        this.options.changed();
+      } finally {
+        this.releaseServerBorrow(server);
+        if (this.server === server && !server.isClosed) {
+          this.armServerIdle();
+        }
       }
-      this.armSessionIdle(known);
-      this.options.changed();
       return;
     }
 
-    const server = await this.ensureServer();
     const safeCwd = await canonicalCwd(row.cwd);
-    const configDir = row.configDir || this.primaryHome;
-    const scanned = this.native.get(row.nativeId);
-    const session: Session = {
-      id: row.nativeId,
-      cwd: safeCwd,
-      configDir,
-      context: scanned?.home === configDir ? scanned.row.context : undefined,
-      at: Date.now(),
-      settings: { ...settings },
-      title: "",
-      tails: [],
-      allowed: new Set(),
-      count: 0,
-      subscribed: false,
-    };
-    await this.attachExisting(server, session, settings);
-    this.sessions.set(session.id, session);
-    this.armSessionIdle(session);
-    this.options.changed();
+    const server = await this.ensureServer();
+    this.borrowServer(server);
+    try {
+      const configDir = row.configDir || this.primaryHome;
+      const scanned = this.native.get(row.nativeId);
+      const session: Session = {
+        id: row.nativeId,
+        cwd: safeCwd,
+        configDir,
+        context: scanned?.home === configDir ? scanned.row.context : undefined,
+        at: Date.now(),
+        settings: { ...settings },
+        title: "",
+        tails: [],
+        allowed: new Set(),
+        count: 0,
+        subscribed: false,
+      };
+      await this.attachExisting(server, session, settings);
+      this.sessions.set(session.id, session);
+      this.armSessionIdle(session);
+      this.options.changed();
+    } finally {
+      this.releaseServerBorrow(server);
+      if (this.server === server && !server.isClosed) {
+        this.armServerIdle();
+      }
+    }
   }
 
   private async attachExisting(server: ZcodeAppServer, session: Session, settings: CliLaunchOptions): Promise<void> {
@@ -1210,120 +1252,128 @@ export class ZcodeRuntime {
     if (!steer && !replacement && turn) throw new ZcodeError("busy", "当前轮次还在运行");
 
     const server = await this.ensureServer();
-    if (!session.subscribed) {
-      await this.attachExisting(server, session, session.settings);
-    }
-
-    const meta = session.model ? this.modelMeta.get(session.model) : undefined;
-    const content = await promptAttachments(text, this.options.origin(), meta?.supportsImage !== false);
-    if (replacement) {
-      const bound = () => this.sessions.get(id) === session && session.subscribed && this.server === server && !server.isClosed && replacement.current();
-      if (!bound() || !turn || session.active !== turn || turn.stopping) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-      await replacement.interrupt();
-      // A local cancel timer alone is not a server acknowledgement.
-      if (!bound() || !turn.cancelled || turn.error || session.active) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-      turn = undefined;
-    }
-    if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-
-    const v4Attachments =
-      steer && content.attachments.length > 0 ? await this.uploadV4Attachments(server, session, content.attachments) : [];
-    if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-
-    clearTimeout(session.idle);
-    if (!turn) {
-      if (session.active) throw new ZcodeError("busy", "当前轮次还在运行");
-      const baseUnit = this.dbFor(id).lastSequence(id);
-      turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), stopping: false, completed: false, version: 0, items: [], calls: new Map() };
-      session.active = turn;
-      session.tails.push(turn);
-      if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
-      session.count += 1;
-    }
-
-    const active = turn;
-    const turnNumber = session.count;
-    const ts = Date.now();
-    session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0] ?? "", CLI_LIMITS.title);
-    session.at = ts;
-    active.lastText = undefined;
-    const optimistic: CliItem = { ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) };
-    active.items.push(optimistic);
-    active.version += 1;
-
-    const modelSelection = session.modelSelection ? this.toWireModelParam(session.modelSelection) : undefined;
+    this.borrowServer(server);
     try {
-      if (steer) {
-        const ack = await server.request(
-          "v4/command",
-          {
-            workspace: { workspacePath: session.cwd, workspaceKey: session.cwd },
-            commandId: randomUUID(),
-            clientId: "nexagent",
-            sessionId: id,
-            type: "sendText",
-            payload: {
-              text: content.text,
-              ...(v4Attachments.length ? { attachments: v4Attachments } : {}),
-              requestedDelivery: "guide",
+      if (!session.subscribed) {
+        await this.attachExisting(server, session, session.settings);
+      }
+
+      const meta = session.model ? this.modelMeta.get(session.model) : undefined;
+      const content = await promptAttachments(text, this.options.origin(), meta?.supportsImage !== false);
+      if (replacement) {
+        const bound = () => this.sessions.get(id) === session && session.subscribed && this.server === server && !server.isClosed && replacement.current();
+        if (!bound() || !turn || session.active !== turn || turn.stopping) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+        await replacement.interrupt();
+        // A local cancel timer alone is not a server acknowledgement.
+        if (!bound() || !turn.cancelled || turn.error || session.active) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+        turn = undefined;
+      }
+      if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+
+      const v4Attachments =
+        steer && content.attachments.length > 0 ? await this.uploadV4Attachments(server, session, content.attachments) : [];
+      if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+
+      clearTimeout(session.idle);
+      if (!turn) {
+        if (session.active) throw new ZcodeError("busy", "当前轮次还在运行");
+        const baseUnit = this.dbFor(id).lastSequence(id);
+        turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), stopping: false, completed: false, version: 0, items: [], calls: new Map() };
+        session.active = turn;
+        session.tails.push(turn);
+        if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
+        session.count += 1;
+      }
+
+      const active = turn;
+      const turnNumber = session.count;
+      const ts = Date.now();
+      session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0] ?? "", CLI_LIMITS.title);
+      session.at = ts;
+      active.lastText = undefined;
+      const optimistic: CliItem = { ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) };
+      active.items.push(optimistic);
+      active.version += 1;
+
+      const modelSelection = session.modelSelection ? this.toWireModelParam(session.modelSelection) : undefined;
+      try {
+        if (steer) {
+          const ack = await server.request(
+            "v4/command",
+            {
+              workspace: { workspacePath: session.cwd, workspaceKey: session.cwd },
+              commandId: randomUUID(),
+              clientId: "nexagent",
+              sessionId: id,
+              type: "sendText",
+              payload: {
+                text: content.text,
+                ...(v4Attachments.length ? { attachments: v4Attachments } : {}),
+                requestedDelivery: "guide",
+                ...(modelSelection ? { modelSelection } : {}),
+              },
+              issuedAt: ts,
+            },
+            15_000,
+          );
+          const status = asZcodeString(ack.status);
+          if (status !== "accepted") {
+            const idx = active.items.indexOf(optimistic);
+            if (idx >= 0) {
+              active.items.splice(idx, 1);
+              active.version += 1;
+            }
+            const reasonCode = asZcodeString(ack.reasonCode);
+            if (status === "stale" || /turn|idle|ended|completed/i.test(reasonCode)) {
+              throw new ZcodeError("turn_changed", "目标轮次已经结束");
+            }
+            throw new ZcodeError("invalid", safeError(asZcodeString(ack.message) || reasonCode || "ZCode 拒绝了引导消息"));
+          }
+          const ackResult = asZcodeRecord(ack.result);
+          const delivery = asZcodeString(ackResult.delivery) || asZcodeString(asZcodeRecord(ackResult.input).delivery);
+          this.options.changed();
+          return { turn: turnNumber, started: delivery === "startNow", accepted: true };
+        } else {
+          const sendAttachments = content.attachments.map(({ kind, filename, mimeType, dataBase64, sizeBytes }) => ({
+            kind,
+            filename,
+            mimeType,
+            dataBase64,
+            sizeBytes,
+          }));
+          await server.request(
+            "session/send",
+            {
+              sessionId: id,
+              content: content.text,
+              ...(sendAttachments.length ? { attachments: sendAttachments } : {}),
               ...(modelSelection ? { modelSelection } : {}),
             },
-            issuedAt: ts,
-          },
-          15_000,
-        );
-        const status = asZcodeString(ack.status);
-        if (status !== "accepted") {
+            15_000,
+          );
+        }
+      } catch (error) {
+        if (!steer && session.active === active) {
+          active.error = safeError(error);
+          this.endTurn(session, active);
+        } else if (steer) {
           const idx = active.items.indexOf(optimistic);
           if (idx >= 0) {
             active.items.splice(idx, 1);
             active.version += 1;
           }
-          const reasonCode = asZcodeString(ack.reasonCode);
-          if (status === "stale" || /turn|idle|ended|completed/i.test(reasonCode)) {
-            throw new ZcodeError("turn_changed", "目标轮次已经结束");
-          }
-          throw new ZcodeError("invalid", safeError(asZcodeString(ack.message) || reasonCode || "ZCode 拒绝了引导消息"));
         }
-        const ackResult = asZcodeRecord(ack.result);
-        const delivery = asZcodeString(ackResult.delivery) || asZcodeString(asZcodeRecord(ackResult.input).delivery);
-        this.options.changed();
-        return { turn: turnNumber, started: delivery === "startNow", accepted: true };
-      } else {
-        const sendAttachments = content.attachments.map(({ kind, filename, mimeType, dataBase64, sizeBytes }) => ({
-          kind,
-          filename,
-          mimeType,
-          dataBase64,
-          sizeBytes,
-        }));
-        await server.request(
-          "session/send",
-          {
-            sessionId: id,
-            content: content.text,
-            ...(sendAttachments.length ? { attachments: sendAttachments } : {}),
-            ...(modelSelection ? { modelSelection } : {}),
-          },
-          15_000,
-        );
+        throw operationError(error);
       }
-    } catch (error) {
-      if (!steer && session.active === active) {
-        active.error = safeError(error);
-        this.endTurn(session, active);
-      } else if (steer) {
-        const idx = active.items.indexOf(optimistic);
-        if (idx >= 0) {
-          active.items.splice(idx, 1);
-          active.version += 1;
-        }
-      }
-      throw operationError(error);
-    }
 
-    this.options.changed();
-    return { turn: turnNumber, started: true };
+      this.options.changed();
+      return { turn: turnNumber, started: true };
+    } finally {
+      this.releaseServerBorrow(server);
+      if (this.server === server && !server.isClosed) {
+        this.armServerIdle();
+      }
+    }
   }
 
   async interrupt(id: string): Promise<{ outcome: string }> {

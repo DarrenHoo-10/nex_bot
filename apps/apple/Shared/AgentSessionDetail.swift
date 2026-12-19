@@ -2924,11 +2924,6 @@ private struct AgentTranscript: View {
     private var canDismissKeyboard: Bool {
         revision == nil && !iosKeyboardDismissBlocked
     }
-
-    private func dismissComposerKeyboard() {
-        guard canDismissKeyboard else { return }
-        iosFocusBridge.dismiss()
-    }
     #endif
 
     var body: some View {
@@ -3017,19 +3012,19 @@ private struct AgentTranscript: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 #if os(iOS)
                 .contentShape(Rectangle())
-                .iosDismissKeyboardOnTapAndSwipeDown(enabled: canDismissKeyboard, onDismiss: dismissComposerKeyboard)
+                .iosDismissKeyboardOnTapAndSwipeDown(bridge: iosFocusBridge, enabled: canDismissKeyboard)
                 #endif
             } else if !t.loaded && displayList.isEmpty && echo == nil && sent.isEmpty {
                 Text("正在读取…").font(.footnote).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, maxHeight: .infinity)
                 #if os(iOS)
                 .contentShape(Rectangle())
-                .iosDismissKeyboardOnTapAndSwipeDown(enabled: canDismissKeyboard, onDismiss: dismissComposerKeyboard)
+                .iosDismissKeyboardOnTapAndSwipeDown(bridge: iosFocusBridge, enabled: canDismissKeyboard)
                 #endif
             } else if displayList.isEmpty && echo == nil && sent.isEmpty && working == nil && !t.more {
                 Text("暂无记录").font(.footnote).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, maxHeight: .infinity)
                 #if os(iOS)
                 .contentShape(Rectangle())
-                .iosDismissKeyboardOnTapAndSwipeDown(enabled: canDismissKeyboard, onDismiss: dismissComposerKeyboard)
+                .iosDismissKeyboardOnTapAndSwipeDown(bridge: iosFocusBridge, enabled: canDismissKeyboard)
                 #endif
             } else {
                 ScrollViewReader { proxy in
@@ -3297,9 +3292,9 @@ private struct AgentTranscript: View {
                 .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
                 .scrollDismissesKeyboard(.interactively)
                 .iosDismissKeyboardOnTapAndSwipeDown(
+                    bridge: iosFocusBridge,
                     enabled: canDismissKeyboard,
-                    trailingExclusion: timelineTurns.count >= 2 ? 26 : 0,
-                    onDismiss: dismissComposerKeyboard
+                    trailingExclusion: timelineTurns.count >= 2 ? 26 : 0
                 )
             }
             #else
@@ -6234,6 +6229,9 @@ private struct AgentComposer: View {
     private var features: [String] { model.device(session.deviceId)?.cliAgents?.features ?? [] }
     private var deviceOnline: Bool { model.device(session.deviceId)?.online ?? session.online }
     private var canListModels: Bool { features.contains("models") }
+    private var catalogInvalidationGen: Int {
+        model.catalogInvalidationGeneration(deviceId: session.deviceId, engine: session.engine)
+    }
     private var canSetOnResume: Bool { features.contains("launchOptions") }
     private var canListSkills: Bool { features.contains("skills") && (session.engine != .agy || session.sendVia == "acp") }
     private var supportsCompact: Bool { model.supportsCompact(session) }
@@ -6298,7 +6296,17 @@ private struct AgentComposer: View {
         if nextOffered.isEmpty {
             effort = nil
             AgentDrafts.efforts[session.key] = nil
-        } else if let current = effort, !current.isEmpty, !nextOffered.contains(current) {
+        } else if session.engine == .agy || session.engine == .zcode {
+            if !nextModel.isEmpty {
+                let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
+                let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first
+                effort = calibrated
+                AgentDrafts.efforts[session.key] = calibrated
+            } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
+                effort = nil
+                AgentDrafts.efforts[session.key] = nil
+            }
+        } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
             let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high")
             effort = calibrated
             AgentDrafts.efforts[session.key] = calibrated
@@ -6630,6 +6638,7 @@ private struct AgentComposer: View {
                 }
                 composerCard(running: canStop, stopped: session.state == .stopped, state: state)
                     #if os(iOS)
+                    .iosKeyboardDismissScope(bridge: focusBridge)
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(AgentConversationSpace.name)).minY } action: { value in
                         let rounded = value.rounded()
                         geometryCache.roomAbove = rounded
@@ -6674,7 +6683,7 @@ private struct AgentComposer: View {
         composerMainStack
         .onAppear {
             #if os(iOS)
-            focusBridge.register(owner: composerInput) {
+            focusBridge.register(owner: composerInput, input: composerInput) {
                 composerInput.cancelPendingFocus()
                 composerFocused = false
             }
@@ -6817,7 +6826,7 @@ private struct AgentComposer: View {
                 composerFocused = true
             }
         }
-        .task(id: "\(session.deviceId)\n\(session.engine.rawValue)\n\(canSetOnResume || canSetOnSend)\n\(activeAccountID ?? "")\n\(session.online)\n\(deviceOnline)\n\(canListModels)") {
+        .task(id: "\(session.deviceId)\n\(session.engine.rawValue)\n\(canSetOnResume || canSetOnSend)\n\(activeAccountID ?? "")\n\(session.online)\n\(deviceOnline)\n\(canListModels)\n\(catalogInvalidationGen)") {
             await reloadModels()
         }
         .onChange(of: draftPresence, initial: true) { _, state in
@@ -7432,9 +7441,11 @@ private struct AgentComposer: View {
     }
 
     private func retryModelsIfNeeded() {
-        if !loadingModels && (!modelError.isEmpty || activeCatalog.models.isEmpty) {
-            Task { await reloadModels() }
-        }
+        guard !loadingModels, canSetOnResume || canSetOnSend || canListModels,
+              !modelError.isEmpty || activeCatalog.models.isEmpty else { return }
+        loadingModels = true
+        modelError = ""
+        Task { await reloadModels() }
     }
 
     private var canChangeEffort: Bool {
