@@ -8,7 +8,7 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicContextSubtitle, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
+import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode, type RefObject } from "react";
 import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -33,12 +33,14 @@ import { agentModeAvailable, api, desktop, modelName, modelStatusBanner, openJob
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope } from "./local-content-cache";
+import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "./idle-gate";
 import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsCategory } from "./panels";
 import { ProviderSettings } from "./ProviderSettings";
-import { AvatarPicker } from "./components/AvatarPicker";
+import { AvatarPicker, UserAvatarPicker } from "./components/AvatarPicker";
+import { UserAvatarProvider } from "./components/UserAvatar";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
-import { firstCreatedBotId } from "./avatars/appearance";
-import { AgentAvatar as Avatar } from "./components/AgentAvatar";
+import { appearanceOf, firstCreatedBotId } from "./avatars/appearance";
+import { AgentAvatar as Avatar, ThinkingAvatar } from "./components/AgentAvatar";
 import { OnboardingChecklist } from "./components/OnboardingChecklist";
 import type { TodoItem } from "../../shared/personal-todos";
 import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
@@ -142,7 +144,7 @@ const formatDay = (value: RecordRow[string]) => {
 
 function AgentPolicyEditor({ bot, close, save }: { bot: RecordRow; close: () => void; save: (tools: string[]) => Promise<unknown> }) {
   const [tools, setTools] = useState<string[]>(JSON.parse(str(bot.policy_json) || "{}").tools ?? []);
-  const labels: Record<string, string> = { "html.render": "展示交互内容", "image.models": "查看生图模型", "image.generate": "按需生成图片", "memory.search": "检索自身与共享记忆", "memory.reflect": "综合记忆并引用来源", "memory.read": "读取自身与共享记忆", "memory.write": "维护自身私有记忆", "memory.delete": "撤回自身私有记忆", "memory.forget": "彻底遗忘相关原文与副本", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "查看自己的计划", "routine.save": "安排或修改自己的计划", "routine.toggle": "暂停或恢复自己的计划", "routine.run": "立即运行自己的计划", "routine.delete": "删除自己的定时任务", "agent.directory": "读取 Agent 公开目录", "agent.delegate": "联系同伴", "agent.create": "按指示招募新同伴", "agent.update": "按指示更新同伴资料", "device.list": "查看已授权设备目录", "device.read": "读取已授权设备文件", "device.exec": "执行设备终端命令", "device.inventory": "识别设备与在线状态", "device.info": "读取设备系统信息", "device.computer": "使用获准的电脑窗口", "connector.list": "查看可用连接器", "connector.tools": "查看连接器工具", "connector.call": "调用连接器工具", "attachment.read": "读取对话附件" };
+  const labels: Record<string, string> = { "html.render": "展示交互内容", "image.models": "查看生图模型", "image.generate": "按需生成图片", "memory.search": "检索自身与共享记忆", "memory.reflect": "综合记忆并引用来源", "memory.read": "读取自身与共享记忆", "memory.write": "维护自身私有记忆", "memory.delete": "撤回自身私有记忆", "memory.forget": "彻底遗忘相关原文与副本", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "查看自己的计划", "routine.save": "安排或修改自己的计划", "routine.toggle": "暂停或恢复自己的计划", "routine.run": "立即运行自己的计划", "routine.delete": "删除自己的定时任务", "agent.directory": "读取 Agent 公开目录", "agent.delegate": "联系同伴", "agent.create": "按指示招募新同伴", "agent.update": "按指示更新同伴资料", "user.avatar": "按指示更换我的头像", "device.list": "查看已授权设备目录", "device.read": "读取已授权设备文件", "device.exec": "执行设备终端命令", "device.inventory": "识别设备与在线状态", "device.info": "读取设备系统信息", "device.computer": "使用获准的电脑窗口", "connector.list": "查看可用连接器", "connector.tools": "查看连接器工具", "connector.call": "调用连接器工具", "attachment.read": "读取对话附件" };
   return <><div className="modal-heading"><h2>{bot.name} 的工具权限</h2><button aria-label="关闭" onClick={close}><X size={18}/></button></div><form onSubmit={(event) => { event.preventDefault(); void save(tools); }}><div className="policy-grid">{Object.entries(labels).map(([action, label]) => <label className="check-field" key={action}><input type="checkbox" checked={universalActions.some(tool => tool === action) || tools.includes(action)} disabled={universalActions.some(tool => tool === action)} onChange={(event) => setTools((current) => event.target.checked ? [...current, action] : current.filter((tool) => tool !== action))}/>{label}</label>)}</div><div className="actions"><button className="primary">保存</button><button type="button" onClick={close}>取消</button></div></form></>;
 }
 
@@ -321,9 +323,9 @@ export const RichText = memo(function RichText({ value, onPreviewFile, onOpenFil
 });
 
 /** The reply as it arrives, played out at a reading pace with each new word settling in from a faint tint. */
-function StreamingReply({ text, onPreviewFile }: { text: string; onPreviewFile: ChatFileHandler }) {
-  const shown = useStreamReveal(text);
-  return <div className="bubble"><RichText value={shown} pending onPreviewFile={onPreviewFile}/><StreamingEdge text={shown}/></div>;
+function StreamingReply({ text, active = true, initialLength = 0, onPreviewFile }: { text: string; active?: boolean; initialLength?: number; onPreviewFile: ChatFileHandler }) {
+  const shown = useStreamReveal(text, active, initialLength);
+  return <div className="bubble"><RichText value={shown} pending onPreviewFile={onPreviewFile}/><StreamingEdge text={shown} active={active}/></div>;
 }
 
 type LiveReply = { taskId: string; text: string };
@@ -338,34 +340,13 @@ function historyWindowPath(bot: string, conversation: string | undefined, cursor
 const latestCursor = (at = Date.now()): HistoryCursor => ({ before: Number.MAX_SAFE_INTEGER, at });
 const afterMessage = (last: RecordRow | undefined): HistoryCursor => ({ after: Number(last?.seq ?? 0), at: Number(last?.created_at ?? 0) });
 
-const NEXBOT_COMPANION_PATH =
-  "M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z";
-
-/** NexBot Option A thinking indicator: attentive blue companion blink/glance + Style 1 shimmer status text. */
-function NexBotProcessingRow({ name, phrase }: { name: string; phrase: string }) {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "nb";
+function NexBotProcessingRow({ bot, bots, phrase }: { bot?: RecordRow; bots: RecordRow[]; phrase: string }) {
+  const name = str(bot?.name) || "Agent";
+  const appearance = appearanceOf(bot, firstCreatedBotId(bots));
   return (
     <article className="message assistant processing-message">
       <div className="nb-processing-row" role="status" aria-label={`${name} 正在处理消息`}>
-        <div className="nb-processing-companion" aria-hidden="true">
-          <span className="nb-companion-halo" />
-          <span className="nb-companion-halo-inner" />
-          <span className="nb-companion-mark">
-            <svg viewBox="0 0 512 512" focusable="false">
-              <defs>
-                <linearGradient id={`${uid}-blue`} x1="150" y1="85" x2="346" y2="435" gradientUnits="userSpaceOnUse">
-                  <stop stopColor="#5285FF" />
-                  <stop offset="1" stopColor="#2859DC" />
-                </linearGradient>
-              </defs>
-              <path fill={`url(#${uid}-blue)`} d={NEXBOT_COMPANION_PATH} />
-              <g className="nb-companion-eyes" fill="#F2F6FF">
-                <rect x="174" y="212" width="43" height="82" rx="21.5" />
-                <rect x="285" y="212" width="43" height="82" rx="21.5" />
-              </g>
-            </svg>
-          </span>
-        </div>
+        <ThinkingAvatar appearance={appearance} size={24}/>
         <span className="nb-processing-cmd-viewport" title={phrase}>
           <span key={phrase} className="processing-caption nb-processing-cmd">
             {phrase}
@@ -374,6 +355,111 @@ function NexBotProcessingRow({ name, phrase }: { name: string; phrase: string })
       </div>
     </article>
   );
+}
+
+interface DraftSnapshot {
+  value: string;
+  revision: number;
+}
+interface DraftStore {
+  get: () => string;
+  getSnapshot: () => DraftSnapshot;
+  getRevision: () => number;
+  hasText: () => boolean;
+  set: (update: string | ((current: string) => string)) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+function createDraftStore(): DraftStore {
+  let snapshot: DraftSnapshot = { value: "", revision: 0 };
+  const listeners = new Set<() => void>();
+  return {
+    get: () => snapshot.value,
+    getSnapshot: () => snapshot,
+    getRevision: () => snapshot.revision,
+    hasText: () => Boolean(snapshot.value.trim()),
+    set: (update) => {
+      const next = typeof update === "function" ? update(snapshot.value) : update;
+      if (next === snapshot.value) return;
+      snapshot = { value: next, revision: snapshot.revision + 1 };
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+function AgentSendAction({ store, showStop, stopDisabled, sendDisabled, hasPayload, onStop }: {
+  store: DraftStore; showStop: boolean; stopDisabled: boolean; sendDisabled: boolean; hasPayload: boolean; onStop: () => void;
+}) {
+  const hasText = useSyncExternalStore(store.subscribe, store.hasText);
+  return showStop && !hasText
+    ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={stopDisabled} onClick={onStop}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
+    : <button className="send" aria-label="发送消息" disabled={sendDisabled || (!hasText && !hasPayload)} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>;
+}
+function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layoutKey, running, placeholder, onChange, onPaste, onSubmit, onDragOver, onDrop, fileInput, beforeField, afterField }: {
+  store: DraftStore; draftKey: string; composerRef: RefObject<HTMLTextAreaElement | null>; peers: RecordRow[]; allBots: RecordRow[]; layoutKey: string;
+  running: boolean; placeholder: string; onChange: (value: string) => void; onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+  onSubmit: (event: FormEvent) => void; onDragOver: (event: DragEvent<HTMLFormElement>) => void; onDrop: (event: DragEvent<HTMLFormElement>) => void;
+  fileInput: ReactNode; beforeField: ReactNode; afterField: ReactNode;
+}) {
+  const { value: draft, revision } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const [atState, setAtState] = useState({ draftKey, revision, index: 0, dismissed: false });
+  const atCurrent = atState.draftKey === draftKey && atState.revision === revision;
+  const atDismissed = atCurrent && atState.dismissed;
+  useEffect(() => {
+    setAtState((current) => current.draftKey !== draftKey && (current.dismissed || current.index !== 0)
+      ? { draftKey, revision: store.getRevision(), index: 0, dismissed: false }
+      : current);
+  }, [draftKey, store]);
+  const imeEndedAt = useRef(0);
+  const lastWidthRef = useRef(-1);
+  const mountedDraftRef = useRef(false);
+  const fit = useCallback(() => {
+    const field = composerRef.current;
+    if (!field) return;
+    field.style.height = "auto";
+    if (field.scrollHeight > 0) field.style.height = `${Math.min(140, field.scrollHeight)}px`;
+  }, [composerRef]);
+  // Keep ResizeObserver and resize listeners across keystrokes instead of rebuilding them per character.
+  useLayoutEffect(() => {
+    const field = composerRef.current;
+    if (!field) return;
+    lastWidthRef.current = field.parentElement?.clientWidth ?? -1;
+    fit();
+    const onParentResize = () => {
+      const width = field.parentElement?.clientWidth ?? -1;
+      if (width > 0 && width === lastWidthRef.current) return;
+      lastWidthRef.current = width;
+      fit();
+    };
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onParentResize) : null;
+    if (observer && field.parentElement) observer.observe(field.parentElement);
+    window.addEventListener("resize", fit);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
+  }, [composerRef, fit, layoutKey]);
+  useLayoutEffect(() => {
+    if (!mountedDraftRef.current) { mountedDraftRef.current = true; return; }
+    fit();
+  }, [draft, fit]);
+  const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
+  const matchingPeers = atMatch && !atDismissed ? peers.filter((p) => str(p.name).toLowerCase().includes(atMatch[1].toLowerCase())) : [];
+  const atIndex = atCurrent && atState.index < matchingPeers.length ? atState.index : 0;
+  const applyMention = (name: string) => {
+    const next = draft.replace(/@([^\s@]*)$/, `@${name} `);
+    onChange(next);
+    setAtState({ draftKey, revision: store.getRevision(), index: 0, dismissed: true });
+    composerRef.current?.focus();
+  };
+  return <>
+    {matchingPeers.length > 0 ? <div className="at-menu" role="listbox" aria-label="提及同伴 Agent">{matchingPeers.map((peer, index) => <button type="button" key={str(peer.id)} className={index === atIndex ? "selected" : ""} onMouseDown={(e) => { e.preventDefault(); applyMention(str(peer.name)); }}><Avatar bot={peer} allBots={allBots} size={28}/><div><strong>@{peer.name}</strong><span>{str(peer.instructions) || "同伴 Agent"}</span></div></button>)}</div> : null}
+    {fileInput}
+    <form className="composer conversation-input message-composer glass" data-running={running ? "1" : undefined} onSubmit={onSubmit} onDragOver={onDragOver} onDrop={onDrop}>
+      {beforeField}
+      <textarea ref={composerRef} aria-label="发送给 Agent 的消息" placeholder={placeholder} value={draft} onChange={(e) => onChange(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={onPaste} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex + 1) % matchingPeers.length, dismissed: false }); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex - 1 + matchingPeers.length) % matchingPeers.length, dismissed: false }); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtState({ draftKey, revision, index: 0, dismissed: true }); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
+      {afterField}
+    </form>
+  </>;
 }
 
 export function AgentDesktop() {
@@ -400,14 +486,17 @@ export function AgentDesktop() {
   });
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
-  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library" | "me">("agent");
+  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "groups" | "todo" | "library" | "me">("agent");
+  const [settingsReturnSidebar, setSettingsReturnSidebar] = useState(false);
+  const [meSheetOpen, setMeSheetOpen] = useState(false);
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
     // A heatmap date belongs to this navigation, not the next visit to Settings.
     setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
     const enteringFromOutside = page !== "settings";
     if (enteringFromOutside) {
-      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "me" ? "me" : page === "todo" || page === "library" ? page : "agent");
+      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "me" || page === "groups" || page === "todo" || page === "library" ? page : "agent");
+      setSettingsReturnSidebar(!wide && sidebarOpen);
     }
     if (category) {
       setSettingsCategory(category);
@@ -422,10 +511,11 @@ export function AgentDesktop() {
   };
   const openStatsDate = (date: string) => openSettings("stats", date);
   const closeSettings = useCallback(() => {
+    const nextPage = settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage;
     setSettingsDirectOpen(false);
-    setPage(settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage);
-    setSidebarOpen(false);
-  }, [settingsReturnPage]);
+    setPage(nextPage);
+    setSidebarOpen(nextPage === "agent" || nextPage === "groups" ? settingsReturnSidebar && !window.matchMedia("(min-width: 721px)").matches : false);
+  }, [settingsReturnPage, settingsReturnSidebar]);
   const exitAgentSettings = useCallback(() => {
     setSettingsDirectOpen(false);
     setPage((current) => (current === "settings" ? "cli" : current));
@@ -493,6 +583,7 @@ export function AgentDesktop() {
   }, [wide, page]);
   // Desktop has no 我的 page: its account menu lives at the bottom of the sidebar.
   useEffect(() => { if (wide && page === "me") setPage("agent"); }, [wide, page]);
+  useEffect(() => { if (wide && meSheetOpen) setMeSheetOpen(false); }, [wide, meSheetOpen]);
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
@@ -596,7 +687,7 @@ export function AgentDesktop() {
   };
   const expandPasteCard = (card: PastedTextCard) => {
     const el = composerRef.current;
-    const currentText = drafts.current.get(draftKey) ?? draft;
+    const currentText = drafts.current.get(draftKey) ?? draftStore.get();
     const nextText = insertPasteCardIntoText(
       currentText,
       card.content,
@@ -661,10 +752,10 @@ export function AgentDesktop() {
   const [optimisticMediaById, setOptimisticMediaById] = useState<Map<string, MessageImage[]>>(() => new Map());
   const [streaming, setStreaming] = useState<Array<{ taskId: string; text: string }>>([]);
   const [sendPinNonce, setSendPinNonce] = useState(0);
-  const [draft, setDraft] = useState(""), [search, setSearch] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  const draftStore = useMemo(createDraftStore, []), setDraft = draftStore.set;
+  const [search, setSearch] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [sendingBotId, setSendingBotId] = useState<string>();
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
-  const imeEndedAt = useRef(0);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
   const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
   const modelReady = currentModelStatus?.ready ?? false;
@@ -678,14 +769,24 @@ export function AgentDesktop() {
   const [showScrollPill, setShowScrollPill] = useState(false);
   const [newBelowCount, setNewBelowCount] = useState(0);
   const [unreadAnchor, setUnreadAnchor] = useState<{ key: string; kind: UnreadJumpTarget["kind"]; id: string }>();
-  const [memoryNotice, setMemoryNotice] = useState<MemoryUpdateNotice | null>(null), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<ChatPreviewTarget>();
+  const [memoryNotice, setMemoryNotice] = useState<MemoryUpdateNotice | null>(null), [preview, setPreview] = useState<ChatPreviewTarget>();
+  const isMobile = !wide || desktop?.platform === "android";
   const chatVisible = page === "agent" && !jobView;
+  const chatVisibleRef = useRef(chatVisible);
+  chatVisibleRef.current = chatVisible;
+  const botHasUnfinishedTask = !!state?.tasks.some(task => task.bot_id === botId && task.origin === "owner" && !terminal.includes(str(task.status)));
+  const botHasUnfinishedTaskRef = useRef(botHasUnfinishedTask);
+  botHasUnfinishedTaskRef.current = botHasUnfinishedTask;
   const hasUnfinishedReply = useRef(false);
-  hasUnfinishedReply.current = chatVisible && !!state?.tasks.some(task => task.bot_id === botId && task.origin === "owner" && !terminal.includes(str(task.status)));
+  hasUnfinishedReply.current = chatVisible && botHasUnfinishedTask;
   const chatInView = chatVisible && (wide || !sidebarOpen);
-  const chatInViewRef = useRef(chatInView);
-  chatInViewRef.current = chatInView && (wide || !preview);
+  const chatStreamingActive = chatInView && (wide || !preview);
+  const chatInViewRef = useRef(chatStreamingActive);
+  chatInViewRef.current = chatStreamingActive;
+  const [streamRevealActive, setStreamRevealActive] = useState(chatStreamingActive);
+  const revealActive = chatStreamingActive && streamRevealActive;
   const prevChatInView = useRef(false);
+  const prevChatStreamingView = useRef(false);
   const prevChatVisible = useRef(false);
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
   const section = page === "settings" || page === "library" ? page : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
@@ -693,10 +794,20 @@ export function AgentDesktop() {
   const sectionRef = useRef(section);
   sectionRef.current = section;
   const publishedSync = useRef<State["sync"] | undefined>(undefined);
-  const liveOffsets = useRef(new Map<string, number>());
+  const liveOffsets = useRef(new Map<string, Map<string, number>>());
+  const streamTextRef = useRef(new Map<string, Map<string, string>>());
+  const revealedSeedRef = useRef(new Map<string, number>());
+  const dirtyStreamRef = useRef(new Map<string, string>());
+  const dirtyStreamVersionRef = useRef(0);
+  const dataGenerationRef = useRef(0);
+  const sessionIdRef = useRef(accountStatus?.sessionId);
+  sessionIdRef.current = accountStatus?.sessionId;
+  const leftChatVisibleRef = useRef(false);
+  const streamEpochRef = useRef(0);
+  const deltaRafRef = useRef<number | null>(null);
   const historyPageRequest = useRef<string | undefined>(undefined);
   const [focusedMessage,setFocusedMessage]=useState("");
-  type HistoryWindow = { botId: string; key: string; messages: RecordRow[]; sync: State["sync"]; olderEnd?: boolean };
+  type HistoryWindow = { botId: string; key: string; messages: RecordRow[]; sync: State["sync"]; olderEnd?: boolean; incomplete?: boolean };
   const loaded = useRef<HistoryWindow | undefined>(undefined);
   const localHistory = useRef(new Map<string, HistoryWindow>());
   const lastCacheWrite = useRef<string | undefined>(undefined);
@@ -724,14 +835,15 @@ export function AgentDesktop() {
   const statsCache = useStatsCache(workspaceScope);
   const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
   const hasState = Boolean(state);
+  useEffect(() => retainIdleGate(), []);
   const [visitedCliScope, setVisitedCliScope] = useState<string>();
   useEffect(() => {
     if (showingAgentWorkspace) { setVisitedCliScope(workspaceScope); return; }
-    if (!agentSection || !hasState || visitedCliScope === workspaceScope || !localCacheScope()) return;
-    // Warm up the headless NexAgent stream after startup so hot sessions prefetch even on Bot/Me tabs.
+    if (isMobile || !agentSection || !hasState || visitedCliScope === workspaceScope || !localCacheScope()) return;
+    // Warm up the headless NexAgent stream after startup on desktop so hot sessions prefetch even on Bot/Me tabs.
     const timer = setTimeout(() => setVisitedCliScope(workspaceScope), 1500);
     return () => clearTimeout(timer);
-  }, [showingAgentWorkspace, hasState, workspaceScope, visitedCliScope]);
+  }, [showingAgentWorkspace, isMobile, hasState, workspaceScope, visitedCliScope]);
   const dailyKey = JSON.stringify([workspaceScope, summary?.date]);
   const [daily, setDaily] = useState({ key: "", open: false });
   const dailyOpen = daily.key === dailyKey && daily.open;
@@ -783,6 +895,7 @@ export function AgentDesktop() {
     const back = () => {
       if (page === "cli" && agentSection) return;
       if (closeTopLayer()) return;
+      if (meSheetOpen) { setMeSheetOpen(false); return; }
       if (dialog) { setDialog(null); return; }
       if (preview) { setPreview(undefined); return; }
       if (page === "library") {
@@ -819,7 +932,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-agent", select);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings]);
+  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen]);
   const memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
   messagesRef.current = messages;
   const transcriptScroll = useTranscriptScroll({
@@ -907,7 +1020,57 @@ export function AgentDesktop() {
     recent.set(window.key, { ...window, messages: window.messages.slice(-250), olderEnd: window.messages.length <= 250 && window.olderEnd });
     if (recent.size > 12) recent.delete(recent.keys().next().value!);
   };
-  const offline = useCallback(() => { ++serial.current; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); historySync.current = undefined; pendingSend.current = undefined; setConnected(false); setMessages([]); setStreaming([]); setSendingBotId(undefined); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, []);
+  const cancelDeltaRaf = useCallback(() => {
+    if (deltaRafRef.current !== null) {
+      cancelAnimationFrame(deltaRafRef.current);
+      deltaRafRef.current = null;
+    }
+  }, []);
+  useEffect(() => cancelDeltaRaf, [cancelDeltaRaf]);
+  const publishStreaming = useCallback((key: string, seedRevealed = false) => {
+    const texts = streamTextRef.current.get(key);
+    const next: LiveReply[] = texts && texts.size
+      ? Array.from(texts.entries(), ([taskId, text]) => ({ taskId, text }))
+      : [];
+    if (seedRevealed) {
+      for (const item of next) {
+        const prev = revealedSeedRef.current.get(item.taskId) ?? 0;
+        if (item.text.length > prev) revealedSeedRef.current.set(item.taskId, item.text.length);
+      }
+    }
+    setStreaming((current) => (
+      current.length === next.length && current.every((item, idx) => item.taskId === next[idx]?.taskId && item.text === next[idx]?.text)
+        ? current
+        : next
+    ));
+  }, []);
+  const scheduleDeltaFlush = useCallback((key: string) => {
+    if (deltaRafRef.current !== null) return;
+    const epoch = streamEpochRef.current;
+    deltaRafRef.current = requestAnimationFrame(() => {
+      deltaRafRef.current = null;
+      if (epoch !== streamEpochRef.current || destination.current !== key || !chatInViewRef.current) return;
+      publishStreaming(key);
+    });
+  }, [publishStreaming]);
+  const currentDataGeneration = useCallback(() => `${sessionIdRef.current ?? ""}:${dataGenerationRef.current}`, []);
+  const isStreamDirty = useCallback((key: string) => Boolean(key) && dirtyStreamRef.current.get(key) === currentDataGeneration(), [currentDataGeneration]);
+  const markStreamDirty = useCallback((key: string) => {
+    if (!key) return;
+    dirtyStreamRef.current.set(key, currentDataGeneration());
+    dirtyStreamVersionRef.current++;
+  }, [currentDataGeneration]);
+  const clearStreaming = useCallback((options?: { preserveDirty?: boolean; resetGeneration?: boolean }) => {
+    streamEpochRef.current++;
+    cancelDeltaRaf();
+    liveOffsets.current.clear();
+    streamTextRef.current.clear();
+    revealedSeedRef.current.clear();
+    if (options?.resetGeneration) dataGenerationRef.current++;
+    if (!options?.preserveDirty || options?.resetGeneration) dirtyStreamRef.current.clear();
+    setStreaming((current) => (current.length ? [] : current));
+  }, [cancelDeltaRaf]);
+  const offline = useCallback(() => { ++serial.current; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); historySync.current = undefined; pendingSend.current = undefined; clearStreaming({ resetGeneration: true }); setConnected(false); setMessages([]); setSendingBotId(undefined); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, [clearStreaming, setMessages]);
   const drafts = useRef(new Map<string, string>()), readPositions = useRef(new Map<string, number>()), retry = useRef<{ botId: string; text: string; id: string } | undefined>(undefined);
   selected.current = botId; pageRef.current = page;
   const markRead = useCallback((currentBot: string, key: string, topicConversation: string | undefined, history: RecordRow[]) => {
@@ -966,7 +1129,7 @@ export function AgentDesktop() {
       readPositions.current.clear();
       loaded.current = undefined;
       setMessages([]);
-      setStreaming([]); liveOffsets.current.clear();
+      clearStreaming({ resetGeneration: true });
     }
     historySync.current = next.sync;
     authorizeLocalCache(next.sync, accountStatus?.sessionId);
@@ -975,12 +1138,12 @@ export function AgentDesktop() {
       const replacement=next.bots.find(bot=>bot.replaces_id===current);
       drafts.current.delete(draftKey); attachmentDrafts.current.delete(draftKey); pendingDrafts.current.delete(draftKey);
       loaded.current=undefined; historyTarget.current=undefined; setDraft(""); setPreview(undefined); setDraftPreview(undefined);
-      publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setTopicId(undefined); setTopics([]); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); setStreaming([]); releaseSend(); return;
+      publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setTopicId(undefined); setTopics([]); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); clearStreaming(); releaseSend(); return;
     }
     if(topicList && "error" in topicList)throw topicList.error;
     if (chatVisible && conversation && !topicList?.topics.some(topic => topic.conversationId === conversation)) {
       localHistory.current.delete(draftKey);
-      loaded.current = undefined; setMessages([]); setStreaming([]);
+      loaded.current = undefined; setMessages([]); clearStreaming();
       setTopics(topicList?.topics ?? []); setTopicId(undefined); setError("");
       return;
     }
@@ -1007,7 +1170,7 @@ export function AgentDesktop() {
       // disappear a network round trip before the final reply arrives.
       const cacheKey = `history:${draftKey}`;
       const available = guess && sameHistory(guess.sync, next.sync) ? guess : undefined;
-      const persisted = !available && !target ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey) : undefined;
+      const persisted = !available && !target ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey, true) : undefined;
       if (!valid()) return;
       const cached = available ?? persisted;
       const same = cached?.key === draftKey && sameDurableHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor;
@@ -1020,9 +1183,12 @@ export function AgentDesktop() {
       const cursor = target ? { around: target.id, at: next.sync.at ?? Date.now() } : same ? afterMessage(history.at(-1)) : latestCursor(next.sync.at);
       const advanced = next.historySeq === undefined ? cached?.sync.cursor !== next.sync.cursor || next.sync.revision === undefined
         : Number(history.at(-1)?.seq ?? 0) < next.historySeq;
-      const liveCatchUp = forceHistory && next.tasks.some(task => task.bot_id === current && task.origin === "owner" && !terminal.includes(str(task.status)));
+      const streamDirty = isStreamDirty(draftKey);
+      const dirtyVersionAtStart = dirtyStreamVersionRef.current;
+      const liveCatchUp = (forceHistory || (chatInViewRef.current && streamDirty))
+        && (streamDirty || next.tasks.some(task => task.bot_id === current && task.origin === "owner" && !terminal.includes(str(task.status))));
       try {
-        if (!same || target || feedAfterAccept || advanced || liveCatchUp) feed = await loadPage(cursor);
+        if (!same || cached?.incomplete || target || feedAfterAccept || advanced || liveCatchUp) feed = await loadPage(cursor);
       }
       catch (failure) {
         if (!valid()) return;
@@ -1038,7 +1204,7 @@ export function AgentDesktop() {
           feedRetry.current = true;
           loaded.current = undefined;
           localHistory.current.clear();
-          setMessages([]); setStreaming([]);
+          setMessages([]); clearStreaming();
           if (retry) setTimeout(() => { if (!signal?.aborted) void reload(true, signal).catch((error: unknown) => { setError(userErrorText(error, "操作失败")); setHistoryLoading(false); }); }, 0);
           return;
         }
@@ -1117,7 +1283,7 @@ export function AgentDesktop() {
       if (!target) rememberHistory(loaded.current);
       const previousTail = same ? cached.messages.at(-1)?.seq : undefined;
       const cacheBookmark = persistedScope ? JSON.stringify([persistedScope, cacheKey, history.at(-1)?.seq ?? 0]) : undefined;
-      if (!target && cacheBookmark && (lastCacheWrite.current !== cacheBookmark || !same || previousTail !== history.at(-1)?.seq)) {
+      if (!target && cacheBookmark && (lastCacheWrite.current !== cacheBookmark || !same || previousTail !== history.at(-1)?.seq || cached?.incomplete)) {
         lastCacheWrite.current = cacheBookmark;
         queueLocalCache(persistedScope, cacheKey, { ...loaded.current, messages: history.slice(-200), olderEnd: history.length <= 200 && olderEnd });
       }
@@ -1125,17 +1291,62 @@ export function AgentDesktop() {
       setMessages((shown) => withPendingOptimistic(history, shown));
       setTopics(topicList?.topics ?? []);
       if (pendingJump) setUnreadAnchor(pendingJump);
-      for (const taskId of liveOffsets.current.keys()) {
-        if (next.tasks.some(task => task.id === taskId && terminal.includes(str(task.status)))) liveOffsets.current.delete(taskId);
+      const offsets = liveOffsets.current.get(draftKey);
+      const texts = streamTextRef.current.get(draftKey);
+      let prunedText = false;
+      if (offsets) {
+        for (const taskId of offsets.keys()) {
+          if (next.tasks.some(task => task.id === taskId && terminal.includes(str(task.status)))) offsets.delete(taskId);
+        }
+      }
+      if (texts) {
+        for (const taskId of texts.keys()) {
+          if (next.tasks.some(task => task.id === taskId && terminal.includes(str(task.status)))) {
+            texts.delete(taskId);
+            revealedSeedRef.current.delete(taskId);
+            prunedText = true;
+          }
+        }
+      }
+      for (const taskId of revealedSeedRef.current.keys()) {
+        if (next.tasks.some(task => task.id === taskId && terminal.includes(str(task.status)))) {
+          revealedSeedRef.current.delete(taskId);
+        }
       }
       if (feed) {
+        const nextOffsets = offsets ?? new Map<string, number>();
+        const nextTexts = new Map<string, string>();
         const partials = feed.streaming.filter((item) => item.text);
-        for (const item of partials) liveOffsets.current.set(item.taskId, Math.max(liveOffsets.current.get(item.taskId) ?? 0, item.text.length));
-        setStreaming((shown) => partials.map((item) => {
-          const newer = shown.find((candidate) => candidate.taskId === item.taskId);
-          return newer?.text.startsWith(item.text) ? newer : item;
-        }).concat(shown.filter((item) => !partials.some((partial) => partial.taskId === item.taskId)
-          && next.tasks.some((task) => task.id === item.taskId && !terminal.includes(str(task.status))))));
+        for (const item of partials) {
+          const existing = texts?.get(item.taskId);
+          const merged = existing?.startsWith(item.text) ? existing : item.text;
+          nextTexts.set(item.taskId, merged);
+          nextOffsets.set(item.taskId, merged.length);
+        }
+        if (texts) {
+          for (const [taskId, text] of texts) {
+            if (!nextTexts.has(taskId) && next.tasks.some((task) => task.id === taskId && !terminal.includes(str(task.status)))) {
+              nextTexts.set(taskId, text);
+            } else if (!nextTexts.has(taskId)) {
+              nextOffsets.delete(taskId);
+              revealedSeedRef.current.delete(taskId);
+            }
+          }
+        }
+        if (nextOffsets.size) liveOffsets.current.set(draftKey, nextOffsets);
+        else liveOffsets.current.delete(draftKey);
+        if (nextTexts.size) streamTextRef.current.set(draftKey, nextTexts);
+        else streamTextRef.current.delete(draftKey);
+        if (streamDirty && dirtyStreamVersionRef.current === dirtyVersionAtStart) {
+          dirtyStreamRef.current.delete(draftKey);
+        }
+        if (chatInViewRef.current) {
+          cancelDeltaRaf();
+          publishStreaming(draftKey, streamDirty || forceHistory);
+        }
+      } else if (prunedText && chatInViewRef.current) {
+        cancelDeltaRaf();
+        publishStreaming(draftKey);
       }
       setHistoryLoading(false);
       if (!target) markRead(current, draftKey, conversation, history);
@@ -1144,7 +1355,7 @@ export function AgentDesktop() {
       if (pendingCreatedBotId.current === current) setCreatedBot(undefined);
       publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setConnected(true); setError(""); setHistoryLoading(false); releaseSend();
     }
-  }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading]);
+  }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty]);
 
   // Hydrate cached workspace state (Bot list) and active bot preview on cold start before `/api/state` returns.
   useEffect(() => {
@@ -1178,52 +1389,101 @@ export function AgentDesktop() {
     return () => clearTimeout(timer);
   }, [serverStateLoaded, state]);
 
-  // Serially prefetch the latest messages of every non-topic Bot in the background after startup.
+  // Serially prefetch the latest messages of non-topic Bots in the background while idle.
   const prefetchedBots = useRef(new Map<string, string>());
+  const streamingCountRef = useRef(streaming.length);
+  streamingCountRef.current = streaming.length;
+  const historyLoadingRef = useRef(historyLoading);
+  historyLoadingRef.current = historyLoading;
+  const activeBotRef = useRef<string | undefined>(undefined);
+  activeBotRef.current = chatVisible && !conversation ? botId : undefined;
+  const latestSyncRef = useRef(state?.sync);
+  latestSyncRef.current = state?.sync;
+  const isPrefetchBusy = useCallback(() => (
+    streamingCountRef.current > 0
+    || hasUnfinishedReply.current
+    || historyLoadingRef.current
+    || (streamTextRef.current.get(destination.current)?.size ?? 0) > 0
+  ), []);
+  const busySourceId = useId();
   useEffect(() => {
-    const scope = localCacheScope();
-    if (!serverStateLoaded || !state || !connected || !scope) return;
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    if (!chatStreamingActive) return;
+    return registerBusySource(`bot:${busySourceId}`, isPrefetchBusy);
+  }, [chatStreamingActive, busySourceId, isPrefetchBusy]);
+  const stateBots = state?.bots;
+  const botPrefetchScope = serverStateLoaded && connected && stateBots ? localCacheScope() : undefined;
+  const botPrefetchTargets = useMemo(() => {
+    if (!botPrefetchScope || !stateBots) return [] as Array<{ id: string; stamp: string }>;
     const activeBot = chatVisible && !conversation ? botId : undefined;
-    const stampOf = (entry: RecordRow) => `${str(entry.last_message_at)}|${str(entry.last_message)}|${str(entry.unread_count)}|${str(entry.read_seq)}`;
-    const targets = state.bots.filter((entry) => {
+    const candidates = stateBots.filter((entry) => {
       const id = str(entry.id);
-      if (!id || str(entry.chat_mode) === "topics" || id === activeBot) return false;
-      return prefetchedBots.current.get(`${scope}\0${id}`) !== stampOf(entry);
+      return Boolean(id) && str(entry.chat_mode) !== "topics" && id !== activeBot;
     });
-    if (!targets.length) return;
-    const expected = state.sync;
+    const ordered = isMobile
+      ? [...candidates].sort((a, b) => {
+          const unreadA = Number(a.unread_count ?? 0) > 0 ? 1 : 0;
+          const unreadB = Number(b.unread_count ?? 0) > 0 ? 1 : 0;
+          if (unreadA !== unreadB) return unreadB - unreadA;
+          const timeDiff = (Number(b.last_message_at ?? 0) || 0) - (Number(a.last_message_at ?? 0) || 0);
+          return timeDiff || str(a.id).localeCompare(str(b.id));
+        }).slice(0, 3)
+      : candidates;
+    return ordered.map((entry) => ({
+      id: str(entry.id),
+      stamp: `${str(entry.last_message_at)}|${str(entry.last_message)}|${str(entry.unread_count)}|${str(entry.read_seq)}`,
+    }));
+  }, [botPrefetchScope, stateBots, chatVisible, conversation, botId, isMobile]);
+  const botPrefetchTargetsRef = useRef(botPrefetchTargets);
+  botPrefetchTargetsRef.current = botPrefetchTargets;
+  const botPrefetchKey = botPrefetchScope && botPrefetchTargets.length
+    ? `${botPrefetchScope}\n${isMobile ? "m" : "d"}\n${botPrefetchTargets.map((target) => `${target.id}\0${target.stamp}`).join("\n")}`
+    : "";
+  useEffect(() => {
+    if (!botPrefetchKey || !botPrefetchScope) return;
+    const scope = botPrefetchScope;
+    const targets = botPrefetchTargetsRef.current;
+    const maxPages = isMobile ? 1 : 5;
+    const intervalMs = isMobile ? 1500 : 350;
+    const idleOptions = { isBusy: isPrefetchBusy };
     const controller = new AbortController();
-    const wait = (ms: number) => new Promise<void>((resolve) => {
-      const id = setTimeout(() => { controller.signal.removeEventListener("abort", cancel); resolve(); }, ms);
-      const cancel = () => { clearTimeout(id); resolve(); };
-      controller.signal.addEventListener("abort", cancel, { once: true });
-    });
-    const timer = setTimeout(() => {
-      void (async () => {
-        for (const entry of targets) {
-          if (controller.signal.aborted || localCacheScope() !== scope) return;
-          if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-          const id = str(entry.id);
-          const stampKey = `${scope}\0${id}`;
-          const stamp = stampOf(entry);
-          if (prefetchedBots.current.get(stampKey) === stamp) continue;
+    const stillPending = (id: string, stamp: string, stampKey: string) => {
+      if (controller.signal.aborted || localCacheScope() !== scope) return false;
+      if (!isEnvironmentIdle(idleOptions)) return false;
+      if (activeBotRef.current === id) return false;
+      const current = botPrefetchTargetsRef.current.find((item) => item.id === id);
+      if (!current || current.stamp !== stamp) return false;
+      return prefetchedBots.current.get(stampKey) !== stamp;
+    };
+    void (async () => {
+      if (!await sleepWithSignal(2500, controller.signal)) return;
+      for (const { id, stamp } of targets) {
+        const stampKey = `${scope}\0${id}`;
+        if (controller.signal.aborted || localCacheScope() !== scope) return;
+        if (prefetchedBots.current.get(stampKey) === stamp) continue;
+        const ran = await runInPrefetchSlot(controller.signal, async () => {
+          if (!stillPending(id, stamp, stampKey)) return false;
+          const expected = latestSyncRef.current;
+          if (!expected) return false;
           try {
-            const cached = await readLocalCache<HistoryWindow>(scope, `history:${id}`);
-            if (controller.signal.aborted || localCacheScope() !== scope) return;
-            const same = cached?.key === id && sameDurableHistory(cached.sync, expected) && cached.sync.cursor <= expected.cursor;
+            const cached = await readLocalCache<HistoryWindow>(scope, `history:${id}`, true);
+            if (!stillPending(id, stamp, stampKey)) return false;
+            const currentSync = latestSyncRef.current;
+            if (!currentSync || !sameDurableHistory(expected, currentSync)) return false;
+            const same = cached?.key === id && sameDurableHistory(cached.sync, currentSync) && cached.sync.cursor <= currentSync.cursor;
             let history = same ? [...cached.messages] : [];
-            let feedSync = same ? cached.sync : expected;
+            let feedSync = same ? cached.sync : currentSync;
             let olderEnd = same ? cached.olderEnd : undefined;
             let pages = 0;
+            let truncated = false;
+            let durableMismatch = false;
             let feed: HistoryFeed | undefined = await api<HistoryFeed>(
-              historyWindowPath(id, undefined, same ? afterMessage(history.at(-1)) : latestCursor(expected.at)),
+              historyWindowPath(id, undefined, same ? afterMessage(history.at(-1)) : latestCursor(currentSync.at)),
               undefined,
               controller.signal,
             );
-            while (feed && !controller.signal.aborted) {
-              if (!sameDurableHistory(feed.sync, expected)) break;
+            while (feed) {
+              if (controller.signal.aborted || localCacheScope() !== scope) return false;
+              if (!sameDurableHistory(feed.sync, currentSync)) { durableMismatch = true; break; }
               feedSync = feed.sync;
               if (!same && pages === 0) olderEnd = !(feed.hasOlder ?? feed.messages.length >= 40);
               const last = Number(history.at(-1)?.seq ?? 0);
@@ -1231,31 +1491,38 @@ export function AgentDesktop() {
               if (added.length) history = [...history, ...added];
               pages++;
               const nextLast = Number(feed.messages.at(-1)?.seq ?? 0);
-              if (!feed.hasMore || pages >= 5 || nextLast <= last) break;
+              if (!feed.hasMore) break;
+              if (pages >= maxPages || nextLast <= last) { truncated = true; break; }
+              if (!stillPending(id, stamp, stampKey)) return false;
               feed = await api<HistoryFeed>(historyWindowPath(id, undefined, afterMessage(feed.messages.at(-1))), undefined, controller.signal);
             }
-            if (!controller.signal.aborted && localCacheScope() === scope) {
-              queueLocalCache(scope, `history:${id}`, {
-                botId: id,
-                key: id,
-                messages: history.slice(-200),
-                sync: feedSync,
-                olderEnd: history.length <= 200 && Boolean(olderEnd),
-              });
+            if (durableMismatch || pages === 0) return false;
+            if (!stillPending(id, stamp, stampKey)) return false;
+            const savedSync = truncated && same ? cached.sync : feedSync;
+            queueLocalCache(scope, `history:${id}`, {
+              botId: id,
+              key: id,
+              messages: history.slice(-200),
+              sync: savedSync,
+              olderEnd: history.length <= 200 && Boolean(olderEnd),
+              ...(truncated ? { incomplete: true } : {}),
+            });
+            if (!truncated) {
               prefetchedBots.current.set(stampKey, stamp);
             }
+            return true;
           } catch {
-            if (controller.signal.aborted) return;
+            return false;
           }
-          await wait(350);
-        }
-      })();
-    }, 2500);
+        }, idleOptions);
+        if (controller.signal.aborted || localCacheScope() !== scope) return;
+        if (ran && !await sleepWithSignal(intervalMs, controller.signal)) return;
+      }
+    })();
     return () => {
-      clearTimeout(timer);
       controller.abort();
     };
-  }, [serverStateLoaded, state, connected, chatVisible, conversation, botId]);
+  }, [botPrefetchKey, botPrefetchScope, isMobile, isPrefetchBusy]);
   const midnightReload = useRef(reload);
   useLayoutEffect(() => { midnightReload.current = reload; }, [reload]);
   const coreDate = summary?.date;
@@ -1331,48 +1598,51 @@ export function AgentDesktop() {
         localHistory.current.clear();
         readPositions.current.clear();
         historySync.current = undefined;
-        liveOffsets.current.clear();
+        clearStreaming({ resetGeneration: true });
         if (durableChanged || cursorRewound) {
           lastSavedStateSig.current = undefined;
           prefetchedBots.current.clear();
           clearLocalCache();
         }
         setServerStateLoaded(false);
-        setState(undefined); setMessages([]); setStreaming([]); setPreview(undefined);
+        setState(undefined); setMessages([]); setPreview(undefined);
+      } else if (value.reset) {
+        clearStreaming();
       }
       const changed = needed() || value.reset;
       const catchUp = catchUpAfterOpen && (changed || hasUnfinishedReply.current);
       catchUpAfterOpen = false;
       if (changed || catchUp) refresh(!!value.reset || catchUp);
     };
-    const pendingDeltas = new Map<string, string>();
-    let deltaRaf: number | null = null;
-    const flushDeltas = () => {
-      deltaRaf = null;
-      if (!pendingDeltas.size) return;
-      const batch = new Map(pendingDeltas);
-      pendingDeltas.clear();
-      setStreaming((replies) => {
-        const next = [...replies];
-        for (const [taskId, appended] of batch) {
-          const idx = next.findIndex((reply) => reply.taskId === taskId);
-          if (idx >= 0) next[idx] = { ...next[idx]!, text: next[idx]!.text + appended };
-          else next.push({ taskId, text: appended });
-        }
-        return next;
-      });
-    };
     const delta = (event: MessageEvent) => {
       lastFrame = Date.now();
-      if (!chatVisible || historyTarget.current || document.visibilityState === "hidden") return;
+      if (!chatVisible || historyTarget.current) return;
+      if (document.visibilityState === "hidden") {
+        markStreamDirty(draftKey);
+        return;
+      }
       const frame = JSON.parse(event.data) as LiveReply & { offset: number };
       if (typeof frame.text !== "string" || !Number.isSafeInteger(frame.offset) || frame.offset < 0) return;
-      const previous = liveOffsets.current.get(frame.taskId) ?? 0;
+      let offsets = liveOffsets.current.get(draftKey);
+      const previous = offsets?.get(frame.taskId) ?? 0;
       if (previous > frame.offset) return;
-      if (previous < frame.offset) { refresh(true); return; }
-      liveOffsets.current.set(frame.taskId, frame.offset + frame.text.length);
-      pendingDeltas.set(frame.taskId, (pendingDeltas.get(frame.taskId) ?? "") + frame.text);
-      if (deltaRaf === null) deltaRaf = requestAnimationFrame(flushDeltas);
+      if (previous < frame.offset) {
+        markStreamDirty(draftKey);
+        if (chatInViewRef.current) refresh(true);
+        return;
+      }
+      if (!offsets) {
+        offsets = new Map<string, number>();
+        liveOffsets.current.set(draftKey, offsets);
+      }
+      let texts = streamTextRef.current.get(draftKey);
+      if (!texts) {
+        texts = new Map<string, string>();
+        streamTextRef.current.set(draftKey, texts);
+      }
+      offsets.set(frame.taskId, frame.offset + frame.text.length);
+      texts.set(frame.taskId, (texts.get(frame.taskId) ?? "") + frame.text);
+      if (chatInViewRef.current) scheduleDeltaFlush(draftKey);
     };
     const expired = () => { scope.abort(); offline(); events.close(); setComputerPreview(null); setError("此设备的登录已过期或被撤销，请重新连接。"); };
     const focused = () => {
@@ -1390,7 +1660,7 @@ export function AgentDesktop() {
     };
     const visibilityChanged = () => {
       if (document.visibilityState !== "visible") return;
-      if (stale || hasUnfinishedReply.current) refresh(true);
+      if (stale || hasUnfinishedReply.current || isStreamDirty(draftKey)) refresh(true);
       focused();
     };
     events.addEventListener("change", change as EventListener);
@@ -1402,17 +1672,31 @@ export function AgentDesktop() {
     window.addEventListener("focus", focused);
     document.addEventListener("visibilitychange", visibilityChanged);
     const interval = setInterval(focused, 25_000);
+    const returningToChat = chatVisible && leftChatVisibleRef.current;
+    if (chatVisible) leftChatVisibleRef.current = false;
+    if (chatVisible && draftKey && (isStreamDirty(draftKey) || botHasUnfinishedTaskRef.current || returningToChat)) {
+      forceHistory = true;
+    }
     stale = true;
     void drain();
     return () => {
-      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
-      pendingDeltas.clear();
+      const stayingSameDraft = destination.current === draftKey;
+      const leavingChat = chatVisible && !chatVisibleRef.current;
+      const hadActiveStream = stayingSameDraft && (
+        (streamTextRef.current.get(draftKey)?.size ?? 0) > 0
+        || streamingCountRef.current > 0
+        || botHasUnfinishedTaskRef.current
+        || isStreamDirty(draftKey)
+      );
+      if (leavingChat) leftChatVisibleRef.current = true;
+      clearStreaming({ preserveDirty: stayingSameDraft });
+      if (leavingChat && draftKey && hadActiveStream) markStreamDirty(draftKey);
       scope.abort(); clearTimeout(timer); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
       window.removeEventListener("focus", focused);
       window.removeEventListener("nex-session-expired", expired);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [reload, offline, chatVisible, botId, conversation, draftKey, markRead]);
+  }, [reload, offline, chatVisible, botId, conversation, draftKey, markRead, clearStreaming, isStreamDirty, markStreamDirty, scheduleDeltaFlush]);
   useEffect(() => {
     if (createdBot && !previewBot) setCreatedBot(undefined);
     if (!state || previewBot || state.bots.some((b) => b.id === botId)) return;
@@ -1462,7 +1746,7 @@ export function AgentDesktop() {
       setMemoryNotice(null);
       setPreview(undefined);
       setMessages(cached?.messages ?? []);
-      setStreaming([]); liveOffsets.current.clear();
+      clearStreaming();
       setDraft(drafts.current.get(draftKey) ?? "");
       setPasteCards(pasteDrafts.current.get(draftKey) ?? []);
       setPastePreview(null);
@@ -1471,25 +1755,47 @@ export function AgentDesktop() {
       setDraftPreview(undefined);
     }
     if (botId && switched) setHistoryLoading(!loaded.current);
-  }, [botId, conversation, draftKey, armChatEntry]);
+  }, [botId, conversation, draftKey, armChatEntry, clearStreaming]);
+  const prevRevealActive = useRef(chatStreamingActive);
+  useLayoutEffect(() => {
+    const wasActive = prevRevealActive.current;
+    prevRevealActive.current = chatStreamingActive;
+    if (!chatStreamingActive) {
+      cancelDeltaRaf();
+      setStreamRevealActive(false);
+      return;
+    }
+    if (!wasActive) {
+      cancelDeltaRaf();
+      publishStreaming(draftKey, true);
+      setStreamRevealActive(true);
+    }
+  }, [chatStreamingActive, draftKey, cancelDeltaRaf, publishStreaming]);
   useEffect(() => {
     if (botId) localStorage.setItem("nexbot.selectedAgent", botId);
   }, [botId]);
   useEffect(() => {
     const entered = chatInView && !prevChatInView.current;
+    const enteredView = chatStreamingActive && !prevChatStreamingView.current;
     const visibilityChanged = chatVisible && !prevChatVisible.current;
     prevChatInView.current = chatInView;
+    prevChatStreamingView.current = chatStreamingActive;
     prevChatVisible.current = chatVisible;
-    if (!entered || !botId) return;
-    const currentEntry = unreadEntry.current;
-    if (loadedBot.current === draftKey && currentEntry?.key === draftKey && currentEntry.state !== "await-fresh" && currentEntry.state !== "pending") {
-      armChatEntry(botId, conversation, draftKey);
-      // Returning from mobile sidebar leaves chatVisible unchanged, so reload once to check unread and mark read.
-      if (!visibilityChanged && loaded.current?.key === draftKey) void reload(false).catch(() => {});
-    } else if (!visibilityChanged && loaded.current?.key === draftKey && currentEntry?.key === draftKey) {
-      void reload(false).catch(() => {});
+    if (!botId) return;
+    const streamDirty = isStreamDirty(draftKey);
+    if (entered) {
+      const currentEntry = unreadEntry.current;
+      if (loadedBot.current === draftKey && currentEntry?.key === draftKey && currentEntry.state !== "await-fresh" && currentEntry.state !== "pending") {
+        armChatEntry(botId, conversation, draftKey);
+        // Returning from mobile sidebar leaves chatVisible unchanged, so reload once to check unread and mark read.
+        if (!visibilityChanged && (loaded.current?.key === draftKey || streamDirty)) void reload(streamDirty).catch(() => {});
+      } else if (!visibilityChanged && ((loaded.current?.key === draftKey && currentEntry?.key === draftKey) || streamDirty)) {
+        void reload(streamDirty).catch(() => {});
+      }
+    } else if (enteredView && streamDirty) {
+      void reload(true).catch(() => {});
     }
-  }, [chatInView, chatVisible, botId, conversation, draftKey, armChatEntry, reload]);
+  }, [chatInView, chatStreamingActive, chatVisible, botId, conversation, draftKey, armChatEntry, reload, isStreamDirty]);
   useEffect(() => {
     if (page !== "library" || desktop || window.matchMedia("(min-width: 721px)").matches) return;
     // One opaque history entry for mobile browsers, never the book, query or source.
@@ -1542,7 +1848,7 @@ export function AgentDesktop() {
   const closeFilePreview = useCallback(() => setPreview(undefined), []);
   const run = useCallback(async (operation: () => Promise<unknown>) => { setBusy(true); setError(""); try { await operation(); await reload(); } catch (e) { setError(userErrorText(e, "操作失败")); } finally { setBusy(false); } }, [reload]);
   const loadSkills = useCallback(async (signal: AbortSignal) => (await api<SkillCatalog>("agents/skills", undefined, signal)).skills, []);
-  const changeDraft = useCallback((value: string) => { setDraft(value); drafts.current.set(draftKey, value); setAtDismissed(false); setAtIndex(0); }, [draftKey]);
+  const changeDraft = useCallback((value: string) => { setDraft(value); drafts.current.set(draftKey, value); }, [setDraft, draftKey]);
   const copyText = useCallback(async (id: string, value: string) => { if (await writeCopyText(value) !== "copied") return; setCopiedId(id); setTimeout(() => setCopiedId((current) => current === id ? "" : current), 1800); }, []);
   const deleteMessageImage = useCallback(async (messageId: string, image: MessageImage) => {
     await api("agents/messages/image/delete", { botId, messageId, attachmentId: image.id });
@@ -1562,11 +1868,11 @@ export function AgentDesktop() {
     const entry = localHistory.current.get(nextKey);
     const cached = entry && historySync.current && sameHistory(entry.sync, historySync.current) ? entry : undefined;
     setTranscriptState({ key: nextKey, messages: cached?.messages ?? EMPTY_ROWS, loading: !cached });
-    setStreaming([]); setEditInput(undefined);
+    clearStreaming(); setEditInput(undefined);
     setTopicId(id);
     const targetTopic = id ? topicsRef.current.find((item) => item.conversationId === id) : undefined;
     stickToBottom.current = !(targetTopic && Number(targetTopic.unread_count ?? 0) > 0);
-  }, [conversation, stickToBottom]);
+  }, [conversation, stickToBottom, clearStreaming]);
   // Cards under a reply that ask the owner (§11.11–11.12): a pick or a reply goes out as the owner's next
   // message; "去连接" opens the settings page where the tool is connected.
   const answerAsk: AskActions["answer"] = (text, card) => {
@@ -1587,7 +1893,7 @@ export function AgentDesktop() {
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
   const send = (event: FormEvent) => {
-    event.preventDefault(); const raw = combineTextAndPasteCards(draft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
+    event.preventDefault(); const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
     if (replyJob) {
@@ -1610,7 +1916,7 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    const savedDraft = draft, savedQuote = quote, savedPastes = pasteCards;
+    const savedDraft = currentDraft, savedQuote = quote, savedPastes = pasteCards;
     drafts.current.delete(draftKey);
     pasteDrafts.current.delete(draftKey);
     if (destination.current === draftKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setQuote(undefined); }
@@ -1680,7 +1986,7 @@ export function AgentDesktop() {
     if (!raw || attachments.length || pending.length) { setError("回复后台任务时不能附带文件"); return; }
     const requestKey = `job:${job.id}:${raw}`;
     if (!retry.current || retry.current.botId !== target || retry.current.text !== requestKey) retry.current = { botId: target, text: requestKey, id: crypto.randomUUID() };
-    const clientId = retry.current.id, savedDraft = draft;
+    const clientId = retry.current.id, savedDraft = draftStore.get();
     stickToBottom.current = true;
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
@@ -1825,30 +2131,10 @@ export function AgentDesktop() {
     const raf = requestAnimationFrame(scrollToEnd);
     return () => cancelAnimationFrame(raf);
   }, [chatInView, chatEntrySeq, draftKey, focusedMessage, unreadAnchor, messages, syncScrollPill, transcriptScroll.pinToBottom]);
-  useLayoutEffect(() => {
-    const field = composerRef.current;
-    if (!field) return;
-    // Re-fit synchronously on text or composer width changes without a 400ms delayed reflow jump.
-    const fit = () => {
-      field.style.height = "auto";
-      if (field.scrollHeight > 0) field.style.height = `${Math.min(140, field.scrollHeight)}px`;
-    };
-    fit();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(fit) : null;
-    if (observer && field.parentElement) observer.observe(field.parentElement);
-    window.addEventListener("resize", fit);
-    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
-  }, [draft, botId, page, detail, rail]);
   const descendantTasks = new Set(tasks.map((task) => task.id));
   for (let depth = 0; depth < 3; depth++) for (const link of state?.delegations ?? []) if (descendantTasks.has(link.parent_task_id)) descendantTasks.add(link.child_task_id);
   const waitingPeers = state?.approvals.filter((approval) => approval.bot_id !== botId && descendantTasks.has(approval.task_id)) ?? [];
   const peers = state?.bots.filter((b) => b.id !== botId) ?? [];
-  const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
-  const matchingPeers = atMatch && !atDismissed ? peers.filter((p) => str(p.name).toLowerCase().includes(atMatch[1].toLowerCase())) : [];
-  const applyMention = (name: string) => {
-    const next = draft.replace(/@([^\s@]*)$/, `@${name} `);
-    changeDraft(next); setAtDismissed(true); composerRef.current?.focus();
-  };
   useEffect(()=>{
     if(!focusedMessage||scrolledTarget.current===focusedMessage)return;
     const message=scroll.current?.querySelector<HTMLElement>('[data-search-match="true"]');
@@ -1859,7 +2145,7 @@ export function AgentDesktop() {
     setTopicId(undefined);
     ++serial.current;
     historyTarget.current={botId:match.botId,id:match.id};scrolledTarget.current='';setFocusedMessage(match.id);setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=false;
-    setMessages([]);setStreaming([]);setHistoryLoading(true);setError('');setPage('agent');setSidebarOpen(false);
+    setMessages([]);clearStreaming();setHistoryLoading(true);setError('');setPage('agent');setSidebarOpen(false);
     if(selected.current===match.botId && !conversation)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
     else setBotId(match.botId);
   };
@@ -2247,9 +2533,9 @@ export function AgentDesktop() {
       ? "agent"
       : "bot";
   const selectTab = (tab: WorkspaceTab) => {
-    if (tab === "bot") navigate("agent");
-    else if (tab === "agent") navigate("cli");
-    else navigate("me");
+    if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
+    else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
+    else setMeSheetOpen((open) => !open);
   };
   const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
   // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
@@ -2274,9 +2560,10 @@ export function AgentDesktop() {
   }} onGroupCreated={id => {
     closeDialog();
     openGroup(id);
-  }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
+  }}/> : dialog === "user-avatar" ? (state.userAvatar && <UserAvatarPicker current={state.userAvatar} onChange={reload} close={closeDialog}/>)
+    : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
-  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
+  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", groups: "返回", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
   const hideSidebar = page === "library" || page === "me" || (page === "settings" && settingsReturnPage === "me");
   const settingsMain = page === "settings" ? <>
     <header>
@@ -2294,11 +2581,11 @@ export function AgentDesktop() {
           : null
     )}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
   </> : undefined;
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
-    key={workspaceScope} active={showingAgentWorkspace} prefetch dark={dark} collapsed={railClosed} canViewTimeline={false}
+    key={workspaceScope} active={showingAgentWorkspace} keepAlive={!isMobile} prefetch={!isMobile} dark={dark} collapsed={railClosed} canViewTimeline={false}
     accountScope={state.sync.coreId} createRef={agentCreateRef}
     sidebar={renderSidebar} sidebarList={wide} mobileNavigation={mobileNavigation} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
@@ -2324,7 +2611,7 @@ export function AgentDesktop() {
         : page === "me" ? <>
           {desktop?.mode === "client" && desktop.platform !== "android" ? <header className="me-window-bar" aria-hidden="true"/> : null}
           {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-          <MePage userName={userDisplayName} connected={connected} theme={themePreference} onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
+          <MePage userName={userDisplayName} connected={connected} onlineDevices={state.onlineDevices.length} theme={themePreference} onSettings={(category) => openSettings(category)} onTheme={chooseTheme} onLogout={signOut}/>
         </> : <>
       <header>
         <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
@@ -2401,13 +2688,13 @@ export function AgentDesktop() {
             return <article className={`message assistant streaming ${link ? "a2a-reply" : ""}`} key={s.taskId}>
               <Avatar bot={bot} allBots={state.bots} size={26} state={avatarState}/>
               <div className="message-body">
-                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "Agent"} pending/></> : <><StreamingReply text={s.text} onPreviewFile={openFilePreview}/>{livePlans.some((plan) => plan.taskId === s.taskId) ? null : <span className="muted">正在回复…</span>}</>}
+                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "Agent"} pending/></> : <><StreamingReply text={s.text} active={revealActive} initialLength={revealedSeedRef.current.get(s.taskId) ?? 0} onPreviewFile={openFilePreview}/>{livePlans.some((plan) => plan.taskId === s.taskId) ? null : <span className="muted">正在回复…</span>}</>}
               </div>
             </article>;
           })}
           {/* The reply's opening words come first, then the plan they introduce. */}
           {livePlans.map((plan) => <NexBotPlan key={plan.callId} plan={plan} onError={setError}/>)}
-          {processing && !livePlans.length ? <NexBotProcessingRow name={str(bot?.name) || "Agent"} phrase={tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"} /> : null}
+          {processing && !livePlans.length ? <NexBotProcessingRow bot={displayBot} bots={state.bots} phrase={tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"} /> : null}
           </div>
         </div>
         </ImageGalleryContext.Provider>
@@ -2436,11 +2723,24 @@ export function AgentDesktop() {
           {waitingPeers.map((approval) => <div className="task-status" key={str(approval.id)}><span>{state.bots.find((peer) => peer.id === approval.bot_id)?.name ?? "同伴"} 等待你的批准</span><button onClick={() => select(str(approval.bot_id))}>前往处理</button></div>)}
           {replyJob ? <div className="quote-bar reply-job-bar"><div><strong>回复后台任务：{replyJob.title}</strong></div><button type="button" aria-label="取消回复" onClick={() => setReplyJob(undefined)}><X size={14}/></button></div> : null}
           {quote ? <div className="quote-bar"><div><strong>引用 {quote.author}</strong><span>{quote.text}</span></div><button type="button" aria-label="取消引用" onClick={() => setQuote(undefined)}><X size={14}/></button></div> : null}
-          {matchingPeers.length > 0 ? <div className="at-menu" role="listbox" aria-label="提及同伴 Agent">{matchingPeers.map((peer, index) => <button type="button" key={str(peer.id)} className={index === atIndex ? "selected" : ""} onMouseDown={(e) => { e.preventDefault(); applyMention(str(peer.name)); }}><Avatar bot={peer} allBots={state.bots} size={28}/><div><strong>@{peer.name}</strong><span>{str(peer.instructions) || "同伴 Agent"}</span></div></button>)}</div> : null}
-          <input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>
-          <form className="composer conversation-input message-composer glass" data-running={tasks.length ? "1" : undefined} onSubmit={send} onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }} onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}>
-            {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0}/>}
-            {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
+          <AgentComposerForm
+            store={draftStore}
+            draftKey={draftKey}
+            composerRef={composerRef}
+            peers={peers}
+            allBots={state.bots}
+            layoutKey={JSON.stringify([botId, page, detail, rail])}
+            running={tasks.length > 0}
+            placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`}
+            onChange={changeDraft}
+            onPaste={pasteImages}
+            onSubmit={send}
+            onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }}
+            onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}
+            fileInput={<input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>}
+            beforeField={<>
+              {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0}/>}
+              {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
               {attachments.map((file) => file.previewUrl
                 ? <div className={`attachment-image-draft ${file.mediaKind === "video" ? "is-video" : ""}`} key={file.id} role="listitem">
                     <button type="button" className="attachment-image-preview" aria-label={file.mediaKind === "video" ? `预览视频 ${file.name}` : `查看图片 ${file.name}`} onClick={() => setDraftPreview({ src: file.previewUrl!, label: file.name, kind: file.mediaKind ?? "image" })}>
@@ -2471,16 +2771,16 @@ export function AgentDesktop() {
                       <span className="attachment-upload-state" aria-hidden="true"><Loader2 size={13}/></span>
                       <button type="button" className="attachment-file-remove" aria-label={`取消上传 ${item.file.name}`} onClick={() => removePending(item)}><X size={12}/></button>
                     </div>)}
-            </div>}
-            <PastedTextCards
-              cards={pasteCards}
-              disabled={busy}
-              onInspect={(card) => setPastePreview(card)}
-              onExpand={expandPasteCard}
-              onRemove={removePasteCard}
-            />
-            <textarea ref={composerRef} aria-label="发送给 Agent 的消息" placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`} value={draft} onChange={(e) => changeDraft(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={pasteImages} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtIndex((i) => (i + 1) % matchingPeers.length); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtIndex((i) => (i - 1 + matchingPeers.length) % matchingPeers.length); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtDismissed(true); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
-            <ComposerControls onRoutine={bot ? async (draft) => { await api("routines", { botId, ...draft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draft}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
+              </div>}
+              <PastedTextCards
+                cards={pasteCards}
+                disabled={busy}
+                onInspect={(card) => setPastePreview(card)}
+                onExpand={expandPasteCard}
+                onRemove={removePasteCard}
+              />
+            </>}
+            afterField={<ComposerControls onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
                 modelKey: JSON.stringify([botConnection?.id, botConnection?.version, chosenModel]),
                 activityKey: JSON.stringify([rawMessages.at(-1)?.id, tasks.map(task => [task.id, task.status])]) }}>
@@ -2488,11 +2788,16 @@ export function AgentDesktop() {
                 change={changeDraft} error={setError} disabled={busy || !connected || !bot || !chatInView} activeChange={setDictating}
                 canSend={Boolean(modelReady && bot && !modelSelection.saving && !uploading)}/>
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
-              {tasks.length > 0 && !draft.trim() && !pasteCards.length && !attachments.length && !pending.length
-                ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={busy || !connected || tasks.every((task) => task.status === "cancelling")} onClick={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
-                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !pasteCards.length && !attachments.length) || !modelReady || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
-            </ComposerControls>
-          </form>
+              <AgentSendAction
+                store={draftStore}
+                showStop={tasks.length > 0 && !pasteCards.length && !attachments.length && !pending.length}
+                stopDisabled={busy || !connected || tasks.every((task) => task.status === "cancelling")}
+                sendDisabled={dictating || busy || modelSelection.saving || uploading || !modelReady || !bot}
+                hasPayload={pasteCards.length > 0 || attachments.length > 0}
+                onStop={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}
+              />
+            </ComposerControls>}
+          />
         </div>}
         </div>
       </> : null }
@@ -2504,7 +2809,7 @@ export function AgentDesktop() {
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
     {page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
-        <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${displayBot.name} 的头像`} disabled={!bot} onClick={editAvatar}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate/></span></button>
+        <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${displayBot.name} 的头像`} disabled={!bot} onClick={editAvatar}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
         <button type="button" className="profile-name-button" title="修改名称" aria-label={`修改 ${displayBot.name} 的名称`} disabled={!bot} onClick={() => editBot(bot)}>{displayBot.name}</button>
         <span className="hero-state" data-state={avatarState}><i/>{heroState}</span>
       </div>
@@ -2608,14 +2913,37 @@ export function AgentDesktop() {
     </WorkspaceFrame>
   </div>;
   return (
+    <UserAvatarProvider preference={state.userAvatar} motion={motion} edit={() => {
+      if (state.userAvatar) { setMeSheetOpen(false); setDialog("user-avatar"); }
+    }}>
     <StatsCacheContext.Provider value={statsCache}>
       <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
         <WorkspaceBody scope={workspaceScope} showingAgent={showingAgentWorkspace} renderAgent={cliWorkspace} main={main}
           tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, connected, onSelect: selectTab,
             onCreate: activeTab === "agent" ? () => agentCreateRef.current?.() : activeTab === "bot" ? () => setDialog("create-menu") : undefined,
             createLabel: activeTab === "agent" ? "新建会话" : "新建" }}/>
+        {!wide && meSheetOpen ? (
+          <MePage
+            asSheet
+            userName={userDisplayName}
+            connected={connected}
+            onlineDevices={state.onlineDevices.length}
+            theme={themePreference}
+            onSettings={(category) => {
+              setMeSheetOpen(false);
+              openSettings(category);
+            }}
+            onTheme={chooseTheme}
+            onLogout={() => {
+              setMeSheetOpen(false);
+              signOut();
+            }}
+            onClose={() => setMeSheetOpen(false)}
+          />
+        ) : null}
       </div>
     </StatsCacheContext.Provider>
+    </UserAvatarProvider>
   );
 }
 
@@ -2732,13 +3060,13 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
       </>}</MoreContent> : null}
       {screenStep ? <AgentScreen step={screenStep} live={steps.some((step) => step.status === "executing" || step.status === "running")}/> : null}
       {m.kind === "error" && m.role !== "user" ? <FailureNotice text={str(m.content)}/> : <>
-      <MessageImages images={images} messageKey={str(m.id)} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
       {document ? <DocumentCard markdown={text} onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
         {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
         {!!files?.length && <div className="message-files">
           {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={str(m.id).startsWith("optimistic:")}/>)}
         </div>}
       </div> : null}
+      <MessageImages images={images} messageKey={str(m.id)} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
       </>}
       {assistant && m.references?.total && references ? <MessageReferences references={m.references} actions={references}/> : null}
       {assistant && m.asks?.length && askActions ? <AskCards asks={m.asks} answer={askAnswer} actions={askActions} busy={busy}/> : null}

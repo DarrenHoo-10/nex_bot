@@ -16,41 +16,41 @@
   --brand-hover: #2a2a2a;
   --brand-active: #000000;
   --brand-ink: #0d0d0d;
-  --brand-soft: #f0f0ee;
+  --brand-soft: #ece8de;
   --brand-ring: rgba(13, 13, 13, 0.25);
   --identity-accent: var(--brand);
   --accent-blue: var(--brand);
 
-  --stage: #f2f2f0;
-  --atmosphere-base: #ffffff;
-  --atmosphere-blue: #ffffff;
-  --atmosphere-blush: #ffffff;
-  --atmosphere-light: #ffffff;
+  --stage: #ebe7dd;
+  --atmosphere-base: #f5f2eb;
+  --atmosphere-blue: #f5f2eb;
+  --atmosphere-blush: #f5f2eb;
+  --atmosphere-light: #f5f2eb;
   --swirl: transparent;
 
-  --background: #ffffff;
+  --background: #f5f2eb;
   --card: #ffffff;
   --card-foreground: #0d0d0d;
   --popover: #ffffff;
   --popover-foreground: #0d0d0d;
-  --sidebar: #f7f7f6;
+  --sidebar: #f5f2eb;
   --sidebar-foreground: #0d0d0d;
   --sidebar-border: rgba(0, 0, 0, 0.06);
-  --sidebar-accent: #ececea;
+  --sidebar-accent: #e6e1d5;
   --sidebar-accent-foreground: #0d0d0d;
-  --drawer-surface: #ffffff;
+  --drawer-surface: #f5f2eb;
 
-  --glass: #ffffff;
+  --glass: #f5f2eb;
   --glass-strong: #ffffff;
   --glass-edge: rgba(0, 0, 0, 0.08);
   --surface-highlight: #ffffff;
 
   --foreground: #0d0d0d;
-  --secondary: #f3f3f1;
+  --secondary: #ece8de;
   --secondary-foreground: #2e2e2c;
-  --muted: #f3f3f1;
+  --muted: #ece8de;
   --muted-foreground: #6b6b67;
-  --accent: #efefed;
+  --accent: #e6e1d5;
   --accent-foreground: #0d0d0d;
   --primary: #0d0d0d;
   --primary-foreground: #ffffff;
@@ -79,7 +79,7 @@
   --me-b: #0d0d0d;
   --chat-user: #0d0d0d;
   --chat-user-foreground: #ffffff;
-  --chat-assistant: #f3f3f1;
+  --chat-assistant: #ece8de;
 
   /* Depth: a 1px line for anything resting on the page, a soft shadow only for what floats. */
   --ring-hair: 0 0 0 1px rgba(0, 0, 0, 0.08);
@@ -89,7 +89,7 @@
   --floating-shadow: var(--shadow-float);
   --shadow-raised: 0 0 0 1px rgba(0, 0, 0, 0.09), 0 1px 2px rgba(0, 0, 0, 0.05);
   --recessed: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
-  --trough: #f0f0ee;
+  --trough: #ece8de;
   --scrollbar: rgba(0, 0, 0, 0.16);
   --scrollbar-hover: rgba(0, 0, 0, 0.3);
 
@@ -99,8 +99,8 @@
   --radius-xl: 22px;
 
   /* Character stage: the page around a companion picks up a trace of its fur. */
-  --stage-top: #ffffff;
-  --stage-sky: #f7f7f6;
+  --stage-top: #f5f2eb;
+  --stage-sky: #f5f2eb;
   --stage-glow: rgba(255, 255, 255, 0.7);
   --tint: #4579ff;
 }
@@ -212,26 +212,26 @@
   --na-cache: #2f6bff;
   --na-warn: #a96a00;
   --na-danger: #d1293d;
-  --na-soft: #f0f0ee;
+  --na-soft: #ece8de;
   --na-ink: #0d0d0d;
-  --na-nav: #f7f7f6;
-  --na-canvas: #ffffff;
+  --na-nav: #f5f2eb;
+  --na-canvas: #f5f2eb;
   --na-paper: #ffffff;
   --na-muted: #6b6b67;
   --na-line: rgba(0, 0, 0, 0.08);
   --na-line-strong: rgba(0, 0, 0, 0.13);
-  --na-inset: #f3f3f1;
-  --na-selected: #ececea;
+  --na-inset: #ece8de;
+  --na-selected: #e6e1d5;
   --na-hover: rgba(0, 0, 0, 0.04);
-  --na-control: #efefed;
-  --na-user-bubble: #f0f0ee;
+  --na-control: #e6e1d5;
+  --na-user-bubble: #ece8de;
   --na-user-bubble-ink: #0d0d0d;
   --na-user-bubble-border: transparent;
   --na-send-bg: #0d0d0d;
   --na-send-fg: #ffffff;
   --na-send-hover: #2a2a2a;
-  --na-bubble-a: #f0f0ee;
-  --na-bubble-b: #f0f0ee;
+  --na-bubble-a: #ece8de;
+  --na-bubble-b: #ece8de;
   --na-shadow-float: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 14px 34px -14px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.06);
   --na-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.07);
   --na-card-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08);
@@ -445,7 +445,7 @@
 .nex-app-shell,
 .nex-app-shell[data-dark="0"],
 .nex-app-shell[data-mode="agent"][data-dark="0"] {
-  --rail-bg: #f7f7f6;
+  --rail-bg: #f5f2eb;
   --rail-fg: #0d0d0d;
   --rail-muted: #6b6b67;
   --rail-hover: rgba(0, 0, 0, 0.045);
@@ -473,7 +473,7 @@
 .rt-tag[data-tone="ink"] { --rt-tone: #0d0d0d; }
 [data-dark="1"] .rt-tag { color: color-mix(in srgb, var(--rt-tone) 55%, #f2f2ef); }
 
-.na-tcal { --na-tcal-0-bg: #f0f0ee; --na-tcal-0-bd: rgba(0, 0, 0, 0.04); }
+.na-tcal { --na-tcal-0-bg: #ece8de; --na-tcal-0-bd: rgba(0, 0, 0, 0.04); }
 :root[data-dark="1"] .na-tcal,
 [data-dark="1"] .na-tcal { --na-tcal-0-bg: rgba(255, 255, 255, 0.05); --na-tcal-0-bd: rgba(255, 255, 255, 0.05); }
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"],
@@ -508,14 +508,18 @@
 .na-stage .cli-app .na-new-session:hover { background: var(--na-hover); border-color: transparent; }
 .na-stage .cli-app :is(.na-timeline-entry, .na-tasks-entry) { min-height: 34px; padding: 0 10px; border-radius: 8px; gap: 9px; font-size: 13.5px; }
 
-/* Directory header: the label, tools fade in on hover (always shown on touch). */
-.na-stage .cli-app .na-nav-tools { margin-top: 10px; padding: 4px 6px 4px 10px; }
+/* Directory header: compact pill toolbar (任务 / 最近·目录 / 搜索). */
+.na-stage .cli-app .na-nav-tools { min-width: 0; min-height: 36px; margin-top: 0; padding: 2px 0 4px; gap: 5px; flex-wrap: nowrap; }
 .na-stage .cli-app .na-nav-tools strong { font-size: 12px; font-weight: 500; color: var(--na-muted); }
-.na-stage .cli-app .na-nav-icons { opacity: 0.55; transition: opacity 140ms ease-out; }
-.na-stage .cli-app .na-nav-tools:is(:hover, :focus-within) .na-nav-icons { opacity: 1; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry { display: inline-flex; align-items: center; gap: 5px; width: auto; min-width: 0; min-height: 28px; padding: 0 9px; border-radius: 999px; background: color-mix(in srgb, var(--na-ink) 6.5%, transparent); color: var(--na-ink); font-size: 12px; font-weight: 580; line-height: 1.2; white-space: nowrap; flex: 0 1 auto; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry:hover { background: var(--na-hover); }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry svg { width: auto; flex: none; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry > span { overflow: hidden; text-overflow: ellipsis; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry .na-tasks-count { margin-inline-start: 0; min-width: 0; font-size: 11px; }
+.na-stage .cli-app .na-nav-icons { opacity: 1; margin-inline-start: auto; flex: none; gap: 3px; }
 .na-stage .cli-app .na-nav-icon { width: 26px; height: 26px; border-radius: 6px; }
 .na-stage .cli-app .na-nav-icon[aria-pressed="true"] { color: var(--na-ink); background: var(--na-selected); }
-@media (hover: none) { .na-stage .cli-app .na-nav-icons { opacity: 1; } }
 
 /* Section and project heads share one quiet label style. */
 .na-stage .cli-app button.na-section-head { padding: 4px 10px 3px; font-size: 12px; font-weight: 500; letter-spacing: 0; text-transform: none; }

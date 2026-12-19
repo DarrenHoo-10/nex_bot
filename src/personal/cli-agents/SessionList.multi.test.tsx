@@ -204,3 +204,92 @@ describe("peek and pin entry points", () => {
     expect(onPeek).not.toHaveBeenCalled();
   });
 });
+
+describe("hidden mobile directory deferral", () => {
+  it("defers row rerenders while inactive and keeps a clicked filtered result held when returning", async () => {
+    localStorage.setItem("nexagent.timeSort", "1");
+    const first = row("a", "第一条", { lastActivityAt: recent - 1 });
+    const second = row("b", "第二条", { lastActivityAt: recent - 2 });
+    const attention = snapshotOf(view(first, "done"), view(second, "idle"));
+    const renderList = (sessions: ReturnType<typeof session>[], active: boolean, nextAttention = attention, selectedKey: CliSessionKey | null = null) =>
+      act(async () => {
+        root.render(createElement(SessionList, {
+          groups: groupSessions([device()], sessions, true),
+          active,
+          selectedKey,
+          attention: nextAttention,
+          onSelect,
+          onNew,
+          reloadSessions: async () => {},
+        }));
+      });
+
+    await renderList([first, second], true);
+    await click(container.querySelector('[aria-label="搜索会话"]'));
+    await click(container.querySelector('[data-filter="done"]'));
+    expect([...container.querySelectorAll(".cli-row-title")].map((el) => el.textContent)).toEqual(["第一条"]);
+
+    // Click while active (records held filter row), then hide the directory behind the session pane.
+    await click(container.querySelector(".cli-row-main"));
+    expect(onSelect).toHaveBeenCalledWith(first.key);
+    const added = row("c", "隐藏期间新增", { lastActivityAt: recent });
+    await renderList([first, second, added], false, snapshotOf(view(first, "idle"), view(second, "idle"), view(added, "done")), first.key);
+    expect([...container.querySelectorAll(".cli-row-title")].map((el) => el.textContent)).toEqual(["第一条"]);
+
+    // Returning to active flushes updates and preserves the clicked session in the active filter.
+    await renderList([first, second, added], true, snapshotOf(view(first, "idle"), view(second, "idle"), view(added, "done")), first.key);
+    expect([...container.querySelectorAll(".cli-row-title")].map((el) => el.textContent)).toEqual(["隐藏期间新增", "第一条"]);
+  });
+
+  it("keeps a clicked completed row held when async content search resolves while hidden", async () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem("nexagent.timeSort", "1");
+      let resolveSearch!: (hits: { key: CliSessionKey; snippet: string }[]) => void;
+      searchSessions.mockImplementationOnce(() => new Promise((resolve) => { resolveSearch = resolve; }));
+      const first = row("a", "第一条", { lastActivityAt: recent - 1 });
+      const other = row("b", "第一项", { lastActivityAt: recent - 2 });
+      const renderList = (active: boolean, nextAttention: AttentionSnapshot, selectedKey: CliSessionKey | null) =>
+        act(async () => {
+          root.render(createElement(SessionList, {
+            groups: groupSessions([device()], [first, other], true),
+            active,
+            selectedKey,
+            attention: nextAttention,
+            onSelect,
+            onNew,
+            reloadSessions: async () => {},
+          }));
+        });
+
+      await renderList(true, snapshotOf(view(first, "done"), view(other, "idle")), null);
+      await click(container.querySelector('[aria-label="搜索会话"]'));
+      await click(container.querySelector('[data-filter="done"]'));
+      const input = container.querySelector<HTMLInputElement>('input[aria-label="搜索会话"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "第一");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(searchSessions).toHaveBeenCalledTimes(1);
+      expect([...container.querySelectorAll(".cli-row-title")].map((el) => el.textContent)).toEqual(["第一条"]);
+
+      // Click the title-matched row before content search resolves, then hide the directory.
+      await click(container.querySelector(".cli-row-main"));
+      expect(onSelect).toHaveBeenCalledWith(first.key);
+      const seen = snapshotOf(view(first, "idle"), view(other, "idle"));
+      await renderList(false, seen, first.key);
+
+      // Resolving content search while hidden triggers an internal render with stale selectedKey.
+      await act(async () => {
+        resolveSearch([{ key: other.key, snippet: "第一项正文" }]);
+        await Promise.resolve();
+      });
+
+      await renderList(true, seen, first.key);
+      expect([...container.querySelectorAll(".cli-row-title")].map((el) => el.textContent)).toEqual(["第一条"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

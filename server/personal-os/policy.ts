@@ -28,11 +28,12 @@ import { Vault } from "./vault.ts";
 import { validatePlanProposal, validatePlanUpdate } from "./task-plans.ts";
 import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
 import { matchApprovalRule } from "./approval-rules.ts";
+import { avatarRequest } from "./user-avatar.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
 export const isSkillMutation = (action: string) => skillMutationActions.some(name => name === action);
-export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
+export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "user.avatar", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -92,6 +93,8 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     text(args.name, 80);
     if (args.instructions !== undefined) optionalText(args.instructions, 8000);
     if (args.expertise !== undefined && (!Array.isArray(args.expertise) || args.expertise.length > 20 || args.expertise.some((item) => typeof item !== "string" || !item.trim() || item.length > 80))) throw new Error("专长标签无效");
+  } else if (action === "user.avatar") {
+    avatarRequest(args);
   } else if (action === "agent.update") {
     const targetId = text(args.botId, 100);
     if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", targetId, store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
@@ -172,7 +175,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
 
   const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
   // A proposed plan is the user's go-ahead, so it waits for them whatever the mode.
-  let approvalRequired = action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete") && approvalMode === "standard");
+  let approvalRequired = action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete" || action === "user.avatar") && approvalMode === "standard");
   let secretOriginMismatch = false;
   const secretMismatchScenes: string[] = [];
   const secretRefs = validateSecretReferences(store, action, args);

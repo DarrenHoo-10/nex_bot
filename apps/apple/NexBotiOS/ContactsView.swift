@@ -112,7 +112,13 @@ struct ContactsView: View {
             guard isWide, CliLaunches.isLaunchKey(previous), agentAutoFocusKey == previous else { return }
             agentAutoFocusKey = next
         }
-        .sheet(isPresented: $nav.showMenu) { AccountMenu(model: model, nav: nav) }
+        .sheet(isPresented: $nav.showMenu) {
+            if isWide {
+                AccountMenu(model: model, nav: nav)
+            } else {
+                MeView(model: model, workspace: workspace, agents: agents, asSheet: true)
+            }
+        }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
@@ -212,7 +218,7 @@ struct ContactsView: View {
         HStack(spacing: 8) {
             Button { nav.showMenu = true } label: {
                 HStack(spacing: 10) {
-                    AccountAvatar(size: 28, initial: accountInitial(workspace), agentMode: false, connected: workspace.connection == .connected)
+                    UserAvatar(workspace: workspace, size: 28, connected: workspace.connection == .connected)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(accountName(workspace))
                             .font(Theme.font(14, weight: .medium))
@@ -308,6 +314,26 @@ struct ContactsView: View {
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if tab != .me && !nav.showMenu && !searchOpen {
+                    PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+                        if $0 != tab { nav.selectTab($0) }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        LinearGradient(
+                            colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
+                    )
+                }
             }
         }
         .toolbar(.hidden, for: .tabBar)
@@ -531,22 +557,15 @@ struct ContactsView: View {
 
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
         HStack(spacing: 4) {
-            Button { nav.selectTab(tab == .me ? nav.lastWorkspace : .me) } label: {
-                Group {
-                    if tab == .me {
-                        Image(systemName: "chevron.left").font(.system(size: 17, weight: .medium))
-                    } else {
-                        AccountAvatar(size: 30, initial: accountInitial(workspace), connected: workspace.connection == .connected)
-                    }
-                }
-                .frame(width: 44, height: 44).contentShape(Rectangle())
+            Button { nav.showMenu = true } label: {
+                UserAvatar(workspace: workspace, size: 36, connected: workspace.connection == .connected)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .iosTonePress(.icon)
-            .accessibilityLabel(tab == .me ? "返回工作区" : "我的")
-            Spacer(minLength: 0)
-            PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
-                if $0 != tab { nav.selectTab($0) }
-            }
+            .accessibilityLabel("我的")
+            Text(tab == .agent ? "Agent" : tab == .me ? "我的" : "Bot")
+                .font(.system(size: 19, weight: .bold))
+                .padding(.leading, 2)
             Spacer(minLength: 0)
             Group {
                 if tab == .bot {

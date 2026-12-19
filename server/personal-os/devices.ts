@@ -230,6 +230,35 @@ export class DeviceGateway {
   telemetryOf(deviceId: string): DeviceTelemetry | undefined {
     return this.telemetry.get(deviceId);
   }
+  rename(deviceId: string, rawName: unknown): string {
+    const row = this.store.get(
+      "SELECT d.id,d.session_id,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
+      deviceId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!row) throw new Error("设备不存在");
+    const cleaned = typeof rawName === "string" ? rawName.replace(/[\r\n\t\p{Cc}]/gu, " ").trim().slice(0, 80) : "";
+    let next = cleaned;
+    if (!next) {
+      let hostname = "";
+      if (typeof row.scope_json === "string" && row.scope_json) {
+        try {
+          const parsed = JSON.parse(row.scope_json) as { identity?: { hostname?: unknown } };
+          if (typeof parsed.identity?.hostname === "string") hostname = parsed.identity.hostname.trim().slice(0, 80);
+        } catch { /* ignore */ }
+      }
+      if (!hostname) throw new Error("请输入设备名称");
+      next = hostname;
+    }
+    this.store.transaction(() => {
+      this.store.run("UPDATE devices SET name=?,version=version+1 WHERE id=?", next, deviceId);
+      if (typeof row.session_id === "string" && row.session_id) {
+        this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", next, row.session_id);
+      }
+    });
+    return next;
+  }
   managedDevices(
     sessions: readonly Row[],
     currentSessionId: string,
@@ -428,7 +457,7 @@ export class DeviceGateway {
         reused = true;
         this.store.run("UPDATE device_credentials SET status='revoked' WHERE device_id=? AND status='active'", deviceId);
         this.store.run(
-          "UPDATE devices SET name=?,platform=?,status='bound',session_id=?,machine_id=?,revoked_at=NULL,version=version+1 WHERE id=?",
+          "UPDATE devices SET name=COALESCE(NULLIF(name,''),?),platform=?,status='bound',session_id=?,machine_id=?,revoked_at=NULL,version=version+1 WHERE id=?",
           text(name, 80),
           platform,
           sessionId ?? null,

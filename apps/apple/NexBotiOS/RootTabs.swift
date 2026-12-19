@@ -127,7 +127,7 @@ struct RootSidebarModeSwitch: View {
         ) { mode, selected in
             let count = badgeCount(for: mode)
             HStack(spacing: 6) {
-                BrandMark(size: 16, agent: mode == .agent)
+                PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
                 Text(mode.rawValue)
                     .font(Theme.font(13, weight: .medium))
                     .foregroundStyle(selected ? Theme.foreground : Theme.muted)

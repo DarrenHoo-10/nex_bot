@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="nex_background">#FFFFFF</color>
+    <color name="nex_background">#F5F2EB</color>
     <color name="nex_dark_background">#161616</color>
-    <color name="launcher_background">#FFF6F6F3</color>
+    <color name="launcher_background">#FFF8F8F6</color>
 </resources>

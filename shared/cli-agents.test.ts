@@ -284,7 +284,7 @@ describe("constants and tables", () => {
     expect([...CLI_OP_MUTATING].sort()).toEqual([
       "account_remove", "account_set_default", "account_upsert", "answer", "archive",
       "auth_cancel", "auth_start", "auth_submit", "compact", "continue", "delete",
-      "interrupt", "send", "start", "steer", "stop_session",
+      "harness_upgrade", "interrupt", "send", "start", "steer", "stop_session",
     ]);
   });
 });
@@ -798,6 +798,8 @@ describe("parseCoreCliMessage", () => {
       auth_submit: { flowId: "flow-1", value: "code-123" },
       auth_cancel: { flowId: "flow-1" },
       stop_session: { ref, force: true },
+      harness_status: { refresh: true },
+      harness_upgrade: { engine: "codex" },
     };
     expect(Object.keys(ops).sort()).toEqual([...CLI_OPS].sort());
     for (const [op, args] of Object.entries(ops)) {

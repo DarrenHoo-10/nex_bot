@@ -1,0 +1,122 @@
+.user-portrait { position: relative; display: inline-block; flex: none; overflow: hidden; border-radius: 50%; vertical-align: middle; user-select: none; pointer-events: none; }
+.user-photo { background: var(--secondary); }
+.user-portrait > :is(img, canvas) { display: block; width: 100%; height: 100%; object-fit: cover; }
+.user-portrait:not(.user-photo) > :is(img, .portrait-motion) { transform: scale(1.045); }
+.portrait-motion { position: absolute; inset: 0; background-size: 800% 600%; background-repeat: no-repeat; }
+@media (prefers-reduced-motion: no-preference) {
+  .portrait-motion { animation: portrait-cels 6.4s steps(7, end) infinite; }
+}
+/* 8 columns × 6 rows at 20 fps, then a 4s rest. Jump straight to the first column at each row break. */
+@keyframes portrait-cels {
+  0%, 37.5%, 100% { background-position: 0 0; }
+  5.46875% { background-position: 100% 0; animation-timing-function: step-end; }
+  6.25% { background-position: 0 20%; }
+  11.71875% { background-position: 100% 20%; animation-timing-function: step-end; }
+  12.5% { background-position: 0 40%; }
+  17.96875% { background-position: 100% 40%; animation-timing-function: step-end; }
+  18.75% { background-position: 0 60%; }
+  24.21875% { background-position: 100% 60%; animation-timing-function: step-end; }
+  25% { background-position: 0 80%; }
+  30.46875% { background-position: 100% 80%; animation-timing-function: step-end; }
+  31.25% { background-position: 0 100%; }
+  36.71875% { background-position: 100% 100%; animation-timing-function: step-end; }
+}
+.rk-workspace .account-avatar:has(.user-portrait), .na-stage .cli-app .account-avatar:has(.user-portrait),
+.acct-head .account-avatar:has(.user-portrait), .me-sheet .account-avatar:has(.user-portrait), .workspace-top-avatar-disc:has(.user-portrait) { background: transparent; box-shadow: none; }
+.rk-workspace .preferences-account button.account-avatar { padding: 0; border: 0; border-radius: 50%; flex: none; }
+.rk-workspace .preferences-account button.account-avatar:hover:not(:disabled) { box-shadow: 0 0 0 3px var(--wash); }
+
+/* Warm neutral surfaces are local to the account picker. The assistant editor has its own palette. */
+dialog.user-avatar-picker {
+  color-scheme: light;
+  --surface-bg: #f7f7f5;
+  --surface-card: #fff;
+  --surface-subtle: #f2f2ef;
+  --ink-primary: #1a1a17;
+  --ink-secondary: #383733;
+  --ink-muted: #504f4a;
+  --border-subtle: #e6e6e1;
+  --accent-primary: #1a1a17;
+  --on-accent: #fff;
+  --status-danger: #ce2d32;
+  --portrait-scrim: rgb(20 20 18 / .3);
+  --portrait-shadow: rgb(26 26 23 / .10);
+  --portrait-edge: rgb(26 26 23 / .13);
+  --foreground: var(--ink-primary);
+  --secondary-foreground: var(--ink-secondary);
+  --muted-foreground: var(--ink-muted);
+  --secondary: var(--surface-subtle);
+  --card: var(--surface-card);
+  --brand: var(--accent-primary);
+  --brand-hover: color-mix(in srgb, var(--accent-primary) 90%, var(--surface-card));
+  --border-strong: var(--portrait-edge);
+  --wash: color-mix(in srgb, var(--ink-primary) 6%, transparent);
+  width: min(664px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px);
+  margin: auto; padding: 0; overflow: hidden; border: 0; border-radius: 20px;
+  background: var(--surface-card); color: var(--ink-primary);
+  box-shadow: 0 0 0 1px var(--portrait-edge), 0 8px 24px var(--portrait-shadow);
+}
+dialog.user-avatar-picker[data-dark="1"] {
+  color-scheme: dark;
+  --surface-bg: #111110;
+  --surface-card: #191918;
+  --surface-subtle: #141413;
+  --ink-primary: #f0f0ec;
+  --ink-secondary: #d2d0c9;
+  --ink-muted: #b3b1a9;
+  --border-subtle: #252522;
+  --accent-primary: #eeeeec;
+  --on-accent: #111110;
+  --status-danger: #c6292e;
+  --portrait-scrim: rgb(0 0 0 / .47);
+  --portrait-edge: rgb(240 240 236 / .12);
+  --portrait-shadow: rgb(0 0 0 / .26);
+}
+dialog.user-avatar-picker::backdrop { background: var(--portrait-scrim); }
+dialog.user-avatar-picker[open], .user-avatar-picker .portrait-form { display: flex; flex-direction: column; min-height: 0; }
+.user-avatar-picker .portrait-header { flex: none; padding: 17px 20px 10px 26px; }
+.user-avatar-picker .portrait-header h2 { font-size: 17px; font-weight: 600; color: var(--ink-primary); }
+.user-avatar-picker .portrait-header button { background: none; color: var(--ink-secondary); width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; }
+.user-avatar-picker .portrait-header button:hover:not(:disabled) { background: var(--wash); }
+.user-avatar-picker .portrait-body { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 24px; padding: 10px 26px 24px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.user-avatar-picker .portrait-preview { display: flex; align-items: center; justify-content: center; background: var(--surface-subtle); border-radius: 16px; padding: 18px 8px; }
+.user-avatar-picker .portrait-replay { display: block; border: 0; flex: none; padding: 0; border-radius: 50%; background: none; line-height: 0; }
+
+.portrait-options { min-width: 0; }
+.portrait-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 10px; }
+.user-avatar-picker .portrait-choice { display: grid; place-items: center; padding: 8px 2px; border: 0; border-radius: 12px; background: none; }
+.portrait-face { position: relative; display: block; border-radius: 50%; line-height: 0; }
+.portrait-choice[aria-checked="true"] .portrait-face, .user-avatar-picker .custom-avatar-option[aria-pressed="true"] .user-portrait { outline: 2px solid var(--accent-primary); outline-offset: 3px; }
+.user-avatar-picker :is(.portrait-face, .custom-avatar-option) > svg { position: absolute; right: -3px; bottom: -2px; top: auto; padding: 2px; stroke-width: 2; border-radius: 50%; color: var(--on-accent); background: var(--accent-primary); box-shadow: 0 0 0 2px var(--surface-card); }
+.user-avatar-picker .custom-avatar-section { margin-top: 19px; padding-top: 16px; border-color: var(--border-subtle); }
+.user-avatar-picker .custom-avatar-controls { gap: 14px; flex-wrap: nowrap; }
+.user-avatar-picker .custom-avatar-option, .user-avatar-picker .custom-avatar-option[aria-pressed="true"] { padding: 3px; background: none; border: 0; border-radius: 50%; }
+.user-avatar-picker .custom-avatar-upload-btn { background: var(--surface-card); color: var(--ink-primary); border-color: var(--portrait-edge); border-radius: 12px; min-height: 36px; font-size: 13px; }
+.user-avatar-picker .portrait-footer { display: flex; gap: 8px; flex: none; justify-content: flex-end; border-top: 1px solid var(--border-subtle); padding: 16px 26px; }
+.user-avatar-picker .portrait-footer button { background: none; border: 0; color: var(--ink-secondary); border-radius: 12px; font-size: 13px; font-weight: 500; }
+.user-avatar-picker .portrait-footer button:last-child { background: var(--accent-primary); color: var(--on-accent); box-shadow: 0 1px 2px var(--portrait-shadow); }
+.user-avatar-picker .portrait-footer button:last-child:hover:not(:disabled) { background: var(--brand-hover); }
+.user-avatar-picker .identity-error { margin: 0 20px 12px; color: var(--ink-primary); font-size: 12px; }
+.user-avatar-picker .custom-avatar-error { margin: 8px 0 0; }
+.user-avatar-picker .identity-error::before { content: "●"; color: var(--status-danger); margin-right: 6px; }
+.user-avatar-picker button:focus-visible { outline: 2px solid var(--ink-primary); outline-offset: 3px; }
+@media (hover: hover) {
+  .user-avatar-picker :is(.portrait-choice, .custom-avatar-upload-btn, .portrait-footer button:first-child):hover:not(:disabled) { background: var(--wash); border-color: var(--portrait-edge); color: var(--ink-primary); }
+}
+@media (max-width: 720px) {
+  .user-avatar-picker .portrait-header { padding: 15px 13px 6px 20px; }
+  .user-avatar-picker .portrait-body { display: flex; flex-direction: column; gap: 16px; padding: 4px 20px 17px; }
+  .user-avatar-picker .portrait-preview { background: none; padding: 3px 0 4px; }
+  .portrait-preview .user-portrait { max-width: clamp(88px, 15dvh, 128px); max-height: clamp(88px, 15dvh, 128px); }
+  .portrait-choices { gap: 6px 8px; }
+  .user-avatar-picker .portrait-choice { padding: 7px 0; }
+  .portrait-choice .user-portrait { max-width: clamp(46px, 8dvh, 62px); max-height: clamp(46px, 8dvh, 62px); }
+  .user-avatar-picker .custom-avatar-section { margin-top: 13px; padding-top: 14px; text-align: center; }
+  .user-avatar-picker .custom-avatar-controls { justify-content: center; }
+  .user-avatar-picker .custom-avatar-upload { align-items: center; }
+  .user-avatar-picker .portrait-footer { gap: 5px; padding: 13px 17px; }
+  .user-avatar-picker .portrait-footer button { padding: 7px 11px; border-radius: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .user-avatar-picker button { transition: none; }
+}

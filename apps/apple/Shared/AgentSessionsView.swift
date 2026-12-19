@@ -1561,12 +1561,18 @@ struct AgentSessionList: View {
         let source = GroupKey(owner: ObjectIdentifier(model), devices: model.devices, sessions: model.sessions,
                               launches: model.launches, removals: model.pendingRemovalKeys, pending: pending)
         let attention = model.attention
+        let showActive = !byTime && !archivedMode
+        // Omit fields that cannot change the computed directory in recent/archived modes so
+        // tapping a session or receiving attention updates does not re-sort the recent list.
         let input = DirectoryKey(
             source: source, meta: model.workbenchMeta, teams: model.teams, deleted: model.deletedKeys,
-            attention: attention, selected: selected, selectionPin: selectionPin, attentionFilter: attentionFilter,
-            activeFolded: activeFolded, byTime: byTime, selectedDeviceID: selectedDeviceID, archived: archivedMode, query: query,
-            contentHits: contentHits, closed: closedNodes, earlier: earlierOpen, teamHistory: teamHistoryOpen,
-            projectOrder: projectOrderJSON, forkParent: pendingFork?.parentKey, forkTitle: pendingFork?.title)
+            attention: showActive ? attention : nil, selected: showActive ? selected : nil,
+            selectionPin: showActive ? selectionPin : nil, attentionFilter: showActive ? attentionFilter : nil,
+            activeFolded: showActive ? activeFolded : false, byTime: byTime, selectedDeviceID: selectedDeviceID,
+            archived: archivedMode, query: query, contentHits: contentHits, closed: closedNodes,
+            earlier: showActive ? earlierOpen : [], teamHistory: showActive ? teamHistoryOpen : [],
+            projectOrder: byTime ? "" : projectOrderJSON,
+            forkParent: byTime ? nil : pendingFork?.parentKey, forkTitle: byTime ? nil : pendingFork?.title)
         let now = model.now
         let cutoff = now - Self.recentMs
         let cache = directoryCache
@@ -1589,53 +1595,59 @@ struct AgentSessionList: View {
         let deviceOptions = groups.map { DeviceScopeOption(device: $0.device, count: listed($0.folders.flatMap(\.sessions)).count) }
         let totalListedCount = deviceOptions.reduce(0) { $0 + $1.count }
         let scopedGroups = activeDeviceID.map { id in groups.filter { $0.device.id == id } } ?? groups
-        let showActive = !byTime && !archivedMode
         let allListed = scopedGroups.flatMap { listed($0.folders.flatMap(\.sessions), includeAttention: showActive) }
         let sessionsByKey = Dictionary(allListed.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
 
         // Mobile keeps working sessions individually addressable under their lead.
-        let rawActive: [CliSession] = !showActive ? [] : allListed.filter { s in
-            if CliAttention.needsAttention(s.key, in: attention) { return true }
-            let asked = pending[s.key] ?? 0
-            let shown = CliSessions.asked(s, pending: asked)
-            if let binding = model.teamIndex.workerBySession[s.key] {
-                #if os(iOS)
-                if (binding.isActiveRun && binding.worker.status.isWorking) || (shown.online && shown.state == .running) { return true }
-                #endif
-                return asked > 0 || (shown.online && shown.state == .waiting) || binding.worker.status == .waiting
-            }
-            if shown.online && (shown.state == .running || shown.state == .waiting) { return true }
-            if let activeRun = model.teamIndex.activeRunByLead[s.key], activeRun.status.isLive {
-                let counts = model.teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
-                return counts.working > 0 || activeRun.status == .paused
-            }
-            return false
-        }
-        let orderedActive = CliAttention.orderActive(
-            rawActive,
-            attention: attention,
-            selectedKey: selected,
-            pin: selectionPin,
-            allSessions: showActive ? sessionsByKey : [:]
-        )
-        let attentionResult = CliAttentionFiltering.apply(
-            active: orderedActive.sessions,
-            query: query,
-            matchesQuery: { session in
-                let anchor: CliSession
-                if model.isTeamWorker(session), let leadKey = directoryParent(session), let lead = sessionsByKey[leadKey] {
-                    anchor = lead
-                } else {
-                    anchor = session
+        let orderedActive: (sessions: [CliSession], nextPin: CliAttentionPin?)
+        let attentionResult: CliAttentionListResult
+        if showActive {
+            let rawActive: [CliSession] = allListed.filter { s in
+                if CliAttention.needsAttention(s.key, in: attention) { return true }
+                let asked = pending[s.key] ?? 0
+                let shown = CliSessions.asked(s, pending: asked)
+                if let binding = model.teamIndex.workerBySession[s.key] {
+                    #if os(iOS)
+                    if (binding.isActiveRun && binding.worker.status.isWorking) || (shown.online && shown.state == .running) { return true }
+                    #endif
+                    return asked > 0 || (shown.online && shown.state == .waiting) || binding.worker.status == .waiting
                 }
-                return matches(session, folderLabel: CliSessions.projectLabel(anchor), root: anchor.repoRoot ?? anchor.cwd)
-            },
-            selectedFilter: attentionFilter,
-            folded: activeFolded,
-            attention: attention,
-            pin: selectionPin,
-            selectedKey: selected
-        )
+                if shown.online && (shown.state == .running || shown.state == .waiting) { return true }
+                if let activeRun = model.teamIndex.activeRunByLead[s.key], activeRun.status.isLive {
+                    let counts = model.teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
+                    return counts.working > 0 || activeRun.status == .paused
+                }
+                return false
+            }
+            orderedActive = CliAttention.orderActive(
+                rawActive,
+                attention: attention,
+                selectedKey: selected,
+                pin: selectionPin,
+                allSessions: sessionsByKey
+            )
+            attentionResult = CliAttentionFiltering.apply(
+                active: orderedActive.sessions,
+                query: query,
+                matchesQuery: { session in
+                    let anchor: CliSession
+                    if model.isTeamWorker(session), let leadKey = directoryParent(session), let lead = sessionsByKey[leadKey] {
+                        anchor = lead
+                    } else {
+                        anchor = session
+                    }
+                    return matches(session, folderLabel: CliSessions.projectLabel(anchor), root: anchor.repoRoot ?? anchor.cwd)
+                },
+                selectedFilter: attentionFilter,
+                folded: activeFolded,
+                attention: attention,
+                pin: selectionPin,
+                selectedKey: selected
+            )
+        } else {
+            orderedActive = ([], nil)
+            attentionResult = CliAttentionListResult(matchedActive: [], chips: [], effectiveFilter: nil, displayedActive: [])
+        }
         let effectiveFilter = attentionResult.effectiveFilter
         let displayedActive = attentionResult.displayedActive
         let collapsesDirectory = attentionResult.collapsesDirectory
@@ -1651,8 +1663,9 @@ struct AgentSessionList: View {
         }()
 
         let flat: [CliSession] = byTime
-            ? allListed
-                .filter { matches($0, folderLabel: CliSessions.projectLabel($0), root: $0.repoRoot ?? $0.cwd) }
+            ? (query.isEmpty
+                ? allListed
+                : allListed.filter { matches($0, folderLabel: CliSessions.projectLabel($0), root: $0.repoRoot ?? $0.cwd) })
                 .sorted { $0.lastActivityAt > $1.lastActivityAt }
             : []
         let order = (byTime || collapsesDirectory) ? [:] : projectOrder
@@ -2912,9 +2925,34 @@ struct AgentSessionList: View {
         let history: Bool
         let depth: Int
         let selected: Bool
+        private struct SnapshotItemStamp {
+            let id: String
+            let kind: CliItemKind
+            let replyPhase: String?
+            let queued: Bool
+            let queuedByUser: Bool?
+            let hasImages: Bool
+            let sample: String
+        }
+
+        private struct SnapshotStamp {
+            let view: String?
+            let title: String
+            let statusText: String
+            let inspected: [SnapshotItemStamp]
+            let foundMatch: Bool
+            let tailCount: Int
+        }
+
+        /// Non-observable so recording an unchanged snapshot stamp never invalidates the row.
+        @MainActor private final class SnapshotCache {
+            var stamp: SnapshotStamp?
+        }
+
         @Environment(\.dynamicTypeSize) private var typeSize
         @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 34
         @State private var recent: String?
+        @State private var snapshotCache = SnapshotCache()
 
         // Exclude pasted blocks, media tickets and possible credentials before cleaning Markdown.
         private static let privateText = try! NSRegularExpression(
@@ -2934,25 +2972,74 @@ struct AgentSessionList: View {
         // Sample only on appearance or directory changes. Reading the observable transcript
         // dictionary in body would subscribe every visible row to every streaming delta.
         private func readSnapshot() {
-            let snapshot = model.transcript(session.key)
-            for item in snapshot.items.suffix(16).reversed() {
+            guard let snapshot = model.transcripts[session.key], !snapshot.items.isEmpty else {
+                snapshotCache.stamp = nil
+                if recent != nil { recent = nil }
+                return
+            }
+            let tail = snapshot.items.suffix(16)
+            if let sampled = snapshotCache.stamp,
+               sampled.view == snapshot.view,
+               sampled.title == title,
+               sampled.statusText == status.text,
+               sampled.foundMatch ? tail.count >= sampled.inspected.count : tail.count == sampled.tailCount {
+                var matched = true
+                for (item, stamp) in zip(tail.reversed(), sampled.inspected) {
+                    let checkText = item.kind == .assistant || item.kind == .user
+                    if item.id != stamp.id
+                        || item.kind != stamp.kind
+                        || item.replyPhase != stamp.replyPhase
+                        || item.queued != stamp.queued
+                        || item.queuedByUser != stamp.queuedByUser
+                        || item.images.isEmpty == stamp.hasImages
+                        || (checkText && item.text.prefix(360) != stamp.sample[...]) {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return }
+            }
+            var inspected: [SnapshotItemStamp] = []
+            var next: String?
+            var foundMatch = false
+            for item in tail.reversed() {
+                let isMessage = item.kind == .assistant || item.kind == .user
+                inspected.append(SnapshotItemStamp(
+                    id: item.id,
+                    kind: item.kind,
+                    replyPhase: item.replyPhase,
+                    queued: item.queued,
+                    queuedByUser: item.queuedByUser,
+                    hasImages: !item.images.isEmpty,
+                    sample: isMessage ? String(item.text.prefix(360)) : ""
+                ))
                 switch item.kind {
                 case .assistant:
                     guard item.replyPhase == "final" || (item.replyPhase == nil && snapshot.view == "conversation") else { continue }
                 case .user:
                     guard !item.queued || item.queuedByUser == true else { continue }
                     if item.text.isEmpty && !item.images.isEmpty {
-                        recent = "图片消息"
-                        return
+                        next = "图片消息"
+                        foundMatch = true
                     }
                 default: continue
                 }
+                if foundMatch { break }
                 if let line = preview(item.text) {
-                    recent = line
-                    return
+                    next = line
+                    foundMatch = true
+                    break
                 }
             }
-            recent = nil
+            snapshotCache.stamp = SnapshotStamp(
+                view: snapshot.view,
+                title: title,
+                statusText: status.text,
+                inspected: inspected,
+                foundMatch: foundMatch,
+                tailCount: tail.count
+            )
+            if recent != next { recent = next }
         }
 
         private var detail: String? {

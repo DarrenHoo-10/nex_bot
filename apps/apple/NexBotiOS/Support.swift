@@ -25,36 +25,6 @@ private struct WorkspaceAgentAvatar: View {
     }
 }
 
-/// The account initial and connection indicator in the current mode's colors.
-struct AccountAvatar: View {
-    var size: CGFloat = 32
-    var initial = "N"
-    var agentMode = false
-    var connected = true
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Circle()
-                .fill(agentMode ? Theme.nexAgentSolid : Theme.ink)
-                .overlay(
-                    Text(initial)
-                        .font(Theme.font(size * 0.45, weight: .semibold))
-                        .foregroundStyle(Theme.onInk)
-                )
-            Circle()
-                .fill(connected ? Theme.success : Theme.approval)
-                .frame(width: max(8, size * 0.28), height: max(8, size * 0.28))
-                .overlay(Circle().stroke(agentMode ? Theme.nexAgentCanvas : Theme.canvas, lineWidth: 2))
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-}
-
-/// The avatar letter of the signed-in account (`AccountStatus.initial`).
-@MainActor func accountInitial(_ workspace: WorkspaceStore?) -> String {
-    (workspace?.account ?? AccountStatus(authenticated: false)).initial
-}
-
 /// The signed-in account's display name from Core (`/api/auth/status`).
 @MainActor func accountName(_ workspace: WorkspaceStore) -> String {
     workspace.account?.displayName ?? "NexorAI 账号"

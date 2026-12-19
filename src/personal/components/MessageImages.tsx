@@ -455,6 +455,7 @@ export function MessageImages({
 }) {
   const gallery = useContext(ImageGalleryContext);
   const [localViewer, setLocalViewer] = useState<{ index: number; source: string; id: string } | null>(null);
+  const videos = useMemo(() => images.filter((item) => item.kind === "video"), [images]);
   const photoImages = useMemo(() => images.filter((item) => item.kind !== "video"), [images]);
 
   const localItems = useMemo(() => {
@@ -468,14 +469,32 @@ export function MessageImages({
 
   if (!images.length) return null;
   return <>
-    <div className="message-media">
-      {images.map((image) => image.kind === "video"
-        ? <MessageVideoTile key={image.id} image={image} fitImage={fitImage} onDelete={onDelete}/>
-        : (
+    {videos.length > 0 ? (
+      <div className="message-media">
+        {videos.map((image) => (
+          <MessageVideoTile key={image.id} image={image} fitImage={fitImage} onDelete={onDelete}/>
+        ))}
+      </div>
+    ) : null}
+    {photoImages.length > 0 ? (
+      <div
+        className="message-media message-media-queue"
+        role="group"
+        aria-label="消息图片"
+        onWheel={(event) => {
+          const strip = event.currentTarget;
+          if (strip.scrollWidth <= strip.clientWidth) return;
+          if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+            event.preventDefault();
+            strip.scrollLeft += event.deltaY;
+          }
+        }}
+      >
+        {photoImages.map((image) => (
           <MessageImageTile
             key={image.id}
             image={image}
-            fitImage={fitImage}
+            fitImage={false}
             onOpen={(source) => {
               if (gallery) {
                 gallery.openImage({ messageKey, image, source });
@@ -486,7 +505,8 @@ export function MessageImages({
             }}
           />
         ))}
-    </div>
+      </div>
+    ) : null}
     {localViewer && localItems.length > 0 ? (
       <ImageLightbox
         items={localItems}

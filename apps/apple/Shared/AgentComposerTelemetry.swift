@@ -496,7 +496,6 @@ struct AgentTelemetryControl: View {
 
     #if os(macOS)
     private func triggerTelemetry() {
-        onPulse()
         toggle()
     }
     #endif

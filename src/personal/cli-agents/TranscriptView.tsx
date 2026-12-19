@@ -1,3 +1,4 @@
+import { ThinkingAvatar } from "../components/AgentAvatar";
 import { FailureNotice } from "../components/FailureNotice";
 import { createPortal } from "react-dom";
 import { formatWorkDuration } from "../components/MoreContent";
@@ -7,12 +8,13 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, normalizeCliTaskItem, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
+import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
 import { ImageGalleryContext, MessageImages, toLightboxImageItem, type ImageGalleryController } from "../components/MessageImages";
 import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightbox";
 import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
+import { SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD } from "../transcript-session";
 import {HarnessMark} from "./tokendance/HarnessMark";
 import { ArrowDown, Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
@@ -29,7 +31,7 @@ import type { CliQueueEntry } from "./api";
 import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, hasNewAgentItem, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
 import { parseTeamCard, teamDispatchCard, visibleTeamWorkers, type CliTeamRunView, type CliTeamWorkerView } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
-import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
+import { extractTimelineTurns, MessageTimeline, type TimelineTurn } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext, SessionFileContext, useSessionFileOpener } from "./file-open";
 import { UserMessageContent } from "./UserMessageContent";
@@ -42,7 +44,165 @@ import { hasTurnPlan, LiveTurnPlan, SettledTurnPlan, TurnPlanToggle, turnPlanTit
 type MessageEcho = { text: string; images?: readonly File[] };
 const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
 const NO_NOTES: Note[] = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_STRINGS: readonly string[] = [];
+const EMPTY_TIMELINE_TURNS: readonly TimelineTurn[] = [];
+const EMPTY_BLOCKS: readonly Block[] = [];
+const EMPTY_PAGE_MAP = new Map<string, string[]>();
 const EMPTY_TRANSCRIPT: TranscriptSyncState = { items: [], epoch: 0, more: false };
+
+/** Rightmost index in a vertically sorted turn list with `topAt(i) <= threshold` (or `0` when all are below).
+ * Checks around `hint` first so steady scrolling measures only 1–3 turns instead of the full transcript. */
+export function findActiveTurnIndex(
+  count: number,
+  topAt: (index: number) => number,
+  threshold: number,
+  hint = -1,
+): number {
+  if (count <= 0) return -1;
+  if (count === 1) return 0;
+  let lo = 0;
+  let hi = count - 1;
+  if (hint >= 0 && hint < count) {
+    if (topAt(hint) <= threshold) {
+      if (hint === count - 1 || topAt(hint + 1) > threshold) return hint;
+      if (hint + 1 === count - 1 || topAt(hint + 2) > threshold) return hint + 1;
+      lo = hint + 2;
+    } else {
+      if (hint === 0) return 0;
+      if (topAt(hint - 1) <= threshold) return hint - 1;
+      hi = hint - 2;
+    }
+  }
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (topAt(mid) <= threshold) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function sameBlock(a: Block, b: Block): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.id !== b.id) return false;
+  if (a.kind === "user" && b.kind === "user") return a.item === b.item;
+  if (a.kind === "assistant" && b.kind === "assistant") return a.item === b.item;
+  if (a.kind === "notice" && b.kind === "notice") return a.level === b.level && a.text === b.text && a.failure === b.failure;
+  if (a.kind === "activity" && b.kind === "activity") {
+    return a.items.length === b.items.length && a.items.every((item, i) => item === b.items[i]);
+  }
+  return false;
+}
+
+interface TurnsCache {
+  sessionKey: CliSessionKey;
+  timeline: readonly CliItem[];
+  active: boolean;
+  turns: ConversationTurn[];
+  tailStart: number;
+  prefixBlocks: Map<string, Block>;
+  tailBlocks: Map<string, Block>;
+}
+
+function computeTailStart(timeline: readonly CliItem[], turns: readonly ConversationTurn[]): number {
+  if (turns.length < 2 || timeline.length < 2) return -1;
+  const lastTurnId = timeline[timeline.length - 1]!.turnId;
+  if (!lastTurnId || lastTurnId !== turns[turns.length - 1]!.id) return -1;
+  let start = timeline.length - 1;
+  while (start > 0 && timeline[start - 1]!.turnId === lastTurnId) start--;
+  if (start <= 0) return -1;
+  const prevItem = timeline[start - 1]!;
+  if (!prevItem.turnId || prevItem.turnId === lastTurnId) return -1;
+  if (normalizeCliTaskItem(prevItem) !== prevItem) return -1;
+  for (let i = start; i < timeline.length; i++) {
+    if (normalizeCliTaskItem(timeline[i]!) !== timeline[i]) return -1;
+  }
+  // Guard against cross-turn compact-notice merging mutating the previous turn's trailing block.
+  for (let i = turns.length - 2; i >= 0; i--) {
+    const blocks = turns[i]!.blocks;
+    if (blocks.length > 0) return blocks[blocks.length - 1]!.kind === "notice" ? -1 : start;
+  }
+  return start;
+}
+
+function indexTurnBlocks(turns: readonly ConversationTurn[]): Map<string, Block> {
+  const map = new Map<string, Block>();
+  for (const turn of turns) {
+    for (const block of turn.blocks) map.set(block.id, block);
+  }
+  return map;
+}
+
+function reuseBlocks(turns: readonly ConversationTurn[], prev: TurnsCache | null): void {
+  if (!prev) return;
+  for (const turn of turns) {
+    for (let i = 0; i < turn.blocks.length; i++) {
+      const next = turn.blocks[i]!;
+      const existing = prev.tailBlocks.get(next.id) ?? prev.prefixBlocks.get(next.id);
+      if (existing && sameBlock(existing, next)) turn.blocks[i] = existing;
+    }
+  }
+}
+
+function reconcileTurns(
+  sessionKey: CliSessionKey,
+  timeline: readonly CliItem[],
+  active: boolean,
+  prev: TurnsCache | null,
+): TurnsCache {
+  const sameSession = prev?.sessionKey === sessionKey ? prev : null;
+  if (sameSession && sameSession.timeline === timeline && sameSession.active === active) {
+    return sameSession;
+  }
+  if (sameSession && sameSession.tailStart > 0 && sameSession.turns.length >= 2 && timeline.length > sameSession.tailStart) {
+    const cut = sameSession.tailStart;
+    const prevBoundaryId = sameSession.timeline[cut - 1]!.turnId!;
+    let prefixSame = true;
+    for (let i = 0; i < cut; i++) {
+      if (timeline[i] !== sameSession.timeline[i]) {
+        prefixSame = false;
+        break;
+      }
+    }
+    let suffixSafe = prefixSame && timeline[cut]!.turnId !== undefined;
+    if (suffixSafe) {
+      for (let i = cut; i < timeline.length; i++) {
+        const item = timeline[i]!;
+        if (item.turnId === prevBoundaryId || normalizeCliTaskItem(item) !== item) {
+          suffixSafe = false;
+          break;
+        }
+      }
+    }
+    if (suffixSafe) {
+      const tailTurns = conversationTurns(timeline.slice(cut), active);
+      reuseBlocks(tailTurns, sameSession);
+      const turns = [...sameSession.turns.slice(0, -1), ...tailTurns];
+      const tailStart = computeTailStart(timeline, turns);
+      const sameTail = tailStart === cut && tailTurns.length === 1;
+      return {
+        sessionKey,
+        timeline,
+        active,
+        turns,
+        tailStart,
+        prefixBlocks: sameTail ? sameSession.prefixBlocks : indexTurnBlocks(turns.slice(0, -1)),
+        tailBlocks: indexTurnBlocks(turns.slice(-1)),
+      };
+    }
+  }
+  const turns = conversationTurns(timeline, active);
+  reuseBlocks(turns, sameSession);
+  return {
+    sessionKey,
+    timeline,
+    active,
+    turns,
+    tailStart: computeTailStart(timeline, turns),
+    prefixBlocks: indexTurnBlocks(turns.slice(0, -1)),
+    tailBlocks: indexTurnBlocks(turns.slice(-1)),
+  };
+}
 
 function readingPosition(scroller: HTMLElement): ReadingPosition | undefined {
   const top = scroller.getBoundingClientRect().top;
@@ -58,6 +218,19 @@ const OLDER_SCROLL_PX = 160;
 // AgentDesktop imports this page, so its message renderer is loaded lazily.
 const RichText = lazy(() => import("../AgentDesktop").then((module) => ({ default: module.RichText })));
 
+const htmlPathsByTool = new WeakMap<Extract<CliItem, { kind: "tool" }>, readonly string[]>();
+function editToolHtmlPaths(item: Extract<CliItem, { kind: "tool" }>): readonly string[] {
+  const cached = htmlPathsByTool.get(item);
+  if (cached) return cached;
+  const paths: string[] = [];
+  for (const line of item.input.split("\n")) {
+    const ref = parseFileRef(line.trim(), { loose: true });
+    if (ref && /\.html?$/i.test(ref.path)) paths.push(ref.path);
+  }
+  htmlPathsByTool.set(item, paths);
+  return paths;
+}
+
 /** The HTML pages each turn wrote or changed, keyed by the turn's final reply (its page cards). */
 export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<string>): Map<string, string[]> {
   const byReply = new Map<string, string[]>();
@@ -67,12 +240,10 @@ export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<st
     else if (block.kind === "activity") {
       for (const item of block.items) {
         if (item.kind !== "tool" || toolCategory(item) !== "edit" || item.status === "error") continue;
-        for (const line of item.input.split("\n")) {
-          const ref = parseFileRef(line.trim(), { loose: true });
-          if (!ref || !/\.html?$/i.test(ref.path)) continue;
-          const same = pages.findIndex((page) => page.toLowerCase() === ref.path.toLowerCase());
+        for (const path of editToolHtmlPaths(item)) {
+          const same = pages.findIndex((page) => page.toLowerCase() === path.toLowerCase());
           if (same >= 0) pages.splice(same, 1);
-          pages.push(ref.path);
+          pages.push(path);
         }
       }
     } else if (block.kind === "assistant" && tails.has(block.id) && pages.length) byReply.set(block.id, [...pages].reverse());
@@ -102,8 +273,8 @@ export function ReplyText({ source, supplied, messageKey, local = true, core, ac
   const CopyIcon = copied.state === "copied" ? Check : copied.state === "failed" ? X : Copy;
   const openFile = useSessionFileOpener();
   const body = <>
-    <MessageImages images={media.images} fitImage messageKey={messageKey}/>
     {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text} onOpenFile={openFile}/></Suspense> : null}
+    <MessageImages images={media.images} fitImage messageKey={messageKey}/>
   </>;
   const translationAction = translation || status !== "idle" || offerManual ? (
     <button type="button" className="na-original" disabled={status === "working"}
@@ -143,6 +314,36 @@ function Byline({ engine, ts }: { engine?: CliEngine; ts?: number }) {
   );
 }
 
+const TurnExecution = memo(function TurnExecution({
+  turnId,
+  hasDetails,
+  duration,
+  onOpen,
+  plan,
+  planOpen,
+  onTogglePlan,
+}: {
+  turnId: string;
+  hasDetails: boolean;
+  duration?: string;
+  onOpen?: (turnId: string) => void;
+  plan?: CliTurnPlan;
+  planOpen: boolean;
+  onTogglePlan?: (turnId: string) => void;
+}) {
+  const planNode = plan && onTogglePlan
+    ? <TurnPlanToggle plan={plan} open={planOpen} onToggle={() => onTogglePlan(turnId)}/>
+    : null;
+  if (!onOpen) return planNode;
+  if (!hasDetails) return duration || planNode ? <>{duration ? <span className="na-duration">{duration}</span> : null}{planNode}</> : null;
+  return <>
+    <button type="button" aria-label="执行详情" title="执行详情" onClick={() => onOpen(turnId)}>
+      {duration ?? "执行详情"}<ChevronRight size={13} strokeWidth={1.75} aria-hidden="true"/>
+    </button>
+    {planNode}
+  </>;
+});
+
 interface BlockViewProps {
   block: Block;
   engine?: CliEngine;
@@ -162,7 +363,14 @@ interface BlockViewProps {
   coreVerdict?: CliTranslationVerdictRecord;
   onBranch?: (messageId: string, turnId?: string) => void;
   branching?: boolean;
-  execution?: ReactNode;
+  executionTurnId?: string;
+  executionHasDetails?: boolean;
+  executionDuration?: string;
+  onOpenExecution?: (turnId: string) => void;
+  executionPlan?: CliTurnPlan;
+  executionPlanOpen?: boolean;
+  onTogglePlan?: (turnId: string) => void;
+  onTurnNode?: (id: string, node: HTMLElement | null) => void;
   canAnnotate?: boolean;
   notes?: Note[];
   onNotes?: (notes: Note[]) => void;
@@ -193,7 +401,14 @@ const BlockView = memo(function BlockView({
   coreVerdict,
   onBranch,
   branching = false,
-  execution,
+  executionTurnId,
+  executionHasDetails = false,
+  executionDuration,
+  onOpenExecution,
+  executionPlan,
+  executionPlanOpen = false,
+  onTogglePlan,
+  onTurnNode,
   canAnnotate = false,
   notes = NO_NOTES,
   onNotes,
@@ -212,6 +427,10 @@ const BlockView = memo(function BlockView({
     // the reply and its turn: a branch made here ends at this reply
     () => (onBranch ? () => onBranch(block.id, block.kind === "assistant" ? block.item.turnId : undefined) : undefined),
     [onBranch, block],
+  );
+  const setTurnRef = useCallback(
+    (node: HTMLDivElement | null) => { onTurnNode?.(block.id, node); },
+    [onTurnNode, block.id],
   );
   const findAttrs = {
     "data-find-id": block.id,
@@ -233,7 +452,7 @@ const BlockView = memo(function BlockView({
         if (!window.getSelection()?.toString()) selectMessage(selected ? null : { id: block.id });
       } : undefined;
       return wrapAnnotated(
-        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs}
+        <div ref={setTurnRef} className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs}
           data-message-selected={selected ? "1" : undefined} data-timeline-flash={flash ? "1" : undefined}
           onClick={event => {
             // Image-only prompts have no text bubble. Keep preview as the primary action.
@@ -248,12 +467,15 @@ const BlockView = memo(function BlockView({
       );
     }
     case "assistant": {
+      const executionNode = executionTurnId && (onOpenExecution ? (executionHasDetails || executionDuration || executionPlan) : executionPlan)
+        ? <TurnExecution turnId={executionTurnId} hasDetails={executionHasDetails} duration={executionDuration} onOpen={onOpenExecution} plan={executionPlan} planOpen={executionPlanOpen} onTogglePlan={onTogglePlan} />
+        : undefined;
       const reply = (
         <ReplyText
           wrapContent={wrapAnnotated}
           messageKey={block.id}
           actions={actions}
-          execution={execution}
+          execution={executionNode}
           onBranch={handleBranch}
           branching={branching}
           source={block.item.text}
@@ -311,28 +533,6 @@ function GeminiSparkleSvg() {
   );
 }
 
-const NEXAGENT_COMPANION_PATH =
-  "M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z";
-
-function NexAgentCompanionSvg() {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "na";
-  return (
-    <svg viewBox="0 0 512 512" focusable="false">
-      <defs>
-        <linearGradient id={`${uid}-g`} x1="150" y1="85" x2="346" y2="435" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#38BA72" />
-          <stop offset="1" stopColor="#097246" />
-        </linearGradient>
-      </defs>
-      <path fill={`url(#${uid}-g)`} d={NEXAGENT_COMPANION_PATH} />
-      <g className="na-companion-eyes" fill="#F4FFF6">
-        <rect x="174" y="212" width="43" height="82" rx="21.5" />
-        <rect x="285" y="212" width="43" height="82" rx="21.5" />
-      </g>
-    </svg>
-  );
-}
-
 /** Concise one-line description of what the agent is currently executing in the active turn. */
 export function liveWorkingCommand(items: readonly CliItem[]): string | undefined {
   let latestItem: CliItem | undefined;
@@ -373,12 +573,11 @@ function LiveWorkingCommand({ text }: { text: string }) {
 export function WorkingRow({ engine, label, command, byline, preview, onOpen }: {
   engine?: CliEngine; label: string; command?: string; byline: boolean; preview?: string; onOpen?(): void;
 }) {
-  const activeEngine = engine ?? "claude";
   const displayCommand = command?.trim() || label;
   const openFile = useSessionFileOpener();
   return (
-    <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
-      {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
+    <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={engine}>
+      {byline ? <Byline engine={engine}/> : null}
       {preview && (
         <div className="na-working-preview markdown">
           <Suspense fallback={<p className="cli-plain">{preview}</p>}>
@@ -388,7 +587,7 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
       )}
       <button type="button" className="na-working-indicator" aria-label={onOpen ? "执行详情" : displayCommand}
         title={onOpen ? "执行详情" : undefined} disabled={!onOpen} onClick={onOpen}>
-        <HarnessWorking engine={activeEngine} label={label}/>
+        <HarnessWorking engine={engine} label={label}/>
         {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
         {onOpen && <ChevronRight size={13} aria-hidden="true"/>}
       </button>
@@ -397,11 +596,10 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
 }
 
 /** Each harness keeps its own working animation, also used in the head of a running plan card. */
-export function HarnessWorking({ engine, label }: { engine: CliEngine; label: string }) {
-  const activeEngine = engine;
+export function HarnessWorking({ engine, label }: { engine?: CliEngine; label: string }) {
   return (
     <>
-        {activeEngine === "claude" ? (
+        {engine === "claude" ? (
           <span className="na-working-dots" data-kind="claude-ember" role="status" aria-label={label}>
             <span className="na-claude-halo" aria-hidden="true" />
             <span className="na-claude-halo-inner" aria-hidden="true" />
@@ -411,7 +609,7 @@ export function HarnessWorking({ engine, label }: { engine: CliEngine; label: st
               </svg>
             </span>
           </span>
-        ) : activeEngine === "codex" ? (
+        ) : engine === "codex" ? (
           <span className="na-working-dots" data-kind="codex-step" role="status" aria-label={label}>
             <span className="na-codex-halo" aria-hidden="true" />
             <span className="na-codex-halo-inner" aria-hidden="true" />
@@ -421,7 +619,7 @@ export function HarnessWorking({ engine, label }: { engine: CliEngine; label: st
               </svg>
             </span>
           </span>
-        ) : activeEngine === "agy" ? (
+        ) : engine === "agy" ? (
           <span className="na-working-dots" data-kind="agy-gemini" role="status" aria-label={label}>
             <span className="na-agy-halo" aria-hidden="true" />
             <span className="na-agy-halo-inner" aria-hidden="true" />
@@ -431,11 +629,7 @@ export function HarnessWorking({ engine, label }: { engine: CliEngine; label: st
           </span>
         ) : (
           <span className="na-working-dots" data-kind="nexagent-companion" role="status" aria-label={label}>
-            <span className="na-companion-halo" aria-hidden="true" />
-            <span className="na-companion-halo-inner" aria-hidden="true" />
-            <span className="na-companion-mark" aria-hidden="true">
-              <NexAgentCompanionSvg />
-            </span>
+            <ThinkingAvatar appearance={{ kind: "plush", id: "green" }} size={23}/>
           </span>
         )}
     </>
@@ -454,13 +648,33 @@ export function EchoMessage({ text, images, messageKey }: MessageEcho & { messag
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, teamRuns, onStop }: { onStop?(): Promise<unknown>; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop }: { onStop?(): Promise<unknown>; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
-  // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
-  const touchedFiles = useRef(new Map<string, string>());
+  // Agents often name a file by its bare name ("items.ts"): index touched paths lazily on bare-name click.
+  const latestItemsRef = useRef<readonly CliItem[]>(EMPTY_TRANSCRIPT.items);
+  const touchedFilesCacheRef = useRef<{ sessionKey: CliSessionKey; items: readonly CliItem[]; map: Map<string, string> } | null>(null);
   const openFile = useMemo(() => openFileIn ? (ref: FileRef, external: boolean) => {
-    const known = /[\\/]/.test(ref.path) || ref.path.startsWith("~") ? undefined : touchedFiles.current.get(ref.path.toLowerCase());
+    let known: string | undefined;
+    if (!/[\\/]/.test(ref.path) && !ref.path.startsWith("~")) {
+      const currentItems = latestItemsRef.current;
+      let cache = touchedFilesCacheRef.current;
+      if (!cache || cache.sessionKey !== sessionKey || cache.items !== currentItems) {
+        const byName = new Map<string, string>();
+        for (const item of currentItems) {
+          for (const path of item.turnInfo?.pages ?? []) byName.set(fileName(path).toLowerCase(), path);
+          for (const path of item.turnInfo?.files ?? []) byName.set(fileName(path).toLowerCase(), path);
+          if (item.kind !== "tool") continue;
+          for (const line of item.input.split("\n")) {
+            const parsed = parseFileRef(line.trim(), { loose: true });
+            if (parsed && /[\\/]/.test(parsed.path)) byName.set(fileName(parsed.path).toLowerCase(), parsed.path);
+          }
+        }
+        cache = { sessionKey, items: currentItems, map: byName };
+        touchedFilesCacheRef.current = cache;
+      }
+      known = cache.map.get(ref.path.toLowerCase());
+    }
     openFileIn(sessionKey, known ? { ...ref, path: known } : ref, external);
   } : undefined, [openFileIn, sessionKey]);
   const memory = useMemo(() => cachedTranscript(stream, sessionKey), [stream, sessionKey]);
@@ -468,44 +682,57 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   // Disk pages omit tool calls and thinking. Never use that sparse preview as a pagination cursor
   // or merge it with a live page: the first authoritative response replaces it, even if empty.
   const [preview, setPreview] = useState<CliItem[] | null>(null);
-  const items = transcript.items.length ? transcript.items : preview ?? transcript.items;
-  const more = transcript.more;
-  useEffect(() => {
-    const byName = new Map<string, string>();
-    for (const item of items) {
-      for (const path of item.turnInfo?.pages ?? []) byName.set(fileName(path).toLowerCase(), path);
-      for (const path of item.turnInfo?.files ?? []) byName.set(fileName(path).toLowerCase(), path);
-      if (item.kind !== "tool") continue;
-      for (const line of item.input.split("\n")) {
-        const ref = parseFileRef(line.trim(), { loose: true });
-        if (ref && /[\\/]/.test(ref.path)) byName.set(fileName(ref.path).toLowerCase(), ref.path);
-      }
+  const paneVisibleRef = useRef(paneVisible);
+  paneVisibleRef.current = paneVisible;
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const liveTranscriptRef = useRef<TranscriptSyncState>(transcript);
+  const livePreviewRef = useRef<CliItem[] | null>(preview);
+  const renderedTranscriptItemsRef = useRef(transcript.items);
+  renderedTranscriptItemsRef.current = transcript.items;
+  const hasDeferredTranscriptRef = useRef(false);
+  const pendingPrependAnchorRef = useRef<{ sessionKey: CliSessionKey; epoch: number } | null>(null);
+  const deferredFlushTargetRef = useRef<CliItem[] | null>(null);
+  const displayStatusRef = useRef({ sessionKey, active, running, working });
+  if (paneVisible || displayStatusRef.current.sessionKey !== sessionKey) {
+    const prev = displayStatusRef.current;
+    if (prev.sessionKey !== sessionKey || prev.active !== active || prev.running !== running || prev.working !== working) {
+      displayStatusRef.current = { sessionKey, active, running, working };
     }
-    touchedFiles.current = byName;
-  }, [items]);
+  }
+  const displayActive = displayStatusRef.current.active;
+  const displayRunning = displayStatusRef.current.running;
+  const displayWorking = displayStatusRef.current.working;
+  const items = transcript.items.length ? transcript.items : preview ?? transcript.items;
+  latestItemsRef.current = items;
+  const more = transcript.more;
   const [translationEnabled, setTranslationEnabled] = useState(memory?.translationEnabled);
   const [translationGeneration, setTranslationGeneration] = useState(0);
   const settingsRevision = useRef(0);
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>(() => memory?.translationVerdicts ?? {});
   useEffect(() => { onItems?.(transcript.items); }, [transcript.items, onItems]);
   const [loading, setLoading] = useState(true);
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState("");
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [showScrollPill, setShowScrollPill] = useState(false);
+  const scheduleActiveTurnOnResizeRef = useRef<(viewportChanged: boolean, following: boolean) => void>(() => {});
   const scroll = useTranscriptScroll({
     scrollRef,
     contentRef: listRef,
-    observeKey: sessionKey,
-    pillShowDistance: compact ? 140 : 220,
-    pillHideDistance: compact ? 70 : 120,
+    observeKey: paneVisible && !hidden ? sessionKey : null,
+    pillShowDistance: compact ? 280 : SCROLL_TO_BOTTOM_THRESHOLD,
+    pillHideDistance: compact ? 120 : SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
     onPillChange: setShowScrollPill,
+    onResize: ({ viewportChanged, following }) => scheduleActiveTurnOnResizeRef.current(viewportChanged, following),
   });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
-  const latestTranscript = useRef({ sessionKey, ...transcript, translationEnabled, translationVerdicts });
-  latestTranscript.current = { sessionKey, ...transcript, translationEnabled, translationVerdicts };
+  const latestTranscript = useRef({ sessionKey, ...liveTranscriptRef.current, translationEnabled, translationVerdicts });
+  latestTranscript.current = { sessionKey, ...liveTranscriptRef.current, translationEnabled, translationVerdicts };
   const position = useRef<ReadingPosition | undefined>(undefined);
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
@@ -526,6 +753,58 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const refreshDeltas = useRef<TranscriptDelta[] | null>(null);
   const generation = useRef(0);
   const localTail = useRef<StoredTail | undefined>(undefined);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPersistTimer = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+  }, []);
+  const schedulePersist = useCallback(() => {
+    clearPersistTimer();
+    const scope = localCacheScope();
+    const key = sessionKeyRef.current;
+    if (!scope || loadingRef.current || !fetchedAt.current) return;
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      const last = latestTranscript.current;
+      if (last.sessionKey === key) persistTranscript(scope, key, last, localTail.current);
+    }, 500);
+  }, [clearPersistTimer]);
+  useEffect(() => clearPersistTimer, [clearPersistTimer]);
+  const commitTranscript = useCallback((
+    updater: TranscriptSyncState | ((current: TranscriptSyncState) => TranscriptSyncState),
+    immediate = false,
+  ) => {
+    const current = liveTranscriptRef.current;
+    const next = typeof updater === "function" ? updater(current) : updater;
+    if (!immediate && next === current) return;
+    liveTranscriptRef.current = next;
+    if (latestTranscript.current.sessionKey === sessionKeyRef.current) {
+      latestTranscript.current = { ...latestTranscript.current, ...next };
+    }
+    if (immediate || paneVisibleRef.current) {
+      hasDeferredTranscriptRef.current = false;
+      if (immediate) {
+        pendingPrependAnchorRef.current = null;
+        deferredFlushTargetRef.current = null;
+      } else if (deferredFlushTargetRef.current !== null) {
+        deferredFlushTargetRef.current = next.items;
+      }
+      setTranscript(next);
+    } else {
+      hasDeferredTranscriptRef.current = true;
+      schedulePersist();
+    }
+  }, [schedulePersist]);
+  const commitPreview = useCallback((next: CliItem[] | null, immediate = false) => {
+    livePreviewRef.current = next;
+    if (immediate || paneVisibleRef.current) {
+      setPreview(next);
+    } else {
+      hasDeferredTranscriptRef.current = true;
+    }
+  }, []);
 
   const loadFirst = useCallback(async () => {
     const mine = ++generation.current;
@@ -533,6 +812,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const resetAtStart = streamResets.current;
     const pushed: TranscriptDelta[] = [];
     refreshDeltas.current = pushed;
+    loadingRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -541,10 +821,16 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       nextBeforeRef.current = page.nextBefore;
       // Pushes that arrived while the page was loading stay.
       if (streamResets.current === resetAtStart) {
-        setPreview(null);
-        setTranscript((current) => {
+        commitPreview(null);
+        commitTranscript((current) => {
           let next = applyTranscriptSnapshot(current, page);
           for (const delta of pushed) next = applyTranscriptDelta(next, delta);
+          const keptOldest = next.epoch === current.epoch
+            && next.view === current.view
+            && current.items.length > 0
+            && next.items.length > 0
+            && next.items[0]!.id === current.items[0]!.id;
+          if (!keptOldest) pendingPrependAnchorRef.current = null;
           return next;
         });
       }
@@ -556,20 +842,25 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     } catch (cause) {
       if (generation.current === mine && streamResets.current === resetAtStart) setError(cliErrorText(cause, "记录读取失败"));
     } finally {
-      if (generation.current === mine) { refreshDeltas.current = null; setLoading(false); }
+      if (generation.current === mine) {
+        refreshDeltas.current = null;
+        loadingRef.current = false;
+        setLoading(false);
+        if (!paneVisibleRef.current) schedulePersist();
+      }
     }
-  }, [sessionKey]);
+  }, [sessionKey, commitPreview, commitTranscript, schedulePersist]);
 
   useEffect(() => {
     const prevKey = prevSessionKeyRef.current;
     prevSessionKeyRef.current = sessionKey;
     const promotedFromLaunch = prevKey !== null && isLaunchKey(prevKey) && !isLaunchKey(sessionKey);
     fetchedAt.current = memory?.refreshedAt ?? 0;
-    setPreview(null);
+    commitPreview(null, true);
     if (!promotedFromLaunch || memory?.items.length) {
-      setTranscript(memory ?? EMPTY_TRANSCRIPT);
+      commitTranscript(memory ?? EMPTY_TRANSCRIPT, true);
     } else {
-      setTranscript((current) => (current.more ? { ...current, more: false } : current));
+      commitTranscript((current) => (current.more ? { ...current, more: false } : current), true);
     }
     setTranslationEnabled(memory?.translationEnabled);
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
@@ -589,10 +880,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
       if (stopped || removed || release || scope !== localCacheScope()) return;
-      if (isLaunchKey(sessionKey)) { setLoading(false); return; }
+      if (isLaunchKey(sessionKey)) { loadingRef.current = false; setLoading(false); return; }
       localTail.current = cached;
       if (cached && !memory) {
-        setPreview(cached.items);
+        commitPreview(cached.items);
         if (!settingsController.signal.aborted) setTranslationEnabled(cached.translationEnabled ?? null);
         setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
@@ -615,16 +906,18 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       clearTimeout(fallback);
       streamResets.current++;
       fetchedAt.current = Date.now();
-      setPreview(null);
+      commitPreview(null);
       setError("");
+      loadingRef.current = false;
       setLoading(false);
-      setTranscript(current => {
+      commitTranscript(current => {
         const next = applyTranscriptSnapshot(current, { items, more, epoch, view });
         const keptOldest = next.epoch === current.epoch
           && next.view === current.view
           && current.items.length > 0
           && next.items.length > 0
           && next.items[0].id === current.items[0].id;
+        if (!keptOldest) pendingPrependAnchorRef.current = null;
         if (!keptOldest || !nextBeforeRef.current) {
           nextBeforeRef.current = nextBefore;
         }
@@ -680,7 +973,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           ...(message.more !== undefined ? { more: message.more } : {}),
         };
         refreshDeltas.current?.push(delta);
-        setTranscript((current) => applyTranscriptDelta(current, delta));
+        commitTranscript((current) => applyTranscriptDelta(current, delta));
         return;
       }
       batch.items.push(...message.items);
@@ -703,17 +996,35 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       off();
       release?.();
     };
-  }, [stream, sessionKey, memory, loadFirst, scroll.reset]);
+  }, [stream, sessionKey, memory, loadFirst, scroll.reset, commitPreview, commitTranscript]);
 
   useEffect(() => {
-    const scope = localCacheScope();
-    if (!scope || loading || !fetchedAt.current) return;
-    const timer = setTimeout(() => {
-      const last = latestTranscript.current;
-      if (last.sessionKey === sessionKey) persistTranscript(scope, sessionKey, last, localTail.current);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [sessionKey, loading, transcript, translationEnabled, translationVerdicts]);
+    schedulePersist();
+    return clearPersistTimer;
+  }, [sessionKey, loading, transcript, translationEnabled, translationVerdicts, schedulePersist, clearPersistTimer]);
+
+  useLayoutEffect(() => {
+    if (!paneVisible || !hasDeferredTranscriptRef.current) return;
+    hasDeferredTranscriptRef.current = false;
+    const nextTranscript = liveTranscriptRef.current;
+    const nextPreview = livePreviewRef.current;
+    const renderedItems = renderedTranscriptItemsRef.current;
+    const pendingPrepend = pendingPrependAnchorRef.current;
+    pendingPrependAnchorRef.current = null;
+    if (pendingPrepend
+      && pendingPrepend.sessionKey === sessionKeyRef.current
+      && pendingPrepend.epoch === nextTranscript.epoch
+      && renderedItems.length > 0
+      && nextTranscript.items !== renderedItems) {
+      const oldestRenderedId = renderedItems[0]!.id;
+      if (nextTranscript.items.findIndex((item) => item.id === oldestRenderedId) > 0) {
+        scroll.capturePrependAnchor();
+      }
+    }
+    deferredFlushTargetRef.current = nextTranscript.items !== renderedItems ? nextTranscript.items : null;
+    setTranscript(nextTranscript);
+    setPreview(nextPreview);
+  }, [paneVisible, scroll.capturePrependAnchor]);
 
   const settledPending = useMemo(() => settlePending(pending, transcript.items), [pending, transcript.items]);
   const echoShown = !!echo && !transcript.items.some((item) => item.kind === "user");
@@ -741,8 +1052,14 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   // after a render: keep the tail in view while following, or hold the reader's
   // place after older items were put in front
   useLayoutEffect(() => {
+    if (!paneVisible) {
+      deferredFlushTargetRef.current = null;
+      return;
+    }
+    if (deferredFlushTargetRef.current !== null && transcript.items !== deferredFlushTargetRef.current) return;
+    deferredFlushTargetRef.current = null;
     scroll.applyLayout();
-  }, [items, !!working, settledPending.length, guides?.length, echoShown, dispatchWorkers.length, scroll.applyLayout]);
+  }, [paneVisible, transcript.items, items, !!displayWorking, settledPending.length, guides?.length, echoShown, dispatchWorkers.length, scroll.applyLayout]);
 
   useLayoutEffect(() => {
     if (scrollPinNonce > 0) scroll.pinToBottom("auto");
@@ -793,10 +1110,23 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
       nextBeforeRef.current = page.nextBefore;
       const older = view === "conversation" ? page.items.filter(item => !shownIds.has(item.turnId ?? item.id)) : page.items;
-      scroll.capturePrependAnchor();
-      setTranscript(current => current.view === view && current.epoch === epoch && oldestId(current.items) === anchorOldest
-        ? { ...current, items: prependItems(current.items, older), more: page.more }
-        : current);
+      let didPrepend = false;
+      if (paneVisibleRef.current && older.length > 0) {
+        scroll.capturePrependAnchor();
+      }
+      commitTranscript(current => {
+        if (current.view !== view || current.epoch !== epoch || oldestId(current.items) !== anchorOldest) {
+          return current;
+        }
+        const nextItems = prependItems(current.items, older);
+        if (nextItems.length > current.items.length && current.items.length > 0) {
+          didPrepend = true;
+        }
+        return { ...current, items: nextItems, more: page.more };
+      });
+      if (didPrepend && !paneVisibleRef.current) {
+        pendingPrependAnchorRef.current = { sessionKey, epoch };
+      }
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...page.translationVerdicts, ...prev }));
       }
@@ -808,30 +1138,99 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       olderBusy.current = false;
       setLoadingOlder(false);
     }
-  }, [sessionKey, scroll.capturePrependAnchor]);
+  }, [sessionKey, scroll.capturePrependAnchor, commitTranscript]);
 
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [flashTurnId, setFlashTurnId] = useState<string | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const turnNodesRef = useRef(new Map<string, HTMLElement>());
+  const orderedTurnNodesRef = useRef<Array<{ id: string; node: HTMLElement }>>([]);
+  const prevOrderedTurnIdsRef = useRef<{ sessionKey: CliSessionKey; ids: readonly string[] }>({ sessionKey, ids: EMPTY_STRINGS });
+  const lastActiveIndexRef = useRef(-1);
+  const activeTurnIdRef = useRef<string | null>(null);
+  activeTurnIdRef.current = activeTurnId;
+  const hasTimelineRef = useRef(false);
+  const turnNodesDirtyRef = useRef(false);
+  const scheduleSyncActiveTurnRef = useRef<() => void>(() => {});
+  const registerTurnNode = useCallback((id: string, node: HTMLElement | null) => {
+    const nodes = turnNodesRef.current;
+    if (node) {
+      if (nodes.get(id) === node) return;
+      nodes.set(id, node);
+    } else {
+      if (!nodes.has(id)) return;
+      nodes.delete(id);
+    }
+    if (orderedTurnNodesRef.current.length) {
+      orderedTurnNodesRef.current = [];
+      turnNodesDirtyRef.current = true;
+    }
+    lastActiveIndexRef.current = -1;
+    if (node && turnNodesDirtyRef.current) {
+      scheduleSyncActiveTurnRef.current();
+    }
+  }, []);
 
   const syncActiveTurn = useCallback(() => {
     const scroller = scrollRef.current;
-    if (!scroller) return;
-    const nodes = scroller.querySelectorAll<HTMLElement>("[data-turn-id]");
-    if (!nodes.length) return;
+    if (!hasTimelineRef.current || !scroller || !scroller.isConnected) return;
+    let entries = orderedTurnNodesRef.current;
+    if (!entries.length) {
+      const nodes = turnNodesRef.current;
+      if (!nodes.size || prevOrderedTurnIdsRef.current.sessionKey !== sessionKeyRef.current) return;
+      const rebuilt: Array<{ id: string; node: HTMLElement }> = [];
+      for (const id of prevOrderedTurnIdsRef.current.ids) {
+        const node = nodes.get(id);
+        if (node?.isConnected) rebuilt.push({ id, node });
+      }
+      orderedTurnNodesRef.current = rebuilt;
+      turnNodesDirtyRef.current = false;
+      entries = rebuilt;
+    }
+    if (!entries.length) return;
+    if (entries.length === 1) {
+      lastActiveIndexRef.current = 0;
+      const only = entries[0]!.id;
+      setActiveTurnId((prev) => (prev === only ? prev : only));
+      return;
+    }
     const scrollerTop = scroller.getBoundingClientRect().top;
     const threshold = scrollerTop + Math.min(140, Math.max(72, scroller.clientHeight * 0.25));
-    let current = nodes[0]!.dataset.turnId ?? null;
-    for (const node of nodes) {
-      if (node.getBoundingClientRect().top <= threshold) {
-        current = node.dataset.turnId ?? current;
-      } else {
-        break;
-      }
-    }
+    const hint = lastActiveIndexRef.current >= 0
+      ? lastActiveIndexRef.current
+      : (scroll.followingRef.current ? entries.length - 1 : -1);
+    const index = findActiveTurnIndex(
+      entries.length,
+      (i) => entries[i]!.node.getBoundingClientRect().top,
+      threshold,
+      hint,
+    );
+    if (index < 0) return;
+    lastActiveIndexRef.current = index;
+    const current = entries[index]!.id;
     setActiveTurnId((prev) => (prev === current ? prev : current));
-  }, []);
+  }, [scroll.followingRef]);
+
+  const scheduleSyncActiveTurn = useCallback(() => {
+    if (!hasTimelineRef.current || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      syncActiveTurn();
+    });
+  }, [syncActiveTurn]);
+  scheduleSyncActiveTurnRef.current = scheduleSyncActiveTurn;
+  scheduleActiveTurnOnResizeRef.current = (viewportChanged, following) => {
+    if (!hasTimelineRef.current) return;
+    if (viewportChanged || !following || lastActiveIndexRef.current < 0 || lastActiveIndexRef.current !== orderedTurnNodesRef.current.length - 1) {
+      scheduleSyncActiveTurn();
+    }
+  };
+
+  useEffect(() => {
+    setActiveTurnId(null);
+    lastActiveIndexRef.current = -1;
+  }, [sessionKey]);
 
   useEffect(() => () => {
     if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
@@ -839,36 +1238,30 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, []);
 
   const onScroll = () => {
+    if (!paneVisible) return;
     const scroller = scrollRef.current;
     if (!scroller) return;
     scroll.onScroll();
     // reading upwards loads earlier records without a click
     if (!loading && more && !error && !olderError && scroller.scrollTop < OLDER_SCROLL_PX) void loadOlder();
-    if (!compact && scrollRafRef.current === null) {
-      scrollRafRef.current = requestAnimationFrame(() => {
-        scrollRafRef.current = null;
-        syncActiveTurn();
-      });
-    }
+    scheduleSyncActiveTurn();
   };
 
   const jumpToTurn = useCallback((turnId: string) => {
     const scroller = scrollRef.current;
     if (!scroller) return;
-    for (const node of scroller.querySelectorAll<HTMLElement>("[data-turn-id]")) {
-      if (node.dataset.turnId === turnId) {
-        scroll.detach();
-        setActiveTurnId(turnId);
-        node.scrollIntoView({ behavior: "smooth", block: "start" });
-        setFlashTurnId(turnId);
-        if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-        flashTimerRef.current = window.setTimeout(() => {
-          setFlashTurnId((prev) => (prev === turnId ? null : prev));
-          flashTimerRef.current = null;
-        }, 1200);
-        break;
-      }
-    }
+    const node = turnNodesRef.current.get(turnId);
+    if (!node || !node.isConnected) return;
+    scroll.detach();
+    setActiveTurnId(turnId);
+    lastActiveIndexRef.current = orderedTurnNodesRef.current.findIndex((entry) => entry.id === turnId);
+    node.scrollIntoView({ behavior: "smooth", block: "start" });
+    setFlashTurnId(turnId);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      setFlashTurnId((prev) => (prev === turnId ? null : prev));
+      flashTimerRef.current = null;
+    }, 1200);
   }, [scroll.detach]);
 
   const autoLoads = useRef(0);
@@ -877,11 +1270,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     setOlderError("");
   }, [stream, sessionKey, transcript.epoch]);
   useEffect(() => {
-    if (loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
+    if (!paneVisible || loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
     if (transcript.view === "conversation" || !shouldLoadEarlierTurns(transcript.items, autoLoads.current)) return;
     autoLoads.current++;
     void loadOlder();
-  }, [transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder]);
+  }, [paneVisible, transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder]);
 
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
   const { itemsWithPending, tailPending } = useMemo(() => {
@@ -904,38 +1297,70 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
     return { itemsWithPending: merged, tailPending: tail };
   }, [items, settledPending]);
-  const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending, guides ?? []), [itemsWithPending, details?.history, guides]);
-  const guidedIds = useMemo(() => new Set(guides?.map(guide => guide.id)), [guides]);
+  const timeline = useMemo<readonly CliItem[]>(() => {
+    const source = details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending;
+    return guides?.length ? guideTimeline(source, guides) : source;
+  }, [itemsWithPending, details?.history, guides]);
+  const guidedIds = useMemo<ReadonlySet<string>>(
+    () => (guides?.length ? new Set(guides.map(guide => guide.id)) : EMPTY_STRING_SET),
+    [guides],
+  );
   const outbox = useQueueTranscript(sessionKey, queueEntries, timeline, guidedIds);
-  const blocks = useMemo(() => groupItems(timeline), [timeline]);
-  const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
-  useEffect(() => {
-    if (compact) return;
-    const id = requestAnimationFrame(syncActiveTurn);
-    return () => cancelAnimationFrame(id);
-  }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
+  const timelineTurnsCacheRef = useRef<{
+    sessionKey: CliSessionKey;
+    userItems: readonly Extract<CliItem, { kind: "user" }>[];
+    turns: readonly TimelineTurn[];
+  } | null>(null);
+  const timelineTurns = useMemo<readonly TimelineTurn[]>(() => {
+    if (compact) return EMPTY_TIMELINE_TURNS;
+    const userItems: Extract<CliItem, { kind: "user" }>[] = [];
+    for (const raw of timeline) {
+      if (raw.kind !== "user") continue;
+      const item = normalizeCliTaskItem(raw);
+      if (item.kind === "user" && !isCliCommandRecord(item.text)) userItems.push(item);
+    }
+    const cached = timelineTurnsCacheRef.current;
+    if (cached && cached.sessionKey === sessionKey && cached.userItems.length === userItems.length
+      && cached.userItems.every((entry, i) => entry === userItems[i])) {
+      return cached.turns;
+    }
+    const nextTurns = extractTimelineTurns(userItems.map((item) => ({ kind: "user" as const, id: item.id, item })));
+    timelineTurnsCacheRef.current = { sessionKey, userItems, turns: nextTurns };
+    return nextTurns;
+  }, [compact, timeline, sessionKey]);
+  hasTimelineRef.current = !compact && !hidden && paneVisible && timelineTurns.length >= 2;
   const directEcho = echoShown || tailPending.some(entry => entry.known);
   const pendingKnown = useMemo(() => {
-    if (!tailPending.length) return working?.waitingSince;
-    const merged = new Set<string>(working?.waitingSince);
+    if (!tailPending.length) return displayWorking?.waitingSince;
+    const merged = new Set<string>(displayWorking?.waitingSince);
     for (const entry of tailPending) {
       if (entry.known) for (const id of entry.known) merged.add(id);
     }
     return merged.size ? merged : undefined;
-  }, [tailPending, working?.waitingSince]);
+  }, [tailPending, displayWorking?.waitingSince]);
   // Remember already-settled replies/durations so a transient `active: true` flash
   // between sending a follow-up and the CLI writing the new user turn cannot hide
   // the previous reply's footer (`复制 · 用时 …`) and shift the transcript height.
   const settledConclusions = useRef<Set<string>>(new Set());
   const settledEndedAt = useRef<Map<string, number>>(new Map());
+  const settledCheckedTurns = useRef<WeakSet<ConversationTurn>>(new WeakSet());
   useEffect(() => {
     settledConclusions.current = new Set();
     settledEndedAt.current = new Map();
+    settledCheckedTurns.current = new WeakSet();
   }, [sessionKey, transcript.epoch]);
   const dock = useContext(ExecutionDock);
+  const dockRef = useRef(dock);
+  dockRef.current = dock;
+  const turnsCacheRef = useRef<TurnsCache | null>(null);
+  const rawTurns = useMemo(() => {
+    const next = reconcileTurns(sessionKey, outbox.timeline, displayActive, turnsCacheRef.current);
+    turnsCacheRef.current = next;
+    return next.turns;
+  }, [sessionKey, outbox.timeline, displayActive]);
   const turns = useMemo(() => {
-    const all = conversationTurns(outbox.timeline, active);
-    if (!compact || !active || !all.length) return all;
+    const all = rawTurns;
+    if (!compact || !displayActive || !all.length) return all;
     const last = all[all.length - 1]!;
     if (last.info.state !== "running") return all;
     let lastUserIdx = -1;
@@ -947,17 +1372,50 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (streamingTail.length <= 1) return all;
     const latest = streamingTail[streamingTail.length - 1]!;
     return [...all.slice(0, -1), { ...last, blocks: [...last.blocks.slice(0, tailStart), latest] }];
-  }, [outbox.timeline, active, compact]);
-  const visibleRows = useMemo(() => turns.flatMap(turn => turn.blocks), [turns]);
+  }, [rawTurns, displayActive, compact]);
   const selectedDetail = dock?.target?.key === sessionKey ? dock.target : undefined;
   const selectedTurn = selectedDetail && selectedDetail.epoch === transcript.epoch && preview === null
     ? turns.find(turn => turn.id === selectedDetail.turnId) : undefined;
-  const tails = useMemo(() => replyTails(blocks), [blocks]);
-  const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
-  const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
-  const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
+  const turnPagesCacheRef = useRef<{ sessionKey: CliSessionKey; map: Map<string, string[]> }>({
+    sessionKey,
+    map: EMPTY_PAGE_MAP,
+  });
+  const turnPages = useMemo(() => {
+    if (preview !== null) return EMPTY_PAGE_MAP;
+    const hasEditTool = timeline.some((item) => item.kind === "tool" && toolCategory(item) === "edit" && item.status !== "error");
+    if (!hasEditTool) return EMPTY_PAGE_MAP;
+    const blocks = groupItems(timeline);
+    const next = htmlPagesByReply(blocks, replyTails(blocks));
+    if (!next.size) return EMPTY_PAGE_MAP;
+    const prev = turnPagesCacheRef.current.sessionKey === sessionKey ? turnPagesCacheRef.current.map : EMPTY_PAGE_MAP;
+    let sameAll = prev.size === next.size;
+    for (const [id, paths] of next) {
+      const prevPaths = prev.get(id);
+      if (prevPaths && prevPaths.length === paths.length && prevPaths.every((p, i) => p === paths[i])) {
+        next.set(id, prevPaths);
+      } else {
+        sameAll = false;
+      }
+    }
+    if (sameAll) return prev;
+    turnPagesCacheRef.current = { sessionKey, map: next };
+    return next;
+  }, [preview, timeline, sessionKey]);
+  const hasLegacyDetails = useMemo(() => turns.some((turn) => turn.legacyDetails !== undefined), [turns]);
+  const completed = useMemo(
+    () => (hasLegacyDetails ? completedCliReplies(itemsWithPending, displayActive) : EMPTY_STRING_SET),
+    [hasLegacyDetails, itemsWithPending, displayActive],
+  );
+  const needsTranslatable = translationEnabled === true || translationEnabled === null;
+  const translatable = useMemo(
+    () => (needsTranslatable ? translatableCliReplies(itemsWithPending, displayRunning) : EMPTY_STRING_SET),
+    [needsTranslatable, itemsWithPending, displayRunning],
+  );
   useEffect(() => {
-    for (const turn of turns) {
+    const checked = settledCheckedTurns.current;
+    for (let i = 0; i < turns.length; i++) {
+      const turn = turns[i]!;
+      if (checked.has(turn)) continue;
       if (turn.info.state !== "running" && turn.info.endedAt) {
         settledEndedAt.current.set(turn.id, turn.info.endedAt);
       }
@@ -968,15 +1426,63 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           if (isDone) settledConclusions.current.add(block.id);
         }
       }
+      if (i < turns.length - 1 && turn.info.state !== "running") checked.add(turn);
     }
   }, [turns, completed]);
   const [selected, setSelected] = useState<MessageSelection | null>(null);
+  const edit = selected?.edit;
+  const orderedTurnIds = useMemo(() => {
+    if (compact) return EMPTY_STRINGS;
+    const next: string[] = [];
+    for (const turn of turns) {
+      for (const row of turn.blocks) {
+        if (row.kind !== "user") continue;
+        if (outbox.bubbles.has(row.id)) continue;
+        if (edit && edit.epoch === transcript.epoch && row.item.id === selected?.id &&
+            row.item.ts === edit.ts && row.item.turnId === edit.turnId) continue;
+        next.push(row.id);
+      }
+    }
+    const prev = prevOrderedTurnIdsRef.current;
+    if (prev.sessionKey === sessionKey && prev.ids.length === next.length && prev.ids.every((id, i) => id === next[i])) {
+      return prev.ids;
+    }
+    prevOrderedTurnIdsRef.current = { sessionKey, ids: next };
+    return next;
+  }, [compact, turns, outbox.bubbles, edit, transcript.epoch, selected?.id, sessionKey]);
+  useLayoutEffect(() => {
+    turnNodesDirtyRef.current = false;
+    if (compact || hidden || !paneVisible) {
+      orderedTurnNodesRef.current = [];
+      lastActiveIndexRef.current = -1;
+      return;
+    }
+    const entries: Array<{ id: string; node: HTMLElement }> = [];
+    const nodes = turnNodesRef.current;
+    for (const id of orderedTurnIds) {
+      const node = nodes.get(id);
+      if (node?.isConnected) entries.push({ id, node });
+    }
+    orderedTurnNodesRef.current = entries;
+    const currentId = activeTurnIdRef.current;
+    lastActiveIndexRef.current = currentId ? entries.findIndex((entry) => entry.id === currentId) : -1;
+  }, [compact, hidden, paneVisible, orderedTurnIds, sessionKey]);
+  useEffect(() => {
+    if (compact || hidden || !paneVisible || timelineTurns.length < 2) {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      return;
+    }
+    scheduleSyncActiveTurn();
+  }, [compact, hidden, paneVisible, timelineTurns.length, orderedTurnIds, sessionKey, scheduleSyncActiveTurn]);
   const selectMessage = useCallback((next: MessageSelection | null) => {
     if (next?.edit) scroll.detach();
     setSelected(current => current?.edit && next ? current : next);
   }, [scroll.detach]);
   const [lastSubmitted, setLastSubmitted] = useState<MessageSelection | null>(null);
-  const currentPrompt = useMemo(() => cliRegenerationTarget(items, active), [items, active]);
+  const currentPrompt = useMemo(() => cliRegenerationTarget(items, displayActive), [items, displayActive]);
   const alreadySent = lastSubmitted?.edit && lastSubmitted.edit.epoch === transcript.epoch && lastSubmitted.id === currentPrompt?.id &&
     lastSubmitted.edit.ts === currentPrompt.ts && lastSubmitted.edit.turnId === currentPrompt.turnId;
   const target = regenerate && !alreadySent && !echoShown && !settledPending.length && preview === null ? currentPrompt : undefined;
@@ -1018,41 +1524,34 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const hasFinal = liveTurn?.blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
   // SessionPane receives this render's transcript in an effect. Check the current
   // frame too, so a final reply and the local indicator never overlap.
-  const known = working?.waitingSince;
+  const known = displayWorking?.waitingSince;
   const awaitingCodex = engine === "codex" && known && !hasNewAgentItem(transcript.items, known, engine);
   const tail = transcript.items.at(-1);
   const pendingTurn = awaitingCodex && tail && !known.has(tail.id) ? latestTurn : undefined;
-  const showWorking = working && (awaitingCodex || (!hasFinal && (
+  const showWorking = displayWorking && (awaitingCodex || (!hasFinal && (
     (engine !== "codex" && known) || liveTurn || !latestTurn || preview !== null
   )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
-  const openExecution = (turn: ConversationTurn) => dock?.open({ key: sessionKey, epoch: transcript.epoch, turnId: turn.id });
+  const openExecution = useCallback(
+    (turnId: string) => dockRef.current?.open({ key: sessionKey, epoch: transcript.epoch, turnId }),
+    [sessionKey, transcript.epoch],
+  );
   // A finished turn's plan folds into its reply footer; these are the ones reopened.
   const [openPlans, setOpenPlans] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => { setOpenPlans(new Set()); }, [sessionKey]);
-  const togglePlan = (id: string) => setOpenPlans(current => {
+  const togglePlan = useCallback((id: string) => setOpenPlans(current => {
     const next = new Set(current);
     if (!next.delete(id)) next.add(id);
     return next;
-  });
-  function planToggle(turn: ConversationTurn) {
-    if (preview !== null || turn.info.state === "running" || !hasTurnPlan(turn.info.plan)) return null;
-    return <TurnPlanToggle plan={turn.info.plan} open={openPlans.has(turn.id)} onToggle={() => togglePlan(turn.id)}/>;
-  }
-  function executionLink(turn: ConversationTurn, keptClosed = false) {
-    const plan = planToggle(turn);
-    if (!dock || preview !== null) return plan;
+  }), []);
+  const executionMeta = (turn: ConversationTurn, keptClosed = false) => {
+    const plan = preview === null && turn.info.state !== "running" && hasTurnPlan(turn.info.plan) ? turn.info.plan : undefined;
+    if (!dock || preview !== null) return { hasDetails: false, duration: undefined, plan, onOpen: undefined };
     const { startedAt, hasDetails } = turn.info;
     const endedAt = turn.info.endedAt ?? (keptClosed ? settledEndedAt.current.get(turn.id) : undefined);
     const duration = endedAt && startedAt > 0 ? formatWorkDuration(endedAt - startedAt) : undefined;
-    if (!hasDetails) return duration || plan ? <>{duration ? <span className="na-duration">{duration}</span> : null}{plan}</> : null;
-    return <>
-      <button type="button" aria-label="执行详情" title="执行详情" onClick={() => openExecution(turn)}>
-        {duration ?? "执行详情"}<ChevronRight size={13} strokeWidth={1.75} aria-hidden="true"/>
-      </button>
-      {plan}
-    </>;
-  }
+    return { hasDetails, duration, plan, onOpen: openExecution };
+  };
 
   // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
   const [findOpen, setFindOpen] = useState(false);
@@ -1075,7 +1574,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
 
   useEffect(() => () => clearTranscriptHighlights(), []);
 
-  useSessionFindShortcut(!compact && !hidden, (selected) => {
+  useSessionFindShortcut(!compact && !hidden && paneVisible, (selected) => {
     if (selected) setFindQuery(selected);
     setFindOpen(true);
     setFindFocusNonce((n) => n + 1);
@@ -1092,6 +1591,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => window.removeEventListener("keydown", onEscape);
   }, [findOpen, closeFind]);
 
+  const visibleRows = useMemo<readonly Block[]>(() => (findOpen ? turns.flatMap(turn => turn.blocks) : EMPTY_BLOCKS), [findOpen, turns]);
   const searchableEntries = useMemo<SearchableEntry[]>(() => {
     if (!findOpen || !findQuery.trim()) return [];
     const domTextById = new Map<string, string>();
@@ -1154,6 +1654,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [findMatches, findIndex]);
 
   useEffect(() => {
+    if (!paneVisible) return;
     if (!findOpen || !findQuery.trim() || !findMatches.length) {
       clearTranscriptHighlights();
       lastScrolledFindRef.current = { id: null, nav: -1, query: "" };
@@ -1178,7 +1679,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
+  }, [paneVisible, findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
 
   function renderBlock(block: Block, turn: ConversationTurn, showByline: boolean) {
     const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") ||
@@ -1199,6 +1700,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const isFindHit = findOpen && findMatchedIds.has(block.id);
     const isFindActive = findOpen && activeFindMatch?.id === block.id;
     const pagePaths = preview === null && block.id === turn.conclusion ? turn.info.pages ?? turnPages.get(block.id) : undefined;
+    const exec = conclusion ? executionMeta(turn, keptClosed) : undefined;
     return (
       <BlockView
         key={block.id}
@@ -1209,7 +1711,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         coreKey={hasCore ? sessionKey : undefined}
         coreGeneration={hasCore ? translationGeneration : undefined}
         coreAuto={hasCore ? settled : undefined}
-        coreDebounce={hasCore ? (!settled && running) : undefined}
+        coreDebounce={hasCore ? (!settled && displayRunning) : undefined}
         coreVerdict={hasCore ? translationVerdicts[block.id] : undefined}
         local={translationEnabled === null && settled}
         selected={block.kind === "user" && !selected?.edit && selected?.id === block.id}
@@ -1220,7 +1722,14 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         onBranch={conclusion ? onBranch : undefined}
         branching={branching}
         byline={showByline}
-        execution={conclusion ? executionLink(turn, keptClosed) : undefined}
+        executionTurnId={exec ? turn.id : undefined}
+        executionHasDetails={exec?.hasDetails}
+        executionDuration={exec?.duration}
+        onOpenExecution={exec?.onOpen}
+        executionPlan={exec?.plan}
+        executionPlanOpen={exec?.plan ? openPlans.has(turn.id) : false}
+        onTogglePlan={exec?.plan ? togglePlan : undefined}
+        onTurnNode={!compact && block.kind === "user" ? registerTurnNode : undefined}
         canAnnotate={!!onNotes && !localOnly}
         notes={notes}
         onNotes={onNotes}
@@ -1235,7 +1744,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }
   // Keep the keyed editor mounted even if a stream reset removes the original
   // message. A recycled id must neither receive the draft nor become editable.
-  const edit = selected?.edit;
   const matchesEdit = (item: CliItem) => edit && edit.epoch === transcript.epoch && item.id === selected?.id &&
     item.ts === edit.ts && item.turnId === edit.turnId;
   const editRow = selected && edit && <div key={`revision:${selected.id}`} className="cli-msg is-user" data-message-selected="1">
@@ -1302,10 +1810,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (!turn.conclusion && preview === null) {
       const pages = turn.info.pages;
       const keptTurnClosed = Boolean(directEcho && settledEndedAt.current.has(turn.id) && (echoShown || turn.blocks.some(b => pendingKnown?.has(b.id))));
-      const link = turn !== pendingTurn && turn.info.hasDetails && (turn.info.state !== "running" || keptTurnClosed) ? executionLink(turn, keptTurnClosed) : null;
-      if (link || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
+      const meta = turn !== pendingTurn && turn.info.hasDetails && (turn.info.state !== "running" || keptTurnClosed) ? executionMeta(turn, keptTurnClosed) : null;
+      const hasLink = Boolean(meta && (meta.onOpen ? (meta.hasDetails || meta.duration || meta.plan) : meta.plan));
+      if (hasLink || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
         {pages?.length ? <PageCards sessionKey={sessionKey} paths={pages}/> : null}
-        {link && <div className="na-reply-actions">{link}</div>}
+        {hasLink && meta && <div className="na-reply-actions"><TurnExecution turnId={turn.id} hasDetails={meta.hasDetails} duration={meta.duration} onOpen={meta.onOpen} plan={meta.plan} planOpen={openPlans.has(turn.id)} onTogglePlan={togglePlan}/></div>}
       </div>);
     }
     if (openPlans.has(turn.id) && turn.info.state !== "running" && hasTurnPlan(turn.info.plan)) {
@@ -1327,15 +1836,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const livePlan = liveTurn && hasTurnPlan(liveTurn.info.plan) ? liveTurn.info.plan : undefined;
   const livePreview = guidePreview(liveTurn, guides);
   if (showWorking && !(livePlan?.steps.length && !livePreview)) {
-    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <WorkingRow key="local:working" engine={engine} label={working.label} command={workingCommand}
+    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <WorkingRow key="local:working" engine={engine} label={displayWorking.label} command={workingCommand}
       preview={livePreview}
-      onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
+      onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn.id) : undefined}
       byline={directEcho || !seenAssistant}/>);
   }
   if (liveTurn && livePlan) {
     renderedRows.splice(streamEnd ?? renderedRows.length, 0, <LiveTurnPlan key="local:plan" plan={livePlan} title={turnPlanTitle(liveTurn, "本轮任务")}
       startedAt={liveTurn.info.startedAt} activity={workingCommand} onStop={onStop}
-      mark={<HarnessWorking engine={engine ?? "claude"} label={working?.label ?? "运行中"}/>}/>);
+      mark={<HarnessWorking engine={engine} label={displayWorking?.label ?? "运行中"}/>}/>);
   }
   const [imageGallery, setImageGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   useEffect(() => { setImageGallery(null); }, [sessionKey]);

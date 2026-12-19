@@ -305,13 +305,19 @@ else {
       floating = createClientFloat({
         owner: window, getOrigin: floatOrigin, changed: () => tray?.refresh(),
         showMain: () => tray?.show() || activateExistingWindow([window]),
+        hideMain: () => {
+          if (window.isDestroyed()) return;
+          if (!tray?.hide(window)) window.minimize();
+        },
         expired: () => window.webContents.send("nex:session-expired"),
       });
+      const closeFloat = () => floating?.close();
+      for (const event of ["show", "restore", "maximize", "enter-full-screen"]) window.on(event, closeFloat);
       window.once("closed", resetFloat);
       ipcMain.handle("client:open-float", (event, key) => {
         validate(event);
         if (!floatOrigin() || event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
-        floating.open(key);
+        floating.open(key, { hideMain: true });
       });
       // Shell-owned chrome also works with older Core UI and the offline login page.
       const chromeCss = readFileSync(path.join(root, "electron", "client", "window-chrome.css"), "utf8");
@@ -346,7 +352,9 @@ else {
         getWindow: () => window,
         floatMenu: () => floating && floatOrigin() ? {
           open: floating.isOpen(),
-          toggle: () => floating.isOpen() ? floating.close() : floating.open(),
+          toggle: () => floating.isOpen()
+            ? floating.close()
+            : floating.open(undefined, { hideMain: window.isVisible() && (window.isFullScreen() || window.isMaximized()) }),
         } : undefined,
         onQuit: quitApp,
       });

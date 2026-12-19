@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.os.Build
 import android.view.accessibility.AccessibilityEvent
+import com.nexorai.nexbot.CrashLog
 import com.nexorai.nexbot.NexBotApp
 import com.nexorai.nexbot.core.CoreException
 import com.nexorai.nexbot.core.PhoneLink
@@ -31,7 +32,7 @@ import kotlinx.serialization.json.put
 /** System-bound service. Only pulls a snapshot in response to an authenticated call;
  * it never records accessibility events or depends on a foreground chat Activity. */
 class PhoneService : AccessibilityService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(this, "phone-service")) }
     private val app get() = application as NexBotApp
     private val access get() = app.phoneAccess
     private var binding: Job? = null

@@ -81,6 +81,7 @@ vi.mock("@xterm/addon-clipboard", () => ({ ClipboardAddon: class {} }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 import { CliAgentsWorkspace, type CliAgentsWorkspaceProps } from "./CliAgentsWorkspace";
+import { WorkingRow } from "./TranscriptView";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -1173,6 +1174,19 @@ describe("session pane", () => {
     expect(transcript().textContent).not.toContain("/compact");
   });
 
+  it("keeps manual compact retry available without queueing the next idle send", async () => {
+    const row = session({ state: "idle" });
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
+    const failed = queueEntry({ id: "compact", seq: 0, command: "compact", text: "/compact", status: "failed", errorCode: "busy" });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ sessionKey: row.key, entries: [failed], paused: false }));
+    await mount({ devices: [computer], sessions: [row] }, row.key);
+    expect(button("重试", container.querySelector(".na-compact-status")!)).not.toBeNull();
+    await typeText(container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!, "继续");
+    await click(button("发送"));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "继续", expect.objectContaining({ delivery: "send" }));
+    expect(fixture.compactSession).not.toHaveBeenCalled();
+  });
+
   it("retries a failed compact by version and dismisses an uncertain result without resending it", async () => {
     const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
     const failed = queueEntry({ id: "compact", command: "compact", text: "/compact focus", status: "failed", version: 3 });
@@ -1555,6 +1569,15 @@ describe("session pane", () => {
     // only the dots: no delivery wording under them
     expect(container.querySelector("[data-testid=cli-working] .na-working-dots")).not.toBeNull();
     expect(container.querySelector("[data-testid=cli-working]")?.textContent).not.toContain("已送达");
+  });
+
+  it.each(["zcode", undefined] as const)("uses the green plush working indicator for %s", async engine => {
+    await act(async () => { root.render(createElement(WorkingRow, { engine, label: "正在思考", byline: false })); });
+    const indicator = container.querySelector('[data-testid="cli-working"] [role="status"]');
+    expect(indicator?.getAttribute("aria-label")).toBe("正在思考");
+    expect(indicator?.querySelector(".plush-body > img")?.getAttribute("src")).toBe("/companions/plush/green.webp");
+    expect(indicator?.querySelector(".plush-gaze img")?.getAttribute("src")).toBe("/companions/plush/green-eyes.webp");
+    expect(indicator?.querySelector(".companion-badge")).toBeNull();
   });
 
   it.each(["session-first", "projection-first"])("keeps the same Claude animation from send through projected progress (%s)", async order => {

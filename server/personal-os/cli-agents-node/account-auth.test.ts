@@ -43,6 +43,7 @@ describe("CliAccountAuth concurrency and generation guards", () => {
         return "codex-fake";
       },
       onUpdate: () => undefined,
+      systemProxy: async () => ({}),
     });
 
     const started = await auth.start({ flowId: "flow-1", accountId: acc.id, method: "apikey" });
@@ -73,6 +74,7 @@ describe("CliAccountAuth concurrency and generation guards", () => {
       accounts: manager,
       findCli: async () => "codex-fake",
       onUpdate: (ev) => events.push(ev),
+      systemProxy: async () => ({}),
     });
 
     await auth.start({ flowId: "same-id", accountId: acc.id, method: "apikey" });
@@ -105,6 +107,7 @@ describe("CliAccountAuth concurrency and generation guards", () => {
         return "codex-fake";
       },
       onUpdate: () => undefined,
+      systemProxy: async () => ({}),
     });
 
     await auth.start({ flowId: "reuse-id", accountId: acc.id, method: "apikey" });
@@ -141,6 +144,7 @@ describe("CliAccountAuth concurrency and generation guards", () => {
       accounts: manager,
       findCli: async () => "codex-fake",
       onUpdate: () => undefined,
+      systemProxy: async () => ({}),
     });
 
     await auth.start({ flowId: "prep-id", accountId: acc.id, method: "apikey" });

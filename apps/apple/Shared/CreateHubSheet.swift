@@ -696,7 +696,7 @@ struct CreateHubSheet: View {
         errorText = nil
         defer { uploading = false }
         do {
-            let payload = try RoleAvatarOptions.prepareUploadData(raw)
+            let payload = try AvatarUpload.prepareUploadData(raw)
             let id = try await workspace.uploadBotAvatar(data: payload)
             uploadedCustomID = id
             appearance = .custom(id)

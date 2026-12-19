@@ -70,7 +70,10 @@ extension WorkspaceStore {
         let b = try currentBot(botID)
         try await act { try await client.updateAppearance(id: botID, appearance: choice, version: b.appearanceVersion) }
     }
-    /// Uploads a custom assistant avatar image (up to 10 MiB) and caches its bytes locally.
+    public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
+        try await act { try await client.updateUserAvatar(avatar) }
+    }
+    /// Uploads a custom avatar image (up to 10 MiB) and caches its bytes locally.
     public func uploadBotAvatar(data: Data) async throws -> String {
         let id = try await act(refresh: false) { try await client.uploadBotAvatar(data: data) }
         storeBotAvatar(id, data: data)

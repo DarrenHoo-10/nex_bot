@@ -380,6 +380,18 @@ extension CoreClient {
         return r.accounts?.values ?? []
     }
 
+    public func cliHarnessStatus(deviceId: String, refresh: Bool = false) async throws -> [CliHarnessStatus] {
+        struct Body: Encodable { let deviceId: String; let refresh: Bool }
+        struct Response: Decodable, Sendable { let harnesses: [CliHarnessStatus] }
+        let r: Response = try await post(Self.cliBase + "/harnesses/status", body: Body(deviceId: deviceId, refresh: refresh), timeout: 25)
+        return r.harnesses
+    }
+
+    public func cliUpgradeHarness(deviceId: String, engine: CliEngine) async throws -> CliHarnessUpgradeResult {
+        struct Body: Encodable { let deviceId: String; let engine: String }
+        return try await post(Self.cliBase + "/harnesses/upgrade", body: Body(deviceId: deviceId, engine: engine.rawValue), timeout: 310)
+    }
+
     public func cliAuthStart(deviceId: String, flowId: String, accountId: String, method: CliAuthMethod, claudeType: String? = nil) async throws -> CliAuthFlowView {
         struct Body: Encodable { let deviceId: String; let flowId: String; let accountId: String; let method: String; let claudeType: String? }
         struct Response: Decodable, Sendable { let flow: CliAuthFlowView }
@@ -992,5 +1004,50 @@ extension CoreClient {
     /// `ws(s)://host/api/cli-agents/stream` with the bearer in the `Authorization` header.
     public func cliStreamRequest() -> URLRequest? {
         authorizedWebSocketRequest(Self.cliBase + "/stream")
+    }
+}
+
+public struct CliHarnessStatus: Codable, Sendable, Equatable, Identifiable {
+    public var id: CliEngine { engine }
+    public let engine: CliEngine
+    public let installed: Bool
+    public let version: String?
+    public let canUpgrade: Bool
+    public let running: Int
+
+    public init(engine: CliEngine, installed: Bool, version: String? = nil, canUpgrade: Bool, running: Int) {
+        self.engine = engine
+        self.installed = installed
+        self.version = version
+        self.canUpgrade = canUpgrade
+        self.running = running
+    }
+}
+
+public struct CliHarnessUpgradeResult: Codable, Sendable, Equatable {
+    public let engine: CliEngine
+    public let ok: Bool
+    public let upgraded: Bool
+    public let previousVersion: String?
+    public let version: String?
+    public let error: String?
+    public let output: String?
+
+    public init(
+        engine: CliEngine,
+        ok: Bool,
+        upgraded: Bool,
+        previousVersion: String? = nil,
+        version: String? = nil,
+        error: String? = nil,
+        output: String? = nil
+    ) {
+        self.engine = engine
+        self.ok = ok
+        self.upgraded = upgraded
+        self.previousVersion = previousVersion
+        self.version = version
+        self.error = error
+        self.output = output
     }
 }

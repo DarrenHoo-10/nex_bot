@@ -187,12 +187,18 @@
 
 /* composer */
 .cli-app .cli-composer { position: relative; display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; margin: 8px 12px 12px; padding: 8px; border: 1px solid var(--input); border-radius: 14px; background: var(--card); }
-.cli-app .cli-composer textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--foreground); padding: 6px 6px; line-height: 1.5; max-height: 140px; }
+.cli-app .cli-composer textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--foreground); padding: 6px 6px; line-height: 1.5; max-height: 140px; overflow-y: auto; overflow-x: hidden; }
+@supports (field-sizing: content) {
+  .cli-app .cli-composer textarea { field-sizing: content; height: auto; }
+}
 .cli-app .cli-composer-actions { display: flex; align-items: center; gap: 6px; }
 .cli-app .cli-composer-actions button { gap: 5px; padding: 7px 10px; font-size: 12px; border-radius: 9px; }
 .cli-app .cli-composer-actions .primary { padding: 7px 9px; }
 .cli-app .cli-composer-error { flex-basis: 100%; color: var(--destructive, #b3402a); font-size: 11px; }
 .cli-app .cli-composer-note { flex-basis: 100%; color: var(--muted-foreground); font-size: 11px; }
+.cli-app .cli-composer .float-restore { display: flex; flex-wrap: wrap; align-items: center; width: 100%; gap: 6px; font-size: 12px; color: var(--destructive, #b3402a); }
+.cli-app .cli-composer .float-restore span { flex: 1 1 140px; min-width: 0; max-height: 50px; overflow: auto; overflow-wrap: anywhere; }
+.cli-app .cli-composer .float-restore button { flex: none; padding: 4px 8px; border: 1px solid var(--na-line, var(--input)); border-radius: 6px; background: var(--na-inset, var(--secondary)); color: var(--na-ink, var(--foreground)); font-size: 12px; cursor: pointer; }
 
 /* new session dialog */
 .cli-app .cli-dialog { display: grid; gap: 12px; width: min(460px, calc(100vw - 24px)); }
@@ -257,7 +263,7 @@
   .cli-app[data-mobile="list"] .cli-content { display: none; }
   /* Preserve the directory's row layout and scroll container behind the detail. */
   .cli-app .cli-body > .cli-side { position: absolute; inset: 0; }
-  .cli-app[data-mobile="pane"] .cli-side { visibility: hidden; pointer-events: none; }
+  .cli-app[data-mobile="pane"] .cli-side { visibility: hidden; pointer-events: none; contain: strict; content-visibility: hidden; }
   .cli-app .cli-back { display: inline-flex; }
   .cli-app .cli-open-local { padding: 6px 8px; }
   .cli-app .cli-row-hide { opacity: 1; }

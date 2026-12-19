@@ -163,4 +163,26 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
     expect(dictationCss).not.toContain("caret-color: #18181b;");
     expect(dictationCss).not.toContain("color-scheme: light;");
   });
+
+  it("places Android WebView blur overrides in the final layer and preserves scroll-pill.has-new styling", () => {
+    const themeCss = read("./theme.css");
+    expect(themeCss).toContain("@layer theme, base, legacy, components, tone, plush, utilities, android;");
+    const androidLayerStart = themeCss.lastIndexOf("@layer android {");
+    expect(androidLayerStart).toBeGreaterThan(themeCss.lastIndexOf("@layer components {"));
+    const androidLayer = themeCss.slice(androidLayerStart);
+    for (const selector of [
+      ".acct-menu",
+      ".na-skin-popover",
+      ".create-hub-dialog::backdrop",
+      ".create-hub-vessel",
+      ".create-hub-stage-btn::before",
+      '.na-compose-pop[data-panel="context"]',
+      ".hero-halo::before",
+      ".composer.glass",
+      ".scroll-pill:not(.has-new)",
+    ]) {
+      expect(androidLayer).toContain(selector);
+    }
+    expect(themeCss).not.toMatch(/html\[data-platform="android"\]\s+\.rk-workspace\s+\.scroll-pill\s*\{[^}]*background:/);
+  });
 });

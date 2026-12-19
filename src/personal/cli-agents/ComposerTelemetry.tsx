@@ -22,7 +22,6 @@ export interface ComposerTelemetryPillsProps {
   selectedQuotaId?: string;
   panelOpen: boolean;
   onTogglePanel(): void;
-  onPulse?(): void;
 }
 
 function quotaTone(win?: QuotaWindowSummary): "ok" | "tight" | "exhaust" {
@@ -32,9 +31,8 @@ function quotaTone(win?: QuotaWindowSummary): "ok" | "tight" | "exhaust" {
   return "ok";
 }
 
-export function ComposerTelemetryPills({ telemetry, selectedQuotaId, panelOpen, onTogglePanel, onPulse }: ComposerTelemetryPillsProps) {
+export function ComposerTelemetryPills({ telemetry, selectedQuotaId, panelOpen, onTogglePanel }: ComposerTelemetryPillsProps) {
   const [tpsHover, setTpsHover] = useState(false);
-  const [burstPill, setBurstPill] = useState<"quota" | "tps" | "cache" | null>(null);
 
   if (!telemetry) return null;
 
@@ -52,19 +50,12 @@ export function ComposerTelemetryPills({ telemetry, selectedQuotaId, panelOpen, 
   const hasCache = telemetry.cacheHitRate !== null;
   if (!quotaValue && !hasTps && !hasCache) return null;
 
-  const triggerPill = (kind: "quota" | "tps" | "cache") => {
-    setBurstPill(kind);
-    onPulse?.();
-    onTogglePanel();
-    setTimeout(() => setBurstPill((cur) => (cur === kind ? null : cur)), 460);
-  };
-
   return (
     <span className="na-tel-pills">
-      {quotaValue && <button type="button" className={`na-tel-pill na-tel-quota${burstPill === "quota" ? " is-burst" : ""}`}
+      {quotaValue && <button type="button" className="na-tel-pill na-tel-quota"
         data-panel-trigger="context" data-tone={chosen ? account.statusTone : "idle"} aria-expanded={panelOpen}
         title={chosen ? [quotaTitle(account), quotaDetails(account), quota?.resetsIn && quota.resetsIn + " 后重置"].filter(Boolean).join(" · ") : "查看账号额度"}
-        onClick={() => triggerPill("quota")}>
+        onClick={onTogglePanel}>
         {chosen && sameTool.length > 1 && <HarnessMark agentId={account.harnessId} size="sm"/>}
         {quotaLabel && <span className="na-tel-k">{quotaLabel}</span>}
         <strong>{quotaValue}</strong>
@@ -79,12 +70,12 @@ export function ComposerTelemetryPills({ telemetry, selectedQuotaId, panelOpen, 
         >
           <button
             type="button"
-            className={`na-tel-pill na-tel-tps${burstPill === "tps" ? " is-burst" : ""}`}
+            className="na-tel-pill na-tel-tps"
             data-panel-trigger="context"
             aria-expanded={panelOpen}
             onFocus={(e) => { if (canHover() && e.currentTarget.matches(":focus-visible")) setTpsHover(true); }}
             onBlur={() => setTpsHover(false)}
-            onClick={() => { setTpsHover(false); triggerPill("tps"); }}
+            onClick={() => { setTpsHover(false); onTogglePanel(); }}
           >
             <strong>{formatTpsNumber(displayTps)}</strong>
             <span className="na-tel-k">tok/s</span>
@@ -107,11 +98,11 @@ export function ComposerTelemetryPills({ telemetry, selectedQuotaId, panelOpen, 
       {hasCache && telemetry.cacheHitRate !== null ? (
         <button
           type="button"
-          className={`na-tel-pill na-tel-cache${burstPill === "cache" ? " is-burst" : ""}`}
+          className="na-tel-pill na-tel-cache"
           data-panel-trigger="context"
           aria-expanded={panelOpen}
           title={`提示词缓存命中率 ${telemetry.cacheHitRate.toFixed(1)}%`}
-          onClick={() => triggerPill("cache")}
+          onClick={onTogglePanel}
         >
           <span className="na-tel-k">缓存</span>
           <strong>{telemetry.cacheHitRate.toFixed(1)}%</strong>

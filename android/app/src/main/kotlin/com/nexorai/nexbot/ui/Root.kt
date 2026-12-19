@@ -10,35 +10,114 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.sync.Repository
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+
+private data class RootProjection(
+    val phase: Repository.Phase,
+    val connection: StoredConnection?,
+    val selectedBotId: String?,
+)
+
+private data class LoginProjection(
+    val phase: Repository.Phase,
+    val connection: StoredConnection?,
+    val busy: Boolean,
+    val error: String?,
+    val notice: String?,
+    val loginMethods: List<String>,
+    val loginMethodsFor: String?,
+    val sms: Repository.SmsCode?,
+    val browserLogin: String?,
+    val choiceProvider: String?,
+)
+
+private fun Repository.UiState.toRootProjection(): RootProjection = RootProjection(
+    phase = phase,
+    connection = connection,
+    selectedBotId = selectedBotId,
+)
+
+private fun Repository.UiState.toLoginProjection(): LoginProjection = LoginProjection(
+    phase = phase,
+    connection = connection,
+    busy = busy,
+    error = error,
+    notice = notice,
+    loginMethods = loginMethods,
+    loginMethodsFor = loginMethodsFor,
+    sms = sms,
+    browserLogin = browserLogin,
+    choiceProvider = choiceProvider,
+)
 
 @Composable
 fun NexBotRoot(repository: Repository) {
-    val state by repository.state.collectAsStateWithLifecycle()
+    val initial = remember(repository) { repository.state.value.toRootProjection() }
+    val rootFlow = remember(repository) {
+        repository.state.map { it.toRootProjection() }.distinctUntilChanged()
+    }
+    val root by rootFlow.collectAsStateWithLifecycle(initialValue = initial)
     NexTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            when (state.phase) {
+            when (root.phase) {
                 Repository.Phase.Starting -> StartingScreen()
-                Repository.Phase.Login -> ConnectScreen(
-                    state,
-                    onLogin = repository::login,
-                    onLoadMethods = repository::loadLoginMethods,
-                    onSendCode = repository::sendSmsCode,
-                    onVerifyCode = repository::verifySmsCode,
-                    onBrowserLogin = repository::startBrowserLogin,
-                    onCancelBrowser = repository::cancelBrowserLogin,
-                    onLinkAccount = repository::linkAccount,
-                    onRegisterAccount = repository::registerAccount,
-                    onCancelChoice = repository::cancelAccountChoice,
-                )
-                Repository.Phase.Ready -> WorkspaceScreen(state, repository)
+                Repository.Phase.Login -> LoginRoute(repository)
+                Repository.Phase.Ready -> {
+                    val workspaceState = remember(root) {
+                        Repository.UiState(
+                            phase = root.phase,
+                            connection = root.connection,
+                            selectedBotId = root.selectedBotId,
+                        )
+                    }
+                    WorkspaceScreen(workspaceState, repository)
+                }
             }
         }
     }
+}
+
+@Composable
+private fun LoginRoute(repository: Repository) {
+    val initial = remember(repository) { repository.state.value.toLoginProjection() }
+    val loginFlow = remember(repository) {
+        repository.state.map { it.toLoginProjection() }.distinctUntilChanged()
+    }
+    val login by loginFlow.collectAsStateWithLifecycle(initialValue = initial)
+    val loginState = remember(login) {
+        Repository.UiState(
+            phase = login.phase,
+            connection = login.connection,
+            busy = login.busy,
+            error = login.error,
+            notice = login.notice,
+            loginMethods = login.loginMethods,
+            loginMethodsFor = login.loginMethodsFor,
+            sms = login.sms,
+            browserLogin = login.browserLogin,
+            choiceProvider = login.choiceProvider,
+        )
+    }
+    ConnectScreen(
+        loginState,
+        onLogin = repository::login,
+        onLoadMethods = repository::loadLoginMethods,
+        onSendCode = repository::sendSmsCode,
+        onVerifyCode = repository::verifySmsCode,
+        onBrowserLogin = repository::startBrowserLogin,
+        onCancelBrowser = repository::cancelBrowserLogin,
+        onLinkAccount = repository::linkAccount,
+        onRegisterAccount = repository::registerAccount,
+        onCancelChoice = repository::cancelAccountChoice,
+    )
 }
 
 @Composable

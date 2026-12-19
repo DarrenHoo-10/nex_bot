@@ -29,7 +29,7 @@ struct ModelSettingsSections<Providers: View>: View {
     private var connections: [ModelConnection] { workspace.state?.connections ?? [] }
     private var usable: [ModelConnection] { connections.filter(\.usable) }
     private var imageProviders: [ModelConnection] { usable.filter { $0.provider == "openai" } }
-    private var imageTotal: Int { imageProviders.reduce(0) { $0 + ($1.imageModels?.models.count ?? 0) } }
+    private var imageTotal: Int { imageProviders.reduce(0) { $0 + ($1.imageModels?.models?.count ?? 0) } }
     private var providerScope: String {
         "\(workspace.state?.config?.providerID ?? "")|\(workspace.state?.config?.endpoint ?? "")"
     }

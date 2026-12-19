@@ -12,13 +12,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -82,37 +80,16 @@ fun companionBadge(state: CompanionState, extra: NexExtraColors): Color? = when 
     CompanionState.Idle, CompanionState.Done -> null
 }
 
-/**
- * The brand mark from `src/personal/assets/nexbot-mark.svg`: a blue companion
- * with two attentive eyes and an upward swept corner.
- */
 @Composable
 fun NexMark(size: Dp, modifier: Modifier = Modifier) {
-    Canvas(modifier.size(size)) {
-        val scale = this.size.minDimension / 512f
-        val body = Path().apply {
-            moveTo(64f * scale, 267f * scale)
-            cubicTo(64f * scale, 153f * scale, 138f * scale, 78f * scale, 249f * scale, 78f * scale)
-            cubicTo(291f * scale, 78f * scale, 330f * scale, 91f * scale, 360f * scale, 111f * scale)
-            cubicTo(382f * scale, 104f * scale, 402f * scale, 85f * scale, 419f * scale, 64f * scale)
-            cubicTo(430f * scale, 100f * scale, 427f * scale, 138f * scale, 413f * scale, 166f * scale)
-            cubicTo(438f * scale, 194f * scale, 450f * scale, 230f * scale, 448f * scale, 271f * scale)
-            cubicTo(444f * scale, 378f * scale, 367f * scale, 440f * scale, 257f * scale, 440f * scale)
-            cubicTo(143f * scale, 440f * scale, 64f * scale, 382f * scale, 64f * scale, 267f * scale)
-            close()
+    val assets = LocalContext.current.assets
+    val theme = if (LocalNexExtra.current == DarkExtra) "dark" else "light"
+    val icon = remember(assets, theme) {
+        assets.open("workspace/brand/nexbot-icon-$theme.webp").use { stream ->
+            requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
         }
-        drawPath(
-            path = body,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF5285FF), Color(0xFF2859DC)),
-                start = Offset(150f * scale, 85f * scale),
-                end = Offset(346f * scale, 435f * scale),
-            ),
-        )
-        val eye = Color(0xFFF2F6FF)
-        drawRoundRect(eye, Offset(174f * scale, 212f * scale), Size(43f * scale, 82f * scale), CornerRadius(21.5f * scale))
-        drawRoundRect(eye, Offset(285f * scale, 212f * scale), Size(43f * scale, 82f * scale), CornerRadius(21.5f * scale))
     }
+    Image(icon, null, modifier.size(size).clip(RoundedCornerShape(22)))
 }
 
 @Composable

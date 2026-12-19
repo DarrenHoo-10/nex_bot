@@ -1,7 +1,7 @@
 // "Agent 会话": the coding-agent sessions of the user's computers, with a live
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, Plus, X, FileText, CodeXml } from "lucide-react";
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
@@ -22,6 +22,7 @@ import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates 
 import { cardState, pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
 import { localCacheScope } from "../local-content-cache";
+import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "../idle-gate";
 import { useSeen, useWorkbench } from "./use-workbench";
 import { prefetchHotSession, selectHotSessions } from "./transcript-cache";
 import type { WorkbenchMeta } from "./SessionList";
@@ -51,6 +52,10 @@ const SIDE_WIDTH_KEY = "nexagent.sideWidth";
 /** The right panel and the conversation never get narrower than these while dragging. */
 const SIDE_MIN = 320, CONVERSATION_MIN = 360;
 const PIN_MIN_WIDTH = 1024, SPACE_PEEK_MIN_WIDTH = 721;
+const EMPTY_LISTED: CliSessionView[] = [];
+const EMPTY_GROUPS: ReturnType<typeof groupSessions> = [];
+const EMPTY_TIMELINE_NAMES = new Map<CliSessionKey, RowName>();
+const EMPTY_PENDING = new Map<CliSessionKey, number>();
 
 export { CliSessionActionsContext, useCliSessionActions, type CliSessionActions } from "./session-actions";
 
@@ -140,7 +145,9 @@ export interface CliAgentsWorkspaceProps {
   accountScope?: string;
   /** Keep directory state without mounting a second interactive workspace. */
   active?: boolean;
-  /** Keep the stream alive while hidden so hot sessions prefetch in the background on launch. */
+  /** Keep the stream open while hidden without applying the idle background grace timer. Defaults to `prefetch`. */
+  keepAlive?: boolean;
+  /** Allow background hot-session prefetch while hidden. */
   prefetch?: boolean;
   /** Optional session target to open immediately when navigating from another pane (e.g. a Bot chat notice). */
   openSession?: { key: CliSessionKey; nonce: number } | null;
@@ -159,8 +166,8 @@ function SideDraftComposer(props: ComposerProps) {
 
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
-}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
-function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef }: CliAgentsWorkspaceProps) {
+}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.keepAlive === next.keepAlive && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
+function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -171,7 +178,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
   const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
-    paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, prefetch);
+    paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, keepAlive);
   const attention = review ? undefined : snapshot;
   const [dispatchCancel, setDispatchCancel] = useState<{ id: string; title: string } | null>(null);
   const confirmCancelDispatch = (key: CliSessionKey, title: string) => {
@@ -207,11 +214,17 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     return map;
   }, [tree]);
   /** The session list's names and nesting for the timeline, as one map that stays the same while they do. */
-  const timelineNameList = useMemo(() => JSON.stringify(sessions.map((s): [CliSessionKey, RowName] => {
-    const own = listMeta.get(s.key), binding = teams.index.workerBySession.get(s.key);
-    return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
-  })), [sessions, listMeta, teams.index]);
-  const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
+  const timelineNameList = useMemo(() => {
+    if (!active || !canViewTimeline) return "[]";
+    return JSON.stringify(sessions.map((s): [CliSessionKey, RowName] => {
+      const own = listMeta.get(s.key), binding = teams.index.workerBySession.get(s.key);
+      return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
+    }));
+  }, [active, canViewTimeline, sessions, listMeta, teams.index]);
+  const timelineNames = useMemo(
+    () => (timelineNameList === "[]" ? EMPTY_TIMELINE_NAMES : new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][])),
+    [timelineNameList],
+  );
   const [selection, setSelectedKey] = useState<Selection>(() => {
     const initial = readSelected();
     return initial === "timeline" && !canViewTimeline ? null : initial;
@@ -253,39 +266,68 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     if (!canViewTimeline && selection === "timeline") setSelectedKey(null);
   }, [canViewTimeline, selection]);
   const selectedKey = selection === "timeline" || selection === "tasks" || (selection && pendingRemoval.has(selection)) ? null : selection;
+  useEffect(() => retainIdleGate(), []);
+  const mobilePrefetch = !sidebarList || desktop?.platform === "android";
   const prefetchedHot = useRef(new Map<string, number>());
-  useEffect(() => {
-    const scope = localCacheScope();
-    if ((!active && !prefetch) || review || !serverLoaded || status !== "open" || !scope) return;
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+  const activeSessionRunningRef = useRef(false);
+  activeSessionRunningRef.current = Boolean(active && selectedKey && sessions.some((session) => session.key === selectedKey && session.state === "running"));
+  const isPrefetchBusy = useCallback(() => activeSessionRunningRef.current, []);
+  const busySourceId = useId();
+  const hotScope = (active || prefetch) && !review && serverLoaded && status === "open" ? localCacheScope() : undefined;
+  const hotCandidates = useMemo(() => {
+    if (!hotScope) return [] as Array<Pick<CliSessionView, "key" | "lastActivityAt">>;
     const activeKey = active ? selectedKey : null;
-    const candidates = selectHotSessions(sessions).filter(session =>
-      session.key !== activeKey && !isLaunchKey(session.key) && prefetchedHot.current.get(`${scope}\0${session.key}`) !== session.lastActivityAt);
-    if (!candidates.length) return;
+    const eligible = sessions.filter((session) => session.key !== activeKey && !isLaunchKey(session.key));
+    return selectHotSessions(eligible, mobilePrefetch ? 3 : undefined)
+      .map((session) => ({ key: session.key, lastActivityAt: session.lastActivityAt }));
+  }, [hotScope, active, selectedKey, sessions, mobilePrefetch]);
+  const hotCandidatesRef = useRef(hotCandidates);
+  hotCandidatesRef.current = hotCandidates;
+  const hotPrefetchKey = hotScope && hotCandidates.length
+    ? `${hotScope}\n${mobilePrefetch ? "m" : "d"}\n${hotCandidates.map((session) => `${session.key}\0${session.lastActivityAt}`).join("\n")}`
+    : "";
+  useEffect(() => {
+    if (!hotPrefetchKey || !hotScope) return;
+    const scope = hotScope;
+    const candidates = hotCandidatesRef.current;
+    const intervalMs = mobilePrefetch ? 1500 : 400;
+    const idleOptions = { isBusy: isPrefetchBusy };
     const controller = new AbortController();
-    const wait = (ms: number) => new Promise<void>((resolve) => {
-      const id = setTimeout(() => { controller.signal.removeEventListener("abort", cancel); resolve(); }, ms);
-      const cancel = () => { clearTimeout(id); resolve(); };
-      controller.signal.addEventListener("abort", cancel, { once: true });
-    });
-    const timer = setTimeout(() => {
-      void (async () => {
-        for (const session of candidates) {
-          if (controller.signal.aborted || !stream.isOpen || localCacheScope() !== scope) return;
-          if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-          prefetchedHot.current.set(`${scope}\0${session.key}`, session.lastActivityAt);
-          await prefetchHotSession(stream, scope, session, controller.signal);
-          if (controller.signal.aborted) return;
-          await wait(400);
-        }
-      })();
-    }, 3000);
+    const stillPending = (key: CliSessionKey, lastActivityAt: number, stampKey: string) => {
+      if (controller.signal.aborted || !stream.isOpen || localCacheScope() !== scope) return false;
+      if (!isEnvironmentIdle(idleOptions)) return false;
+      const current = hotCandidatesRef.current.find((item) => item.key === key);
+      if (!current || current.lastActivityAt !== lastActivityAt) return false;
+      return prefetchedHot.current.get(stampKey) !== lastActivityAt;
+    };
+    void (async () => {
+      if (!await sleepWithSignal(3000, controller.signal)) return;
+      for (const session of candidates) {
+        const stampKey = `${scope}\0${session.key}`;
+        if (controller.signal.aborted || !stream.isOpen || localCacheScope() !== scope) return;
+        if (prefetchedHot.current.get(stampKey) === session.lastActivityAt) continue;
+        const ran = await runInPrefetchSlot(controller.signal, async () => {
+          if (!stillPending(session.key, session.lastActivityAt, stampKey)) return false;
+          const ok = await prefetchHotSession(
+            stream,
+            scope,
+            session,
+            controller.signal,
+            () => stillPending(session.key, session.lastActivityAt, stampKey),
+          );
+          if (ok && stillPending(session.key, session.lastActivityAt, stampKey)) {
+            prefetchedHot.current.set(stampKey, session.lastActivityAt);
+          }
+          return true;
+        }, idleOptions);
+        if (controller.signal.aborted || !stream.isOpen || localCacheScope() !== scope) return;
+        if (ran && !await sleepWithSignal(intervalMs, controller.signal)) return;
+      }
+    })();
     return () => {
-      clearTimeout(timer);
       controller.abort();
     };
-  }, [active, prefetch, review, serverLoaded, status, sessions, selectedKey, stream]);
+  }, [hotPrefetchKey, hotScope, mobilePrefetch, stream, isPrefetchBusy]);
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   const launcher = useLaunches(
@@ -361,6 +403,21 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const visibleOrder = useRef<CliSessionKey[]>([]);
   const slotted = typeof sidebar === "function" && sidebarList;
   const listMounted = slotted ? !collapsed : !settingsView;
+  const listVisible = active && listMounted && (sidebarList || mobileView === "list");
+  const [listForkPending, setListForkPending] = useState(false);
+  const listNeedsSync = listVisible || listForkPending;
+  const sideRef = useRef<HTMLElement>(null);
+  const sideScrollTopRef = useRef(0);
+  const listVisibleRef = useRef(listVisible);
+  listVisibleRef.current = listVisible;
+  useLayoutEffect(() => {
+    if (!listVisible) return;
+    const side = sideRef.current;
+    const saved = sideScrollTopRef.current;
+    if (side && saved > 0 && side.scrollTop !== saved) {
+      side.scrollTop = saved;
+    }
+  }, [listVisible]);
   useEffect(() => {
     if (!active || !listMounted) return;
     const mac = /Mac/i.test(navigator.platform || navigator.userAgent);
@@ -478,20 +535,58 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
 
   // archived (and the older "hidden") sessions stay in the groups: the list shows them in its archive view
   // sessions still starting show first; a started one keeps its placeholder until its first message is out
+  // Keep the last list snapshot while the mobile directory is hidden so entering/chatting skips regrouping/sorting.
+  const listedCacheRef = useRef<{
+    launches: typeof launcher.launches;
+    sessions: typeof sessions;
+    pendingRemoval: typeof pendingRemoval;
+    value: CliSessionView[];
+  } | null>(null);
   const listed = useMemo(() => {
+    if (!active) {
+      listedCacheRef.current = null;
+      return EMPTY_LISTED;
+    }
+    const cached = listedCacheRef.current;
+    if (!listNeedsSync) return cached?.value ?? EMPTY_LISTED;
+    if (cached && cached.launches === launcher.launches && cached.sessions === sessions && cached.pendingRemoval === pendingRemoval) {
+      return cached.value;
+    }
     const starting = new Set(launcher.launches.map((launch) => launch.target).filter(Boolean));
-    return [...launcher.launches.map(launchRow), ...sessions.filter(session => !starting.has(session.key) && !pendingRemoval.has(session.key))];
-  }, [launcher.launches, sessions, pendingRemoval]);
-  const groups = useMemo(() => groupSessions(devices, listed, true), [devices, listed]);
+    const value = [...launcher.launches.map(launchRow), ...sessions.filter(session => !starting.has(session.key) && !pendingRemoval.has(session.key))];
+    listedCacheRef.current = { launches: launcher.launches, sessions, pendingRemoval, value };
+    return value;
+  }, [active, listNeedsSync, launcher.launches, sessions, pendingRemoval]);
+  const groupsCacheRef = useRef<{
+    devices: typeof devices;
+    listed: typeof listed;
+    value: ReturnType<typeof groupSessions>;
+  } | null>(null);
+  const groups = useMemo(() => {
+    if (!active) {
+      groupsCacheRef.current = null;
+      return EMPTY_GROUPS;
+    }
+    const cached = groupsCacheRef.current;
+    if (!listNeedsSync) return cached?.value ?? EMPTY_GROUPS;
+    if (cached && cached.devices === devices && cached.listed === listed) {
+      return cached.value;
+    }
+    const value = groupSessions(devices, listed, true);
+    groupsCacheRef.current = { devices, listed, value };
+    return value;
+  }, [active, listNeedsSync, devices, listed]);
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
   const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
-  const [pastePreview, setPastePreview] = useState<{ card: PastedTextCard; onExpand?: () => void } | null>(null);
-  const inspectPaste = useCallback((card: PastedTextCard, onExpand: () => void) => {
-    setPastePreview({ card, onExpand });
+  const [pastePreview, setPastePreview] = useState<{ card: PastedTextCard; onExpand: () => void; onRemove: () => void } | null>(null);
+  const inspectPaste = useCallback((card: PastedTextCard, onExpand: () => void, onRemove: () => void) => {
+    setPastePreview({ card, onExpand, onRemove });
   }, []);
+  // The preview owns callbacks into one composer. Drop them before a different pane paints.
+  useLayoutEffect(() => { setPastePreview(null); }, [active, selectedKey, creating, mobileView]);
   const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setPastePreview(null); setOrigin(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
@@ -543,12 +638,27 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const pin = canPin ? pinSession : undefined;
   const sessionActions = useMemo<CliSessionActions>(() => ({ pin, openPeek, closePeek }), [pin, openPeek, closePeek]);
   // the 「任务」 entry counts open dispatches and live collaborations from data already on hand, without reading the board
+  const openTaskCountCacheRef = useRef<{
+    attention: typeof attention;
+    activeRuns: typeof teams.index.activeRunByLead;
+    value: number;
+  } | null>(null);
   const openTaskCount = useMemo(() => {
+    if (!active) {
+      openTaskCountCacheRef.current = null;
+      return 0;
+    }
+    const cached = openTaskCountCacheRef.current;
+    if (!listNeedsSync) return cached?.value ?? 0;
+    if (cached && cached.attention === attention && cached.activeRuns === teams.index.activeRunByLead) {
+      return cached.value;
+    }
     let count = 0;
     for (const view of attention?.byKey.values() ?? []) if (view.dispatch) count += 1;
     for (const run of teams.index.activeRunByLead.values()) if (isRunLive(run.status)) count += 1;
+    openTaskCountCacheRef.current = { attention, activeRuns: teams.index.activeRunByLead, value: count };
     return count;
-  }, [attention, teams.index.activeRunByLead]);
+  }, [active, listNeedsSync, attention, teams.index.activeRunByLead]);
   const windowsChrome = desktop?.platform === "win32";
   const openFloat = windowsChrome && !review ? desktop?.openFloat : undefined;
   const [collapsedTabId, setCollapsedTabId] = useState<string>();
@@ -597,14 +707,31 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     if(target){didSelect.current=true;select(target.key)}
   },[review,loaded,selected,sessions,select]);
 
+  const prevPendingRef = useRef<Map<CliSessionKey, number>>(EMPTY_PENDING);
   const pending = useMemo(() => {
+    if (!active) {
+      prevPendingRef.current = EMPTY_PENDING;
+      return EMPTY_PENDING;
+    }
     const counts = pendingCounts(requests.store, requests.now);
     for (const launch of launcher.launches) {
       const count = launch.target ? counts.get(launch.target) : undefined;
       if (count) counts.set(launch.key, count);
     }
+    const prev = prevPendingRef.current;
+    if (prev.size === counts.size) {
+      let same = true;
+      for (const [key, count] of counts) {
+        if (prev.get(key) !== count) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    prevPendingRef.current = counts;
     return counts;
-  }, [requests.store, requests.now, launcher.launches]);
+  }, [active, requests.store, requests.now, launcher.launches]);
 
   // one notification per new request, and per session that starts waiting, while the page is hidden
   const previous = useRef<Map<string, CliSessionView["state"]> | null>(null);
@@ -688,6 +815,12 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   }, [peek, active, showingSettings, peekSession]);
   const paneAttention = paneSession ? attention?.byKey.get(paneSession.key) : undefined;
   const paneVisible = active && !showingSettings && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected && !pastePreview));
+  const transcriptPaneVisible = active && (sidebarList || mobileView === "pane");
+  const agentForegroundVisible = active && !review && !showingSettings && !creating && (sidebarList || mobileView === "pane");
+  useEffect(() => {
+    if (!agentForegroundVisible) return;
+    return registerBusySource(`agent:${busySourceId}`, isPrefetchBusy);
+  }, [agentForegroundVisible, busySourceId, isPrefetchBusy]);
   useSeen(paneVisible ? paneAttention : undefined);
   useSeen(active && !showingSettings && !creating && !pastePreview && sideChats.selected?.pinned && side && (sidebarList || mobileView === "pane")
     ? attention?.byKey.get(side.key) : undefined);
@@ -713,17 +846,20 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
 
   if (!active) return null;
 
-  const reading = !loaded && !groups.length && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
+  const hasGroups = devices.length > 0 || launcher.launches.length > 0 || sessions.some((session) => !pendingRemoval.has(session.key));
+  const reading = !loaded && !hasGroups && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
       <SessionList
-        active={active && listMounted && (sidebarList || mobileView === "list")}
+        active={listVisible}
+        syncWhileHidden={listForkPending}
+        onForkPendingChange={setListForkPending}
         back={listBack}
         groups={groups}
         attention={attention}
         onCancelDispatch={confirmCancelDispatch}
         onReadAll={() => { void markSeen({ all: true }).catch(() => undefined); }}
         onVisibleOrder={keys => { visibleOrder.current = keys; }}
-        emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
+        emptyMessage={reading ?? (!hasGroups && !error ? "还没有电脑接入" : undefined)}
         selectedKey={showingSettings || creating ? null : selectedKey}
         timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
           waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
@@ -782,7 +918,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
             data-side-sized={sideOpen && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
-            {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded} inert={!sidebarList && mobileView === "pane"}>{list}</aside>}
+            {slotted ? null : <aside ref={sideRef} className="cli-side glass" aria-label="会话目录" aria-busy={!loaded} inert={!sidebarList && mobileView === "pane"} onScroll={(event) => { if (listVisibleRef.current) sideScrollTopRef.current = event.currentTarget.scrollTop; }}>{list}</aside>}
             <div className="cli-content glass" inert={mobileExecution}>
               {!review && !creating && (selection === "tasks" || fromBoard) && (
                 <TaskBoard key={accountScope} suspended={fromBoard || (!sidebarList && mobileView === "list")}
@@ -837,6 +973,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   onManageAccounts={!review && selectedDevice?.cliAgents?.features?.includes("accounts")
                     ? () => setManagingAccounts({ deviceId: selectedDevice.id }) : undefined}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
+                  paneVisible={transcriptPaneVisible}
                   terminal={{ connected: status === "open", dark, visible: paneVisible }}
                   onTerminalOpen={async (launchOptions) => {
                     try {
@@ -898,7 +1035,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                 />
                 );
               })() : (
-                !reading && !error && !groups.length ? <div className="cli-connect-empty" role="status">
+                !reading && !error && !hasGroups ? <div className="cli-connect-empty" role="status">
                   <h2>把电脑接进来</h2>
                   <p>在电脑上安装 NexBot 客户端并登录同一个账号，电脑上的 Claude Code、Codex 会话会出现在这里。</p>
                   <div className="cli-connect-actions">
@@ -926,6 +1063,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                 <PastedTextPreviewPane
                   card={pastePreview.card}
                   onExpand={pastePreview.onExpand}
+                  onRemove={pastePreview.onRemove}
                   onClose={() => setPastePreview(null)}
                 />
               ) : showSideWorkspace ? <>
@@ -977,6 +1115,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                       reportDraft={isPinned && !!attention && status === "open"}
                       title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
                       stream={stream}
+                      paneVisible={transcriptPaneVisible}
                       compact
                       workspaceTelemetry={workspaceTelemetry}
                       companionsEnabled={companionsEnabled}
@@ -993,13 +1132,12 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                       now={requests.now}
                       onAnswer={(id, d, a, al) => answer(side.key, id, d, a, al)}
                       onDismissRequests={(ids) => requests.dismiss(side.key, ids)}
-                      onInspectPaste={inspectPaste}
                     />
                   );
                 })()
                 : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/>}
+                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/>}
               </> : null}
             </aside>}
           </div>

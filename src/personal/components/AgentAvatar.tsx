@@ -3,9 +3,17 @@ import { plushArt, plushEyes } from "../../../shared/plush-art";
 import type { RecordRow } from "../api";
 import { appearanceOf, customAvatarUrl, firstCreatedBotId, type Appearance, type CompanionState } from "../avatars/appearance";
 
-export function AgentAvatar({ bot, allBots, size = 36, large, working, state, appearance, animate = false, podium = false }: {
+/** A reply in progress uses the same portrait as the transcript, without a second status badge. */
+export function ThinkingAvatar({ appearance, size }: { appearance: Appearance; size: number }) {
+  const tint = appearance.kind === "plush" ? plushArt[appearance.id].tint : "var(--muted-foreground)";
+  return <span className="thinking-avatar" aria-hidden="true" style={{ "--thinking-tint": tint } as CSSProperties}>
+    <AgentAvatar appearance={appearance} size={size} state="thinking" animate showBadge={false}/>
+  </span>;
+}
+
+export function AgentAvatar({ bot, allBots, size = 36, large, working, state, appearance, animate = false, podium = false, showBadge = true }: {
   bot?: RecordRow; allBots?: RecordRow[]; size?: number; large?: boolean; working?: boolean;
-  state?: CompanionState; appearance?: Appearance; animate?: boolean; podium?: boolean;
+  state?: CompanionState; appearance?: Appearance; animate?: boolean; podium?: boolean; showBadge?: boolean;
 }) {
   const look = appearance ?? appearanceOf(bot, firstCreatedBotId(allBots));
   const status = state ?? (working ? "working" : "idle");
@@ -19,7 +27,7 @@ export function AgentAvatar({ bot, allBots, size = 36, large, working, state, ap
     return () => document.removeEventListener("visibilitychange", change);
   }, [animate]);
   const style = { width: dimension, height: dimension };
-  const badge = status !== "idle" && <i className={`companion-badge state-${status}`}/>;
+  const badge = showBadge && status !== "idle" && <i className={`companion-badge state-${status}`}/>;
   if (look.kind === "custom") return <span className="agent-glyph custom-avatar" data-avatar={look.id} data-state={status} style={style} aria-hidden="true">
     <span className="custom-avatar-frame"><img className="custom-avatar-image" src={customAvatarUrl(look.id)} alt="" draggable={false}/></span>{badge}
   </span>;

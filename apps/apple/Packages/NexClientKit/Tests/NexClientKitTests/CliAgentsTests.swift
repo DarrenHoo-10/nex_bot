@@ -791,6 +791,16 @@ final class CliAgentsTests: XCTestCase {
 
     // MARK: Requests
 
+    func testCodexAsyncQuestionDoesNotCoverBlockingApproval() {
+        let key = "d1:codex:s1"
+        var store = CliRequestStore()
+        var question = cliRequest("async", key: key)
+        question.kind = .question
+        question.tool = "request_user_input_async"
+        store.setPending(key, [question, cliRequest("approval", key: key)])
+        XCTAssertEqual(store.shown(key, now: 0).map(\.id), ["approval", "async"])
+    }
+
     func testRequestStoreLifecycle() {
         var store = CliRequestStore()
         let a = cliRequest("a"), b = cliRequest("b")

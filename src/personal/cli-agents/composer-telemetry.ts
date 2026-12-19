@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionView } from "../../../shared/cli-agents";
+import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionTelemetry, CliSessionView } from "../../../shared/cli-agents";
 import type {
   CliStatsOverviewResponse,
   CliStatsQuotaWindow,
@@ -251,90 +251,161 @@ export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState
   }), [overview, quotas.data, refresh, quotas.error, quotas.loading, quotas.denied, quotas.refresh]);
 }
 
+interface LiveItemStream {
+  rate: LiveOutputRate;
+  text: string;
+  tokens: number;
+}
+
 interface LiveTracker {
   sessionKey: CliSessionKey;
   prevState: CliSessionState;
   turnStartedAt: number | null;
   firstTokenAt: number | null;
   knownIds: Set<string>;
-  itemStreams: Map<string, LiveOutputRate>;
+  knownIdsReady: boolean;
+  itemStreams: Map<string, LiveItemStream>;
   ttftMs: number | null;
   liveTps: number | null;
   expiresAt: number;
 }
 
-function newTracker(sessionKey: CliSessionKey, state: CliSessionState, items: readonly CliItem[]): LiveTracker {
+function newTracker(sessionKey: CliSessionKey, state: CliSessionState): LiveTracker {
   return {
     sessionKey, prevState: state, turnStartedAt: null, firstTokenAt: null,
-    knownIds: new Set(items.map(item => item.id)), itemStreams: new Map(),
+    knownIds: new Set(), knownIdsReady: false, itemStreams: new Map(),
     ttftMs: null, liveTps: null, expiresAt: 0,
   };
 }
 
-/** Fallback for executors without stream telemetry: measure only observed growth of the same item. */
+/** Fallback for executors without stream telemetry: measure only observed growth of the same item.
+ * Skips local token estimation whenever upstream stream telemetry is already supplied. */
 export function useSessionTurnMetrics(
   sessionKey: CliSessionKey,
   state: CliSessionState,
   items: readonly CliItem[],
-): { metrics: SessionTurnMetrics; noteSend(): void } {
+  upstream?: CliSessionTelemetry,
+): { metrics: SessionTurnMetrics; noteSend(): void; observe(nextItems: readonly CliItem[]): void } {
   const trackerRef = useRef<LiveTracker | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestItemsRef = useRef<readonly CliItem[]>(items);
+  const prevPropItemsRef = useRef<readonly CliItem[]>(items);
+  const needTps = !upstream;
+  const needTtft = sanitizeTtft(upstream?.ttftMs) === null;
+  const configRef = useRef({ sessionKey, state, needTps, needTtft });
+  configRef.current = { sessionKey, state, needTps, needTtft };
   const [live, setLive] = useState<SessionTurnMetrics>({ ttftMs: null, liveTps: null });
 
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
   const noteSend = useCallback(() => {
+    const { sessionKey: key, state: curState, needTps: trackTps, needTtft: trackTtft } = configRef.current;
+    if (trackerRef.current?.sessionKey !== key) {
+      trackerRef.current = newTracker(key, curState);
+    }
     const tracker = trackerRef.current;
-    if (!tracker) return;
     tracker.turnStartedAt = Date.now();
     tracker.firstTokenAt = null;
-    tracker.knownIds = new Set(items.map(item => item.id));
+    if (trackTps || trackTtft) {
+      tracker.knownIds = new Set(latestItemsRef.current.map(item => item.id));
+      tracker.knownIdsReady = true;
+    } else {
+      tracker.knownIdsReady = false;
+      if (tracker.knownIds.size) tracker.knownIds.clear();
+    }
     tracker.itemStreams.clear();
     tracker.liveTps = null;
     tracker.expiresAt = 0;
+    clearTimer();
     setLive(prev => prev.liveTps === null ? prev : { ...prev, liveTps: null });
-  }, [items]);
+  }, [clearTimer]);
 
-  useEffect(() => {
-    if (trackerRef.current?.sessionKey !== sessionKey) {
-      trackerRef.current = newTracker(sessionKey, state, items);
+  const sync = useCallback((currentItems: readonly CliItem[]) => {
+    const { sessionKey: key, state: curState, needTps: trackTps, needTtft: trackTtft } = configRef.current;
+    if (trackerRef.current?.sessionKey !== key) {
+      trackerRef.current = newTracker(key, curState);
+      clearTimer();
     }
     const tracker = trackerRef.current;
+    if (!trackTps && (tracker.itemStreams.size > 0 || tracker.liveTps !== null || tracker.expiresAt !== 0)) {
+      tracker.itemStreams.clear();
+      tracker.liveTps = null;
+      tracker.expiresAt = 0;
+      clearTimer();
+    }
+    if (!trackTps && !trackTtft) {
+      tracker.prevState = curState;
+      tracker.knownIdsReady = false;
+      if (tracker.knownIds.size) tracker.knownIds.clear();
+      if (curState !== "running") {
+        tracker.turnStartedAt = null;
+        tracker.firstTokenAt = null;
+      }
+      const next = { liveTps: null, ttftMs: tracker.ttftMs };
+      setLive(prev => prev.liveTps === next.liveTps && prev.ttftMs === next.ttftMs ? prev : next);
+      return;
+    }
+
     const now = Date.now();
-    if (state === "running" && tracker.prevState !== "running" && tracker.turnStartedAt === null) {
+    if (curState === "running" && tracker.prevState !== "running" && tracker.turnStartedAt === null) {
       tracker.turnStartedAt = now;
       tracker.firstTokenAt = null;
-      tracker.knownIds = new Set(items.map(item => item.id));
+      tracker.knownIds = new Set(currentItems.map(item => item.id));
+      tracker.knownIdsReady = true;
       tracker.itemStreams.clear();
     }
-    tracker.prevState = state;
-    if (state === "running") {
-      for (const item of items) {
-        if (tracker.knownIds.has(item.id)) continue;
-        if (item.kind === "turn") {
-          tracker.knownIds.add(item.id);
-          for (const id of tracker.itemStreams.keys()) tracker.knownIds.add(id);
-          tracker.itemStreams.clear();
-          tracker.liveTps = null;
-          tracker.expiresAt = 0;
-          continue;
-        }
-        if (
-          tracker.turnStartedAt !== null &&
-          tracker.firstTokenAt === null &&
-          (item.kind === "assistant" || item.kind === "thinking" || item.kind === "tool")
-        ) {
-          tracker.firstTokenAt = now;
-          const ttft = sanitizeTtft(now - tracker.turnStartedAt);
-          if (ttft !== null) tracker.ttftMs = ttft;
-        }
-        if (item.kind !== "assistant" && item.kind !== "thinking") continue;
-        let rate = tracker.itemStreams.get(item.id);
-        if (!rate) {
-          rate = new LiveOutputRate();
-          tracker.itemStreams.set(item.id, rate);
-        }
-        const speed = rate.observe(now, estimateTokens(item.text));
-        if (speed !== null) {
-          tracker.liveTps = speed;
-          tracker.expiresAt = now + LIVE_TPS_WINDOW_MS;
+    tracker.prevState = curState;
+    if (curState === "running") {
+      if (!tracker.knownIdsReady) {
+        tracker.knownIds = new Set(currentItems.map(item => item.id));
+        tracker.knownIdsReady = true;
+      }
+      const waitingTtft = trackTtft && tracker.turnStartedAt !== null && tracker.firstTokenAt === null;
+      if (trackTps || waitingTtft) {
+        for (const item of currentItems) {
+          if (tracker.knownIds.has(item.id)) continue;
+          if (item.kind === "turn") {
+            tracker.knownIds.add(item.id);
+            for (const id of tracker.itemStreams.keys()) tracker.knownIds.add(id);
+            tracker.itemStreams.clear();
+            tracker.liveTps = null;
+            tracker.expiresAt = 0;
+            continue;
+          }
+          if (
+            trackTtft &&
+            tracker.turnStartedAt !== null &&
+            tracker.firstTokenAt === null &&
+            (item.kind === "assistant" || item.kind === "thinking" || item.kind === "tool")
+          ) {
+            tracker.firstTokenAt = now;
+            const ttft = sanitizeTtft(now - tracker.turnStartedAt);
+            if (ttft !== null) tracker.ttftMs = ttft;
+            if (!trackTps) break;
+          }
+          if (!trackTps || (item.kind !== "assistant" && item.kind !== "thinking")) continue;
+          let stream = tracker.itemStreams.get(item.id);
+          if (!stream) {
+            stream = { rate: new LiveOutputRate(), text: item.text, tokens: estimateTokens(item.text) };
+            tracker.itemStreams.set(item.id, stream);
+          } else {
+            if (stream.text === item.text) continue;
+            // estimateTokens is additive per code unit; only scan the appended suffix during normal streaming.
+            stream.tokens = item.text.startsWith(stream.text)
+              ? stream.tokens + estimateTokens(item.text.slice(stream.text.length))
+              : estimateTokens(item.text);
+            stream.text = item.text;
+          }
+          const speed = stream.rate.observe(now, stream.tokens);
+          if (speed !== null) {
+            tracker.liveTps = speed;
+            tracker.expiresAt = now + LIVE_TPS_WINDOW_MS;
+          }
         }
       }
     } else {
@@ -342,22 +413,41 @@ export function useSessionTurnMetrics(
       tracker.firstTokenAt = null;
       tracker.expiresAt = 0;
       tracker.itemStreams.clear();
-      tracker.knownIds = new Set(items.map(item => item.id));
+      tracker.knownIdsReady = false;
+      if (tracker.knownIds.size) tracker.knownIds.clear();
     }
 
     if (tracker.expiresAt <= now) tracker.liveTps = null;
     const next = { liveTps: tracker.liveTps, ttftMs: tracker.ttftMs };
     setLive(prev => prev.liveTps === next.liveTps && prev.ttftMs === next.ttftMs ? prev : next);
+    clearTimer();
     if (tracker.liveTps === null) return;
     // A paused stream may never send another transcript update to clear its last reading.
-    const timer = setTimeout(() => {
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
       tracker.liveTps = null;
       setLive(prev => prev.liveTps === null ? prev : { ...prev, liveTps: null });
-    }, tracker.expiresAt - now);
-    return () => clearTimeout(timer);
-  }, [sessionKey, items, state]);
+    }, Math.max(0, tracker.expiresAt - now));
+  }, [clearTimer]);
 
-  return { metrics: live, noteSend };
+  const observe = useCallback((nextItems: readonly CliItem[]) => {
+    latestItemsRef.current = nextItems;
+    sync(nextItems);
+  }, [sync]);
+
+  useEffect(() => {
+    if (items !== prevPropItemsRef.current) {
+      prevPropItemsRef.current = items;
+      latestItemsRef.current = items;
+    } else if (trackerRef.current && trackerRef.current.sessionKey !== sessionKey) {
+      latestItemsRef.current = items;
+    }
+    sync(latestItemsRef.current);
+  }, [sessionKey, state, items, needTps, needTtft, sync]);
+
+  useEffect(() => clearTimer, [clearTimer]);
+
+  return { metrics: live, noteSend, observe };
 }
 
 export function composeTelemetry(

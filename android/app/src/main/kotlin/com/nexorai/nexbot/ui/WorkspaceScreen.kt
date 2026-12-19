@@ -10,17 +10,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.ValueCallback
@@ -41,36 +44,49 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.compose.foundation.background
 import com.nexorai.nexbot.R
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nexorai.nexbot.CrashLog
+import com.nexorai.nexbot.NexBotApp
 import com.nexorai.nexbot.core.CliStreamRelay
 import com.nexorai.nexbot.core.LiveFrame
 import com.nexorai.nexbot.core.WorkspaceTransport
+import com.nexorai.nexbot.phone.PhoneAppPickerDialog
 import com.nexorai.nexbot.sync.Repository
 import com.nexorai.nexbot.update.AppUpdater
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -79,6 +95,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.OutputStream
@@ -98,10 +115,32 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         MessageDigest.getInstance("SHA-256").digest("${connection.origin}\n${connection.account}".toByteArray())
             .take(16).joinToString("") { "%02x".format(it) }
     }
-    val workspace = remember(namespace) { AndroidWorkspace(context, repository, "https://$namespace.nexbot.invalid", connection.origin) }
+    var webGeneration by remember(namespace) { mutableStateOf(0) }
+    var lastRecoveryAt by remember(namespace) { mutableStateOf(-2_000L) }
+    var renderFailed by remember(namespace) { mutableStateOf(false) }
+    val workspace = remember(namespace, webGeneration) {
+        AndroidWorkspace(
+            context = context,
+            repository = repository,
+            origin = "https://$namespace.nexbot.invalid",
+            coreOrigin = connection.origin,
+            onRenderGone = { didCrash, priority ->
+                CrashLog.record(context.applicationContext, "webview-render-gone", "didCrash=$didCrash priority=$priority")
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastRecoveryAt < 2_000L) {
+                    renderFailed = true
+                } else {
+                    lastRecoveryAt = now
+                    renderFailed = false
+                    webGeneration += 1
+                }
+            },
+        )
+    }
+    val phoneAccess = remember(context) { (context.applicationContext as NexBotApp).phoneAccess }
+    val phonePicker by phoneAccess.picker.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        workspace.fileCallback?.onReceiveValue(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
-        workspace.fileCallback = null
+        workspace.finishFileChooser(uris)
     }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri -> workspace.finishSave(uri) }
     val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -111,7 +150,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     workspace.pickFiles = { picker.launch(arrayOf("*/*")) }
     workspace.chooseSave = { saver.launch(it) }
     BackHandler {
-        if (!workspace.exitFullscreen()) {
+        if (!renderFailed && !workspace.exitFullscreen()) {
             workspace.web.evaluateJavascript("window.dispatchEvent(new Event('nex-android-back'))", null)
         }
     }
@@ -136,16 +175,51 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         onDispose {
             lifecycle.removeObserver(observer)
             if (focusTree?.isAlive == true) focusTree.removeOnWindowFocusChangeListener(focus)
+            phoneAccess.dismissPicker()
             workspace.close()
         }
     }
     // Use imeAnimationTarget instead of per-frame animated ime insets: resizing a Chromium WebView
     // on every frame of the keyboard slide animation causes severe layout lag and visual jitter.
     val steadyInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime).union(WindowInsets.imeAnimationTarget)
-    AndroidView(
-        factory = { workspace.web },
-        modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets),
-    )
+    if (renderFailed) {
+        NexTheme(darkTheme = workspace.darkTheme) {
+            Column(
+                modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets).padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("页面已停止响应", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                NexButton("重新加载", onClick = {
+                    lastRecoveryAt = SystemClock.elapsedRealtime()
+                    renderFailed = false
+                    webGeneration += 1
+                })
+            }
+        }
+    } else {
+        key(workspace) {
+            AndroidView(
+                factory = { workspace.web },
+                modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets),
+            )
+        }
+    }
+    val activePicker = phonePicker
+    if (activePicker != null) {
+        val activity = context as? ComponentActivity
+        NexTheme(darkTheme = workspace.darkTheme) {
+            PhoneAppPickerDialog(
+                request = activePicker,
+                onDismiss = phoneAccess::dismissPicker,
+                onRevoke = { phoneAccess.revokeFromPicker(activePicker.owner) },
+                onConfirm = { selected ->
+                    if (activity != null) phoneAccess.submitPicker(activity, activePicker.owner, selected)
+                    else phoneAccess.dismissPicker()
+                },
+            )
+        }
+    }
 }
 
 /** Keep the workspace at its layout scale. Content viewers handle their own zoom. */
@@ -157,8 +231,14 @@ internal fun WebSettings.lockWorkspaceZoom() {
 
 /** Only bundled assets are loaded in this WebView. Remote pages open in the browser. */
 @SuppressLint("SetJavaScriptEnabled")
-internal class AndroidWorkspace(private val context: Context, private val repository: Repository, private val origin: String, coreOrigin: String) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+internal class AndroidWorkspace(
+    private val context: Context,
+    private val repository: Repository,
+    private val origin: String,
+    coreOrigin: String,
+    private val onRenderGone: (didCrash: Boolean, priority: Int) -> Unit = { _, _ -> },
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(context, "workspace"))
     private val transport = repository.workspaceTransport()
     private val imageDir = File(context.cacheDir, "cli-images/${Uri.parse(origin).host}")
     private val subscriptions = mutableMapOf<String, String>()
@@ -166,28 +246,46 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     // Agent mode socket. The page owns reconnecting (see CliStreamRelay); this only
     // relays frames and ends every socket when the screen stops, so none outlives it.
     private val cliStream = repository.workspaceCliStream(object : CliStreamRelay.Sink {
-        override fun opened(id: String) = streamEvent(id, "open")
-        override fun text(id: String, text: String) = streamEvent(id, "text", text)
-        override fun binary(id: String, base64: String) = streamEvent(id, "binary", base64)
-        override fun closed(id: String, code: Int) = streamEvent(id, "close", code.toString())
+        override fun opened(id: String) = relayStreamEvent(id, "open")
+        override fun text(id: String, text: String) = relayStreamEvent(id, "text", text)
+        override fun binary(id: String, base64: String) = relayStreamEvent(id, "binary", base64)
+        override fun closed(id: String, code: Int) = relayStreamEvent(id, "close", code.toString())
     })
     private var active = true
-    private var closed = false
+    @Volatile private var closed = false
     private var pendingBot: String? = null
     private var loaded = false
-    private var bridgePort: WebMessagePort? = null
-    private data class Save(val id: String, val write: (OutputStream) -> Unit, val discard: () -> Unit = {})
+    @Volatile private var pageNeedsPort = true
+    @Volatile private var pageGeneration = 0L
+    @Volatile private var bridgePort: WebMessagePort? = null
+    private var reattachJob: Job? = null
+    private var reattachAttempts = 0
+    private data class OutboundFrame(val kind: String, val id: String, val type: String, val data: String, val estimatedBytes: Int)
+    private data class PendingAction(val generation: Long, val port: WebMessagePort, val id: String)
+    private data class PendingFileChooser(val generation: Long, val port: WebMessagePort, val callback: ValueCallback<Array<Uri>>)
+    private data class PauseFlush(val generation: Long, val port: WebMessagePort?, val batches: List<List<OutboundFrame>>, val jobToCancel: Job?)
+    private val frameLock = Any()
+    private val pendingFrames = ArrayDeque<OutboundFrame>()
+    private var pendingBytes = 0L
+    private var inFlightBatch: List<OutboundFrame>? = null
+    private var deferFrameFlush = false
+    private var flushToken = 0L
+    private var flushScheduled = false
+    private var flushImmediate = false
+    private var flushDraining = false
+    private var frameFlushJob: Job? = null
+    private data class Save(val generation: Long, val port: WebMessagePort, val id: String, val write: (OutputStream) -> Unit, val discard: () -> Unit = {})
     private var preparingDownload = false
     private var save: Save? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
-    var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingFileChooser: PendingFileChooser? = null
     var requestMicrophone: () -> Unit = {}
     private var microphoneRequest: PermissionRequest? = null
     private var pendingGrantedMicrophone = false
     private var microphonePromptInFlight = false
     private var microphoneRationaleBefore = false
-    private val microphoneActionIds = mutableListOf<String>()
+    private val microphoneActions = mutableListOf<PendingAction>()
     var pickFiles: () -> Unit = {}
     var chooseSave: (String) -> Unit = {}
     private val updater = AppUpdater(context, coreOrigin) { state ->
@@ -196,6 +294,9 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
 
     private fun systemDark(): Boolean =
         (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    var darkTheme by mutableStateOf(systemDark())
+        private set
 
     var canvasColor by mutableStateOf(if (systemDark()) Color(0xFF161616) else Color(0xFFFFFFFF))
         private set
@@ -243,10 +344,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 exitFullscreen()
             }
             override fun onShowFileChooser(view: WebView?, callback: ValueCallback<Array<Uri>>, params: FileChooserParams?): Boolean {
-                fileCallback?.onReceiveValue(null)
-                fileCallback = callback
+                discardFileChooser()
+                val (generation, port) = synchronized(frameLock) { pageGeneration to bridgePort }
+                if (closed || !isCurrentGeneration(generation) || port == null) {
+                    callback.onReceiveValue(null)
+                    return true
+                }
+                pendingFileChooser = PendingFileChooser(generation, port, callback)
                 try { pickFiles() } catch (_: Exception) {
-                    fileCallback?.onReceiveValue(null); fileCallback = null
+                    discardFileChooser()
                     Toast.makeText(context, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
                 }
                 return true
@@ -352,51 +458,66 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 // other hosts in their CSP, so only a page preview (which allows https) loads these.
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" != origin && !request.isForMainFrame) return null
                 if (uri.scheme != "https" || "https://${uri.host}" != origin || request.method != "GET" ||
-                    path.contains("..") || path.contains('\\') || !(path == "/" || path == "/index.html" || path == "/html-preview.html" || path == "/feishu-logo.png" || path.startsWith("/assets/") || (path.startsWith("/companions/plush/") && path.endsWith(".webp")))) {
+                    path.contains("..") || path.contains('\\') || !(path == "/" || path == "/index.html" || path == "/html-preview.html" || path == "/feishu-logo.png" || path.startsWith("/assets/") || (path.startsWith("/brand/") && path.endsWith(".webp")) || (path.startsWith("/companions/plush/") && path.endsWith(".webp")))) {
                     return response(403, "text/plain", ByteArrayInputStream(ByteArray(0)))
                 }
                 return try {
                     val asset = if (path == "/") "index.html" else path.removePrefix("/")
+                    if (request.isForMainFrame && asset == "index.html") pageNeedsPort = true
                     val mime = when (asset.substringAfterLast('.')) {
                         "html" -> "text/html"; "js", "mjs" -> "application/javascript"; "css" -> "text/css"
                         "svg" -> "image/svg+xml"; "png" -> "image/png"; "webp" -> "image/webp"; else -> "application/octet-stream"
                     }
-                    response(200, mime, context.assets.open("workspace/$asset"), path == "/html-preview.html")
+                    val cacheControl = when {
+                        path.startsWith("/assets/") -> "private, max-age=31536000, immutable"
+                        path.startsWith("/companions/") || path.startsWith("/brand/") || path == "/feishu-logo.png" -> "private, max-age=86400"
+                        else -> "no-store"
+                    }
+                    val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "image/svg+xml") "UTF-8" else null
+                    response(200, mime, context.assets.open("workspace/$asset"), path == "/html-preview.html", cacheControl, encoding)
                 } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
             }
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (isEligibleWorkspaceUrl(url, origin)) {
+                    loaded = false
+                    pageNeedsPort = true
+                    cancelBridgeReattach(resetAttempts = true)
+                    val (_, previousPort, flushJob) = resetBridgeFrames(advanceGeneration = true)
+                    flushJob?.cancel()
+                    clearPageSessionState()
+                    runCatching { previousPort?.close() }
+                }
+            }
             override fun onPageFinished(view: WebView?, url: String?) {
-                if (url != "$origin/index.html" || view == null) return
-                bridgePort?.close()
-                cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false) // the new page knows none of the old ids
-                val channel = view.createWebMessageChannel()
-                bridgePort = channel[0]
-                channel[0].setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
-                    override fun onMessage(port: WebMessagePort, message: WebMessage) {
-                        if (closed || port !== bridgePort) return
-                        try {
-                            val data = JSONObject(message.data ?: return)
-                            val args = data.getJSONArray("args")
-                            when (data.getString("method")) {
-                                "request" -> request(args.getString(0), args.getString(1), args.getString(2), args.getString(3))
-                                "action" -> action(args.getString(0), args.getString(1), args.getString(2))
-                                "subscribe" -> subscribe(args.getString(0), args.optString(1))
-                                "unsubscribe" -> unsubscribe(args.getString(0))
-                                else -> cliStream.dispatch(data.getString("method"), List(args.length()) { args.getString(it) })
-                            }
-                        } catch (_: Exception) { /* Ignore malformed bridge messages. */ }
-                    }
-                })
-                view.postWebMessage(WebMessage("nex-workspace-port", arrayOf(channel[1])), Uri.parse(origin))
+                if (closed || url != "$origin/index.html" || view == null) return
+                // Ignore duplicate onPageFinished callbacks for the same loaded document.
+                if (!pageNeedsPort && bridgePort != null) return
                 loaded = true
-                pendingBot?.let { selectBot(it) }
+                if (attachBridgePort(view, resetAttempts = true)) {
+                    pendingBot?.let { selectBot(it) }
+                } else if (active) {
+                    scheduleBridgeReattach()
+                }
+            }
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                if (closed) return true
+                onRenderGone(detail?.didCrash() ?: false, detail?.rendererPriorityAtExit() ?: -1)
+                return true
             }
         }
         loadUrl("$origin/index.html")
     }
     init { updater.start(scope) }
 
-    private fun response(code: Int, mime: String, stream: java.io.InputStream, preview: Boolean = false) = WebResourceResponse(mime, "UTF-8", code, if (code == 200) "OK" else "Blocked", mapOf(
-        "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
+    private fun response(
+        code: Int,
+        mime: String,
+        stream: java.io.InputStream,
+        preview: Boolean = false,
+        cacheControl: String = "no-store",
+        encoding: String? = "UTF-8",
+    ) = WebResourceResponse(mime, encoding, code, if (code == 200) "OK" else "Blocked", mapOf(
+        "Cache-Control" to cacheControl, "X-Content-Type-Options" to "nosniff",
         "Content-Security-Policy" to if (preview) "sandbox allow-scripts" else "default-src 'self'; script-src 'self' $THEME_BOOT_CSP_HASH; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
     ), stream)
 
@@ -420,34 +541,402 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         return true
     }
 
-    private fun reply(id: String, result: JSONObject) {
-        if (!closed) web.evaluateJavascript("window.__nexReply?.(${JSONObject.quote(id)},$result)", null)
+    private fun isCurrentGeneration(generation: Long): Boolean = generation != 0L && generation == pageGeneration
+
+    private fun isActivePort(generation: Long, port: WebMessagePort): Boolean = synchronized(frameLock) {
+        !closed && isCurrentGeneration(generation) && bridgePort === port
     }
-    private fun event(id: String, type: String, data: String = "") {
-        if (!closed) web.evaluateJavascript("window.__nexEvent?.(${JSONObject.quote(id)},${JSONObject.quote(type)},${JSONObject.quote(data)})", null)
+
+    private fun discardFileChooser() {
+        pendingFileChooser?.callback?.onReceiveValue(null)
+        pendingFileChooser = null
     }
-    /** Frames arrive on OkHttp threads; the WebView is only touched from the main one. */
-    private fun streamEvent(id: String, type: String, data: String = "") {
-        scope.launch {
-            if (!closed) web.evaluateJavascript("window.__nexStream?.(${JSONObject.quote(id)},${JSONObject.quote(type)},${JSONObject.quote(data)})", null)
+
+    fun finishFileChooser(uris: List<Uri>) {
+        val current = pendingFileChooser ?: return
+        pendingFileChooser = null
+        val valid = isActivePort(current.generation, current.port)
+        current.callback.onReceiveValue(if (valid) uris.takeIf { it.isNotEmpty() }?.toTypedArray() else null)
+    }
+
+    private fun discardSave() {
+        save?.discard()
+        save = null
+    }
+
+    private fun clearPageSessionState() {
+        subscriptions.clear()
+        streams.values.forEach { it.cancel() }; streams.clear()
+        microphoneActions.clear()
+        discardFileChooser()
+        discardSave()
+        cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false) // the new page/port knows none of the old ids
+    }
+
+    private fun cancelBridgeReattach(resetAttempts: Boolean = false) {
+        reattachJob?.cancel()
+        reattachJob = null
+        if (resetAttempts) reattachAttempts = 0
+    }
+
+    private fun attachBridgePort(view: WebView, resetAttempts: Boolean = false): Boolean {
+        if (closed) return false
+        if (resetAttempts) cancelBridgeReattach(resetAttempts = true)
+        pageNeedsPort = false
+        val channel = try {
+            view.createWebMessageChannel()
+        } catch (failure: Exception) {
+            Log.w(WORKSPACE_LOG_TAG, "Failed to create workspace message channel", failure)
+            val (_, previousPort, previousFlushJob) = resetBridgeFrames(advanceGeneration = true, newPort = null)
+            previousFlushJob?.cancel()
+            pageNeedsPort = true
+            clearPageSessionState()
+            previousPort?.let { runCatching { it.close() } }
+            return false
         }
+        val hostPort = channel[0]
+        val (generation, previousPort, previousFlushJob) = resetBridgeFrames(advanceGeneration = true, newPort = hostPort)
+        previousFlushJob?.cancel()
+        previousPort?.let { runCatching { it.close() } }
+        clearPageSessionState()
+        hostPort.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+            override fun onMessage(port: WebMessagePort, message: WebMessage) {
+                if (!isActivePort(generation, port)) return
+                reattachAttempts = 0
+                try {
+                    val data = JSONObject(message.data ?: return)
+                    val args = data.getJSONArray("args")
+                    val method = data.getString("method")
+                    when (method) {
+                        "request" -> request(generation, port, args.getString(0), args.getString(1), args.getString(2), args.getString(3))
+                        "action" -> action(generation, port, args.getString(0), args.getString(1), args.getString(2))
+                        "subscribe" -> subscribe(generation, args.getString(0), args.optString(1))
+                        "unsubscribe" -> unsubscribe(generation, args.getString(0))
+                        else -> dispatchCliStream(generation, method, List(args.length()) { args.getString(it) })
+                    }
+                } catch (_: Exception) { /* Ignore malformed bridge messages. */ }
+            }
+        })
+        try {
+            view.postWebMessage(WebMessage("nex-workspace-port", arrayOf(channel[1])), Uri.parse(origin))
+        } catch (failure: Exception) {
+            Log.w(WORKSPACE_LOG_TAG, "Failed to transfer workspace message port (gen=$generation)", failure)
+            runCatching { channel[1].close() }
+            handleBrokenPort(generation, hostPort, scheduleRecovery = false)
+            return false
+        }
+        return true
+    }
+
+    private fun scheduleBridgeReattach() {
+        if (closed || !active || !loaded || bridgePort != null) return
+        if (reattachJob?.isActive == true) return
+        val expectedGeneration = pageGeneration
+        val attempt = reattachAttempts + 1
+        if (attempt > BRIDGE_REATTACH_MAX_ATTEMPTS) {
+            Log.w(WORKSPACE_LOG_TAG, "Workspace bridge reattach exhausted ($BRIDGE_REATTACH_MAX_ATTEMPTS attempts); reloading page")
+            reattachAttempts = 0
+            pageNeedsPort = true
+            runCatching { web.reload() }
+            return
+        }
+        reattachAttempts = attempt
+        val backoffMs = BRIDGE_REATTACH_BASE_DELAY_MS shl (attempt - 1)
+        reattachJob = scope.launch {
+            delay(backoffMs)
+            reattachJob = null
+            if (closed || !active || !loaded || bridgePort != null || pageGeneration != expectedGeneration) return@launch
+            if (!attachBridgePort(web)) {
+                scheduleBridgeReattach()
+            }
+        }
+    }
+
+    private fun resetBridgeFrames(
+        advanceGeneration: Boolean = false,
+        markClosed: Boolean = false,
+        newPort: WebMessagePort? = null,
+    ): Triple<Long, WebMessagePort?, Job?> = synchronized(frameLock) {
+        if (markClosed) closed = true
+        if (advanceGeneration) pageGeneration++
+        val previousPort = bridgePort
+        bridgePort = newPort
+        pendingFrames.clear()
+        pendingBytes = 0L
+        inFlightBatch = null
+        deferFrameFlush = false
+        flushToken++
+        flushScheduled = false
+        flushImmediate = false
+        flushDraining = false
+        val job = frameFlushJob.also { frameFlushJob = null }
+        Triple(pageGeneration, previousPort, job)
+    }
+
+    private fun handleBrokenPort(generation: Long, port: WebMessagePort, scheduleRecovery: Boolean = true) {
+        val (job, brokenGeneration) = synchronized<Pair<Job?, Long?>>(frameLock) {
+            if (closed || !isCurrentGeneration(generation) || bridgePort !== port) return@synchronized null to null
+            pageGeneration++
+            val nextGeneration = pageGeneration
+            bridgePort = null
+            pendingFrames.clear()
+            pendingBytes = 0L
+            inFlightBatch = null
+            deferFrameFlush = false
+            flushToken++
+            flushScheduled = false
+            flushImmediate = false
+            flushDraining = false
+            frameFlushJob.also { frameFlushJob = null } to nextGeneration
+        }
+        job?.cancel()
+        if (brokenGeneration == null) return
+        pageNeedsPort = true
+        clearPageSessionState()
+        runCatching { port.close() }
+        if (scheduleRecovery && !closed && active && loaded && isCurrentGeneration(brokenGeneration)) {
+            scheduleBridgeReattach()
+        }
+    }
+
+    private fun postToPage(generation: Long, payload: String, expectedPort: WebMessagePort? = null): Boolean {
+        if (closed) return false
+        val port = synchronized(frameLock) {
+            if (!isCurrentGeneration(generation)) return false
+            val current = bridgePort ?: return false
+            if (expectedPort != null && current !== expectedPort) return false
+            current
+        }
+        return try {
+            port.postMessage(WebMessage(payload))
+            true
+        } catch (failure: Exception) {
+            Log.w(WORKSPACE_LOG_TAG, "Failed to post message to workspace port (gen=$generation)", failure)
+            handleBrokenPort(generation, port)
+            false
+        }
+    }
+
+    private fun encodeFrameBatch(batch: List<OutboundFrame>): String {
+        val items = JSONArray()
+        for (frame in batch) {
+            items.put(JSONArray().put(frame.kind).put(frame.id).put(frame.type).put(frame.data))
+        }
+        return JSONObject().put("k", "b").put("m", items).toString()
+    }
+
+    private fun takeBatchLocked(): ArrayList<OutboundFrame> {
+        val batch = ArrayList<OutboundFrame>(minOf(pendingFrames.size, FRAME_BATCH_MAX_COUNT))
+        var batchBytes = 0
+        while (pendingFrames.isNotEmpty() && batch.size < FRAME_BATCH_MAX_COUNT) {
+            val next = pendingFrames.first()
+            // Always allow a single oversized frame through as its own batch.
+            if (batch.isNotEmpty() && batchBytes + next.estimatedBytes > FRAME_BATCH_MAX_BYTES) break
+            pendingFrames.removeFirst()
+            pendingBytes = (pendingBytes - next.estimatedBytes).coerceAtLeast(0L)
+            batchBytes += next.estimatedBytes
+            batch.add(next)
+        }
+        return batch
+    }
+
+    /** Single-consumer drain loop: encodes one batch at a time off the main thread to preserve strict FIFO order. */
+    private suspend fun drainFrames(generation: Long, token: Long) {
+        while (true) {
+            val (batch, port) = synchronized(frameLock) {
+                if (closed || !isCurrentGeneration(generation) || token != flushToken) return
+                val currentPort = bridgePort
+                if (currentPort == null || pendingFrames.isEmpty()) {
+                    flushDraining = false
+                    flushScheduled = false
+                    flushImmediate = false
+                    frameFlushJob = null
+                    return
+                }
+                flushDraining = true
+                val next = takeBatchLocked()
+                inFlightBatch = next
+                next to currentPort
+            }
+            val payload = try {
+                withContext(Dispatchers.Default) { encodeFrameBatch(batch) }
+            } catch (failure: Throwable) {
+                synchronized(frameLock) {
+                    if (token == flushToken) {
+                        inFlightBatch = null
+                        flushDraining = false
+                        flushScheduled = false
+                        flushImmediate = false
+                        frameFlushJob = null
+                    }
+                }
+                throw failure
+            }
+            val stillValid = synchronized(frameLock) {
+                if (closed || !isCurrentGeneration(generation) || token != flushToken || bridgePort !== port) {
+                    false
+                } else {
+                    inFlightBatch = null
+                    true
+                }
+            }
+            if (!stillValid) return
+            if (!postToPage(generation, payload, port)) return
+        }
+    }
+
+    /** Synchronously flushes before web.onPause() so close frames arrive without encoding huge backlogs on the main thread. */
+    private fun flushFramesOnPause() {
+        val plan = synchronized(frameLock) {
+            deferFrameFlush = false
+            flushToken++
+            flushScheduled = false
+            flushImmediate = false
+            flushDraining = false
+            val job = frameFlushJob.also { frameFlushJob = null }
+            val inFlight = inFlightBatch.also { inFlightBatch = null }
+            val currentPort = bridgePort
+            if (closed || currentPort == null) {
+                pendingFrames.clear()
+                pendingBytes = 0L
+                return@synchronized PauseFlush(pageGeneration, null, emptyList(), job)
+            }
+            if (inFlight != null) {
+                for (index in inFlight.lastIndex downTo 0) {
+                    val frame = inFlight[index]
+                    pendingFrames.addFirst(frame)
+                    pendingBytes += frame.estimatedBytes
+                }
+            }
+            if (pendingFrames.isEmpty()) {
+                return@synchronized PauseFlush(pageGeneration, currentPort, emptyList(), job)
+            }
+            val batches = ArrayList<List<OutboundFrame>>()
+            if (pendingBytes <= FRAME_BATCH_MAX_BYTES) {
+                while (pendingFrames.isNotEmpty()) batches.add(takeBatchLocked())
+            } else {
+                val urgent = ArrayList<OutboundFrame>()
+                var urgentBytes = 0
+                while (pendingFrames.isNotEmpty()) {
+                    val frame = pendingFrames.removeFirst()
+                    val isClose = frame.kind == "s" && frame.type == "close"
+                    val isSmallControl = frame.kind == "e" && frame.type != "delta" &&
+                        frame.estimatedBytes <= 4096 && urgentBytes + frame.estimatedBytes <= FRAME_BATCH_MAX_BYTES
+                    if (isClose || isSmallControl) {
+                        if (urgent.size >= FRAME_BATCH_MAX_COUNT) {
+                            batches.add(ArrayList(urgent))
+                            urgent.clear()
+                        }
+                        urgent.add(frame)
+                        urgentBytes += frame.estimatedBytes
+                    }
+                }
+                pendingBytes = 0L
+                if (urgent.isNotEmpty()) batches.add(urgent)
+            }
+            PauseFlush(pageGeneration, currentPort, batches, job)
+        }
+        plan.jobToCancel?.cancel()
+        val port = plan.port ?: return
+        for (batch in plan.batches) {
+            if (!postToPage(plan.generation, encodeFrameBatch(batch), port)) break
+        }
+    }
+
+    private fun enqueueFrame(generation: Long, kind: String, id: String, type: String, data: String, immediate: Boolean) {
+        var jobToCancel: Job? = null
+        var jobToStart: Job? = null
+        synchronized(frameLock) {
+            if (closed || !isCurrentGeneration(generation) || bridgePort == null) return
+            val estimatedBytes = (kind.length + id.length + type.length + data.length) * 2 + 16
+            pendingFrames.addLast(OutboundFrame(kind, id, type, data, estimatedBytes))
+            pendingBytes += estimatedBytes
+            if (deferFrameFlush || flushDraining) return
+            val shouldFlushNow = immediate || pendingFrames.size >= FRAME_BATCH_MAX_COUNT || pendingBytes >= FRAME_BATCH_MAX_BYTES
+            if (shouldFlushNow) {
+                if (flushImmediate) return
+                flushToken++
+                val token = flushToken
+                flushScheduled = true
+                flushImmediate = true
+                flushDraining = true
+                jobToCancel = frameFlushJob
+                val job = scope.launch(start = CoroutineStart.LAZY) { drainFrames(generation, token) }
+                frameFlushJob = job
+                jobToStart = job
+            } else if (!flushScheduled) {
+                flushToken++
+                val token = flushToken
+                flushScheduled = true
+                flushImmediate = false
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    delay(FRAME_BATCH_WINDOW_MS)
+                    drainFrames(generation, token)
+                }
+                frameFlushJob = job
+                jobToStart = job
+            }
+        }
+        jobToCancel?.cancel()
+        jobToStart?.start()
+    }
+
+    private fun reply(generation: Long, id: String, result: JSONObject, expectedPort: WebMessagePort) {
+        if (closed || !isCurrentGeneration(generation)) return
+        postToPage(generation, JSONObject().put("k", "r").put("i", id).put("v", result).toString(), expectedPort)
+    }
+    private fun event(generation: Long, id: String, type: String, data: String = "") {
+        enqueueFrame(generation, "e", id, type, data, immediate = type != "delta")
+    }
+    /** Frames arrive on OkHttp threads; coalesce bursts and post over the WebMessagePort on the main thread. */
+    private fun streamEvent(generation: Long, id: String, type: String, data: String = "") {
+        enqueueFrame(generation, "s", id, type, data, immediate = type == "open" || type == "close")
+    }
+    private fun relayStreamEvent(relayId: String, type: String, data: String = "") {
+        val parsed = parseCliRelayId(relayId) ?: return
+        streamEvent(parsed.first, parsed.second, type, data)
+    }
+    private fun dispatchCliStream(generation: Long, method: String, args: List<String>) {
+        if (method !in CLI_STREAM_METHODS || args.isEmpty()) return
+        val pageId = args[0]
+        val relayId = "g${generation}_$pageId"
+        if (relayId.length > CLI_RELAY_MAX_ID) {
+            if (method == "streamOpen" || method == "dictationOpen") {
+                streamEvent(generation, pageId.take(CLI_RELAY_MAX_ID), "close", CliStreamRelay.CLOSE_POLICY.toString())
+            }
+            return
+        }
+        val scopedArgs = ArrayList<String>(args.size).apply {
+            add(relayId)
+            for (index in 1 until args.size) add(args[index])
+        }
+        cliStream.dispatch(method, scopedArgs)
+    }
+    private fun parseCliRelayId(relayId: String): Pair<Long, String>? {
+        if (!relayId.startsWith('g')) return null
+        val sep = relayId.indexOf('_', startIndex = 1)
+        if (sep <= 1 || sep >= relayId.lastIndex) return null
+        val generation = relayId.substring(1, sep).toLongOrNull() ?: return null
+        return generation to relayId.substring(sep + 1)
     }
     private fun cachedImage(path: String): WorkspaceTransport.Reply {
         val directory = if (WorkspaceTransport.isCliImage(path)) imageDir else File(imageDir, "chat-${repository.imagePrivacyEpoch}")
         return transport.imagePreview(path, directory)
     }
 
-    private fun request(id: String, path: String, method: String, body: String) {
+    private fun request(generation: Long, port: WebMessagePort, id: String, path: String, method: String, body: String) {
         scope.launch {
+            if (!isActivePort(generation, port)) return@launch
             try {
-                val result = withContext(Dispatchers.IO) {
+                val payload = withContext(Dispatchers.IO) {
                     val route = path.substringBefore('?')
                     val query = path.substringAfter('?', "")
                     val compact = method == "GET" && (WorkspaceTransport.isCliImagePreview(route, query) || WorkspaceTransport.isCompactAttachment(route, query))
                     val response = if (compact) cachedImage(route) else transport.request(path, method, body)
+                    if (!isActivePort(generation, port)) return@withContext null
                     val preview = compact || (method == "GET" && WorkspaceTransport.isAttachmentPreview(route, query))
                     val mime = response.contentType.substringBefore(';').trim()
-                    if (method == "GET" && WorkspaceTransport.isFileRaw(route) && response.status == 200) {
+                    val result = if (method == "GET" && WorkspaceTransport.isFileRaw(route) && response.status == 200) {
                         if (response.body.size <= 8 * 1024 * 1024) JSONObject().put("status", 200).put("mime", "application/octet-stream")
                             .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
                         else JSONObject().put("status", 413)
@@ -456,21 +945,29 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                             .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
                         else JSONObject().put("status", 413)
                     } else JSONObject().put("status", response.status).put("body", response.body.toString(Charsets.UTF_8))
-                }
-                reply(id, result)
+                    JSONObject().put("k", "r").put("i", id).put("v", result).toString()
+                } ?: return@launch
+                postToPage(generation, payload, port)
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
-                reply(id, JSONObject().put("error", failure.message ?: "连接失败"))
+                reply(generation, id, JSONObject().put("error", failure.message ?: "连接失败"), port)
             }
         }
     }
-    private fun action(id: String, name: String, value: String) {
+    private fun action(generation: Long, port: WebMessagePort, id: String, name: String, value: String) {
         scope.launch {
+            if (!isActivePort(generation, port)) return@launch
             try {
                 when (name) {
                     "forget" -> repository.forgetWorkspace()
-                    "copy" -> (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("NexBot", value))
-                    "copySensitive" -> copySensitive(value)
+                    "copy" -> {
+                        if (!isActivePort(generation, port)) return@launch
+                        (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("NexBot", value))
+                    }
+                    "copySensitive" -> {
+                        if (!isActivePort(generation, port)) return@launch
+                        copySensitive(value)
+                    }
                     "contentProtection" -> setContentProtection(value == "1")
                     "theme" -> {
                         require(value == "dark" || value == "light") { "无效的外观模式" }
@@ -480,7 +977,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     "background" -> (context as? ComponentActivity)?.moveTaskToBack(true)
                     "phoneState" -> {
                         val access = (context.applicationContext as com.nexorai.nexbot.NexBotApp).phoneAccess
-                        reply(id, JSONObject().put("value", access.state()))
+                        reply(generation, id, JSONObject().put("value", access.state()), port)
                         return@launch
                     }
                     "phoneSettings" -> {
@@ -488,19 +985,19 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         (activity.application as com.nexorai.nexbot.NexBotApp).phoneAccess.configure(activity)
                     }
                     "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
-                    "ensureMicrophone" -> { ensureMicrophone(id); return@launch }
-                    "updateState" -> { reply(id, JSONObject().put("value", updater.state)); return@launch }
-                    "checkUpdate" -> { updater.check(); reply(id, JSONObject().put("value", updater.state)); return@launch }
+                    "ensureMicrophone" -> { ensureMicrophone(generation, port, id); return@launch }
+                    "updateState" -> { reply(generation, id, JSONObject().put("value", updater.state), port); return@launch }
+                    "checkUpdate" -> { updater.check(); reply(generation, id, JSONObject().put("value", updater.state), port); return@launch }
                     "installUpdate" -> updater.install()
                     "saveTranscriptPdf" -> {
                         check(save == null && !preparingDownload) { "请先完成当前保存" }
-                        beginSave(Save(id, { writeTranscriptPdf(value, it) }), "聊天记录.pdf"); return@launch
+                        beginSave(Save(generation, port, id, { writeTranscriptPdf(value, it) }), "聊天记录.pdf"); return@launch
                     }
                     "save" -> {
                         check(save == null && !preparingDownload) { "请先完成当前保存" }
                         val data = JSONObject(value)
                         val bytes = data.getString("content").toByteArray()
-                        beginSave(Save(id, { it.write(bytes) }), data.getString("name")); return@launch
+                        beginSave(Save(generation, port, id, { it.write(bytes) }), data.getString("name")); return@launch
                     }
                     "download" -> {
                         check(save == null && !preparingDownload) { "请先完成当前保存" }
@@ -509,13 +1006,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         val route = url.substringBefore('?')
                         require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route) || WorkspaceTransport.isFileRaw(route)) { "附件地址无效" }
                         preparingDownload = true
-                        try { prepareAttachmentSave(id, url, data.optString("name").ifBlank { "附件" }) }
+                        try { prepareAttachmentSave(generation, port, id, url, data.optString("name").ifBlank { "附件" }) }
                         finally { preparingDownload = false }
                         return@launch
                     }
                     "copyImage" -> {
                         val data = JSONObject(value)
                         copyImageToClipboard(
+                            generation = generation,
+                            port = port,
                             url = data.optString("url"),
                             base64 = data.optString("base64"),
                             mime = data.optString("mime"),
@@ -524,14 +1023,18 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     }
                     else -> error("不支持的操作")
                 }
-                reply(id, JSONObject().put("value", true))
-            } catch (failure: Exception) { reply(id, JSONObject().put("error", failure.message ?: "操作失败")) }
+                reply(generation, id, JSONObject().put("value", true), port)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                reply(generation, id, JSONObject().put("error", failure.message ?: "操作失败"), port)
+            }
         }
     }
-    private suspend fun prepareAttachmentSave(id: String, url: String, name: String) {
+    private suspend fun prepareAttachmentSave(generation: Long, port: WebMessagePort, id: String, url: String, name: String) {
         val staged = File.createTempFile("nexbot-attachment-", ".part", context.cacheDir)
         try {
-            withContext(Dispatchers.IO) {
+            val downloaded = withContext(Dispatchers.IO) {
+                if (!isActivePort(generation, port)) return@withContext false
                 val response = transport.streamMedia(url)
                 response.stream.use { input ->
                     check(response.status == 200) { "附件下载失败" }
@@ -539,6 +1042,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         val buffer = ByteArray(64 * 1024)
                         var written = 0L
                         while (true) {
+                            if (!isActivePort(generation, port)) return@withContext false
                             val count = input.read(buffer)
                             if (count < 0) break
                             written += count
@@ -547,32 +1051,58 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         }
                     }
                 }
+                true
             }
-            beginSave(Save(id, { output -> staged.inputStream().use { it.copyTo(output) } }, { staged.delete() }), name)
+            if (!downloaded || !isActivePort(generation, port)) {
+                staged.delete()
+                return
+            }
+            beginSave(Save(generation, port, id, { output -> staged.inputStream().use { it.copyTo(output) } }, { staged.delete() }), name)
         } catch (failure: Exception) {
             staged.delete()
             throw failure
         }
     }
     private fun beginSave(pending: Save, name: String) {
+        if (!isActivePort(pending.generation, pending.port)) {
+            pending.discard()
+            return
+        }
         save = pending
         try { chooseSave(name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(180)) }
-        catch (failure: Exception) { save = null; throw IllegalStateException("无法打开文件保存窗口", failure) }
+        catch (failure: Exception) { save = null; pending.discard(); throw IllegalStateException("无法打开文件保存窗口", failure) }
     }
     fun finishSave(uri: Uri?) {
         val current = save ?: return
         save = null
+        if (!isActivePort(current.generation, current.port)) {
+            current.discard()
+            return
+        }
         scope.launch {
             try {
-                if (uri != null) withContext(Dispatchers.IO) {
-                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use(current.write)
+                if (uri != null) {
+                    val stillValid = withContext(Dispatchers.IO) {
+                        if (!isActivePort(current.generation, current.port)) return@withContext false
+                        checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use(current.write)
+                        isActivePort(current.generation, current.port)
+                    }
+                    if (!stillValid) return@launch
+                } else if (!isActivePort(current.generation, current.port)) {
+                    return@launch
                 }
-                reply(current.id, JSONObject().put("value", uri != null))
-            } catch (_: Exception) { reply(current.id, JSONObject().put("error", "文件保存失败")) }
+                reply(current.generation, current.id, JSONObject().put("value", uri != null), current.port)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                if (isActivePort(current.generation, current.port)) {
+                    reply(current.generation, current.id, JSONObject().put("error", "文件保存失败"), current.port)
+                }
+            }
         }.invokeOnCompletion { current.discard() }
     }
-    private suspend fun copyImageToClipboard(url: String, base64: String, mime: String, name: String) {
-        val (bytes, resolvedMime) = withContext(Dispatchers.IO) {
+    private suspend fun copyImageToClipboard(generation: Long, port: WebMessagePort, url: String, base64: String, mime: String, name: String) {
+        val (bytes, resolvedMime) = withContext<Pair<ByteArray, String>?>(Dispatchers.IO) {
+            if (!isActivePort(generation, port)) return@withContext null
             if (url.isNotBlank()) {
                 val route = url.substringBefore('?')
                 require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route) || WorkspaceTransport.isFileRaw(route)) { "图片地址无效" }
@@ -583,6 +1113,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     val chunk = ByteArray(64 * 1024)
                     var total = 0
                     while (true) {
+                        if (!isActivePort(generation, port)) return@withContext null
                         val count = input.read(chunk)
                         if (count < 0) break
                         total += count
@@ -599,7 +1130,8 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 check(raw.isNotEmpty() && raw.size <= 25 * 1024 * 1024) { "图片超过 25 MB" }
                 raw to mime.substringBefore(';').trim()
             }
-        }
+        } ?: return
+        if (!isActivePort(generation, port)) return
         val ext = when (resolvedMime.lowercase()) {
             "image/jpeg", "image/jpg" -> "jpg"
             "image/webp" -> "webp"
@@ -612,13 +1144,18 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 else -> "png"
             }
         }
-        val target = withContext(Dispatchers.IO) {
+        val target = withContext<File?>(Dispatchers.IO) {
+            if (!isActivePort(generation, port)) return@withContext null
             val dir = File(context.cacheDir, "clipboard")
             dir.mkdirs()
             dir.listFiles()?.forEach { runCatching { it.delete() } }
             val file = File(dir, "nexbot-${UUID.randomUUID()}.$ext")
             file.writeBytes(bytes)
             file
+        } ?: return
+        if (!isActivePort(generation, port)) {
+            runCatching { target.delete() }
+            return
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", target)
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -635,6 +1172,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     }
     private fun setTheme(dark: Boolean) {
         val color = workspaceCanvasColor(dark)
+        darkTheme = dark
         canvasColor = if (dark) Color(0xFF161616) else Color(0xFFFFFFFF)
         web.setBackgroundColor(color)
         (context as? ComponentActivity)?.let {
@@ -645,35 +1183,50 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private fun external(url: String) {
         openWorkspaceExternal(context, url)
     }
-    private fun subscribe(id: String, query: String) { scope.launch { subscriptions[id] = query; startStream(id) } }
-    private fun unsubscribe(id: String) { scope.launch { subscriptions.remove(id); streams.remove(id)?.cancel() } }
-    private fun startStream(id: String) {
-        if (!active || streams[id]?.isActive == true) return
+    private fun subscribe(generation: Long, id: String, query: String) {
+        scope.launch {
+            if (closed || !isCurrentGeneration(generation)) return@launch
+            subscriptions[id] = query
+            streams.remove(id)?.cancel()
+            startStream(generation, id)
+        }
+    }
+    private fun unsubscribe(generation: Long, id: String) {
+        scope.launch {
+            if (!isCurrentGeneration(generation)) return@launch
+            subscriptions.remove(id)
+            streams.remove(id)?.cancel()
+        }
+    }
+    private fun startStream(generation: Long, id: String) {
+        if (closed || !active || bridgePort == null || !isCurrentGeneration(generation) || streams[id]?.isActive == true) return
         val query = subscriptions[id] ?: return
         streams[id] = scope.launch {
             var cursor: String? = null
             var assetGeneration: Triple<String, String, Long>? = null
-            while (isActive) {
+            while (isActive && isCurrentGeneration(generation)) {
                 try {
                     var opened = false
                     repository.workspaceEvents(cursor, query).collect { frame ->
-                        if (!opened) { opened = true; event(id, "open") }
+                        if (!isCurrentGeneration(generation)) throw CancellationException()
+                        if (!opened) { opened = true; event(generation, id, "open") }
                         when (frame) {
                             is LiveFrame.Change -> {
                                 cursor = frame.cursor.toString()
-                                val generation = Triple(frame.coreId, frame.bootId, frame.privacyEpoch)
-                                if (frame.reset || (assetGeneration != null && assetGeneration != generation)) transport.clearAssets()
-                                assetGeneration = generation
-                                event(id, "change", JSONObject().put("cursor", frame.cursor).put("privacyEpoch", frame.privacyEpoch)
+                                val nextAssetGeneration = Triple(frame.coreId, frame.bootId, frame.privacyEpoch)
+                                if (frame.reset || (assetGeneration != null && assetGeneration != nextAssetGeneration)) transport.clearAssets()
+                                assetGeneration = nextAssetGeneration
+                                event(generation, id, "change", JSONObject().put("cursor", frame.cursor).put("privacyEpoch", frame.privacyEpoch)
                                     .put("coreId", frame.coreId).put("bootId", frame.bootId).put("reset", frame.reset)
                                     .put("revision", frame.revision ?: JSONObject.NULL).toString())
                             }
-                            LiveFrame.Revoked -> event(id, "revoked", "{}")
-                            is LiveFrame.Unknown -> if (frame.event == "delta") event(id, "delta", frame.data) else Unit
+                            LiveFrame.Revoked -> event(generation, id, "revoked", "{}")
+                            is LiveFrame.Unknown -> if (frame.event == "delta") event(generation, id, "delta", frame.data) else Unit
                         }
                     }
                 } catch (failure: Exception) { if (failure is CancellationException) throw failure }
-                event(id, "error")
+                if (!isCurrentGeneration(generation)) break
+                event(generation, id, "error")
                 delay(3_000)
             }
         }
@@ -697,12 +1250,12 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         true
     }.getOrDefault(false)
 
-    private fun ensureMicrophone(id: String) {
+    private fun ensureMicrophone(generation: Long, port: WebMessagePort, id: String) {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            reply(id, JSONObject().put("value", "granted"))
+            reply(generation, id, JSONObject().put("value", "granted"), port)
             return
         }
-        microphoneActionIds += id
+        microphoneActions += PendingAction(generation, port, id)
         if (microphonePromptInFlight) return
         launchMicrophonePrompt()
     }
@@ -716,14 +1269,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     fun microphonePermissionResult(granted: Boolean) {
         microphonePromptInFlight = false
         val allowed = granted || context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val actionIds = microphoneActionIds.toList()
-        microphoneActionIds.clear()
+        val actions = microphoneActions.toList()
+        microphoneActions.clear()
+        val activeActions = actions.filter { isCurrentGeneration(it.generation) && it.port === bridgePort }
         val outcome = when {
             allowed -> "granted"
-            actionIds.isNotEmpty() && !microphoneRationaleBefore && !shouldShowMicrophoneRationale() && openAppPermissionSettings() -> "settings"
+            activeActions.isNotEmpty() && !microphoneRationaleBefore && !shouldShowMicrophoneRationale() && openAppPermissionSettings() -> "settings"
             else -> "denied"
         }
-        for (actionId in actionIds) reply(actionId, JSONObject().put("value", outcome))
+        for (pendingAction in activeActions) reply(pendingAction.generation, pendingAction.id, JSONObject().put("value", outcome), pendingAction.port)
         val request = microphoneRequest ?: return
         if (allowed) {
             if (active) {
@@ -753,9 +1307,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
 
     fun pause() {
         active = false
+        cancelBridgeReattach(resetAttempts = false)
         if (!microphonePromptInFlight) discardMicrophoneRequest()
         streams.values.forEach { it.cancel() }; streams.clear()
-        cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true)
+        synchronized(frameLock) { deferFrameFlush = true }
+        try {
+            cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true)
+        } finally {
+            flushFramesOnPause()
+        }
         web.onPause(); web.pauseTimers()
     }
     fun resume() {
@@ -772,11 +1332,43 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         } else if (microphonePromptInFlight && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             microphonePermissionResult(true)
         }
-        subscriptions.keys.toList().forEach(::startStream)
+        if (!closed && loaded && bridgePort == null) {
+            scheduleBridgeReattach()
+        } else {
+            val generation = pageGeneration
+            subscriptions.keys.toList().forEach { startStream(generation, it) }
+        }
         web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null)
     }
-    fun close() { closed = true; microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() {
+        cancelBridgeReattach(resetAttempts = true)
+        val (_, previousPort, previousFlushJob) = resetBridgeFrames(advanceGeneration = true, markClosed = true, newPort = null)
+        previousFlushJob?.cancel()
+        clearPageSessionState()
+        microphonePromptInFlight = false
+        discardMicrophoneRequest()
+        setContentProtection(false)
+        (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }
+        exitFullscreen()
+        transport.clearAssets()
+        previousPort?.let { runCatching { it.close() } }
+        updater.stop()
+        scope.cancel()
+        runCatching { (web.parent as? ViewGroup)?.removeView(web) }
+        runCatching { web.resumeTimers() }
+        runCatching { web.stopLoading() }
+        runCatching { web.destroy() }
+    }
 }
+
+private const val WORKSPACE_LOG_TAG = "NexBotWorkspace"
+private const val BRIDGE_REATTACH_MAX_ATTEMPTS = 3
+private const val BRIDGE_REATTACH_BASE_DELAY_MS = 100L
+private const val FRAME_BATCH_MAX_COUNT = 64
+private const val FRAME_BATCH_MAX_BYTES = 128 * 1024
+private const val FRAME_BATCH_WINDOW_MS = 8L
+private const val CLI_RELAY_MAX_ID = 40
+private val CLI_STREAM_METHODS = setOf("streamOpen", "dictationOpen", "streamText", "streamBinary", "streamClose")
 
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()
 private val WORKSPACE_DARK_BG: Int = 0xFF161616.toInt()

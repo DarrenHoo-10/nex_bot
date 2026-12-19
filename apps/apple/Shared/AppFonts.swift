@@ -3,6 +3,8 @@ import Foundation
 import SwiftUI
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
 #endif
 
 enum AppFonts {
@@ -94,6 +96,11 @@ enum AppFonts {
         default: .regular
         }
         return .systemFont(ofSize: size, weight: nsWeight)
+    }
+    #elseif os(iOS)
+    static func platformFont(_ size: CGFloat) -> UIFont {
+        if let font = cachedCTFont(size: size, weight: .regular) { return font as UIFont }
+        return .systemFont(ofSize: size)
     }
     #endif
 

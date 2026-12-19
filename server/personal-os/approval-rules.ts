@@ -52,6 +52,7 @@ export function approvalRuleScope(args: Record<string, unknown>) {
 export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof approvalRuleScope>, options?: { secretOriginMismatch?: boolean; secretMismatchScenes?: readonly string[] }): string {
   if (options?.secretOriginMismatch) return secretOriginMismatchLabel(options.secretMismatchScenes ?? []);
   if (scope.action === "skill.delete") return `删除自定义技能 · ${scope.target}`;
+  if (scope.action === "user.avatar") return "修改你的账号头像";
   const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
   if (scope.action.startsWith("cli.")) {
     const device = scope.action === "cli.start" ? scope.target : scope.target.split(":")[0];
@@ -64,7 +65,7 @@ export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof app
 }
 
 export function isApprovalRememberDisabled(action: string, options?: { secretOriginMismatch?: boolean }): boolean {
-  return action === "plan.propose" || options?.secretOriginMismatch === true;
+  return action === "plan.propose" || action === "user.avatar" || options?.secretOriginMismatch === true;
 }
 
 export function matchApprovalRule(

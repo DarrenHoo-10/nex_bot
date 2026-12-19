@@ -630,7 +630,9 @@ struct ChatView: View {
                     }
                 }
                 if processing {
-                    ThinkingIndicator(name: bot?.name ?? "Agent", phrase: tasks.first?.phrase ?? "正在发送…", workspace: workspace, bot: bot).padding(.top, 14)
+                    let phrase = tasks.first?.phrase ?? "正在发送…"
+                    NexBotThinkingRow(bot: bot, bots: workspace.bots, phrase: phrase.isEmpty ? "正在处理…" : phrase)
+                        .padding(.top, 14)
                 }
                 Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
             }
@@ -883,7 +885,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (follow.reading && !conv.timelineIsEmpty) || focusedID != nil {
+        if (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil {
             let showBadge = focusedID == nil && follow.unseen > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }

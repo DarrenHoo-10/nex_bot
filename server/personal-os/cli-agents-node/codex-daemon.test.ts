@@ -291,6 +291,17 @@ describe("sending through the daemon", () => {
     expect(server.find("turn/start")).toBeDefined();
   });
 
+  it.each(["approval", "new turn"])("does not start a turn when a refused steer raced a %s", async scenario => {
+    const { daemons, server } = track(setup(s => { s.latestTurn = { id: "turn-7", status: "inProgress" }; }));
+    server.events.once("turn/steer", ({ id }) => {
+      if (scenario === "approval") server.push({ id: "p", method: "item/fileChange/requestApproval", params: { threadId: THREAD, turnId: "turn-7" } });
+      else server.push({ method: "turn/started", params: { threadId: THREAD, turn: { id: "turn-8" } } });
+      server.push({ id, error: { code: -32600, message: "no active turn to steer" } });
+    });
+    await expect(daemons.steer(HOME, THREAD, "update")).rejects.toMatchObject({ code: "read_only" });
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
   it("does not submit a second copy if steering times out with the connection open", async () => {
     const { daemons, server } = track(setup(s => {
       s.latestTurn = { id: "turn-7", status: "inProgress" };
@@ -317,6 +328,37 @@ describe("sending through the daemon", () => {
     const daemons = new CodexDaemons({ connect, emit: () => true });
     open.push(daemons);
     await expect(daemons.send(HOME, THREAD, "x")).rejects.toMatchObject({ code: "stopped" });
+  });
+});
+
+describe("native compaction on the connected daemon", () => {
+  it("only uses an already loaded idle thread and never starts a second writer", async () => {
+    const { daemons, server, connect } = track(setup());
+    const guard = vi.fn(async () => {});
+    expect(await daemons.compactLoaded(HOME, THREAD, guard)).toBe(false);
+    expect(connect).not.toHaveBeenCalled();
+    server.latestTurn = { id: "turn-7", status: "completed" };
+    server.events.on("thread/compact/start", ({ id }) => server.push({ id, result: {} }));
+    await daemons.refresh(HOME);
+    expect(await daemons.compactLoaded(HOME, THREAD, guard)).toBe(true);
+    expect(guard).toHaveBeenCalledOnce();
+    expect(server.find("thread/compact/start")?.params).toEqual({ threadId: THREAD });
+    expect(server.methods()).not.toContain("thread/resume");
+    expect(server.methods()).not.toContain("turn/start");
+  });
+
+  it("does not submit after the thread changes or fall back after a lost reply", async () => {
+    const { daemons, server } = track(setup());
+    server.latestTurn = { id: "turn-7", status: "completed" };
+    await daemons.refresh(HOME);
+    await expect(daemons.compactLoaded(HOME, THREAD, async () => {
+      server.push({ method: "thread/queue/changed", params: { threadId: THREAD } });
+    })).rejects.toMatchObject({ code: "busy" });
+    expect(server.find("thread/compact/start")).toBeUndefined();
+    // The fake peer reports method-not-found until a handler is installed.
+    expect(await daemons.compactLoaded(HOME, THREAD, async () => {})).toBe(false);
+    server.events.on("thread/compact/start", () => server.drop());
+    await expect(daemons.compactLoaded(HOME, THREAD, async () => {})).rejects.toMatchObject({ code: "unknown" });
   });
 });
 
@@ -532,6 +574,20 @@ describe("approvals", () => {
     expect(server.received.at(-1)).toEqual({ id: "srv-1", result: { decision: "accept" } });
     expect(daemons.owns(request.id)).toBe(false);
     expect(emitted.some((m) => m.type === "cli.request.resolved")).toBe(false);
+  });
+
+  it("retires only the matching turn's approvals and never answers a closed thread", async () => {
+    const { server, emitted, daemons } = await ready();
+    for (const id of ["one", "two"]) server.push({ id, method: "item/fileChange/requestApproval", params: { threadId: THREAD, turnId: id } });
+    const [one, two] = requests(emitted);
+    server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "one" } } });
+    expect(daemons.owns(one.id)).toBe(false);
+    expect(daemons.owns(two.id)).toBe(true);
+    await expect(daemons.send(HOME, THREAD, "held")).rejects.toMatchObject({ code: "read_only" });
+    expect(server.find("turn/start")).toBeUndefined();
+    server.push({ method: "thread/closed", params: { threadId: THREAD } });
+    expect(() => daemons.answer({ id: two.id, decision: "allow" })).toThrow();
+    expect(emitted.at(-1)).toEqual({ type: "cli.request.resolved", id: two.id, by: "gone" });
   });
 
   it("declines a file-change approval", async () => {

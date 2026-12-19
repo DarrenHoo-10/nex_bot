@@ -3,12 +3,16 @@ package com.nexorai.nexbot.sync
 import com.nexorai.nexbot.core.ApprovalRow
 import com.nexorai.nexbot.core.CoreClient
 import com.nexorai.nexbot.core.CoreException
+import com.nexorai.nexbot.core.LiveFrame
 import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
 import java.util.ArrayDeque
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,6 +68,8 @@ class RepositoryTest {
     /** Serves the live stream forever and everything else from an explicit queue. */
     private class Fixture : Dispatcher() {
         private val queued = ArrayDeque<MockResponse>()
+        val stateCalls = AtomicInteger(0)
+        @Volatile var onState: ((Int, RecordedRequest) -> MockResponse?)? = null
 
         fun enqueue(response: MockResponse) {
             synchronized(queued) { queued.addLast(response) }
@@ -76,6 +82,10 @@ class RepositoryTest {
                     .setResponseCode(200)
                     .setHeader("Content-Type", "text/event-stream")
                     .setBody("")
+            }
+            if (path.startsWith("/api/state")) {
+                val count = stateCalls.incrementAndGet()
+                onState?.invoke(count, request)?.let { return it }
             }
             synchronized(queued) { if (queued.isNotEmpty()) return queued.removeFirst() }
             return MockResponse().setResponseCode(404).setBody("""{"error":"unexpected request"}""")
@@ -112,16 +122,21 @@ class RepositoryTest {
     private fun repository(
         notifier: Notifier = Notifier.None,
         openBrowser: (String) -> Boolean = { true },
+        clock: () -> Long = System::currentTimeMillis,
+        tailDelayMs: Long = 1,
+        snapshotMinIntervalMs: Long = 1,
+        backgroundGraceMs: Long = 1,
     ): Repository = Repository(
         store = store,
         notifier = notifier,
         clientFactory = { address -> CoreClient(address) },
         scope = scope,
         deviceName = { "Pixel Test · Android" },
-        tailDelayMs = 1,
-        snapshotMinIntervalMs = 1,
+        clock = clock,
+        tailDelayMs = tailDelayMs,
+        snapshotMinIntervalMs = snapshotMinIntervalMs,
         tickMs = 3_600_000,
-        backgroundGraceMs = 1,
+        backgroundGraceMs = backgroundGraceMs,
         openBrowser = openBrowser,
     )
 
@@ -147,7 +162,11 @@ class RepositoryTest {
         bots: List<String> = emptyList(),
         approvals: List<String> = emptyList(),
         cursor: Long = 1,
-    ) = """{"view":"summary","sync":{"cursor":$cursor,"privacyEpoch":1,"coreId":"ws-1","bootId":"boot-1"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
+        revision: Long? = null,
+    ): String {
+        val rev = revision?.let { ""","revision":$it""" }.orEmpty()
+        return """{"view":"summary","sync":{"cursor":$cursor$rev,"privacyEpoch":1,"coreId":"ws-1","bootId":"boot-1"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
+    }
 
     private fun bot(id: String, name: String, unread: Int = 0) =
         """{"id":"$id","name":"$name","version":1,"read_seq":0,"unread_count":$unread,"last_message":"hi"}"""
@@ -167,7 +186,13 @@ class RepositoryTest {
         predicate: (Repository.UiState) -> Boolean,
     ): Repository.UiState = withTimeout(timeout) { repo.state.first(predicate) }
 
-    private suspend fun readyRepo(notifier: Notifier = Notifier.None): Repository {
+    private suspend fun readyRepo(
+        notifier: Notifier = Notifier.None,
+        clock: () -> Long = System::currentTimeMillis,
+        tailDelayMs: Long = 1,
+        snapshotMinIntervalMs: Long = 1,
+        backgroundGraceMs: Long = 1,
+    ): Repository {
         store.saved = StoredConnection(
             origin = origin(),
             publicCoreId = "core-1",
@@ -177,7 +202,13 @@ class RepositoryTest {
         )
         fixture.enqueue(json(resumeBody()))
         fixture.enqueue(json(stateBody(bots = listOf(bot("bot-1", "Ada")))))
-        val repo = repository(notifier)
+        val repo = repository(
+            notifier = notifier,
+            clock = clock,
+            tailDelayMs = tailDelayMs,
+            snapshotMinIntervalMs = snapshotMinIntervalMs,
+            backgroundGraceMs = backgroundGraceMs,
+        )
         repo.start()
         await(repo) {
             it.phase == Repository.Phase.Ready && it.bots.any { bot -> bot.id == "bot-1" }
@@ -563,5 +594,214 @@ class RepositoryTest {
         delay(150)
         assertEquals(1, notifier.replies.count { it == "bot-2" })
         repo.close()
+    }
+
+    @Test
+    fun `routine change burst in webview mode coalesces and delivers on trailing edge`() = runBlocking {
+        val fetched = CountDownLatch(1)
+        val repo = readyRepo(tailDelayMs = 20, snapshotMinIntervalMs = 350, backgroundGraceMs = 60_000)
+        try {
+            fixture.stateCalls.set(0)
+            fixture.onState = { _, _ ->
+                fetched.countDown()
+                json(stateBody(bots = listOf(bot("bot-1", "Ada v3")), cursor = 3, revision = 3))
+            }
+            repo.onChangeFrame(LiveFrame.Change(cursor = 2, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 2))
+            repo.onChangeFrame(LiveFrame.Change(cursor = 3, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 3))
+            assertTrue(!fetched.await(120, TimeUnit.MILLISECONDS))
+            assertEquals("Ada", repo.state.value.bots.firstOrNull()?.name)
+            assertTrue(fetched.await(2, TimeUnit.SECONDS))
+            await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "Ada v3" }
+            assertEquals(1, fixture.stateCalls.get())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `change arriving while snapshot is in flight schedules a follow-up fetch`() = runBlocking {
+        val clockOffset = AtomicLong(0L)
+        val repo = readyRepo(
+            clock = { System.currentTimeMillis() + clockOffset.get() },
+            tailDelayMs = 10,
+            snapshotMinIntervalMs = 150,
+            backgroundGraceMs = 60_000,
+        )
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondStarted = CountDownLatch(1)
+        try {
+            clockOffset.addAndGet(500L)
+            fixture.stateCalls.set(0)
+            fixture.onState = { call, _ ->
+                if (call == 1) {
+                    firstStarted.countDown()
+                    releaseFirst.await(5, TimeUnit.SECONDS)
+                    json(stateBody(bots = listOf(bot("bot-1", "v2")), cursor = 2, revision = 2))
+                } else {
+                    secondStarted.countDown()
+                    json(stateBody(bots = listOf(bot("bot-1", "v3")), cursor = 3, revision = 3))
+                }
+            }
+            repo.onChangeFrame(LiveFrame.Change(cursor = 2, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 2))
+            assertTrue(firstStarted.await(2, TimeUnit.SECONDS))
+            repo.onChangeFrame(LiveFrame.Change(cursor = 3, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 3))
+            releaseFirst.countDown()
+            assertTrue(secondStarted.await(2, TimeUnit.SECONDS))
+            await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "v3" }
+            assertEquals(2, fixture.stateCalls.get())
+        } finally {
+            releaseFirst.countDown()
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `reset frame preempts in-flight generation and ignores stale snapshot`() = runBlocking {
+        val clockOffset = AtomicLong(0L)
+        val repo = readyRepo(
+            clock = { System.currentTimeMillis() + clockOffset.get() },
+            tailDelayMs = 10,
+            snapshotMinIntervalMs = 10_000,
+            backgroundGraceMs = 60_000,
+        )
+        val oldStarted = CountDownLatch(1)
+        val releaseOld = CountDownLatch(1)
+        val oldFinished = CountDownLatch(1)
+        val staleServed = CountDownLatch(1)
+        try {
+            clockOffset.addAndGet(10_000L)
+            fixture.stateCalls.set(0)
+            fixture.onState = { call, _ ->
+                when (call) {
+                    1 -> {
+                        oldStarted.countDown()
+                        releaseOld.await(5, TimeUnit.SECONDS)
+                        oldFinished.countDown()
+                        json(stateBody(bots = listOf(bot("bot-1", "Old gen")), cursor = 99, revision = 99))
+                    }
+                    2 -> json(stateBody(bots = listOf(bot("bot-1", "After reset")), cursor = 1, revision = 1))
+                    3 -> json(stateBody(bots = listOf(bot("bot-1", "Newer")), cursor = 5, revision = 5))
+                    else -> {
+                        staleServed.countDown()
+                        json(stateBody(bots = listOf(bot("bot-1", "Stale")), cursor = 3, revision = 3))
+                    }
+                }
+            }
+            repo.onChangeFrame(LiveFrame.Change(cursor = 2, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 2))
+            assertTrue(oldStarted.await(2, TimeUnit.SECONDS))
+
+            repo.onChangeFrame(LiveFrame.Change(cursor = 1, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = true, revision = 1))
+            await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "After reset" }
+
+            releaseOld.countDown()
+            assertTrue(oldFinished.await(2, TimeUnit.SECONDS))
+            delay(50)
+            assertEquals("After reset", repo.state.value.bots.firstOrNull()?.name)
+
+            repo.retry()
+            await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "Newer" }
+
+            repo.retry()
+            assertTrue(staleServed.await(2, TimeUnit.SECONDS))
+            delay(50)
+            assertEquals("Newer", repo.state.value.bots.firstOrNull()?.name)
+        } finally {
+            releaseOld.countDown()
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `same-version change retries with backoff after snapshot failure`(): Unit = runBlocking {
+        val clockOffset = AtomicLong(0L)
+        val repo = readyRepo(
+            clock = { System.currentTimeMillis() + clockOffset.get() },
+            tailDelayMs = 10,
+            snapshotMinIntervalMs = 20,
+            backgroundGraceMs = 60_000,
+        )
+        val firstFailed = CountDownLatch(1)
+        val secondServed = CountDownLatch(1)
+        try {
+            clockOffset.addAndGet(100L)
+            fixture.stateCalls.set(0)
+            fixture.onState = { call, _ ->
+                if (call == 1) {
+                    firstFailed.countDown()
+                    MockResponse().setResponseCode(500).setBody("""{"error":"boom"}""")
+                } else {
+                    secondServed.countDown()
+                    json(stateBody(bots = listOf(bot("bot-1", "Recovered")), cursor = 2, revision = 2))
+                }
+            }
+            repo.onChangeFrame(LiveFrame.Change(cursor = 2, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 2))
+            assertTrue(firstFailed.await(2, TimeUnit.SECONDS))
+            await(repo, timeout = 2_000) { !it.connected }
+
+            // Repeating the same failed version must not permanently suppress recovery.
+            repo.onChangeFrame(LiveFrame.Change(cursor = 2, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 2))
+            assertTrue(secondServed.await(3, TimeUnit.SECONDS))
+            await(repo, timeout = 2_000) { it.connected && it.bots.firstOrNull()?.name == "Recovered" }
+            Unit
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `routine change after urgent reload still obeys throttle interval`() = runBlocking {
+        val repo = readyRepo(tailDelayMs = 10, snapshotMinIntervalMs = 450, backgroundGraceMs = 60_000)
+        val urgentStarted = CountDownLatch(1)
+        val releaseUrgent = CountDownLatch(1)
+        val routineServed = CountDownLatch(1)
+        try {
+            fixture.stateCalls.set(0)
+            fixture.onState = { call, _ ->
+                if (call == 1) {
+                    urgentStarted.countDown()
+                    releaseUrgent.await(5, TimeUnit.SECONDS)
+                    json(stateBody(bots = listOf(bot("bot-1", "Urgent")), cursor = 2, revision = 2))
+                } else {
+                    routineServed.countDown()
+                    json(stateBody(bots = listOf(bot("bot-1", "Routine")), cursor = 3, revision = 3))
+                }
+            }
+            repo.retry()
+            assertTrue(urgentStarted.await(2, TimeUnit.SECONDS))
+            repo.onChangeFrame(LiveFrame.Change(cursor = 3, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 3))
+            releaseUrgent.countDown()
+            await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "Urgent" }
+
+            assertTrue(!routineServed.await(200, TimeUnit.MILLISECONDS))
+            assertTrue(routineServed.await(2, TimeUnit.SECONDS))
+            await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "Routine" }
+            assertEquals(2, fixture.stateCalls.get())
+        } finally {
+            releaseUrgent.countDown()
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `returning to foreground flushes pending throttled snapshot immediately`() = runBlocking {
+        val flushed = CountDownLatch(1)
+        val repo = readyRepo(tailDelayMs = 20, snapshotMinIntervalMs = 5_000, backgroundGraceMs = 60_000)
+        try {
+            fixture.stateCalls.set(0)
+            fixture.onState = { _, _ ->
+                flushed.countDown()
+                json(stateBody(bots = listOf(bot("bot-1", "Caught up")), cursor = 2, revision = 2))
+            }
+            repo.onChangeFrame(LiveFrame.Change(cursor = 2, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 2))
+            repo.setForeground(false)
+            assertTrue(!flushed.await(120, TimeUnit.MILLISECONDS))
+            repo.setForeground(true)
+            assertTrue(flushed.await(2, TimeUnit.SECONDS))
+            await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "Caught up" }
+            assertEquals(1, fixture.stateCalls.get())
+        } finally {
+            repo.close()
+        }
     }
 }

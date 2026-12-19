@@ -138,7 +138,6 @@ export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, m
   // without words they stand on their own
   const plain = parts.length === 0 || isPlainUserMessageParts(parts);
   return <>
-    {hasMedia ? <MessageImages images={images} fitImage messageKey={messageKey}/> : null}
     {bodyText ? (
       <div className="cli-bubble" data-media={hasMedia ? true : undefined} data-selectable={toggle ? "" : undefined}
         tabIndex={toggle ? 0 : undefined} role={toggle ? "button" : undefined} aria-expanded={toggle && expanded}
@@ -172,6 +171,7 @@ export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, m
         )}
       </div>
     ) : null}
+    {hasMedia ? <MessageImages images={images} fitImage messageKey={messageKey}/> : null}
     {parsedAnn.annotations.length ? <SentAnnotationsPill annotations={parsedAnn.annotations}/> : null}
   </>;
 }

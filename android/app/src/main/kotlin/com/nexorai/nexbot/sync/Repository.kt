@@ -34,6 +34,7 @@ import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -117,17 +118,18 @@ class Repository(
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
-    private var client: CoreClient? = null
+    @Volatile private var client: CoreClient? = null
     private var streamJob: Job? = null
     private var pollJob: Job? = null
     private var reloadJob: Job? = null
     private var backgroundJob: Job? = null
     private var started = false
-    private var foreground = true
+    @Volatile private var foreground = true
     private var refreshInFlight = false
     private var refreshCeiling = 0L
     private var cursor: String? = null
-    private var loadedSync: SyncState? = null
+    @Volatile private var loadedSync: SyncState? = null
+    private val syncLock = Any()
     private data class History(val messages: List<MessageRow>, val hasMore: Boolean)
     private val localHistory = LinkedHashMap<String, History>()
 
@@ -141,10 +143,25 @@ class Repository(
     }
 
     private var selectedSeq = 0L
-    private var lastSnapshotAt = 0L
+    private var lastSnapshotAt: Long? = null
     private var lastStreamFrameAt: Long? = null
-    private var nativeChatVisible = false
+    @Volatile private var nativeChatVisible = false
     private var snapshotWanted = false
+    private var snapshotUrgent = false
+    private var snapshotImmediate = false
+    private var snapshotDemandSeq = 0L
+    private var snapshotFailureCount = 0
+    private var snapshotRetryAt = 0L
+    private var syncGeneration = 0L
+    private var scheduleToken = 0L
+    private var pendingRevision: Long? = null
+    private var pendingCursor: Long? = null
+    private var reloadInFlight = false
+    private var reloadInFlightImmediate = false
+    private var reloadInFlightGen = 0L
+    private var reloadToken = 0L
+    private var reloadScheduledAt = Long.MAX_VALUE
+    private var reloadScheduledUrgent = false
     private var pendingBotId: String? = null
     private var pendingSend: Pair<Pair<String, String>, String>? = null
 
@@ -513,6 +530,7 @@ class Repository(
     }
 
     private suspend fun enterReady() {
+        synchronized(syncLock) { syncGeneration++ }
         _state.update { it.copy(connected = false, error = null) }
         if (foreground) {
             reload(forceSnapshot = true)
@@ -537,6 +555,7 @@ class Repository(
         localHistory.clear()
         cursor = null
         selectedSeq = 0
+        synchronized(syncLock) { syncGeneration++ }
         _state.value = UiState(phase = Phase.Login, connection = connection, notice = message)
         synchronized(store) { store.clear() }
         onSessionEnd()
@@ -745,7 +764,7 @@ class Repository(
     }
 
     fun retry() {
-        scope.launch { reload(forceSnapshot = true) }
+        requestReload(forceSnapshot = true, immediate = true)
     }
 
     fun setForeground(value: Boolean) {
@@ -754,10 +773,21 @@ class Repository(
             backgroundJob?.cancel()
             if (_state.value.phase == Phase.Ready) {
                 if (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true) startStream()
+                val hasPendingSnapshot = synchronized(syncLock) { snapshotWanted }
+                if (hasPendingSnapshot) requestReload(forceSnapshot = true, immediate = true)
             }
             if (_state.value.phase == Phase.Login) resumeLogin()
             return
         }
+        val pendingToPause = synchronized(syncLock) {
+            if (!reloadInFlight && !snapshotUrgent && reloadJob?.isActive == true) {
+                scheduleToken++
+                reloadScheduledAt = Long.MAX_VALUE
+                reloadScheduledUrgent = false
+                reloadJob.also { reloadJob = null }
+            } else null
+        }
+        pendingToPause?.cancel()
         backgroundJob?.cancel()
         backgroundJob = scope.launch {
             delay(backgroundGraceMs)
@@ -774,34 +804,254 @@ class Repository(
 
     // ---- data flow -------------------------------------------------------
 
-    private fun requestReload(forceSnapshot: Boolean = false) {
-        if (forceSnapshot) snapshotWanted = true
-        if (reloadJob?.isActive == true) return
-        reloadJob = scope.launch {
-            delay(tailDelayMs)
-            reload()
-        }
+    private fun hasActiveSnapshotWorkLocked(): Boolean =
+        reloadInFlight || reloadJob?.isActive == true
+
+    private fun isVersionLoadedLocked(cursor: Long?, revision: Long?): Boolean {
+        val current = loadedSync ?: return false
+        val currentCursor = current.cursor
+        if (cursor != null && currentCursor < cursor) return false
+        val currentRevision = current.revision
+        if (revision != null && (currentRevision == null || currentRevision < revision)) return false
+        return true
     }
 
-    private suspend fun reload(forceSnapshot: Boolean = false) {
+    private fun recordSnapshotFailureLocked(startedDemand: Long): Boolean {
+        snapshotWanted = true
+        if (snapshotDemandSeq == startedDemand) {
+            pendingCursor = null
+            pendingRevision = null
+        }
+        val attempt = snapshotFailureCount++
+        val delayMs = SyncPolicy.backoffMs(attempt)
+        val now = clock()
+        snapshotRetryAt = if (delayMs >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + delayMs
+        return foreground || snapshotUrgent
+    }
+
+    private fun computeReloadDelayLocked(now: Long, urgent: Boolean, immediate: Boolean): Long {
+        if (immediate) return 0L
+        if (urgent) return tailDelayMs
+        val backoffRemaining = if (snapshotRetryAt > 0L) (snapshotRetryAt - now).coerceAtLeast(0L) else 0L
+        if (nativeChatVisible) return maxOf(tailDelayMs, backoffRemaining)
+        val last = lastSnapshotAt ?: return maxOf(tailDelayMs, backoffRemaining)
+        val elapsed = (now - last).coerceAtLeast(0L)
+        val throttleRemaining = (snapshotMinIntervalMs - elapsed).coerceAtLeast(0L)
+        return maxOf(tailDelayMs, throttleRemaining, backoffRemaining)
+    }
+
+    private fun createScheduledReloadLocked(now: Long, delayMs: Long, urgent: Boolean, immediate: Boolean): Job {
+        val expectedToken = ++scheduleToken
+        reloadScheduledAt = if (delayMs >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + delayMs
+        reloadScheduledUrgent = urgent || immediate
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            if (delayMs > 0L) delay(delayMs)
+            reload(
+                forceSnapshot = urgent,
+                forceImmediate = immediate,
+                fromScheduler = true,
+                expectedScheduleToken = expectedToken,
+            )
+        }
+        reloadJob = job
+        return job
+    }
+
+    private fun schedulePendingReload() {
+        var jobToCancel: Job? = null
+        var jobToStart: Job? = null
+        synchronized(syncLock) {
+            if (!snapshotWanted) return
+            val urgent = snapshotUrgent
+            val immediate = snapshotImmediate
+            if (!foreground && !urgent) return
+            if (reloadInFlight) {
+                val active = reloadJob
+                if (immediate && active != null && (!reloadInFlightImmediate || reloadInFlightGen != syncGeneration)) {
+                    scheduleToken++
+                    jobToCancel = active
+                    reloadJob = null
+                    reloadToken++
+                    reloadInFlight = false
+                    reloadInFlightImmediate = false
+                    reloadInFlightGen = 0L
+                    reloadScheduledAt = Long.MAX_VALUE
+                    reloadScheduledUrgent = false
+                } else {
+                    return
+                }
+            }
+            val now = clock()
+            val delayMs = computeReloadDelayLocked(now, urgent, immediate)
+            val targetAt = if (delayMs >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + delayMs
+            val active = reloadJob
+            if (active?.isActive == true) {
+                val replaces = (immediate && !reloadScheduledUrgent) || targetAt < reloadScheduledAt
+                if (!replaces) return
+                scheduleToken++
+                jobToCancel = active
+                reloadJob = null
+            }
+            jobToStart = createScheduledReloadLocked(now, delayMs, urgent, immediate)
+        }
+        jobToCancel?.cancel()
+        jobToStart?.start()
+    }
+
+    private fun requestReload(
+        forceSnapshot: Boolean = false,
+        immediate: Boolean = false,
+        changeCursor: Long? = null,
+        changeRevision: Long? = null,
+    ) {
+        val shouldSchedule = synchronized(syncLock) {
+            val isRoutineChange = !forceSnapshot && !immediate && (changeCursor != null || changeRevision != null)
+            val samePending = changeCursor == pendingCursor && changeRevision == pendingRevision
+            if (isRoutineChange && snapshotWanted && samePending &&
+                (hasActiveSnapshotWorkLocked() || isVersionLoadedLocked(changeCursor, changeRevision))
+            ) {
+                false
+            } else {
+                if (forceSnapshot || immediate || isRoutineChange) {
+                    snapshotWanted = true
+                    snapshotDemandSeq++
+                }
+                if (forceSnapshot || immediate) {
+                    snapshotUrgent = true
+                    snapshotFailureCount = 0
+                    snapshotRetryAt = 0L
+                }
+                if (immediate) snapshotImmediate = true
+                if (changeCursor != null) {
+                    pendingCursor = maxOf(pendingCursor ?: Long.MIN_VALUE, changeCursor)
+                }
+                if (changeRevision != null) {
+                    pendingRevision = maxOf(pendingRevision ?: Long.MIN_VALUE, changeRevision)
+                }
+                true
+            }
+        }
+        if (shouldSchedule) schedulePendingReload()
+    }
+
+    private suspend fun reload(
+        forceSnapshot: Boolean = false,
+        forceImmediate: Boolean = false,
+        fromScheduler: Boolean = false,
+        expectedScheduleToken: Long = 0L,
+    ) {
         val core = client ?: return
-        val snapshotDue = forceSnapshot || snapshotWanted || lastSnapshotAt == 0L ||
-            clock() - lastSnapshotAt >= snapshotMinIntervalMs
-        if (snapshotDue) {
+        var jobToCancel: Job? = null
+        var deferJobToStart: Job? = null
+        var shouldFetch = false
+        var startedDemand = 0L
+        var startedGen = 0L
+        var myToken = 0L
+        var staleScheduler = false
+        synchronized(syncLock) {
+            if (fromScheduler && expectedScheduleToken != scheduleToken) {
+                staleScheduler = true
+                return@synchronized
+            }
+            if (fromScheduler) {
+                reloadScheduledAt = Long.MAX_VALUE
+                reloadScheduledUrgent = false
+            }
+            val now = clock()
+            val claimUrgent = forceSnapshot || snapshotUrgent
+            val claimImmediate = forceImmediate || snapshotImmediate
+            val last = lastSnapshotAt
+            val retryRemaining = if (snapshotRetryAt > 0L) (snapshotRetryAt - now).coerceAtLeast(0L) else 0L
+            val throttleRemaining = if (!nativeChatVisible && last != null) {
+                (snapshotMinIntervalMs - (now - last).coerceAtLeast(0L)).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val remaining = maxOf(throttleRemaining, retryRemaining)
+            val intervalElapsed = last == null || throttleRemaining == 0L
+            val wanted = claimUrgent || snapshotWanted || intervalElapsed
+            if (!wanted || (!claimUrgent && !nativeChatVisible && !foreground)) {
+                shouldFetch = false
+            } else if (!claimUrgent && remaining > 0L) {
+                if (fromScheduler) reloadJob = null
+                deferJobToStart = createScheduledReloadLocked(now, remaining, urgent = false, immediate = false)
+                shouldFetch = false
+            } else {
+                if (!fromScheduler && !reloadInFlight) {
+                    scheduleToken++
+                    jobToCancel = reloadJob
+                    reloadJob = null
+                    reloadScheduledAt = Long.MAX_VALUE
+                    reloadScheduledUrgent = false
+                }
+                myToken = ++reloadToken
+                reloadInFlight = true
+                reloadInFlightImmediate = claimImmediate
+                reloadInFlightGen = syncGeneration
+                startedDemand = snapshotDemandSeq
+                startedGen = syncGeneration
+                // Consume urgency for the claimed run so in-flight routine changes stay throttled.
+                snapshotUrgent = false
+                snapshotImmediate = false
+                snapshotRetryAt = 0L
+                shouldFetch = true
+            }
+        }
+        if (staleScheduler) return
+        jobToCancel?.cancel()
+        deferJobToStart?.start()
+        if (shouldFetch) {
+            var forceRescheduleAfter = false
             try {
                 val snapshot = core.workspaceStatus()
-                if (client !== core) return
-                applyState(snapshot)
-                lastSnapshotAt = clock()
-                snapshotWanted = false
+                val outcome = commitSnapshot(core, snapshot, startedGen, startedDemand)
+                if (outcome.replaced) {
+                    if (client === core) forceRescheduleAfter = true
+                    return
+                }
+                if (outcome.applied) {
+                    outcome.connectionToSave?.let { saved ->
+                        scope.launch(Dispatchers.IO) { store.save(saved) }
+                    }
+                    if (outcome.invalid) {
+                        requestReload(forceSnapshot = true)
+                    }
+                    announce(outcome.previousState, outcome.nextState)
+                } else if (outcome.stale) {
+                    forceRescheduleAfter = synchronized(syncLock) {
+                        if (client === core) recordSnapshotFailureLocked(startedDemand) else false
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: CoreException) {
                 if (failure.status == 401) {
                     expire(_state.value.connection, "登录已过期，请重新登录")
                     return
                 }
                 markLost(failure.message)
+                forceRescheduleAfter = synchronized(syncLock) {
+                    if (client === core) recordSnapshotFailureLocked(startedDemand) else false
+                }
             } catch (failure: Exception) {
                 markLost(failure.message)
+                forceRescheduleAfter = synchronized(syncLock) {
+                    if (client === core) recordSnapshotFailureLocked(startedDemand) else false
+                }
+            } finally {
+                val shouldScheduleFollowUp = synchronized(syncLock) {
+                    if (reloadToken == myToken) {
+                        reloadInFlight = false
+                        reloadInFlightImmediate = false
+                        reloadInFlightGen = 0L
+                        if (fromScheduler && expectedScheduleToken == scheduleToken) reloadJob = null
+                        val hasNewDemand = snapshotDemandSeq != startedDemand && (foreground || snapshotUrgent)
+                        (forceRescheduleAfter || hasNewDemand) && client === core && snapshotWanted
+                    } else {
+                        false
+                    }
+                }
+                if (shouldScheduleFollowUp) schedulePendingReload()
             }
         }
         val botId = _state.value.selectedBotId ?: return
@@ -820,6 +1070,8 @@ class Repository(
             }
             if (after == 0L && selectedSeq != 0L) return
             applyFeed(feed, replace = after == 0L)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: CoreException) {
             if (failure.status == 401) {
                 expire(_state.value.connection, "登录已过期，请重新登录")
@@ -831,19 +1083,64 @@ class Repository(
         }
     }
 
-    private fun applyState(next: CoreState) {
-        val previous = _state.value
+    private class SnapshotOutcome(
+        val applied: Boolean,
+        val replaced: Boolean = false,
+        val stale: Boolean = false,
+        val invalid: Boolean = false,
+        val previousState: UiState = UiState(),
+        val nextState: UiState = UiState(),
+        val connectionToSave: StoredConnection? = null,
+    )
+
+    private fun isStaleSync(candidate: SyncState, current: SyncState): Boolean {
+        val candidateCursor = candidate.cursor
+        val currentCursor = current.cursor
+        if (candidateCursor < currentCursor) return true
+        val candidateRevision = candidate.revision
+        val currentRevision = current.revision
+        return candidateCursor == currentCursor &&
+            candidateRevision != null &&
+            currentRevision != null &&
+            candidateRevision < currentRevision
+    }
+
+    private fun commitSnapshot(
+        expectedClient: CoreClient,
+        next: CoreState,
+        startedGen: Long,
+        startedDemand: Long,
+    ): SnapshotOutcome = synchronized(syncLock) {
+        if (client !== expectedClient || startedGen != syncGeneration) {
+            return@synchronized SnapshotOutcome(applied = false, replaced = true)
+        }
         val previousSync = loadedSync
         val invalid = previousSync != null && (
             previousSync.coreId != next.sync.coreId ||
                 previousSync.bootId != next.sync.bootId ||
                 previousSync.privacyEpoch != next.sync.privacyEpoch
             )
+        if (!invalid && previousSync != null && isStaleSync(next.sync, previousSync)) {
+            return@synchronized SnapshotOutcome(applied = false, stale = true)
+        }
+        val previous = _state.value
         loadedSync = next.sync
+        lastSnapshotAt = clock()
+        snapshotFailureCount = 0
+        snapshotRetryAt = 0L
+        if (invalid) {
+            localHistory.clear()
+            selectedSeq = 0
+        }
+        if (snapshotDemandSeq == startedDemand) {
+            snapshotWanted = false
+            pendingCursor = null
+            pendingRevision = null
+        }
+        var connectionToSave: StoredConnection? = null
         val connection = previous.connection?.let { saved ->
-            if (saved.workspaceCoreId == next.sync.coreId) saved else saved.copy(workspaceCoreId = next.sync.coreId).also {
-                scope.launch(Dispatchers.IO) { store.save(it) }
-            }
+            if (saved.workspaceCoreId == next.sync.coreId) saved
+            else saved.copy(workspaceCoreId = next.sync.coreId).also { connectionToSave = it }
         }
         _state.update {
             it.copy(
@@ -858,12 +1155,13 @@ class Repository(
                 hasMore = if (invalid) false else it.hasMore,
             )
         }
-        if (invalid) {
-            localHistory.clear()
-            selectedSeq = 0
-            requestReload(forceSnapshot = true)
-        }
-        announce(previous, _state.value)
+        SnapshotOutcome(
+            applied = true,
+            invalid = invalid,
+            previousState = previous,
+            nextState = _state.value,
+            connectionToSave = connectionToSave,
+        )
     }
 
     private fun matchesHistory(feed: MessageFeed): Boolean {
@@ -921,6 +1219,49 @@ class Repository(
 
     private class StreamStopped : Exception()
 
+    internal fun onChangeFrame(frame: LiveFrame.Change) {
+        cursor = frame.cursor.toString()
+        var needsInvalidation = false
+        var needsReset = false
+        var shouldReload = false
+        var shouldMarkConnected = false
+        synchronized(syncLock) {
+            val currentSync = loadedSync
+            needsReset = SyncPolicy.needsSnapshot(frame, currentSync)
+            needsInvalidation = frame.reset || (currentSync != null && needsReset)
+            if (needsReset) {
+                loadedSync = null
+                localHistory.clear()
+                selectedSeq = 0
+                pendingCursor = null
+                pendingRevision = null
+                if (needsInvalidation) {
+                    syncGeneration++
+                    snapshotFailureCount = 0
+                    snapshotRetryAt = 0L
+                }
+                _state.update {
+                    it.copy(messages = emptyList(), streaming = emptyList(), hasMore = false)
+                }
+            }
+            shouldReload = needsInvalidation || needsReset ||
+                frame.revision == null || frame.revision != currentSync?.revision || frame.cursor != currentSync?.cursor
+            shouldMarkConnected = !shouldReload && !_state.value.connected
+        }
+        if (needsInvalidation) {
+            requestReload(forceSnapshot = true, immediate = true)
+        } else if (shouldReload) {
+            val shouldThrottle = !nativeChatVisible && !needsReset
+            requestReload(
+                forceSnapshot = !shouldThrottle,
+                changeCursor = frame.cursor,
+                changeRevision = frame.revision,
+            )
+        } else if (shouldMarkConnected) {
+            _state.update { it.copy(connected = true, error = null) }
+        }
+    }
+
     private fun startStream() {
         val core = client ?: return
         streamJob?.cancel()
@@ -935,20 +1276,7 @@ class Repository(
                         when (frame) {
                             is LiveFrame.Change -> {
                                 attempt = 0
-                                cursor = frame.cursor.toString()
-                                if (SyncPolicy.needsSnapshot(frame, loadedSync)) {
-                                    loadedSync = null
-                                    localHistory.clear()
-                                    selectedSeq = 0
-                                    _state.update {
-                                        it.copy(messages = emptyList(), streaming = emptyList(), hasMore = false)
-                                    }
-                                }
-                                if (frame.revision == null || frame.revision != loadedSync?.revision || frame.cursor != loadedSync?.cursor) {
-                                    requestReload(forceSnapshot = true)
-                                } else if (!_state.value.connected) {
-                                    _state.update { it.copy(connected = true, error = null) }
-                                }
+                                onChangeFrame(frame)
                             }
 
                             LiveFrame.Revoked -> throw StreamStopped()
@@ -1034,9 +1362,27 @@ class Repository(
     }
 
     private fun stopLive() {
+        val reloadToCancel = synchronized(syncLock) {
+            scheduleToken++
+            reloadToken++
+            reloadInFlight = false
+            reloadInFlightImmediate = false
+            reloadInFlightGen = 0L
+            snapshotWanted = false
+            snapshotUrgent = false
+            snapshotImmediate = false
+            snapshotFailureCount = 0
+            snapshotRetryAt = 0L
+            pendingCursor = null
+            pendingRevision = null
+            lastSnapshotAt = null
+            reloadScheduledAt = Long.MAX_VALUE
+            reloadScheduledUrgent = false
+            reloadJob.also { reloadJob = null }
+        }
         streamJob?.cancel()
         pollJob?.cancel()
-        reloadJob?.cancel()
+        reloadToCancel?.cancel()
         backgroundJob?.cancel()
         streamJob = null
         nativeChatVisible = false
@@ -1044,7 +1390,6 @@ class Repository(
         refreshInFlight = false
         refreshCeiling = 0L
         pollJob = null
-        reloadJob = null
         backgroundJob = null
     }
 

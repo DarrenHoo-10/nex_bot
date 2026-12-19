@@ -25,6 +25,8 @@ targetTemplates:
       - path: ../Shared/StaticHTMLMessage.swift
       - path: ../Shared/HTMLPreviewMessage.swift
       - path: ../Shared/AgentAvatar.swift
+      - path: ../Shared/UserAvatar.swift
+      - path: ../Shared/ChatAnimatedImage.swift
       - path: ../Shared/PlushAvatarBody.swift
       - path: ../../../public/companions
         type: folder

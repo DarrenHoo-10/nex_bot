@@ -342,19 +342,21 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
           ) : null}
           <h2>用量统计</h2>
         </div>
-        <nav className="na-stats-tabs" role="tablist" aria-label="统计分类">
-          {STATS_TABS.map(({ id: key, label, short, icon: Icon }, index) => (
-            <button key={key} id={`${id}-${key}`} type="button" role="tab" aria-selected={tab === key}
-              aria-controls={`${id}-panel`} aria-label={label} tabIndex={tab === key ? 0 : -1}
-              onClick={() => selectTab(key)} onKeyDown={(event) => handleTabKey(event, index)}>
-              <Icon size={14} aria-hidden="true"/>
-              <span className="na-stats-tab-full">{label}</span>
-              <span className="na-stats-tab-short" aria-hidden="true">{short}</span>
-            </button>
-          ))}
-        </nav>
-        <button type="button" className="icon-button na-stats-refresh" aria-label="刷新统计" title="刷新"
-          disabled={loading} onClick={refresh}><RefreshCw size={15} className={loading ? "spin" : undefined}/></button>
+        <div className="na-stats-tabbar">
+          <nav className="na-stats-tabs" role="tablist" aria-label="统计分类">
+            {STATS_TABS.map(({ id: key, label, short, icon: Icon }, index) => (
+              <button key={key} id={`${id}-${key}`} type="button" role="tab" aria-selected={tab === key}
+                aria-controls={`${id}-panel`} aria-label={label} tabIndex={tab === key ? 0 : -1}
+                onClick={() => selectTab(key)} onKeyDown={(event) => handleTabKey(event, index)}>
+                <Icon size={14} aria-hidden="true"/>
+                <span className="na-stats-tab-full">{label}</span>
+                <span className="na-stats-tab-short" aria-hidden="true">{short}</span>
+              </button>
+            ))}
+          </nav>
+          <button type="button" className="icon-button na-stats-refresh" aria-label="刷新统计" title="刷新"
+            disabled={loading} onClick={refresh}><RefreshCw size={15} className={loading ? "spin" : undefined}/></button>
+        </div>
         {tab !== "quotas" && <div className="na-stats-controls">
           <div className="na-stats-seg na-stats-range" role="group" aria-label="时间范围">
             {RANGES.map((item) => (

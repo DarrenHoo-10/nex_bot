@@ -4,8 +4,8 @@ import SwiftUI
 enum Theme {
     // MARK: - Tone Core Tokens
     #if os(iOS)
-    static let canvas = dynamic(light: 0xFFFFFF, dark: 0x161616)
-    static let inset = dynamic(light: 0xF3F3F1, dark: 0x222222)
+    static let canvas = dynamic(light: 0xF5F2EB, dark: 0x161616)
+    static let inset = dynamic(light: 0xECE8DE, dark: 0x222222)
     static let ink = dynamic(light: 0x0D0D0D, dark: 0xF2F2EF)
     static let onInk = dynamic(light: 0xFFFFFF, dark: 0x0D0D0D)
     #else
@@ -46,7 +46,7 @@ enum Theme {
     static let border = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.08, darkAlpha: 0.08)
     static let borderStrong = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.14, darkAlpha: 0.14)
     #if os(iOS)
-    static let sidebar = dynamic(light: 0xF7F7F6, dark: 0x0F0F0F)
+    static let sidebar = dynamic(light: 0xF5F2EB, dark: 0x0F0F0F)
     #else
     static let sidebar = dynamic(light: 0xF5F2EB, dark: 0x111110)
     #endif
@@ -58,7 +58,7 @@ enum Theme {
     static let identityAccent = ink
     static let brand = ink
     static let brandInk = ink
-    static let brandSoft = dynamic(light: 0xF0F0EE, dark: 0x262626)
+    static let brandSoft = dynamic(light: 0xECE8DE, dark: 0x262626)
     static let brandRing = dynamic(light: 0x0D0D0D, dark: 0xF2F2EF, lightAlpha: 0.25, darkAlpha: 0.4)
     #else
     static let identityAccent = dynamic(light: 0x3569E8, dark: 0x5586FF)
@@ -81,7 +81,7 @@ enum Theme {
     static let nexAgentCanvas = canvas
     static let nexAgentSurface = card
     static let nexAgentInset = inset
-    static let nexAgentSelected = dynamic(light: 0xECECEA, dark: 0x262626)
+    static let nexAgentSelected = dynamic(light: 0xE6E1D5, dark: 0x262626)
     static let nexAgentInk = ink
     static let nexAgentMuted = muted
     static let nexAgentBorder = border
@@ -190,7 +190,7 @@ extension UIColor {
 }
 #endif
 
-/// The NexBot companion mark (`nexbot-mark.svg`) or matching NexAgent companion mark (`nexagent-mark.svg`).
+/// NexBot uses the light and dark app artwork. NexAgent keeps its green mark.
 struct BrandMark: View {
     var size: CGFloat = 28
     var agent: Bool = false

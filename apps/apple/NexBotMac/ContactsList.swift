@@ -15,6 +15,7 @@ struct ContactsList: View {
     @Environment(ContactPreferences.self) private var preferences
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @FocusState private var searchFocused: Bool
+    @State private var editingAvatar = false
     @State private var botSearchOpen = false
     @State private var focusSearchOnOpen = false
     @State private var searchKeyboard = ConversationSearchKeyboard()
@@ -340,12 +341,11 @@ struct ContactsList: View {
 
     private var accountRow: some View {
         let userName = workspace.account?.displayName ?? "NexorAI 账号"
-        let initial = workspace.account?.initial ?? "N"
         let connected = workspace.connection == .connected
         return HStack(spacing: 4) {
             WorkspaceAccountTrigger(
                 userName: userName,
-                initial: initial,
+                workspace: workspace,
                 connected: connected,
                 compact: collapsed,
                 expanded: ui.accountMenuOpen
@@ -355,11 +355,12 @@ struct ContactsList: View {
             .popover(isPresented: Bindable(ui).accountMenuOpen, arrowEdge: collapsed ? .trailing : .top) {
                 AccountMenu(
                     userName: userName,
-                    initial: initial,
+                    workspace: workspace,
                     connected: connected,
                     appearanceRaw: $appearanceRaw,
                     agents: agents,
                     openSettings: { ui.openSettings() },
+                    editAvatar: { ui.accountMenuOpen = false; editingAvatar = true },
                     logout: {
                         ui.accountMenuOpen = false
                         ui.logoutConfirmOpen = true
@@ -372,6 +373,7 @@ struct ContactsList: View {
         }
         .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
         .padding(.top, 8)
+        .sheet(isPresented: $editingAvatar) { UserAvatarPicker(workspace: workspace) }
     }
 
     // MARK: Contacts
@@ -454,7 +456,7 @@ private struct SidebarModeSwitch: View {
             let count = badgeCount(for: mode)
             if compact {
                 ZStack {
-                    BrandMark(size: 16, agent: mode == .agent)
+                    PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
                 }
                 .frame(width: 34, height: 34)
                 .overlay(alignment: .topTrailing) {
@@ -470,7 +472,7 @@ private struct SidebarModeSwitch: View {
                 .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
             } else {
                 HStack(spacing: 6) {
-                    BrandMark(size: 16, agent: mode == .agent)
+                    PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
                     Text(mode.rawValue)
                         .font(Theme.font(13, weight: .medium))
                         .foregroundStyle(selected ? Theme.foreground : Theme.muted)
@@ -497,7 +499,7 @@ private struct SidebarModeSwitch: View {
 
 private struct WorkspaceAccountTrigger: View {
     let userName: String
-    let initial: String
+    let workspace: WorkspaceStore
     let connected: Bool
     let compact: Bool
     let expanded: Bool
@@ -508,7 +510,7 @@ private struct WorkspaceAccountTrigger: View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         Button(action: action) {
             HStack(spacing: 10) {
-                PersonAvatar(initial: initial, size: 28, online: connected)
+                UserAvatar(workspace: workspace, size: 28, connected: connected)
                 if !compact {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(userName)

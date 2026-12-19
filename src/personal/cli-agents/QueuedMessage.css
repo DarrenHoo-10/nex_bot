@@ -1,8 +1,10 @@
 /* Docked queue tray tucked directly above the NexAgent composer. */
 .na-composer-dock {
+  position: relative;
+  z-index: 10;
   flex: none;
   box-sizing: border-box;
-  width: min(940px, calc(100% - clamp(24px, 5vw, 80px)));
+  width: min(var(--chat-measure, 760px), calc(100% - clamp(24px, 5vw, 80px)));
   margin: 0 auto 20px;
   display: flex;
   flex-direction: column;
@@ -425,7 +427,7 @@
   justify-items: end;
   min-width: 0;
 }
-.na-queue-delivered > .message-media {
+.na-queue-delivered > .message-media:not(.message-media-queue) {
   justify-content: flex-end;
   max-width: 100%;
 }

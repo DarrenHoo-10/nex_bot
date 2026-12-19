@@ -64,7 +64,7 @@ public enum PolicyCatalog {
         "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete",
         "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer",
         "skill.list", "skill.read", "connector.list", "connector.tools", "connector.call",
-        "attachment.read", "image.models", "image.generate", "html.render", "web.fetch", "tool.search",
+        "attachment.read", "user.avatar", "image.models", "image.generate", "html.render", "web.fetch", "tool.search",
     ]
     /// Order of the web checkbox grid, with Chinese labels.
     public static let uiOrder: [PolicyAction] = [
@@ -87,6 +87,7 @@ public enum PolicyCatalog {
         .init(id: "agent.delegate", label: "联系同伴"),
         .init(id: "agent.create", label: "按指示招募新同伴"),
         .init(id: "agent.update", label: "按指示更新同伴资料"),
+        .init(id: "user.avatar", label: "按指示更换我的头像"),
         .init(id: "device.list", label: "查看已授权设备目录"),
         .init(id: "device.read", label: "读取已授权设备文件"),
         .init(id: "device.exec", label: "执行设备终端命令"),
@@ -136,6 +137,52 @@ public enum MemoryLabels {
     public static func forgetStatus(_ status: String) -> String {
         status == "completed" ? "遗忘已完成" : "原文已清理，正在清理引擎派生记忆。完成前旧 bank 不可读取。"
     }
+}
+
+public enum UserAvatarPreset: String, CaseIterable, Sendable {
+    case shades, cap, hoops, beanie, breeze, beat
+
+    public var name: String {
+        switch self {
+        case .shades: "墨镜"
+        case .cap: "蓝帽"
+        case .hoops: "金环"
+        case .beanie: "红帽"
+        case .breeze: "晚风"
+        case .beat: "节拍"
+        }
+    }
+}
+
+public enum UserAvatarChoice: Codable, Hashable, Sendable {
+    case preset(UserAvatarPreset)
+    case custom(String)
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        let kind = try c.decode(String.self, forKey: .init("kind"))
+        let id = try c.decode(String.self, forKey: .init("id"))
+        if kind == "preset", let avatar = UserAvatarPreset(rawValue: id) { self = .preset(avatar) }
+        else if kind == "custom", CoreClient.isValidCustomAvatarID(id) { self = .custom(id) }
+        else { throw DecodingError.dataCorruptedError(forKey: .init("id"), in: c, debugDescription: "头像配置无效") }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        switch self {
+        case .preset(let avatar):
+            try c.encode("preset", forKey: .init("kind"))
+            try c.encode(avatar.rawValue, forKey: .init("id"))
+        case .custom(let id):
+            try c.encode("custom", forKey: .init("kind"))
+            try c.encode(id, forKey: .init("id"))
+        }
+    }
+}
+
+public struct UserAvatarPreference: Codable, Hashable, Sendable {
+    public var appearance: UserAvatarChoice
+    public let version: Int
 }
 
 /// Built-in avatar IDs in the same order as shared/personal-appearance.ts.

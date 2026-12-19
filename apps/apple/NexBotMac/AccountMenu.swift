@@ -4,12 +4,13 @@ import NexClientKit
 /// Account popover opened from the bottom of the Mac sidebar (plan §5, `WorkspaceAccount.tsx`).
 struct AccountMenu: View {
     let userName: String
-    let initial: String
+    let workspace: WorkspaceStore
     let connected: Bool
     @Binding var appearanceRaw: String
     let agents: CliAgentsModel
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     let openSettings: () -> Void
+    let editAvatar: () -> Void
     let logout: () -> Void
 
     private var currentAppearance: AppAppearance {
@@ -19,7 +20,16 @@ struct AccountMenu: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 12) {
-                PersonAvatar(initial: initial, size: 38, online: false)
+                if workspace.state?.userAvatar != nil {
+                    Button(action: editAvatar) {
+                        UserAvatar(workspace: workspace, size: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .help("更换头像")
+                    .accessibilityLabel("更换头像")
+                } else {
+                    UserAvatar(workspace: workspace, size: 38)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(userName)
                         .font(Theme.font(14, weight: .semibold))

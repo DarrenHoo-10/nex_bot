@@ -2,12 +2,22 @@ import type { State } from "./api";
 
 type Row = { key: string; scope: string; size: number; used: number; value: unknown };
 type Write = { scope: string; key: string; value: unknown };
+type ScheduledHandle =
+  | { kind: "idle"; id: number }
+  | { kind: "timeout"; id: ReturnType<typeof setTimeout> }
+  | { kind: "urgent" };
 const maxPreviewEntry = 2 * 1024 * 1024;
 const maxNexAgentSessions = 200;
 const maxQueued = 48;
 const readTimeoutMs = 400;
 const touchIntervalMs = 60_000;
+const evictEveryWrites = 8;
+const evictIntervalMs = 15_000;
+const evictTrailingDelayMs = 5_000;
+const idleWriteTimeoutMs = 1_500;
+const fallbackWriteDelayMs = 250;
 const lastScopeStorageKey = "nexbot.cacheScope.v1";
+const dirtyEvictStorageKey = "nexbot.cacheEvictDirty.v1";
 // IndexedDB writes are deferred and can be unavailable during the handoff to the server echo.
 const sentPreviews = new Map<string, Blob>();
 const protectedSessions = new Set<string>();
@@ -15,10 +25,17 @@ const pendingTouches = new Set<string>();
 const lastTouchMs = new Map<string, number>();
 let store: Promise<IDBDatabase | undefined> | undefined;
 let active: string | undefined;
-let timer: ReturnType<typeof setTimeout> | undefined;
+let generation = 0;
+let scheduled: ScheduledHandle | undefined;
+let evictTimer: ReturnType<typeof setTimeout> | undefined;
 let writing = false;
 let queue: Write[] = [];
+let inFlightWrite: Write | undefined;
 let cleanup = false;
+let needsEvict = false;
+let evictRequested = false;
+let agentWritesSinceEvict = 0;
+let lastEvictAt = 0;
 
 function database() {
   if (typeof indexedDB === "undefined") return Promise.resolve(undefined);
@@ -72,28 +89,86 @@ function estimateSize(value: unknown): number {
   return size;
 }
 
-function batch(db: IDBDatabase, write: Write | undefined, purge: boolean, touches: string[] = []) {
-  return new Promise<void>((resolve) => {
+function isAgentFullKey(fullKey: string): boolean {
+  const parsed = parseFullKey(fullKey);
+  return Boolean(parsed && nexAgentSessionId(parsed[1]));
+}
+
+function readDirtyEvictFlag(scope: string): boolean {
+  try { return typeof window !== "undefined" && window.localStorage.getItem(dirtyEvictStorageKey) === scope; }
+  catch { return false; }
+}
+
+function writeDirtyEvictFlag(scope: string | undefined) {
+  try {
+    if (typeof window === "undefined") return;
+    if (scope) window.localStorage.setItem(dirtyEvictStorageKey, scope);
+    else window.localStorage.removeItem(dirtyEvictStorageKey);
+  } catch { /* ignore unavailable storage */ }
+}
+
+function cancelScheduled() {
+  if (!scheduled) return;
+  if (scheduled.kind === "idle" && typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+    window.cancelIdleCallback(scheduled.id);
+  } else if (scheduled.kind === "timeout") {
+    clearTimeout(scheduled.id);
+  }
+  scheduled = undefined;
+}
+
+function clearEvictTimer() {
+  if (evictTimer === undefined) return;
+  clearTimeout(evictTimer);
+  evictTimer = undefined;
+}
+
+function scheduleTrailingEvict(expectedGen: number) {
+  if (!needsEvict || evictTimer !== undefined || !active) return;
+  evictTimer = setTimeout(() => {
+    evictTimer = undefined;
+    if (expectedGen !== generation || !needsEvict || !active) return;
+    evictRequested = true;
+    schedule();
+  }, evictTrailingDelayMs);
+}
+
+function batch(
+  db: IDBDatabase,
+  write: Write | undefined,
+  purge: boolean,
+  touches: string[] = [],
+  evict = false,
+  expectedGen = generation,
+): Promise<{ evictDone: boolean }> {
+  return new Promise((resolve) => {
+    if (expectedGen !== generation) { resolve({ evictDone: false }); return; }
     const transaction = db.transaction(["records", "sizes"], "readwrite");
     const records = transaction.objectStore("records");
     const sizes = transaction.objectStore("sizes");
-    transaction.oncomplete = transaction.onabort = transaction.onerror = () => resolve();
+    let evictDone = false;
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve({ evictDone: ok && evictDone });
+    };
+    transaction.oncomplete = () => finish(true);
+    transaction.onabort = transaction.onerror = () => finish(false);
     const discard = (key: string) => { records.delete(key); sizes.delete(key); };
     const now = Date.now();
-    let wroteAgent = false;
-    if (write && write.scope === active) {
+    if (write && write.scope === active && expectedGen === generation) {
       const { key, scope, value } = write;
       const meta = { key, scope, size: estimateSize(value), used: now };
       records.put({ ...meta, value });
       sizes.put(meta);
-      const parsed = parseFullKey(key);
-      if (parsed && nexAgentSessionId(parsed[1])) wroteAgent = true;
     }
     const touchSet = new Set(touches);
-    if (touchSet.size && active) {
+    if (touchSet.size && active && expectedGen === generation) {
       for (const fullKey of touchSet) {
         const req = sizes.get(fullKey);
         req.onsuccess = () => {
+          if (expectedGen !== generation) return;
           const row = req.result as Omit<Row, "value"> | undefined;
           if (row && row.scope === active && now - row.used >= touchIntervalMs) {
             sizes.put({ ...row, used: now });
@@ -101,13 +176,14 @@ function batch(db: IDBDatabase, write: Write | undefined, purge: boolean, touche
         };
       }
     }
-    if (!purge && !wroteAgent) return;
+    if (!purge && !evict) return;
     const scan = sizes.getAll();
     scan.onsuccess = () => {
+      if (expectedGen !== generation) return;
       const sessions = new Map<string, { lastUsed: number; keys: string[] }>();
       for (const row of scan.result as Omit<Row, "value">[]) {
         if (purge && row.scope !== active) { discard(row.key); continue; }
-        if (!wroteAgent || row.scope !== active) continue;
+        if (!evict || row.scope !== active) continue;
         const parsed = parseFullKey(row.key);
         const sessionId = parsed ? nexAgentSessionId(parsed[1]) : undefined;
         if (!sessionId) continue;
@@ -120,35 +196,131 @@ function batch(db: IDBDatabase, write: Write | undefined, purge: boolean, touche
           sessions.set(sessionId, { lastUsed: used, keys: [row.key] });
         }
       }
-      if (sessions.size <= maxNexAgentSessions) return;
-      const ranked = [...sessions.entries()].sort(([idA, a], [idB, b]) => {
-        const hotA = protectedSessions.has(idA) ? 1 : 0;
-        const hotB = protectedSessions.has(idB) ? 1 : 0;
-        return hotA !== hotB ? hotB - hotA : b.lastUsed - a.lastUsed;
-      });
-      for (const [, entry] of ranked.slice(maxNexAgentSessions)) {
-        for (const key of entry.keys) discard(key);
+      if (evict) {
+        if (sessions.size > maxNexAgentSessions) {
+          const ranked = [...sessions.entries()].sort(([idA, a], [idB, b]) => {
+            const hotA = protectedSessions.has(idA) ? 1 : 0;
+            const hotB = protectedSessions.has(idB) ? 1 : 0;
+            return hotA !== hotB ? hotB - hotA : b.lastUsed - a.lastUsed;
+          });
+          for (const [, entry] of ranked.slice(maxNexAgentSessions)) {
+            for (const key of entry.keys) discard(key);
+          }
+        }
+        evictDone = true;
       }
     };
   });
 }
 
+function runScheduled(expectedGen: number) {
+  if (expectedGen !== generation || writing) return;
+  scheduled = undefined;
+  writing = true;
+  void (async () => {
+    const db = await database();
+    if (expectedGen !== generation) return;
+    const purge = cleanup;
+    cleanup = false;
+    // Keep invalidation flushes urgent; defer regular queued writes to the next idle turn.
+    const write = purge ? undefined : queue.shift();
+    if (write && isAgentFullKey(write.key)) {
+      if (!needsEvict) {
+        needsEvict = true;
+        writeDirtyEvictFlag(active);
+      }
+      agentWritesSinceEvict++;
+    }
+    const touches = purge ? [] : [...pendingTouches];
+    if (!purge) pendingTouches.clear();
+    const now = Date.now();
+    const evictDue = needsEvict && Boolean(active) && (
+      purge ||
+      evictRequested ||
+      agentWritesSinceEvict >= evictEveryWrites ||
+      (lastEvictAt > 0 && now - lastEvictAt >= evictIntervalMs)
+    );
+    if (evictDue) {
+      evictRequested = false;
+      clearEvictTimer();
+    }
+    if (!db) {
+      if (expectedGen === generation) {
+        needsEvict = false;
+        evictRequested = false;
+        agentWritesSinceEvict = 0;
+        clearEvictTimer();
+        writeDirtyEvictFlag(undefined);
+      }
+      return;
+    }
+    if (!write && !purge && !touches.length && !evictDue) return;
+    inFlightWrite = write;
+    try {
+      const result = await batch(db, write, purge, touches, evictDue, expectedGen);
+      if (expectedGen !== generation) return;
+      if (evictDue && result.evictDone) {
+        needsEvict = false;
+        agentWritesSinceEvict = 0;
+        lastEvictAt = Date.now();
+        clearEvictTimer();
+        writeDirtyEvictFlag(undefined);
+      } else if (evictDue) {
+        lastEvictAt = Date.now();
+      } else if (needsEvict) {
+        scheduleTrailingEvict(expectedGen);
+      }
+    } finally {
+      if (inFlightWrite === write) inFlightWrite = undefined;
+    }
+  })().catch(() => {}).finally(() => { writing = false; schedule(); });
+}
+
 function schedule() {
-  if (timer !== undefined || writing || (!cleanup && !queue.length && !pendingTouches.size)) return;
-  // This runs after rendering and never participates in the login or fetch promise.
-  timer = setTimeout(() => {
-    timer = undefined;
-    writing = true;
-    void (async () => {
-      const db = await database();
-      const purge = cleanup;
-      cleanup = false;
-      const write = queue.shift();
-      const touches = [...pendingTouches];
-      pendingTouches.clear();
-      if (db) await batch(db, write, purge, touches);
-    })().catch(() => {}).finally(() => { writing = false; schedule(); });
-  }, 250);
+  if (writing || (!cleanup && !queue.length && !pendingTouches.size && !evictRequested)) return;
+  const expectedGen = generation;
+  if (cleanup) {
+    if (scheduled?.kind === "urgent") return;
+    cancelScheduled();
+    scheduled = { kind: "urgent" };
+    queueMicrotask(() => runScheduled(expectedGen));
+    return;
+  }
+  if (scheduled !== undefined) return;
+  // Normal writes run during browser idle time and never participate in the login or fetch promise.
+  if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+    scheduled = {
+      kind: "idle",
+      id: window.requestIdleCallback(() => runScheduled(expectedGen), { timeout: idleWriteTimeoutMs }),
+    };
+  } else {
+    scheduled = {
+      kind: "timeout",
+      id: setTimeout(() => runScheduled(expectedGen), fallbackWriteDelayMs),
+    };
+  }
+}
+
+function resetScope(nextScope: string | undefined, removeStoredScope: boolean) {
+  generation++;
+  cancelScheduled();
+  clearEvictTimer();
+  active = nextScope;
+  queue = [];
+  inFlightWrite = undefined;
+  sentPreviews.clear();
+  protectedSessions.clear();
+  pendingTouches.clear();
+  lastTouchMs.clear();
+  needsEvict = nextScope ? readDirtyEvictFlag(nextScope) : false;
+  evictRequested = false;
+  agentWritesSinceEvict = 0;
+  lastEvictAt = 0;
+  if (!needsEvict) writeDirtyEvictFlag(undefined);
+  if (removeStoredScope) {
+    try { window.localStorage.removeItem(lastScopeStorageKey); } catch { /* ignore */ }
+  }
+  cleanup = true;
 }
 
 /** Re-opens the last confirmed durable scope for cold-start preview before `state` arrives. */
@@ -161,6 +333,10 @@ export function restoreLocalCacheScope(sessionId: string | undefined): string | 
     const parsed = JSON.parse(saved) as unknown;
     if (Array.isArray(parsed) && parsed.length === 3 && parsed[0] === sessionId && typeof parsed[1] === "string" && parsed[1].length > 0 && Number.isSafeInteger(parsed[2])) {
       active = saved;
+      if (readDirtyEvictFlag(saved)) {
+        needsEvict = true;
+        scheduleTrailingEvict(generation);
+      }
       return saved;
     }
   } catch { /* ignore unavailable storage */ }
@@ -172,13 +348,8 @@ export function authorizeLocalCache(sync: State["sync"], sessionId: string | und
   const scope = JSON.stringify([sessionId, sync.coreId, sync.privacyEpoch]);
   try { window.localStorage.setItem(lastScopeStorageKey, scope); } catch { /* ignore */ }
   if (scope === active) return;
-  active = scope;
-  queue = [];
-  sentPreviews.clear();
-  protectedSessions.clear();
-  pendingTouches.clear();
-  lastTouchMs.clear();
-  cleanup = true;
+  resetScope(scope, false);
+  if (needsEvict) scheduleTrailingEvict(generation);
   schedule();
 }
 
@@ -189,21 +360,18 @@ export function setProtectedSessions(scope: string | undefined, sessionKeys: Ite
 }
 
 export function clearLocalCache() {
-  active = undefined;
-  queue = [];
-  sentPreviews.clear();
-  protectedSessions.clear();
-  pendingTouches.clear();
-  lastTouchMs.clear();
-  try { window.localStorage.removeItem(lastScopeStorageKey); } catch { /* ignore */ }
-  cleanup = true;
+  resetScope(undefined, true);
   schedule();
 }
 
 export async function purgeLocalCache() {
-  clearLocalCache();
+  resetScope(undefined, true);
+  const expectedGen = generation;
   const db = await database();
-  if (db) await batch(db, undefined, true).catch(() => {});
+  if (db && expectedGen === generation) {
+    cleanup = false;
+    await batch(db, undefined, true, [], false, expectedGen).catch(() => {});
+  }
 }
 
 export function localCacheScope() { return active; }
@@ -233,6 +401,7 @@ export function removeLocalCache(scope: string | undefined, key: string) {
   const fullKey = JSON.stringify([scope, key]);
   sentPreviews.delete(key);
   queue = queue.filter(entry => entry.key !== fullKey);
+  if (inFlightWrite?.key === fullKey) inFlightWrite = undefined;
   void database().then(db => {
     if (!db) return;
     const tx = db.transaction(["records", "sizes"], "readwrite");
@@ -247,6 +416,10 @@ export function removeLocalCachePrefix(scope: string | undefined, prefix: string
     const parsed = parseFullKey(entry.key);
     return !(parsed && parsed[0] === scope && parsed[1].startsWith(prefix));
   });
+  if (inFlightWrite) {
+    const parsed = parseFullKey(inFlightWrite.key);
+    if (parsed && parsed[0] === scope && parsed[1].startsWith(prefix)) inFlightWrite = undefined;
+  }
   void database().then(db => {
     if (!db) return;
     const tx = db.transaction(["records", "sizes"], "readwrite");
@@ -268,20 +441,22 @@ export function removeLocalCachePrefix(scope: string | undefined, prefix: string
 
 export async function readLocalCache<T>(scope: string | undefined, key: string, includePending = false): Promise<T | undefined> {
   if (!scope || scope !== active) return;
+  const expectedGen = generation;
   if (includePending) {
     const fullKey = JSON.stringify([scope, key]);
-    const pending = queue.find((entry) => entry.key === fullKey);
+    const pending = queue.find((entry) => entry.key === fullKey)
+      ?? (inFlightWrite?.key === fullKey && inFlightWrite.scope === scope ? inFlightWrite : undefined);
     if (pending) return pending.value as T;
   }
   const lookup = async () => {
     const db = await database();
-    if (!db || scope !== active) return;
+    if (!db || scope !== active || expectedGen !== generation) return;
     const row = await new Promise<Row | undefined>((resolve) => {
       const request = db.transaction("records").objectStore("records").get(JSON.stringify([scope, key]));
       request.onsuccess = () => resolve(request.result as Row | undefined);
       request.onerror = () => resolve(undefined);
     });
-    if (scope === active && row) {
+    if (scope === active && expectedGen === generation && row) {
       if (nexAgentSessionId(key)) {
         const fullKey = JSON.stringify([scope, key]);
         const now = Date.now();

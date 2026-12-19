@@ -296,7 +296,10 @@ struct AgentNewSessionPage: View {
     @State private var message = ""
     @State private var textCards: [PastedTextCard] = []
     @State private var previewingPastedCard: PastedTextCard?
+    @State private var composerInput = ComposerInput()
+    #if os(macOS)
     @State private var suppressPasteDetect = false
+    #endif
     /// Return, the send key and a dictation send can land together; one tap starts one session.
     @State private var lastStartAt: Date?
     @State private var chosenModel = ""
@@ -340,7 +343,11 @@ struct AgentNewSessionPage: View {
     @State private var probing = false
     @State private var probeError = ""
     @State private var picker: NewSessionPicker?
+    #if os(iOS)
+    @State private var focused = false
+    #else
     @FocusState private var focused: Bool
+    #endif
 
     private func presenting(_ target: NewSessionPicker) -> Binding<Bool> {
         Binding(get: { picker == target }, set: { open in
@@ -369,7 +376,9 @@ struct AgentNewSessionPage: View {
     private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
     private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
-    private var reprobable: Bool { status != nil && status == blocker && CliSessions.canReprobe(device, engine: engine) }
+    private func isReprobable(status: String?) -> Bool {
+        status != nil && status == blocker && CliSessions.canReprobe(device, engine: engine)
+    }
     private var permissionModes: [CliPermissionMode] { CliPermissions.modes(engine: engine, features: device?.cliAgents?.features ?? []) }
     private var selectedPermissions: CliPermissionMode {
         let preferred = modeOf[engine] ?? .full
@@ -437,10 +446,26 @@ struct AgentNewSessionPage: View {
         }
         return selectedBranch.isEmpty ? "分支与 Worktree" : "分支 · \(selectedBranch)"
     }
+    private struct NewSessionDraftState {
+        let isCompact: Bool
+        let tooLong: Bool
+    }
+
+    private func evaluateDraftState() -> NewSessionDraftState {
+        let hasDraft = PastedTextCard.hasNonWhitespace(message)
+        let tooLong = PastedTextCard.exceedsUTF8Limit(
+            draft: message,
+            hasDraft: hasDraft,
+            cards: textCards,
+            limit: CoreClient.cliMaxSendBytes
+        )
+        let isCompact = hasDraft && CliCompact.instructions(in: message, engine: engine) != nil
+        return NewSessionDraftState(isCompact: isCompact, tooLong: tooLong)
+    }
+
     private var fullMessage: String {
         textCards.isEmpty ? message.trimmingCharacters(in: .whitespacesAndNewlines) : PastedTextCard.combine(draft: message, cards: textCards)
     }
-    private var tooLong: Bool { fullMessage.utf8.count > CoreClient.cliMaxSendBytes }
     private var canChoose: Bool { device?.cliAgents?.features.contains("launchOptions") == true }
     private var canChoosePermissions: Bool { !permissionModes.isEmpty }
     private var currentCatalogScope: String { "\(deviceId)\n\(engine.rawValue)\n\(activeAccount?.id ?? "")" }
@@ -471,11 +496,39 @@ struct AgentNewSessionPage: View {
     private var resolvedEffort: String? {
         CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: selectedEffort)
     }
-    private var ready: Bool { blocker == nil && !accountUnauth && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
-    private var status: String? {
+    private func isReady(for draftState: NewSessionDraftState) -> Bool {
+        blocker == nil && !accountUnauth && device != nil && engines.contains(engine)
+            && dir != nil && branchError == nil && !draftState.tooLong && !draftState.isCompact
+    }
+
+    private func statusLine(for draftState: NewSessionDraftState) -> String? {
         if deviceId.isEmpty { return "等待电脑连接" }
-        if CliCompact.instructions(in: fullMessage, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
-        return blocker ?? accountError ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
+        if draftState.isCompact { return "仅可在已有会话中压缩上下文" }
+        return blocker ?? accountError ?? branchError ?? (draftState.tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
+    }
+
+    private func markProgrammaticMessageInsert() {
+        composerInput.finishComposing()
+        #if os(macOS)
+        suppressPasteDetect = true
+        #endif
+    }
+
+    private func expandPastedCardToInput(_ card: PastedTextCard) {
+        guard textCards.contains(where: { $0.id == card.id }) else {
+            if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+            return
+        }
+        markProgrammaticMessageInsert()
+        message = PastedTextCard.appendToDraft(message, cardText: card.text)
+        textCards.removeAll { $0.id == card.id }
+        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+        focused = true
+    }
+
+    private func removePastedCard(_ card: PastedTextCard) {
+        textCards.removeAll { $0.id == card.id }
+        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
     }
 
     var body: some View {
@@ -514,13 +567,7 @@ struct AgentNewSessionPage: View {
                 PastedTextPreviewPane(
                     card: card,
                     surface: .nexAgent,
-                    onShowInInput: {
-                        suppressPasteDetect = true
-                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
-                        textCards.removeAll { $0.id == card.id }
-                        previewingPastedCard = nil
-                        focused = true
-                    },
+                    onShowInInput: { expandPastedCardToInput(card) },
                     onClose: { previewingPastedCard = nil }
                 )
                 .frame(width: 360)
@@ -627,26 +674,12 @@ struct AgentNewSessionPage: View {
             PastedTextPreviewPane(
                 card: card,
                 surface: .nexAgent,
-                onShowInInput: {
-                    suppressPasteDetect = true
-                    message = PastedTextCard.appendToDraft(message, cardText: card.text)
-                    textCards.removeAll { $0.id == card.id }
-                    previewingPastedCard = nil
-                    focused = true
-                },
+                onShowInInput: { expandPastedCardToInput(card) },
+                onRemove: { removePastedCard(card) },
                 onClose: { previewingPastedCard = nil }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-        }
-        .onChange(of: message) { oldText, newText in
-            if suppressPasteDetect {
-                suppressPasteDetect = false
-            } else if !dictating, let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
-                suppressPasteDetect = true
-                message = oldText
-                textCards.append(PastedTextCard(text: pasted))
-            }
         }
         .modifier(newSessionLifecycle)
         #endif
@@ -663,12 +696,15 @@ struct AgentNewSessionPage: View {
     }
 
     private var composerStage: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let draftState = evaluateDraftState()
+        let currentStatus = statusLine(for: draftState)
+        let canStart = isReady(for: draftState)
+        return VStack(alignment: .leading, spacing: 8) {
             options
-            if let line = probeError.isEmpty ? status : probeError {
+            if let line = probeError.isEmpty ? currentStatus : probeError {
                 HStack(spacing: 8) {
                     Text(line).font(.caption).foregroundStyle(Theme.danger).lineLimit(1)
-                    if reprobable {
+                    if isReprobable(status: currentStatus) {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
                     } else if accountUnauth, let acc = activeAccount, supportsAccounts {
@@ -681,7 +717,7 @@ struct AgentNewSessionPage: View {
                 }
                 .padding(.horizontal, 4)
             }
-            box
+            box(canStart: canStart)
         }
         .sheet(isPresented: $managingAccounts) {
             if let dev = device {
@@ -714,7 +750,7 @@ struct AgentNewSessionPage: View {
             model: model,
             engines: engines,
             picker: picker,
-            onPickSkill: { skill in suppressPasteDetect = true; message = skill.adding(to: message, engine: engine); focused = true },
+            onPickSkill: { skill in markProgrammaticMessageInsert(); message = skill.adding(to: message, engine: engine); focused = true },
             onPickerChange: { next in
                 if next == .model && !loadingModels && (!modelError.isEmpty || activeCatalog.models.isEmpty) {
                     Task { await reloadModels() }
@@ -1521,26 +1557,26 @@ struct AgentNewSessionPage: View {
         chosenModel.isEmpty ? (fallbackModel.isEmpty ? "默认模型" : label(fallbackModel)) : label(chosenModel)
     }
 
-    private var box: some View {
-        DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: ready) {
+    private var pastedCardStyle: PastedTextCardStyle {
+        #if os(iOS)
+        .minimal
+        #else
+        .detailed
+        #endif
+    }
+
+    private func box(canStart: Bool) -> some View {
+        DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: canStart) {
             VStack(alignment: .leading, spacing: 10) {
                 PastedTextCardStrip(
                     cards: textCards,
                     surface: .nexAgent,
+                    style: pastedCardStyle,
                     selectedID: previewingPastedCard?.id,
                     disabled: blocker != nil,
                     onPreview: { previewingPastedCard = $0 },
-                    onShowInInput: { card in
-                        suppressPasteDetect = true
-                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
-                        textCards.removeAll { $0.id == card.id }
-                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
-                        focused = true
-                    },
-                    onRemove: { card in
-                        textCards.removeAll { $0.id == card.id }
-                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
-                    }
+                    onShowInInput: expandPastedCardToInput,
+                    onRemove: removePastedCard
                 )
                 // attachments sit above the text, as in every other composer
                 AgentImageDrafts(images: $images)
@@ -1564,6 +1600,41 @@ struct AgentNewSessionPage: View {
                         }
                     }
                 }
+                #if os(iOS)
+                IOSComposerTextView(
+                    prompt: "要做什么？",
+                    text: $message,
+                    isFocused: $focused,
+                    input: composerInput,
+                    fontSize: 15,
+                    lineLimitRange: 3...8,
+                    minimumHeight: 0,
+                    disabled: blocker != nil,
+                    onSubmit: {
+                        if !dictating && !composerInput.composing { start() }
+                    },
+                    onPasteLongText: { longText in
+                        guard blocker == nil else { return false }
+                        textCards.append(PastedTextCard(text: longText))
+                        return true
+                    },
+                    onPasteImage: { data, name in
+                        guard blocker == nil else { return }
+                        AgentComposerAdd.append(name: name, bytes: data, to: &images, error: &imageError)
+                    }
+                )
+                    .dictationHoldField(
+                        controller: dictation,
+                        client: client,
+                        draft: $message,
+                        focused: focused,
+                        disabled: blocker != nil,
+                        onTapToType: { focused = true },
+                        onSend: start,
+                        onInsert: markProgrammaticMessageInsert,
+                        onError: { imageError = $0 }
+                    )
+                #else
                 TextField("要做什么？", text: $message, axis: .vertical)
                     .lineLimit(3...8).textFieldStyle(.plain).font(Theme.font(15))
                     .focused($focused)
@@ -1577,14 +1648,13 @@ struct AgentNewSessionPage: View {
                         disabled: blocker != nil,
                         onTapToType: { focused = true },
                         onSend: start,
-                        onInsert: { suppressPasteDetect = true },
+                        onInsert: markProgrammaticMessageInsert,
                         onError: { imageError = $0 }
                     )
-                    #if os(macOS)
                     .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError) { longText in
                         textCards.append(PastedTextCard(text: longText))
                     }
-                    #endif
+                #endif
                 if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
                 #if os(macOS)
                 let barSpacing: CGFloat = 2
@@ -1653,10 +1723,10 @@ struct AgentNewSessionPage: View {
                     Spacer(minLength: 0)
                     if let client {
                         DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start,
-                                        onInsert: { suppressPasteDetect = true }) { imageError = $0 }
+                                        onInsert: markProgrammaticMessageInsert) { imageError = $0 }
                     }
                     ComposerSendButton(
-                        mode: ready && !dictating ? .ready : .disabled,
+                        mode: canStart && !dictating ? .ready : .disabled,
                         helpText: "开始会话 (Return)",
                         accessibilityLabelText: "开始会话",
                         action: start
@@ -1675,8 +1745,14 @@ struct AgentNewSessionPage: View {
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(activeCatalog.models, id: id) }
 
     private func start() {
-        guard !dictating, ready, let dir else { return }
+        let draftState = evaluateDraftState()
+        guard !dictating, isReady(for: draftState), let dir else { return }
         if let last = lastStartAt, Date().timeIntervalSince(last) < 1.5 { return }
+        let payload = fullMessage
+        guard payload.utf8.count <= CoreClient.cliMaxSendBytes else {
+            imageError = "内容太长"
+            return
+        }
         let wtBranch = creatingNewWorktree ? newBranch.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let wtName = wtBranch != nil && !customNewWorktreeName.isEmpty ? customNewWorktreeName : nil
         let targetSwitchBranch: String? = selectedNamed != nil
@@ -1699,14 +1775,15 @@ struct AgentNewSessionPage: View {
         let launchEffort = (canChoose && !effort.isEmpty) ? (resolvedEffort ?? "") : ""
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
-                                                message: fullMessage, model: launchModel, effort: launchEffort, createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
+                                                message: payload, model: launchModel, effort: launchEffort, createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
                                                 permissions: chosenPermissions, accountId: activeAccount?.id, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
                                                 worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
                                                 switchDirty: targetSwitchDirty,
                                                 switchCreate: targetSwitchCreate,
-                                                files: files.map { CliLaunchFile(name: $0.name, data: $0.data) }))
+                                                files: files.map { CliLaunchFile(name: $0.name, data: $0.data) },
+                                                preserveWhitespace: !textCards.isEmpty))
         AgentDrafts.recordLaunch(key: key, model: launchModel, effort: launchEffort)
         if let chosenPermissions {
             AgentDrafts.permissions[key] = (chosenPermissions, false)

@@ -14,6 +14,7 @@ import type {
 } from "../../../shared/cli-agents.ts";
 import { killCliTree, spawnCli } from "../../procs.ts";
 import { type CliAccountManager, type ResolvedAccount } from "./accounts.ts";
+import { systemProxyEnvironment } from "./system-proxy.ts";
 
 const FLOW_TIMEOUT_MS = 5 * 60_000;
 const URL_READY_TIMEOUT_MS = 25_000;
@@ -21,6 +22,7 @@ const URL_READY_TIMEOUT_MS = 25_000;
 const CODEX_URL_RE = /^https:\/\/(?:auth\.openai\.com|chatgpt\.com)\/[^\s]+$/i;
 const CLAUDE_URL_RE = /https:\/\/(?:[a-z0-9-]+\.)?(?:claude\.ai|claude\.com|anthropic\.com)\/[^\s"'<>)]+/i;
 const GOOGLE_URL_RE = /https:\/\/(?:accounts\.google\.com|antigravity\.google)\/[^\s"'<>)]+/i;
+const NETWORK_ERROR_RE = /network error|i\/o timeout|dial tcp|econnrefused|econnreset|etimedout|enotfound|proxyconnect|tls handshake|failed to fetch|could not resolve|connectex/i;
 // oxlint-disable-next-line eslint/no-control-regex
 const ANSI_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
 
@@ -45,6 +47,7 @@ export interface AccountAuthOptions {
   findCli: (engine: CliEngine) => Promise<string | null>;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
   onUpdate: (flow: CliAuthFlowView) => void;
 }
 
@@ -189,12 +192,18 @@ export class CliAccountAuth {
       return this.viewOrThrowSuperseded(active);
     }
 
+    const authEnv = await this.buildAuthEnv(row);
+    if (!this.isCurrent(active)) {
+      if (this.flowGen.get(active.view.flowId) !== active.gen) throw new Error("登录流程已被新的请求替换");
+      return this.viewOrThrowSuperseded(active);
+    }
+
     if (engine === "codex") {
-      this.startCodexRpc(active, executable, input.method === "browser" ? "browser" : "device");
+      this.startCodexRpc(active, executable, input.method === "browser" ? "browser" : "device", authEnv);
     } else if (engine === "claude") {
-      this.startClaudeCli(active, executable, input.claudeType === "console" ? "console" : "sub");
+      this.startClaudeCli(active, executable, input.claudeType === "console" ? "console" : "sub", authEnv);
     } else {
-      this.startAgyCli(active, executable);
+      this.startAgyCli(active, executable, authEnv);
     }
 
     return this.viewOrThrowSuperseded(active);
@@ -241,7 +250,16 @@ export class CliAccountAuth {
         await this.fail(active, "failed", "账号配置已变更，请重新登录");
         return this.viewOrThrowSuperseded(active);
       }
-      await this.submitCodexApiKey(active, executable, rawValue);
+      const authEnv = await this.buildAuthEnv(active.resolved);
+      if (!this.isCurrent(active)) {
+        if (this.flowGen.get(active.view.flowId) !== active.gen) throw new Error("登录流程已被新的请求替换");
+        return this.viewOrThrowSuperseded(active);
+      }
+      if (this.options.accounts.accountVersion(active.view.accountId) !== active.accountVersion) {
+        await this.fail(active, "failed", "账号配置已变更，请重新登录");
+        return this.viewOrThrowSuperseded(active);
+      }
+      await this.submitCodexApiKey(active, executable, rawValue, authEnv);
       if (this.flowGen.get(active.view.flowId) !== active.gen) {
         throw new Error("登录流程已被新的请求替换");
       }
@@ -337,8 +355,14 @@ export class CliAccountAuth {
     this.emit(active);
   }
 
-  private startCodexRpc(active: ActiveFlow, executable: string, mode: Extract<CliAuthMethod, "device" | "browser">): void {
-    const env = this.options.accounts.buildIsolatedEnv(active.resolved, this.env);
+  private async buildAuthEnv(resolved: ResolvedAccount): Promise<NodeJS.ProcessEnv> {
+    const env = this.options.accounts.buildIsolatedEnv(resolved, this.env);
+    const platform = this.options.platform ?? process.platform;
+    const proxyEnv = await (this.options.systemProxy ?? systemProxyEnvironment)(platform, env).catch(() => ({}));
+    return { ...env, ...proxyEnv };
+  }
+
+  private startCodexRpc(active: ActiveFlow, executable: string, mode: Extract<CliAuthMethod, "device" | "browser">, env: NodeJS.ProcessEnv): void {
     const child = spawnCli(executable, ["app-server"], { env, stdio: ["pipe", "pipe", "pipe"] });
     active.child = child;
     let buf = "";
@@ -450,8 +474,7 @@ export class CliAccountAuth {
     });
   }
 
-  private async submitCodexApiKey(active: ActiveFlow, executable: string, apiKey: string): Promise<void> {
-    const env = this.options.accounts.buildIsolatedEnv(active.resolved, this.env);
+  private async submitCodexApiKey(active: ActiveFlow, executable: string, apiKey: string, env: NodeJS.ProcessEnv): Promise<void> {
     const child = spawnCli(executable, ["login", "--with-api-key"], { env, stdio: ["pipe", "pipe", "pipe"] });
     active.child = child;
     // Drain stderr without ever forwarding raw output (it could echo the API key).
@@ -478,8 +501,8 @@ export class CliAccountAuth {
     });
   }
 
-  private startClaudeCli(active: ActiveFlow, executable: string, claudeType: "sub" | "console"): void {
-    const env = this.options.accounts.buildIsolatedEnv(active.resolved, this.env);
+  private startClaudeCli(active: ActiveFlow, executable: string, claudeType: "sub" | "console", baseEnv: NodeJS.ProcessEnv): void {
+    const env = { ...baseEnv };
     if ((this.options.platform ?? process.platform) !== "win32") env.BROWSER = "true";
     const args = ["auth", "login", claudeType === "console" ? "--console" : "--claudeai"];
     const child = spawnCli(executable, args, { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -487,8 +510,8 @@ export class CliAccountAuth {
     this.wireCodeUrlCli(active, child, CLAUDE_URL_RE, "Claude Code");
   }
 
-  private startAgyCli(active: ActiveFlow, executable: string): void {
-    const env = this.options.accounts.buildIsolatedEnv(active.resolved, this.env);
+  private startAgyCli(active: ActiveFlow, executable: string, baseEnv: NodeJS.ProcessEnv): void {
+    const env = { ...baseEnv };
     env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     env.PYTHONUNBUFFERED = "1";
     const args = ["acp", "--login", ...this.options.accounts.extraLaunchArgs(active.resolved)];
@@ -504,6 +527,8 @@ export class CliAccountAuth {
     label: string,
   ): void {
     let combined = "";
+    let submitTail = "";
+    let sawNetworkError = false;
     active.urlTimer = setTimeout(() => {
       if (!active.settled && active.view.phase === "starting") {
         void this.fail(active, "timeout", `获取 ${label} 登录链接超时`);
@@ -520,8 +545,14 @@ export class CliAccountAuth {
     };
 
     const scan = (chunk: string) => {
-      if (active.settled || active.view.url) return;
-      combined += chunk.replace(ANSI_RE, "");
+      if (active.settled) return;
+      const clean = chunk.replace(ANSI_RE, "");
+      if (active.view.phase === "submitting" && !sawNetworkError) {
+        submitTail = (submitTail + clean).slice(-512);
+        if (NETWORK_ERROR_RE.test(submitTail)) sawNetworkError = true;
+      }
+      if (active.view.url) return;
+      combined += clean;
       if (combined.length > 64_000) combined = combined.slice(-32_000);
       const match = urlPattern.exec(combined);
       if (!match) return;
@@ -548,8 +579,10 @@ export class CliAccountAuth {
     child.on("close", (code) => {
       if (active.settled) return;
       if (code === 0) void this.succeed(active);
-      else if (active.view.phase === "submitting") void this.fail(active, "invalid_code", "授权码无效或已过期");
-      else void this.fail(active, "failed", `${label} 登录失败`);
+      else if (active.view.phase === "submitting") {
+        if (sawNetworkError) void this.fail(active, "timeout", `连接 ${label} 登录服务失败，请检查网络或代理`);
+        else void this.fail(active, "invalid_code", "授权码无效或已过期");
+      } else void this.fail(active, "failed", `${label} 登录失败`);
     });
   }
 }

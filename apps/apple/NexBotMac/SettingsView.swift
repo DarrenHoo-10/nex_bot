@@ -165,7 +165,7 @@ private struct AccountPane: View {
             MBCard(padding: 20) {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 14) {
-                        PersonAvatar(initial: model.workspace?.account?.initial ?? "N", size: 46, online: false)
+                        if let workspace = model.workspace { EditUserAvatarButton(workspace: workspace) }
                         VStack(alignment: .leading, spacing: 3) {
                             Text(model.workspace?.account?.displayName ?? "NexorAI 用户").font(Theme.font(15, weight: .semibold))
                             if let credential = model.credential {

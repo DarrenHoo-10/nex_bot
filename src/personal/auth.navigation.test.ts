@@ -5,7 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as undefined | { mode: string } }));
 vi.mock("./api", () => ({ api: fixture.api, get desktop() { return fixture.desktop; } }));
-import { LoginGate } from "./auth";
+import { AccountControls, LoginGate } from "./auth";
+import { UserAvatarProvider } from "./components/UserAvatar";
 
 let root: Root, host: HTMLDivElement;
 beforeEach(() => {
@@ -21,6 +22,19 @@ const render = () => act(async () => root.render(createElement(LoginGate, { chil
 async function navigate(hash: string) {
   await act(async () => { history.pushState(null, "", hash); window.dispatchEvent(new HashChangeEvent("hashchange")); });
 }
+
+it("opens the account picker directly from the settings portrait without a second action", async () => {
+  const edit = vi.fn();
+  await act(async () => root.render(createElement(UserAvatarProvider, {
+    preference: { appearance: { kind: "preset", id: "shades" }, version: 1, animated: true },
+    edit, motion: true, children: createElement(AccountControls),
+  })));
+  const portrait = host.querySelector<HTMLButtonElement>("button.account-avatar")!;
+  expect(portrait.getAttribute("aria-haspopup")).toBe("dialog");
+  expect(host.querySelector(".ds-account-meta button")).toBeNull();
+  await act(async () => portrait.click());
+  expect(edit).toHaveBeenCalledTimes(1);
+});
 
 it("returns home without logout and restores the same draft when reentering the workspace", async () => {
   await render();

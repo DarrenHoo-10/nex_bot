@@ -199,8 +199,8 @@ final class Navigation {
     /// Pushes the agent detail screen at the requested tab.
     func openAgentDetail(_ botID: String, tab: AgentDetailTab = .work) { detailTab = tab; push(.agentDetail(botID)) }
     /// Pushes the Settings index (when `category` is nil) or pushes directly into a Settings category
-    /// with the Settings index underneath so Back returns to the index list.
-    func openSettings(_ category: SettingsCategory? = nil) {
+    /// with the Settings index underneath so Back returns to the index list (unless `direct` is true).
+    func openSettings(_ category: SettingsCategory? = nil, direct: Bool = false) {
         showMenu = false
         guard let category else {
             if case .settingsCategory? = path.last {
@@ -216,7 +216,7 @@ final class Navigation {
             if current != category { path[path.count - 1] = .settingsCategory(category) }
             return
         }
-        if path.last != .settings { path.append(.settings) }
+        if !direct && path.last != .settings { path.append(.settings) }
         path.append(.settingsCategory(category))
     }
 }

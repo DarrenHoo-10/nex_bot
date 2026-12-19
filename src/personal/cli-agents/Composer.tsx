@@ -1,7 +1,8 @@
 import { DictationButton } from "../dictation/DictationButton";
 import { Select } from "../ui";
+import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight, GitBranch } from "lucide-react";
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
@@ -22,8 +23,18 @@ import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightb
 import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
-import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText, isLongTextPaste, type PastedTextCard } from "../paste-cards";
+import {
+  combineTextAndPasteCards,
+  createPastedTextCard,
+  exceedsPasteBodyLimit,
+  hasClipboardFiles,
+  insertPasteCardIntoText,
+  isLongTextPaste,
+  trimmedBounds,
+  type PastedTextCard,
+} from "../paste-cards";
 import { PastedTextCards } from "../components/PastedTextCards";
+import { useComposerAutosize } from "./composer-autosize";
 
 const drafts = new Map<string, { text: string; editedAt: number }>();
 
@@ -108,14 +119,46 @@ function useDraftPresence(stream: CliStream | undefined, key: CliSessionKey, non
   }, [editedAt]);
 }
 
-// A send can finish while the popup is collapsed or looking at a different chat.
-// Keep its outcome in this renderer until its own composer can consume it.
-type FloatFailure = { message: string; text: string; extra: ComposerExtras; skill: string };
+// A send can finish while the composer is collapsed, unmounted, or switched to another session.
+// Keep its outcome keyed by session draft id in this renderer until that session can consume it.
+type FloatFailure = { message: string; text: string; extra: ComposerExtras; skill: string; notes?: Note[] };
 const floatFailures = new Map<string, FloatFailure>();
 const floatPending = new Set<string>();
-const floatListeners = new Map<string, () => void>();
+const floatListeners = new Map<string, Set<(reload?: boolean) => void>>();
+const lockedPasteIds = new Map<string, ReadonlySet<string>>();
+const isPasteCardLocked = (id: string, cardId: string): boolean => lockedPasteIds.get(id)?.has(cardId) ?? false;
 
-export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]); }
+function mediaLimitError(saved: Pick<ComposerExtras, "files" | "restored">): string | null {
+  const picked = saved.files.filter((entry) => isPickedMedia(entry.file)).length;
+  const restored = saved.restored.filter((entry) => entry.kind === "image" || entry.kind === "video").length;
+  return picked + restored > 5 ? "最多添加 5 个图片或视频，请先移除多余项" : null;
+}
+
+function notifyListeners(id: string, reload = false) {
+  const listeners = floatListeners.get(id);
+  if (!listeners) return;
+  for (const listener of listeners) listener(reload);
+}
+
+function hasStoredDraft(id: string): boolean {
+  if (drafts.has(id) || readNotes(id).length > 0) return true;
+  const saved = getExtras(id);
+  return saved.files.length > 0 || saved.restored.length > 0 || saved.pastes.length > 0;
+}
+
+function mergeById<T extends { id: string }>(older: readonly T[], newer: readonly T[]): T[] {
+  if (!older.length && !newer.length) return [];
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of [...older, ...newer]) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
+export function discardComposerDraft(id:string){ drafts.delete(id);floatFailures.delete(id);floatPending.delete(id);lockedPasteIds.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
 
 /** What was typed while a session was being started follows it to the session it became. */
 export function transferComposerDraft(from:string,to:string, keepSettings = false){
@@ -126,8 +169,11 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
   if((extra.files.length||extra.restored.length||extra.pastes.length) && !current.files.length && !current.restored.length && !current.pastes.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored,pastes:extra.pastes});
   const pendingNotes=readNotes(from);
   if(pendingNotes.length && !readNotes(to).length)storeNotes(to,pendingNotes);
+  const pendingFailure = floatFailures.get(from);
+  if (pendingFailure && !floatFailures.has(to)) floatFailures.set(to, pendingFailure);
   transferGoal(from,to);
   discardComposerDraft(from);
+  if (pendingFailure) notifyListeners(to);
   if (!keepSettings) { saveLaunch(from,{model:"",effort:""});savePermission(from,null); }
 }
 
@@ -146,6 +192,10 @@ export function deliveryNote(result: unknown): string {
 
 import { readNotes, storeNotes, useReview, type Note } from "./WorkbenchReview";
 
+const NO_NOTES: Note[] = [];
+const EMPTY_CHOICE: LaunchChoice = { model: "", effort: "" };
+const MemoPixelCompanions = memo(PixelCompanions);
+
 export interface SideDraftOptions {
   id:string; quote:string; message?:string; model:string; effort:string;
   busy?:boolean;
@@ -158,7 +208,7 @@ export interface ComposerStarter {
   /** the folder, CLI and computer are set */
   ready: boolean;
   /** `text` already carries the goal, skill and notes; files go up once the session runs */
-  onStart(text: string, files: File[]): void;
+  onStart(text: string, files: File[], preserveWhitespace?: boolean): void;
 }
 
 /** Biggest attachment the computer accepts. */
@@ -204,7 +254,7 @@ export interface ComposerProps {
   /** bumped on turn completion to play a celebration sparkle on companions */
   celebrateNonce?: number;
   /** Opens a pasted long-text card in the right-side preview window. */
-  onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
+  onInspectPaste?(card: PastedTextCard, onExpand: () => void, onRemove: () => void): void;
   accounts?: readonly import("../../../shared/cli-agents").CliAccountView[];
   activeAccountId?: string;
   onSwitchAccount?(accountId: string): void;
@@ -212,7 +262,7 @@ export interface ComposerProps {
   modelMenuSignal?: number;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -247,7 +297,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const running=session.online&&session.state==="running"&&!draft;
   const context=draft||starter?undefined:session.context;
   const [sentAt,setSentAt]=useState(0);
-  const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
   const [dictating, setDictating] = useState(false);
   const localInput = useRef<HTMLTextAreaElement>(null);
@@ -261,7 +310,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   );
   useEffect(()=>{
     if(!panel)return;
-    if(panel==="add")formRef.current?.querySelector<HTMLButtonElement>(".na-add-menu button")?.focus();
+    if(panel==="add" && !shouldPreserveKeyboard())formRef.current?.querySelector<HTMLButtonElement>(".na-add-menu button")?.focus();
     // A press anywhere but the open panel and the button that opened it closes the panel, the
     // message field included. The CLI model menu is its own popover and closes itself.
     const dismiss=(e:Event)=>{
@@ -285,12 +334,20 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     return ()=>{document.removeEventListener("pointerdown",dismiss,true);document.removeEventListener("click",dismiss,true);document.removeEventListener("keydown",escape)};
   },[panel,review,draftRef]);
   const key = draft?.id ?? session.key;
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const syncedKeyRef = useRef(key);
   const [quotaChoice, setQuotaChoice] = useState<{ key: string; id: string }>();
   const selectedQuotaId = quotaChoice?.key === key ? quotaChoice.id : undefined;
   const [extra,setExtra]=useState(()=>getExtras(key));
   const picker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
   const editVersion = useRef(0);
-  function changeExtra(next:ComposerExtras){editVersion.current++;saveExtras(key,next);setExtra(next);setError("")}
+  const changeExtra = useCallback((next: ComposerExtras) => {
+    editVersion.current++;
+    saveExtras(keyRef.current, next);
+    setExtra(next);
+    setError((current) => (current ? "" : current));
+  }, []);
   function addFiles(files:File[]){
     if(!files.length)return;
     if(files.some(file=>!file.size)){setError("空文件无法上传");return}
@@ -309,7 +366,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const currentDraft = drafts.get(key);
   useDraftPresence(draftStream, session.key, !!currentDraft?.text, currentDraft?.editedAt ?? 0);
   const floating = !!onFloatSent;
-  const [sending,setSending]=useState(() => floating && floatPending.has(key));
+  const [sending,setSending]=useState(() => floatPending.has(key));
+  const [, setLockedPastes] = useState<ReadonlySet<string> | undefined>(() => lockedPasteIds.get(key));
   const [failedDraft, setFailedDraft] = useState<FloatFailure>();
   const [takingOver, setTakingOver] = useState(false);
   const submitting = useRef(false);
@@ -319,7 +377,13 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const imeEndedAt = useRef(0);
   const mounted = useRef(true);
   // outside the review fixture: the CLI's own models and effort levels
-  const choice:LaunchChoice=draft?{model:draft.model,effort:draft.effort}:launch??{model:"",effort:""};
+  const hasDraftOption = Boolean(draft);
+  const draftModel = draft?.model;
+  const draftEffort = draft?.effort;
+  const choice: LaunchChoice = useMemo(
+    () => (hasDraftOption ? { model: draftModel ?? "", effort: draftEffort ?? "" } : launch ?? EMPTY_CHOICE),
+    [hasDraftOption, draftModel, draftEffort, launch],
+  );
   const launchOptions=!!features?.includes("launchOptions");
   /** a Claude in a NexBot terminal switches at once (/model, /effort); anything else on its next start */
   const switchesNow=!draft && !starter && mode.kind==="send" && !mode.outside && session.engine==="claude";
@@ -331,7 +395,14 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const pickerOff=(!launchOptions && !switchesNow) || protocolModelBlocked;
   const pickerNote=protocolModelBlocked ? (configurableProtocol ? "会话空闲时可更改模型" : "当前无法更改模型") : pickerOff ? "电脑端版本过旧，升级后可用" : "";
   const canOpenModelMenu = true;
-  function choose(next:LaunchChoice){if(draft)draft.configure(next.model,next.effort);else onLaunch?.(next)}
+  const draftOptionRef = useRef(draft);
+  draftOptionRef.current = draft;
+  const onLaunchRef = useRef(onLaunch);
+  onLaunchRef.current = onLaunch;
+  const choose = useCallback((next: LaunchChoice) => {
+    if (draftOptionRef.current) draftOptionRef.current.configure(next.model, next.effort);
+    else onLaunchRef.current?.(next);
+  }, []);
   function configure(nextModel:string,nextEffort:string) {
     if(draft)draft.configure(nextModel,nextEffort);
     else if(review)void run(()=>review.run("settings",session.key,{model:nextModel,effort:nextEffort}));
@@ -346,15 +417,16 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   // and forwarded via `onClipboardImage` so screenshots paste directly into the NexAgent composer.
   const addFilesRef = useRef(addFiles);
   addFilesRef.current = addFiles;
+  const fieldReadOnly = Boolean(draft && (busy || draft.busy));
   const pasteBlockedRef = useRef(false);
-  pasteBlockedRef.current = busy || !!draft?.busy;
+  pasteBlockedRef.current = fieldReadOnly;
   const isSideDraftRef = useRef(false);
   isSideDraftRef.current = !!draft;
   useEffect(() => {
     const bridge = (window as unknown as { nex?: typeof desktop }).nex ?? desktop;
     return bridge?.onClipboardImage?.((image) => {
       const form = formRef.current;
-      if (!form || !form.isConnected || pasteBlockedRef.current) return;
+      if (!form || !form.isConnected || pasteBlockedRef.current || draftRef.current?.disabled) return;
       if (form.closest("[hidden], [inert], [aria-hidden='true']")) return;
       const activeEl = document.activeElement;
       if (isSideDraftRef.current && (!activeEl || !form.contains(activeEl))) return;
@@ -369,53 +441,114 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     });
   }, []);
 
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const onNotesRef = useRef(onNotes);
+  onNotesRef.current = onNotes;
+  const lastNotesRef = useRef<{ key: string; notes: Note[] }>({ key, notes });
+  if (lastNotesRef.current.key === key || lastNotesRef.current.notes !== notes) {
+    lastNotesRef.current = { key, notes };
+  }
+  const skillRef = useRef(skill);
+  skillRef.current = skill;
+  const liveNotesFor = (targetKey: string): Note[] => {
+    if (mounted.current && keyRef.current === targetKey && lastNotesRef.current.key === targetKey && notesRef.current.length) {
+      return notesRef.current;
+    }
+    return readNotes(targetKey);
+  };
+
   // another session: its own draft, no stale error
   useEffect(() => {
     const saved = drafts.get(key);
+    syncedKeyRef.current = key;
+    skillRef.current = "";
     setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
+    setFailedDraft(undefined);
+    setTakingOver(false);
     setError("");
     setNote("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  function restoreDraft(failure: FloatFailure) {
-    floatFailures.delete(key);
+  function restoreDraft(targetKey: string, failure: FloatFailure) {
+    if (!mounted.current || keyRef.current !== targetKey || syncedKeyRef.current !== targetKey) return;
+    if (floatFailures.get(targetKey) !== failure) return;
+    floatFailures.delete(targetKey);
     setFailedDraft(undefined);
-    const current = getExtras(key);
-    const words = [failure.text, drafts.get(key)?.text].filter(Boolean).join("\n\n");
+    const current = getExtras(targetKey);
+    const currentSkill = skillRef.current;
+    const nextSkill = currentSkill || failure.skill;
+    const extraSkill = currentSkill && failure.skill && currentSkill !== failure.skill ? failure.skill : "";
+    const words = [extraSkill, failure.text, drafts.get(targetKey)?.text].filter(Boolean).join("\n\n");
     const restored: ComposerExtras = {
       goal: current.goal ?? failure.extra.goal,
-      files: [...failure.extra.files, ...current.files],
-      restored: [...failure.extra.restored, ...current.restored],
-      pastes: [...failure.extra.pastes, ...current.pastes],
+      files: mergeById(failure.extra.files, current.files),
+      restored: mergeById(failure.extra.restored, current.restored),
+      pastes: mergeById(failure.extra.pastes, current.pastes),
     };
-    if (words) drafts.set(key, { text: words, editedAt: Date.now() });
-    saveExtras(key, restored);
-    setExtra(restored); setText(words); setSkill(failure.skill); setError(failure.message);
+    if (words) drafts.set(targetKey, { text: words, editedAt: Date.now() });
+    saveExtras(targetKey, restored);
+    if (failure.notes?.length) {
+      const mergedNotes = mergeById(failure.notes, liveNotesFor(targetKey));
+      notesRef.current = mergedNotes;
+      onNotesRef.current?.(mergedNotes);
+    }
+    setExtra(restored);
+    setText(words);
+    skillRef.current = nextSkill;
+    setSkill(nextSkill);
+    setError(failure.message);
+    notifyListeners(targetKey, true);
   }
   useEffect(() => {
-    if (!floating) return;
-    const sync = () => {
+    const sync = (reload = false) => {
       setSending(floatPending.has(key));
+      setLockedPastes(lockedPasteIds.get(key));
+      if (reload && mounted.current && keyRef.current === key && syncedKeyRef.current === key) {
+        setText(drafts.get(key)?.text ?? draftOptionRef.current?.message ?? "");
+        setExtra(getExtras(key));
+        const storedNotes = readNotes(key);
+        if (storedNotes.length && !notesRef.current.length) {
+          notesRef.current = storedNotes;
+          onNotesRef.current?.(storedNotes);
+        }
+      }
       const failure = floatFailures.get(key);
-      if (!failure) return;
+      if (!failure) { setFailedDraft(undefined); return; }
       const current = getExtras(key);
-      if (drafts.has(key) || current.files.length || current.restored.length || current.pastes.length) setFailedDraft(failure);
-      else restoreDraft(failure);
+      const hasNewNotes = liveNotesFor(key).some((entry) => !failure.notes?.some((old) => old.id === entry.id));
+      if (drafts.has(key) || current.files.length || current.restored.length || current.pastes.length || skillRef.current || hasNewNotes) {
+        setFailedDraft(failure);
+      } else {
+        restoreDraft(key, failure);
+      }
     };
-    floatListeners.set(key, sync);
+    let listeners = floatListeners.get(key);
+    if (!listeners) {
+      listeners = new Set();
+      floatListeners.set(key, listeners);
+    }
+    listeners.add(sync);
     sync();
-    return () => { floatListeners.delete(key); };
-  }, [key, floating]);
+    return () => {
+      const activeListeners = floatListeners.get(key);
+      if (!activeListeners) return;
+      activeListeners.delete(sync);
+      if (!activeListeners.size) floatListeners.delete(key);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
 
-  const change = (value: string) => {
+  const change = useCallback((value: string) => {
+    const activeKey = keyRef.current;
     editVersion.current++;
     setText(value);
-    if (value) drafts.set(key, { text: value, editedAt: Date.now() });
-    else drafts.delete(key);
-    if (error) setError("");
-    if (note) setNote("");
-  };
+    if (value) drafts.set(activeKey, { text: value, editedAt: Date.now() });
+    else drafts.delete(activeKey);
+    setError((current) => (current ? "" : current));
+    setNote((current) => (current ? "" : current));
+  }, []);
 
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true);
@@ -433,76 +566,179 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
 
   const goal=extra.goal?.trim();
   const invocation = skill && mode.kind === "send" && mode.outside && session.sendVia === "inbox" ? `请调用 Skill 工具使用「${skill.slice(1)}」技能。` : skill;
-  const combinedText = combineTextAndPasteCards(text, extra.pastes);
-  const body=[invocation,goal?"当前目标："+goal:"",combinedText,...notes.map(n=>"引用「"+n.quote+"」\n注释："+n.body)].filter(Boolean).join("\n\n");
+  const textRange = trimmedBounds(text);
+  const hasText = textRange.end > textRange.start;
+  const fixedParts = useMemo(
+    () => [invocation, goal ? "当前目标：" + goal : "", ...notes.map((n) => "引用「" + n.quote + "」\n注释：" + n.body)].filter(Boolean),
+    [invocation, goal, notes],
+  );
+  const hasPastes = useMemo(() => extra.pastes.some((card) => card.content.length > 0), [extra.pastes]);
+  const buildBody = () => {
+    const combinedText = combineTextAndPasteCards(text, extra.pastes);
+    return [invocation, goal ? "当前目标：" + goal : "", combinedText, ...notes.map((n) => "引用「" + n.quote + "」\n注释：" + n.body)].filter(Boolean).join("\n\n");
+  };
   // Only these transports already have a guarded native compaction operation.
   // A command advertised by another protocol (e.g. ACP) belongs to that protocol.
-  const compactMatch = session.engine === "claude" || session.engine === "codex"
-    ? /^\/compact(?:\s+([\s\S]*))?$/i.exec(text.trim()) : null;
+  const compactMatch = (session.engine === "claude" || session.engine === "codex") && hasText && text.charCodeAt(textRange.start) === 0x2f
+    ? /^\/compact(?:\s+([\s\S]*))?$/i.exec(text.slice(textRange.start, textRange.end)) : null;
   const compactCommand = !!compactMatch;
-  const tooLarge=utf8ByteLength(body)>MAX_SEND_TEXT;
+  const tooLarge = exceedsPasteBodyLimit(fixedParts, text, extra.pastes, MAX_SEND_TEXT, textRange);
   const hasAttachments = extra.files.length > 0 || extra.restored.length > 0;
+  const hasBody = fixedParts.length > 0 || hasText || hasPastes;
   const mixedCommand = !!skill || !!notes.length || hasAttachments || extra.pastes.length > 0 || extra.goal !== null;
-  const expandPasteCard = (card: PastedTextCard) => {
+  const textStateRef = useRef(text);
+  textStateRef.current = text;
+  const onInspectPasteRef = useRef(onInspectPaste);
+  onInspectPasteRef.current = onInspectPaste;
+  const pendingSelectionRef = useRef<{ caret: number; scrollEnd: boolean } | null>(null);
+  const expandPasteCard = useCallback((card: PastedTextCard, expectedKey?: string) => {
+    if (!mounted.current || pasteBlockedRef.current || draftRef.current?.disabled) return;
+    const activeKey = keyRef.current;
+    if (syncedKeyRef.current !== activeKey || (expectedKey !== undefined && expectedKey !== activeKey)) return;
+    if (isPasteCardLocked(activeKey, card.id)) return;
+    const currentExtras = getExtras(activeKey);
+    if (!currentExtras.pastes.some((entry) => entry.id === card.id)) return;
     const el = draftRef.current;
-    const currentText = drafts.get(key)?.text ?? text;
-    const nextText = insertPasteCardIntoText(
-      currentText,
-      card.content,
-      document.activeElement === el ? el?.selectionStart : null,
-      document.activeElement === el ? el?.selectionEnd : null,
-    );
+    const currentText = drafts.get(activeKey)?.text ?? textStateRef.current;
+    const selStart = el && document.activeElement === el && typeof el.selectionStart === "number" ? el.selectionStart : null;
+    const selEnd = el && document.activeElement === el && typeof el.selectionEnd === "number" ? el.selectionEnd : null;
+    const nextText = insertPasteCardIntoText(currentText, card.content, selStart, selEnd);
+    const nextCaret = selStart !== null ? selStart + card.content.length : nextText.length;
+    pendingSelectionRef.current = { caret: nextCaret, scrollEnd: nextCaret === nextText.length };
     change(nextText);
-    const currentExtras = getExtras(key);
     changeExtra({ ...currentExtras, pastes: currentExtras.pastes.filter((entry) => entry.id !== card.id) });
-    draftRef.current?.focus();
-  };
-  const removePasteCard = (card: PastedTextCard) => {
-    const currentExtras = getExtras(key);
+    draftRef.current?.focus({ preventScroll: true });
+  }, [change, changeExtra, draftRef]);
+  const removePasteCard = useCallback((card: PastedTextCard, expectedKey?: string) => {
+    if (!mounted.current || pasteBlockedRef.current || draftRef.current?.disabled) return;
+    const activeKey = keyRef.current;
+    if (syncedKeyRef.current !== activeKey || (expectedKey !== undefined && expectedKey !== activeKey)) return;
+    if (isPasteCardLocked(activeKey, card.id)) return;
+    const currentExtras = getExtras(activeKey);
+    if (!currentExtras.pastes.some((entry) => entry.id === card.id)) return;
     changeExtra({ ...currentExtras, pastes: currentExtras.pastes.filter((entry) => entry.id !== card.id) });
-  };
+  }, [changeExtra, draftRef]);
+  const handleInspectPaste = useCallback((card: PastedTextCard) => {
+    const originKey = keyRef.current;
+    if (syncedKeyRef.current !== originKey) return;
+    onInspectPasteRef.current?.(card, () => expandPasteCard(card, originKey), () => removePasteCard(card, originKey));
+  }, [expandPasteCard, removePasteCard]);
   // a new session may start without a message: it only opens the CLI in that folder
-  const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
-  const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments || compactCommand);
+  const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : (hasBody || hasAttachments)) && (extra.goal===null || !!goal);
+  const stopOnly = mode.kind==="send" && mode.running && !sending && !(hasBody || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
-  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding || Boolean(queueBusy));
+  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || Boolean(queueBusy));
   const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
   const takeover = async () => {
-    if (!onTakeover || submitting.current || busy || sending || takingOver || draft?.busy) return;
+    if (!onTakeover || syncedKeyRef.current !== key || submitting.current || floatPending.has(key) || failedDraft || floatFailures.has(key) || busy || sending || takingOver || draft?.busy) return;
     if (compactCommand) { setError("当前会话不支持压缩上下文"); return; }
-    const hasDraft = !!(body || hasAttachments);
+    const hasDraft = hasBody || hasAttachments;
+    const body = hasDraft ? buildBody() : "";
     if (hasDraft) {
-      if (tooLarge) { setError("内容太长"); return; }
+      const mediaError = mediaLimitError(extra);
+      if (mediaError) { setError(mediaError); return; }
+      if (utf8ByteLength(body) > MAX_SEND_TEXT) { setError("内容太长"); return; }
       if (extra.goal !== null && !goal) { setError("请填写会话目标"); return; }
     }
+    const sendKey = key;
     const kept = { text, files: extra.files, restored: extra.restored, pastes: extra.pastes, goal: extra.goal, skill, notes };
-    submitting.current = true;
+    const pasteIds = new Set(kept.pastes.map((entry) => entry.id));
+    if (pasteIds.size) lockedPasteIds.set(sendKey, pasteIds);
+    floatPending.add(sendKey);
+    setSending(true);
     setTakingOver(true);
     setError("");
     setNote("");
-    let forkedKey: CliSessionKey | null = null;
+    notifyListeners(sendKey);
+    const progress: { forkedKey: CliSessionKey | null; consumed: boolean } = { forkedKey: null, consumed: false };
+    const consumeSnapshot = () => {
+      if (progress.consumed || !hasDraft) return;
+      if ((drafts.get(sendKey)?.text ?? "") === kept.text) drafts.delete(sendKey);
+      const currentExtras = getExtras(sendKey);
+      const fileIds = new Set(kept.files.map((entry) => entry.id));
+      const restoredIds = new Set(kept.restored.map((entry) => entry.id));
+      saveExtras(sendKey, {
+        ...currentExtras,
+        files: currentExtras.files.filter((entry) => !fileIds.has(entry.id)),
+        restored: currentExtras.restored.filter((entry) => !restoredIds.has(entry.id)),
+        pastes: currentExtras.pastes.filter((entry) => !pasteIds.has(entry.id)),
+      });
+      const onSendKey = mounted.current && keyRef.current === sendKey && syncedKeyRef.current === sendKey;
+      if (kept.notes.length) {
+        const noteIds = new Set(kept.notes.map((entry) => entry.id));
+        const remainingNotes = liveNotesFor(sendKey).filter((entry) => !noteIds.has(entry.id));
+        storeNotes(sendKey, remainingNotes);
+        if (onSendKey) {
+          notesRef.current = remainingNotes;
+          onNotesRef.current?.(remainingNotes);
+        }
+      }
+      progress.consumed = true;
+      if (onSendKey) {
+        if (skillRef.current === kept.skill) {
+          skillRef.current = "";
+          setSkill("");
+        }
+        setPanel(null);
+      }
+      notifyListeners(sendKey, true);
+    };
+    const moveRemainingDraft = (target: CliSessionKey) => {
+      if (target === sendKey || !hasStoredDraft(sendKey) || hasStoredDraft(target) || floatFailures.has(target)) return;
+      const movedNotes = readNotes(sendKey);
+      transferComposerDraft(sendKey, target, true);
+      if (movedNotes.length && mounted.current && keyRef.current === sendKey && syncedKeyRef.current === sendKey) {
+        notesRef.current = [];
+        onNotesRef.current?.([]);
+      }
+      notifyListeners(sendKey, true);
+      notifyListeners(target, true);
+    };
     try {
       await onTakeover(async (nextKey) => {
-        forkedKey = nextKey;
+        progress.forkedKey = nextKey;
         if (!hasDraft) return null;
         const upload = features?.includes("attach") ? (file: File) => uploadAttachment(nextKey, file) : false;
         const uploadedRefs = upload ? await attachmentReferences(kept.files, nextKey, upload) : [];
         const references = [...kept.restored.map((entry) => entry.reference), ...uploadedRefs];
         const value = [body, ...references].filter(Boolean).join("\n\n");
         if (utf8ByteLength(value) > MAX_SEND_TEXT) throw Error("消息和附件内容超过可发送长度");
-        drafts.delete(key);
-        saveExtras(key, { files: [], restored: [], pastes: [], goal: kept.goal });
-        if (kept.notes.length) onNotes?.([]);
-        if (mounted.current) { setText(""); setExtra(getExtras(key)); setSkill(""); setPanel(null); }
+        consumeSnapshot();
         return value;
       });
+      if (progress.forkedKey) moveRemainingDraft(progress.forkedKey);
     } catch (cause) {
-      if (forkedKey && kept.text) drafts.set(forkedKey, { text: kept.text, editedAt: Date.now() });
-      if (mounted.current) setError(cliErrorText(cause));
+      const message = cliErrorText(cause);
+      if (progress.forkedKey) {
+        if (hasDraft) {
+          const targetFailureKey = !floatFailures.has(progress.forkedKey)
+            ? progress.forkedKey
+            : progress.consumed && !floatFailures.has(sendKey)
+              ? sendKey
+              : null;
+          if (targetFailureKey) {
+            if (!progress.consumed) consumeSnapshot();
+            moveRemainingDraft(progress.forkedKey);
+            floatFailures.set(targetFailureKey, {
+              message,
+              text: kept.text,
+              skill: kept.skill,
+              notes: kept.notes,
+              extra: { files: kept.files, restored: kept.restored, pastes: kept.pastes, goal: kept.goal },
+            });
+            notifyListeners(targetFailureKey);
+          }
+        } else {
+          moveRemainingDraft(progress.forkedKey);
+        }
+      }
+      if (mounted.current && keyRef.current === sendKey) setError(message);
     } finally {
-      submitting.current = false;
-      if (mounted.current) setTakingOver(false);
+      if (lockedPasteIds.get(sendKey) === pasteIds) lockedPasteIds.delete(sendKey);
+      floatPending.delete(sendKey);
+      notifyListeners(sendKey);
+      if (mounted.current && keyRef.current === sendKey) setTakingOver(false);
     }
   };
   useEffect(() => {
@@ -510,13 +746,11 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   }, [autoFocus, draftRef]);
 
   const submit = async () => {
-    if (dictating || (floating && (floatPending.has(key) || failedDraft))) return;
-    if (floating && extra.files.filter(entry => isPickedMedia(entry.file)).length > 5) {
-      setError("最多添加 5 个图片或视频");
-      return;
-    }
+    if (dictating || syncedKeyRef.current !== key || floatPending.has(key) || failedDraft || floatFailures.has(key)) return;
     if(!canSubmit || submitting.current || busy || draft?.busy || tooLarge)return;
-    if (text.trim() === "/") return;
+    const mediaError = mediaLimitError(extra);
+    if (mediaError) { setError(mediaError); return; }
+    if (hasText && textRange.end - textRange.start === 1 && text.charCodeAt(textRange.start) === 0x2f) return;
     if (panel === "skill" && slashSearch) {
       if (formRef.current?.querySelector('.skill-picker[aria-busy="true"]')) return;
       const first = formRef.current?.querySelector<HTMLButtonElement>("button[data-skill-result]:not(:disabled)");
@@ -548,84 +782,106 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       }
       return;
     }
+    const body = buildBody();
+    if (utf8ByteLength(body) > MAX_SEND_TEXT) {
+      setError("内容太长");
+      return;
+    }
     if(starter){
-      starter.onStart(body, extra.files.map(entry=>entry.file));
-      drafts.delete(key);saveExtras(key,{files:[],pastes:[],goal:null});
-      if(mounted.current){setExtra(getExtras(key));change("");setSkill("");setPanel(null);onNotes?.([])}
+      submitting.current = true;
+      try {
+        const pickedFiles = extra.files.map(entry=>entry.file);
+        if (hasPastes) starter.onStart(body, pickedFiles, true);
+        else starter.onStart(body, pickedFiles);
+        drafts.delete(key);saveExtras(key,{files:[],pastes:[],goal:null});
+        if(mounted.current){skillRef.current="";setExtra(getExtras(key));change("");setSkill("");setPanel(null);onNotes?.([])}
+      } catch (cause) {
+        if (mounted.current) setError(cliErrorText(cause));
+      } finally {
+        submitting.current = false;
+      }
       return;
     }
     // The box empties at once and the message shows in the conversation (SessionPane);
     // only a failure puts it back.
+    const sendKey = key;
+    const targetSessionKey = session.key;
     const version = editVersion.current;
     const kept={text,files:extra.files,restored:extra.restored,pastes:extra.pastes,goal:extra.goal,skill,notes};
-    drafts.delete(key);saveExtras(key,{files:[],restored:[],pastes:[],goal:extra.goal});
-    setText("");setExtra(getExtras(key));setSkill("");setPanel(null);if(notes.length)onNotes?.([]);
+    floatPending.add(sendKey);
+    drafts.delete(sendKey);saveExtras(sendKey,{files:[],restored:[],pastes:[],goal:extra.goal});
+    skillRef.current = "";
+    setText("");setExtra(getExtras(sendKey));setSkill("");setPanel(null);if(notes.length)onNotes?.([]);
     setError("");setNote("");
     if (keepFocus) draftRef.current?.focus({ preventScroll: true });
     const uploads=kept.files.length>0;
-    submitting.current = true;
-    if (floating) floatPending.add(key);
     setSending(true);
+    notifyListeners(sendKey);
     if (uploads && !queuesWhileBusy) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
     let result:unknown;
     try {
       // Images use Core storage even when the executor cannot upload device files.
-      const upload=review?.fileUpload ? true : features?.includes("attach") ? (file:File)=>uploadAttachment(session.key,file) : false;
-      const uploadedRefs = uploads ? await attachmentReferences(kept.files, session.key, upload) : [];
+      const upload=review?.fileUpload ? true : features?.includes("attach") ? (file:File)=>uploadAttachment(targetSessionKey,file) : false;
+      const uploadedRefs = uploads ? await attachmentReferences(kept.files, targetSessionKey, upload) : [];
       const references = [...kept.restored.map(entry => entry.reference), ...uploadedRefs];
       const value=[body,...references].filter(Boolean).join("\n\n");
       if(utf8ByteLength(value)>MAX_SEND_TEXT)throw Error("消息和附件内容超过可发送长度");
-      result = active&&review ? await review.run("queue",session.key,{text:value})
+      result = active&&review ? await review.run("queue",targetSessionKey,{text:value})
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {
-      if (floating) {
-        if (kept.notes.length) onNotes?.(kept.notes);
-        floatFailures.set(key, { message: cliErrorText(cause), text: kept.text, skill: kept.skill,
-          extra: { files: kept.files, restored: kept.restored, pastes: kept.pastes, goal: kept.goal } });
-        return;
-      }
-      // the message goes back in the box, unless something new was typed meanwhile
-      const currentExtras = getExtras(key);
-      if (!drafts.get(key) && !currentExtras.files.length && !currentExtras.restored.length && !currentExtras.pastes.length) {
-        if (kept.text) drafts.set(key, { text: kept.text, editedAt: Date.now() });
-        saveExtras(key,{files:kept.files,restored:kept.restored,pastes:kept.pastes,goal:kept.goal});
-        if (kept.notes.length) onNotes?.(kept.notes);
-        if (mounted.current) { setText(kept.text); setExtra(getExtras(key)); setSkill(kept.skill); }
-      }
-      if (mounted.current) setError(cliErrorText(cause));
+      floatFailures.set(sendKey, {
+        message: cliErrorText(cause),
+        text: kept.text,
+        skill: kept.skill,
+        notes: kept.notes,
+        extra: { files: kept.files, restored: kept.restored, pastes: kept.pastes, goal: kept.goal },
+      });
       return;
     } finally {
-      submitting.current = false;
-      if (floating) {
-        floatPending.delete(key);
-        floatListeners.get(key)?.();
-      }
-      if (mounted.current) {
+      floatPending.delete(sendKey);
+      notifyListeners(sendKey);
+      if (mounted.current && keyRef.current === sendKey) {
         if (uploads) onUploadPreview?.(null);
         setSending(false);
       }
     }
-    if (!mounted.current) return;
+    if (!mounted.current || keyRef.current !== sendKey) return;
     if(!active)setSentAt(Date.now());
     const delivery = deliveryNote(result);
     if (session.engine !== "codex" || onFloatSent) setNote(delivery);
-    if (onFloatSent && !delivery && editVersion.current === version && !drafts.has(key)) {
-      const current = getExtras(key);
-      if (!current.files.length && !current.restored.length && current.goal === kept.goal) onFloatSent();
+    if (onFloatSent && !delivery && editVersion.current === version && !drafts.has(sendKey)) {
+      const current = getExtras(sendKey);
+      if (!current.files.length && !current.restored.length && !current.pastes.length && current.goal === kept.goal) onFloatSent();
     }
   };
 
+  useComposerAutosize(draftRef, text, key);
   useLayoutEffect(() => {
+    const pending = pendingSelectionRef.current;
+    if (!pending) return;
+    pendingSelectionRef.current = null;
     const el = draftRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    if (el.scrollHeight > 0) {
-      el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    if (!el || !el.isConnected) return;
+    try {
+      el.setSelectionRange(pending.caret, pending.caret);
+    } catch {
+      // Ignore synthetic inputs without selection support.
     }
-  }, [text]);
+    if (pending.scrollEnd) el.scrollTop = el.scrollHeight;
+  }, [text, draftRef]);
+
+  const toggleAdd = useCallback(() => setPanel((current) => (current === "add" ? null : "add")), []);
+  const toggleModel = useCallback(() => setPanel((current) => (current === "model" ? null : "model")), []);
+  const handleModelOpenChange = useCallback((open: boolean) => {
+    setPanel((current) => (open ? "model" : current === "model" ? null : current));
+  }, []);
+  const toggleContext = useCallback(() => setPanel((current) => (current === "context" ? null : "context")), []);
+  const interruptActionRef = useRef(() => { void run(onInterrupt); });
+  interruptActionRef.current = () => { void run(onInterrupt); };
+  const handleInterrupt = useCallback(() => interruptActionRef.current(), []);
 
   const [draftGalleryKey, setDraftGalleryKey] = useState<string | null>(null);
-  const draftImageItems: LightboxImageItem[] = [
+  const draftImageItems: LightboxImageItem[] = useMemo(() => [
     ...extra.restored.flatMap((entry) =>
       entry.kind === "image" && entry.previewUrl
         ? [{
@@ -644,21 +900,23 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         name: entry.file.name,
         alt: entry.file.name,
       })),
-  ];
+  ], [extra.restored, extra.files]);
   const draftGalleryIndex = draftGalleryKey ? draftImageItems.findIndex((item) => item.key === draftGalleryKey) : -1;
 
   return (
     <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && companionsEnabled !== false ? (
-        <PixelCompanions running={running} celebrateNonce={(celebrateNonce ?? 0) + localCelebrate} />
+        <MemoPixelCompanions running={running} celebrateNonce={celebrateNonce ?? 0} />
       ) : null}
       <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
       <PastedTextCards
+        key={key}
         cards={extra.pastes}
-        disabled={busy || Boolean(draft?.busy)}
-        onInspect={onInspectPaste ? (card) => onInspectPaste(card, () => expandPasteCard(card)) : undefined}
+        disabled={fieldReadOnly}
+        lockedIds={lockedPasteIds.get(key)}
+        onInspect={onInspectPaste ? handleInspectPaste : undefined}
         onExpand={expandPasteCard}
         onRemove={removePasteCard}
       />
@@ -682,14 +940,14 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         <div className="na-takeover-bar" role="status">
           <GitBranch size={13} aria-hidden="true" />
           <span className="na-takeover-text">{mode.hint}</span>
-          <button type="button" className="na-takeover-action" disabled={busy || sending || takingOver} onClick={() => void takeover()}>
+          <button type="button" className="na-takeover-action" disabled={busy || sending || takingOver || Boolean(failedDraft)} onClick={() => void takeover()}>
             {takingOver ? "接管中…" : "分叉接管"}
           </button>
         </div>
       ) : null}
       {(skill || notes.length > 0) && (
         <div className="na-composer-chips">
-          {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}
+          {skill ? <button className="na-skill-chip" type="button" onClick={()=>{skillRef.current="";setSkill("")}}>{skill} ×</button> : null}
           {notes.length > 0 ? (
             <span className="na-notes-chip" data-open={panel === "notes" ? "1" : undefined}>
               <button type="button" className="na-notes-chip-toggle" data-panel-trigger="notes" aria-expanded={panel === "notes"}
@@ -705,19 +963,21 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           ) : null}
         </div>
       )}
-      <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={!!draft && (busy || draft.busy)}
+      <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={fieldReadOnly}
         aria-label="发送给 Agent 的消息"
         placeholder={onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
         rows={1}
         value={text}
         onChange={(event) => {
-          change(event.target.value);
-          const slash = !!(canListSkills || commands?.length) && /^\/\S{0,128}$/u.test(event.target.value);
+          const nextValue = event.target.value;
+          change(nextValue);
+          const slash = !!(canListSkills || commands?.length) && nextValue.startsWith("/") && /^\/\S{0,128}$/u.test(nextValue);
           setSlashSearch(slash);
           setPanel(slash ? "skill" : null);
         }}
         onCompositionEnd={() => { imeEndedAt.current = Date.now(); }}
         onPaste={(event) => {
+          if (event.defaultPrevented || event.currentTarget.readOnly || event.currentTarget.disabled) return;
           // a pasted screenshot or video file becomes an attachment, as in the assistant's composer
           const media = mediaFilesFromClipboard(event.clipboardData);
           if (media.length) {
@@ -725,7 +985,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
             addFiles(media);
             return;
           }
-          const pastedText = event.clipboardData?.getData("text/plain") ?? "";
+          if (hasClipboardFiles(event.clipboardData)) return;
+          const pastedText = event.clipboardData?.getData?.("text/plain") ?? "";
           if (!isLongTextPaste(pastedText)) return;
           event.preventDefault();
           const currentExtras = getExtras(key);
@@ -769,9 +1030,12 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           select={row => {
             if (row.kind === "command") {
               change(`/${row.name} `);
+              skillRef.current = "";
               setSkill("");
             } else {
-              setSkill((session.engine === "codex" ? "$" : "/") + row.name);
+              const picked = (session.engine === "codex" ? "$" : "/") + row.name;
+              skillRef.current = picked;
+              setSkill(picked);
               if (slashSearch) change("");
             }
             setPanel(null); draftRef.current?.focus();
@@ -871,49 +1135,157 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           </div>
         ) : null}
       </div>:null}
-      <div className="cli-composer-actions">
-        <>
-          <button type="button" className="na-add-trigger" data-panel-trigger="add" disabled={busy || draft?.busy} aria-label="添加" title="添加" aria-expanded={panel==="add"} onClick={()=>setPanel(panel==="add"?null:"add")}><Plus size={20}/></button>
-          {!onFloatSent && <>
-          {/* the model sits beside +; a phone shows only its name */}
-          {review ? <button type="button" className={modelTrigger} data-panel-trigger="model" aria-label="模型设置" aria-expanded={panel==="model"} title={model} onClick={()=>setPanel(panel==="model"?null:"model")}>
-            <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
-          </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={session.deviceId} engine={session.engine} live={liveModels}
-            triggerClassName={modelTrigger} open={panel === "model"} onOpenChange={open => setPanel(current => open ? "model" : current === "model" ? null : current)}
-            choice={choice} onChange={choose} running={session.model} disabled={pickerOff} note={pickerNote}
-            accountId={activeAccountId ?? session.accountId} accounts={draft || starter ? undefined : accounts}
-            onSwitchAccount={draft || starter ? undefined : onSwitchAccount}
-            onManageAccounts={draft || starter ? undefined : onManageAccounts}/>}
-          <span className="na-grow"/>
-          {draft || starter ? null : (
-            <ComposerTelemetryPills
-              telemetry={telemetry} selectedQuotaId={selectedQuotaId}
-              panelOpen={panel === "context"}
-              onTogglePanel={() => setPanel(panel === "context" ? null : "context")}
-              onPulse={() => setLocalCelebrate((n) => n + 1)}
-            />
-          )}
-          {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}
-          </>}
-        </>
-        <DictationButton key={key} field={draftRef} change={change} error={setError}
-          floating={!!onFloatSent} holdField={!onFloatSent}
-          disabled={busy || sending || !!draft?.busy} activeChange={setDictating}
-          canSend={!failedDraft && (!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>
-        {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
-        {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
-        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!failedDraft || !!draft?.busy || busy || !canSubmit || tooLarge} onMouseDown={(event) => event.preventDefault()}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
-      </div>
+      <ComposerToolbar
+        sessionKey={key}
+        deviceId={session.deviceId}
+        engine={session.engine}
+        floating={floating}
+        review={Boolean(review)}
+        model={model}
+        effort={effort}
+        modelTrigger={modelTrigger}
+        liveModels={liveModels}
+        canOpenModelMenu={canOpenModelMenu}
+        choice={choice}
+        runningModel={session.model}
+        pickerOff={pickerOff}
+        pickerNote={pickerNote}
+        accountId={activeAccountId ?? session.accountId}
+        accounts={draft || starter ? undefined : accounts}
+        onSwitchAccount={draft || starter ? undefined : onSwitchAccount}
+        onManageAccounts={draft || starter ? undefined : onManageAccounts}
+        showSessionMeta={!draft && !starter}
+        telemetry={telemetry}
+        selectedQuotaId={selectedQuotaId}
+        context={context}
+        addOpen={panel === "add"}
+        modelOpen={panel === "model"}
+        contextOpen={panel === "context"}
+        draftRef={draftRef}
+        busy={busy}
+        draftBusy={Boolean(draft?.busy)}
+        sending={sending}
+        dictating={dictating}
+        hasFailedDraft={Boolean(failedDraft)}
+        canDictationSend={!failedDraft && (!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}
+        stopOnly={stopOnly}
+        canSubmit={canSubmit}
+        tooLarge={tooLarge}
+        queuesWhileBusy={queuesWhileBusy}
+        hasUploadPreview={Boolean(onUploadPreview)}
+        onToggleAdd={toggleAdd}
+        onToggleModel={toggleModel}
+        onModelOpenChange={handleModelOpenChange}
+        onToggleContext={toggleContext}
+        onChoose={choose}
+        onChangeText={change}
+        onError={setError}
+        onDictatingChange={setDictating}
+        onInterrupt={handleInterrupt}
+      />
       {failedDraft && <div className="float-restore" role="alert">
         <span>{failedDraft.message}</span>
-        <button type="button" onClick={() => restoreDraft(failedDraft)}>合并草稿</button>
-        <button type="button" onClick={() => { floatFailures.delete(key); setFailedDraft(undefined); }}>丢弃上一条</button>
+        <button type="button" onClick={() => restoreDraft(key, failedDraft)}>合并草稿</button>
+        <button type="button" onClick={() => { if (floatFailures.get(key) === failedDraft) { floatFailures.delete(key); notifyListeners(key); } setFailedDraft(undefined); }}>丢弃上一条</button>
       </div>}
       {tooLarge ? <small role="alert" className="cli-composer-error">内容太长</small> : error ? <small role="alert" className="cli-composer-error">{error}</small> : null}
       {(onFloatSent || (mode.kind==="send" && mode.outside)) && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}
     </form>
   );
 }
+
+interface ComposerToolbarProps {
+  sessionKey: string;
+  deviceId: string;
+  engine: CliSessionView["engine"];
+  floating: boolean;
+  review: boolean;
+  model: string;
+  effort: string;
+  modelTrigger: string;
+  liveModels: boolean;
+  canOpenModelMenu: boolean;
+  choice: LaunchChoice;
+  runningModel?: string;
+  pickerOff: boolean;
+  pickerNote: string;
+  accountId?: string;
+  accounts?: ComposerProps["accounts"];
+  onSwitchAccount?: ComposerProps["onSwitchAccount"];
+  onManageAccounts?: ComposerProps["onManageAccounts"];
+  showSessionMeta: boolean;
+  telemetry?: ComposerTelemetryData;
+  selectedQuotaId?: string;
+  context?: CliContextUsage;
+  addOpen: boolean;
+  modelOpen: boolean;
+  contextOpen: boolean;
+  draftRef: React.RefObject<HTMLTextAreaElement | null>;
+  busy: boolean;
+  draftBusy: boolean;
+  sending: boolean;
+  dictating: boolean;
+  hasFailedDraft: boolean;
+  canDictationSend: boolean;
+  stopOnly: boolean;
+  canSubmit: boolean;
+  tooLarge: boolean;
+  queuesWhileBusy: boolean;
+  hasUploadPreview: boolean;
+  onToggleAdd(): void;
+  onToggleModel(): void;
+  onModelOpenChange(open: boolean): void;
+  onToggleContext(): void;
+  onChoose(next: LaunchChoice): void;
+  onChangeText(value: string): void;
+  onError(message: string): void;
+  onDictatingChange(active: boolean): void;
+  onInterrupt(): void;
+}
+
+const ComposerToolbar = memo(function ComposerToolbar({
+  sessionKey, deviceId, engine, floating, review, model, effort, modelTrigger, liveModels, canOpenModelMenu,
+  choice, runningModel, pickerOff, pickerNote, accountId, accounts, onSwitchAccount, onManageAccounts,
+  showSessionMeta, telemetry, selectedQuotaId, context, addOpen, modelOpen, contextOpen, draftRef,
+  busy, draftBusy, sending, dictating, hasFailedDraft, canDictationSend, stopOnly, canSubmit, tooLarge,
+  queuesWhileBusy, hasUploadPreview, onToggleAdd, onToggleModel, onModelOpenChange, onToggleContext,
+  onChoose, onChangeText, onError, onDictatingChange, onInterrupt,
+}: ComposerToolbarProps) {
+  return (
+    <div className="cli-composer-actions">
+      <>
+        <button type="button" className="na-add-trigger" data-panel-trigger="add" disabled={busy || draftBusy} aria-label="添加" title="添加" aria-expanded={addOpen} onClick={onToggleAdd}><Plus size={20}/></button>
+        {!floating && <>
+        {/* the model sits beside +; a phone shows only its name */}
+        {review ? <button type="button" className={modelTrigger} data-panel-trigger="model" aria-label="模型设置" aria-expanded={modelOpen} title={model} onClick={onToggleModel}>
+          <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
+        </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={deviceId} engine={engine} live={liveModels}
+          triggerClassName={modelTrigger} open={modelOpen} onOpenChange={onModelOpenChange}
+          choice={choice} onChange={onChoose} running={runningModel} disabled={pickerOff} note={pickerNote}
+          accountId={accountId} accounts={accounts}
+          onSwitchAccount={onSwitchAccount}
+          onManageAccounts={onManageAccounts}/>}
+        <span className="na-grow"/>
+        {showSessionMeta ? (
+          <ComposerTelemetryPills
+            telemetry={telemetry} selectedQuotaId={selectedQuotaId}
+            panelOpen={contextOpen}
+            onTogglePanel={onToggleContext}
+          />
+        ) : null}
+        {showSessionMeta ? <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={contextOpen} onClick={onToggleContext}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button> : null}
+        </>}
+      </>
+      <DictationButton key={sessionKey} field={draftRef} change={onChangeText} error={onError}
+        floating={floating} holdField={!floating}
+        disabled={busy || sending || draftBusy} activeChange={onDictatingChange}
+        canSend={canDictationSend}/>
+      {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
+      {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={onInterrupt}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
+      {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || draftBusy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || hasFailedDraft || draftBusy || busy || !canSubmit || tooLarge} onMouseDown={(event) => event.preventDefault()}>{draftBusy || (sending && !hasUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
+    </div>
+  );
+});
 
 /** Tokens as the CLIs and the assistant's usage show them: 950, 47.5K, 475K, 1M. */
 export const tokenText = formatCompactTokens;

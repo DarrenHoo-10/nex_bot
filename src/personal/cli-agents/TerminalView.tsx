@@ -144,6 +144,9 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   const firstFrameRef = useRef<{ cols: number; rows: number; observe: boolean } | null>(null);
   const modeRef = useRef<TermMode | null>(null);
   const meterRef = useRef<ReturnType<typeof createCreditMeter> | null>(null);
+  const pendingChunksRef = useRef<Uint8Array[]>([]);
+  const pendingBytesRef = useRef(0);
+  const flushRafRef = useRef<number | null>(null);
   const streamRef = useRef(stream);
   streamRef.current = stream;
   const sessionKeyRef = useRef(sessionKey);
@@ -209,7 +212,48 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
     }
   }, []);
 
+  const dropPendingOutput = useCallback(() => {
+    if (flushRafRef.current !== null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    pendingChunksRef.current.length = 0;
+    pendingBytesRef.current = 0;
+  }, []);
+
+  const flushPendingOutput = useCallback(() => {
+    if (flushRafRef.current !== null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    const term = termRef.current;
+    const chunks = pendingChunksRef.current;
+    const bytes = pendingBytesRef.current;
+    if (!term || !bytes || !chunks.length || hiddenRef.current) return;
+    let payload: Uint8Array;
+    if (chunks.length === 1) {
+      payload = chunks[0];
+    } else {
+      payload = new Uint8Array(bytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        payload.set(chunk, offset);
+        offset += chunk.length;
+      }
+    }
+    chunks.length = 0;
+    pendingBytesRef.current = 0;
+    const meter = meterRef.current;
+    term.write(payload, () => meter?.wrote(bytes));
+  }, []);
+
+  const scheduleFlushOutput = useCallback(() => {
+    if (hiddenRef.current || flushRafRef.current !== null) return;
+    flushRafRef.current = requestAnimationFrame(flushPendingOutput);
+  }, [flushPendingOutput]);
+
   const release = useCallback(() => {
+    dropPendingOutput();
     const sid = sidRef.current;
     const req = reqRef.current;
     if (sid !== null) stream.closeTerm(sid);
@@ -219,7 +263,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
     firstFrameRef.current = null;
     modeRef.current = null;
     meterRef.current = null;
-  }, [stream]);
+  }, [stream, dropPendingOutput]);
 
   const appCursorActive = useCallback(() => {
     return Boolean((termRef.current?.modes as { applicationCursorKeysMode?: boolean } | undefined)?.applicationCursorKeysMode);
@@ -594,6 +638,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
   useEffect(() => stream.on((event) => {
     if (event.type === "status") {
       if (event.status !== "open") {
+        dropPendingOutput();
         sidRef.current = null;
         reqRef.current = null;
         firstFrameRef.current = null;
@@ -617,15 +662,16 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
         term.resize(first.cols, first.rows);
         dispatch({ type: "frame", sid: event.sid });
       }
-      const meter = meterRef.current;
-      const bytes = event.data.length;
-      term?.write(event.data, () => meter?.wrote(bytes));
+      pendingChunksRef.current.push(event.data);
+      pendingBytesRef.current += event.data.length;
+      scheduleFlushOutput();
       return;
     }
     const message = event.message;
     switch (message.type) {
       case "term.opened": {
         if (message.req !== reqRef.current) return;
+        dropPendingOutput();
         const sid = message.sid;
         reqRef.current = null;
         sidRef.current = sid;
@@ -647,6 +693,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
         return;
       case "term.closed":
         if (message.sid !== sidRef.current) return;
+        dropPendingOutput();
         sidRef.current = null;
         firstFrameRef.current = null;
         modeRef.current = null;
@@ -661,7 +708,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
         dispatch({ type: "error", code: message.code, req: message.req });
         return;
     }
-  }), [stream, applyObserveScale]);
+  }), [stream, applyObserveScale, dropPendingOutput, scheduleFlushOutput]);
 
   // Never request a new PTY size from the hidden conversation or mobile list.
   useEffect(() => {
@@ -679,9 +726,10 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
     dispatch({ type: "requested", req });
   }, [state.needsOpen, state.want, connected, ready, hidden, stream, sessionKey]);
 
-  // Focus & fit when becoming visible or entering control mode
+  // Focus, fit, and flush any buffered output when becoming visible or entering control mode
   useEffect(() => {
     if (hidden || !ready) return;
+    flushPendingOutput();
     const term = termRef.current;
     if (!term) return;
     if (liveMode === "control") {
@@ -702,7 +750,7 @@ export function TerminalView({ stream, sessionKey, connected, dark = false, hidd
       document.addEventListener("visibilitychange", applyObserveScale);
       return () => document.removeEventListener("visibilitychange", applyObserveScale);
     }
-  }, [hidden, ready, liveMode, applyObserveScale]);
+  }, [hidden, ready, liveMode, applyObserveScale, flushPendingOutput]);
 
   // Keep pane & PTY synchronized on resize
   useEffect(() => {

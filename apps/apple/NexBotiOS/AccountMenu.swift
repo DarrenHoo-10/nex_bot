@@ -8,6 +8,7 @@ struct AccountMenu: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @State private var confirmLogout = false
+    @State private var editingAvatar = false
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
     private var appearanceBinding: Binding<AppAppearance> {
@@ -41,14 +42,17 @@ struct AccountMenu: View {
             }
             .padding(6)
             .cardStyle()
-            AccountIdentityRow(workspace: model.workspace, agentMode: nav.agentMode || nav.path.contains(.agentSessions))
+            AccountIdentityRow(
+                workspace: model.workspace,
+                onTapAvatar: model.workspace?.state?.userAvatar != nil ? { editingAvatar = true } : nil
+            )
                 .padding(12)
                 .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
         }
         .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 8)
         .frame(maxHeight: .infinity, alignment: .top)
         .foregroundStyle(Theme.foreground)
-        .presentationDetents([.height(380), .medium])
+        .presentationDetents([.height(430), .large])
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(IOSToneRadius.xl)
         .presentationBackground {
@@ -60,6 +64,9 @@ struct AccountMenu: View {
                     Theme.canvas.opacity(0.82)
                 }
             }
+        }
+        .sheet(isPresented: $editingAvatar) {
+            if let workspace = model.workspace { UserAvatarPicker(workspace: workspace) }
         }
         .sheet(isPresented: $confirmLogout) { LogoutConfirmationSheet(model: model, isPresented: $confirmLogout) }
         .onDebugUI { cmd, _ in if cmd == "menulogout" { confirmLogout = true } }
@@ -81,11 +88,19 @@ struct AccountMenu: View {
 
 struct AccountIdentityRow: View {
     let workspace: WorkspaceStore?
-    let agentMode: Bool
+    var onTapAvatar: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 10) {
-            AccountAvatar(size: 36, initial: accountInitial(workspace), agentMode: agentMode, connected: workspace?.connection == .connected)
+            if let onTapAvatar {
+                Button(action: onTapAvatar) {
+                    UserAvatar(workspace: workspace, size: 36, connected: workspace?.connection == .connected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更换头像")
+            } else {
+                UserAvatar(workspace: workspace, size: 36, connected: workspace?.connection == .connected)
+            }
             Text(workspace.map(accountName) ?? "NexorAI 账号")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
             Spacer()
@@ -100,7 +115,7 @@ struct AgentDirectoryAccountButton: View {
 
     var body: some View {
         Button { nav.showMenu = true } label: {
-            AccountIdentityRow(workspace: workspace, agentMode: true)
+            AccountIdentityRow(workspace: workspace)
                 .padding(.horizontal, 16).padding(.vertical, 8)
                 .contentShape(Rectangle())
         }

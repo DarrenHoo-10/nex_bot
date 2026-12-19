@@ -3,8 +3,8 @@ import { fileURLToPath } from 'node:url';
 
 const screenshotsSource = fileURLToPath(new URL('../../../docs/screenshots/', import.meta.url));
 const screenshotsTarget = fileURLToPath(new URL('../public/screenshots/', import.meta.url));
-const iconSource = fileURLToPath(new URL('../../../src/personal/assets/nexbot-mark.svg', import.meta.url));
-const iconTarget = fileURLToPath(new URL('../public/nexbot-mark.svg', import.meta.url));
+const iconSource = new URL('../../../public/brand/', import.meta.url);
+const iconTarget = new URL('../public/brand/', import.meta.url);
 
 await mkdir(screenshotsTarget, { recursive: true });
 
@@ -13,4 +13,7 @@ for (const name of await readdir(screenshotsSource)) {
   await copyFile(`${screenshotsSource}/${name}`, `${screenshotsTarget}/${name}`);
 }
 
-await copyFile(iconSource, iconTarget);
+await mkdir(iconTarget, { recursive: true });
+for (const name of ['favicon.png', 'favicon-dark.png', 'apple-touch-icon.png']) {
+  await copyFile(new URL(name, iconSource), new URL(name, iconTarget));
+}

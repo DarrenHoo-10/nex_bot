@@ -49,6 +49,66 @@ struct RoleAvatarOptions: View {
     @Binding var choice: AgentAppearance
     var onUploadingChange: ((Bool) -> Void)? = nil
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
+
+    private var customID: String? {
+        if case .custom(let id) = choice { return id }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                ForEach(PlushAvatar.allCases, id: \.self) { avatar in
+                    let value = AgentAppearance.plush(avatar)
+                    AvatarTile(label: avatar.name, selected: choice == value, tint: value.accent, action: { choice = value }) {
+                        AgentAvatar(appearance: value, size: 72)
+                    }.accessibilityIdentifier("plush-\(avatar.rawValue)")
+                }
+            }
+            if workspace != nil {
+                Divider().overlay(Theme.border)
+                AvatarUpload(selectedID: customID, onUploadingChange: onUploadingChange) { choice = .custom($0) }
+            }
+        }
+    }
+}
+
+struct AvatarTile<Art: View>: View {
+    let label: String
+    let selected: Bool
+    let tint: Color
+    let action: () -> Void
+    @ViewBuilder var art: () -> Art
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                art()
+                Text(label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 10)
+            .background(selected ? Theme.brandSoft : tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(selected ? Theme.identityAccent : .clear, lineWidth: 2))
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 16))
+                        .foregroundStyle(.white, Theme.identityAccent).padding(6)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Both account and assistant editors upload the original bytes through the same workspace.
+struct AvatarUpload: View {
+    var account = false
+    let selectedID: String?
+    let onUploadingChange: ((Bool) -> Void)?
+    let select: (String) -> Void
+    @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @State private var uploadedCustomID: String?
     @State private var uploading = false
     @State private var uploadError: String?
@@ -57,40 +117,20 @@ struct RoleAvatarOptions: View {
     @State private var pickingPhotos = false
     @State private var photoItem: PhotosPickerItem?
     #endif
-    private var shownCustomID: String? {
-        if case .custom(let id) = choice { return id }
-        return uploadedCustomID
-    }
+    private var shownCustomID: String? { selectedID ?? uploadedCustomID }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-                ForEach(PlushAvatar.allCases, id: \.self) { avatar in
-                    option(.plush(avatar), label: avatar.name, size: 72)
-                        .accessibilityIdentifier("plush-\(avatar.rawValue)")
-                }
-            }
-            if workspace != nil {
-                Divider().overlay(Theme.border)
-                customAvatarSection
-            }
-        }
-        .onChange(of: choice, initial: true) { _, newChoice in
-            if case .custom(let id) = newChoice { uploadedCustomID = id }
+        customAvatarSection
+        .onChange(of: selectedID, initial: true) { _, id in
+            if let id { uploadedCustomID = id }
         }
         .onDisappear { onUploadingChange?(false) }
         #if os(iOS)
-        .photosPicker(isPresented: $pickingPhotos, selection: $photoItem, matching: .images)
+        .photosPicker(isPresented: $pickingPhotos, selection: $photoItem, matching: .images, preferredItemEncoding: .current)
         .onChange(of: photoItem) { _, picked in
             guard let picked else { return }
             photoItem = nil
-            Task {
-                guard let data = try? await picked.loadTransferable(type: Data.self) else {
-                    uploadError = "无法读取所选图片"
-                    return
-                }
-                await uploadRawImage(data)
-            }
+            Task { await uploadRawImage { try? await picked.loadTransferable(type: Data.self) } }
         }
         #endif
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
@@ -109,21 +149,33 @@ struct RoleAvatarOptions: View {
                     uploadError = "无法读取所选图片"
                     return
                 }
-                Task { await uploadRawImage(data) }
+                Task { await uploadRawImage { data } }
             }
         }
     }
 
     private var customAvatarSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("自定义头像").font(.subheadline.weight(.semibold))
+        VStack(alignment: account ? .center : .leading, spacing: 10) {
+            if !account { Text("自定义头像").font(.subheadline.weight(.semibold)) }
             HStack(spacing: 12) {
                 if let shownCustomID {
-                    option(.custom(shownCustomID), label: "选择自定义头像", size: 48)
-                        .frame(width: 68)
-                        .disabled(uploading)
+                    Button { select(shownCustomID) } label: {
+                        if account {
+                            UserAvatar(workspace: workspace, size: 34, choice: .custom(shownCustomID), animated: false)
+                                .modifier(PortraitSelection(selected: selectedID == shownCustomID))
+                                .padding(4)
+                        } else {
+                            AgentAvatar(appearance: .custom(shownCustomID), size: 48)
+                                .padding(6)
+                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selectedID == shownCustomID ? Theme.identityAccent : .clear, lineWidth: 2))
+                        }
+                    }
+                    .buttonStyle(.plain).disabled(uploading)
+                    .accessibilityLabel("选择自定义头像")
+                    .accessibilityAddTraits(selectedID == shownCustomID ? .isSelected : [])
                 }
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: account ? .center : .leading, spacing: 6) {
                     #if os(iOS)
                     Menu {
                         Button("相册选择", systemImage: "photo.on.rectangle.angled") { pickingPhotos = true }
@@ -139,14 +191,16 @@ struct RoleAvatarOptions: View {
                     .buttonStyle(.plain)
                     .disabled(uploading)
                     #endif
-                    Text("PNG / JPG / WebP / GIF，不超过 10 MB")
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
+                    if !account {
+                        Text("PNG / JPG / WebP / GIF，不超过 10 MB")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                    }
                 }
             }
             if let uploadError {
                 Text(uploadError)
-                    .font(.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(Theme.danger)
             }
         }
@@ -162,14 +216,15 @@ struct RoleAvatarOptions: View {
             Text(uploading ? "上传中…" : (shownCustomID == nil ? "上传图片" : "更换图片"))
                 .font(.subheadline.weight(.medium))
         }
-        .foregroundStyle(Theme.foreground)
+        .foregroundStyle(account ? PortraitTheme.ink : Theme.foreground)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+        .background(account ? PortraitTheme.card : Theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(account ? PortraitTheme.line : Theme.border, lineWidth: 1))
     }
 
-    private func uploadRawImage(_ raw: Data) async {
+    private func uploadRawImage(_ load: @MainActor () async -> Data?) async {
         guard let workspace, !uploading else { return }
         uploading = true
         onUploadingChange?(true)
@@ -179,10 +234,11 @@ struct RoleAvatarOptions: View {
             onUploadingChange?(false)
         }
         do {
+            guard let raw = await load() else { uploadError = "无法读取所选图片"; return }
             let payload = try Self.prepareUploadData(raw)
             let id = try await workspace.uploadBotAvatar(data: payload)
             uploadedCustomID = id
-            choice = .custom(id)
+            select(id)
         } catch {
             uploadError = CoreError.wrap(error).message
         }
@@ -238,29 +294,6 @@ struct RoleAvatarOptions: View {
         return buffer as Data
     }
 
-    private func option(_ value: AgentAppearance, label: String, size: CGFloat) -> some View {
-        let selected = choice == value
-        return Button { choice = value } label: {
-            VStack(spacing: 6) {
-                AgentAvatar(appearance: value, size: size)
-                if case .plush = value {
-                    Text(label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
-                }
-            }
-            .frame(maxWidth: .infinity).padding(.vertical, 10)
-            .background(selected ? Theme.brandSoft : value.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(selected ? Theme.identityAccent : .clear, lineWidth: 2))
-            .overlay(alignment: .topTrailing) {
-                if selected {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 16))
-                        .foregroundStyle(.white, Theme.identityAccent).padding(6)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).accessibilityLabel(label)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
 }
 
 struct RoleAvatarPreview: View {
@@ -288,7 +321,7 @@ struct RoleAvatarPreview: View {
                     catch { /* A new interaction took over. */ }
                 }
             case .custom:
-                AgentAvatar(appearance: choice, state: state, size: 104)
+                AgentAvatar(appearance: choice, state: state, size: 104, animated: animated)
             }
             Text(name).font(.headline).lineLimit(1)
             Text(state.label).font(.caption).foregroundStyle(Theme.muted)

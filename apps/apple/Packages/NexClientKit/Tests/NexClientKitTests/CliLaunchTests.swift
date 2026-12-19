@@ -140,6 +140,22 @@ final class CliLaunchModelTests: XCTestCase {
         model.stop()
     }
 
+    func testLaunchKeepsPastedWhitespaceWithoutChangingOrdinaryInput() async {
+        let singleLine = "  " + String(repeating: "文", count: 201) + "\t "
+        let spaces = String(repeating: " ", count: 201)
+        for (input, preserve, expected) in [(singleLine, true, singleLine), (spaces, true, spaces),
+                                            ("  正文  ", false, "正文")] {
+            let (workspace, stub) = await model(LaunchCore())
+            defer { workspace.stop() }
+            _ = workspace.launch(CliLaunchRequest(deviceId: "d1", engine: .claude, cwd: "/work/app",
+                                                   message: input, preserveWhitespace: preserve))
+            await eventually { workspace.launches.isEmpty }
+            let sends = stub.recorded("/api/cli-agents/send")
+            XCTAssertEqual(sends.count, 1)
+            XCTAssertEqual(sends.first?.json["text"] as? String, expected)
+        }
+    }
+
     func testLaunchShowsAtOnceThenHandsOverToTheSession() async {
         let core = LaunchCore()
         core.sendNotFound = 2

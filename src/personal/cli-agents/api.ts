@@ -13,6 +13,8 @@ import {
   parseCliAccountView,
   parseCliAccountViews,
   parseCliAuthFlowView,
+  parseCliHarnessStatuses,
+  parseCliHarnessUpgradeResult,
   parseCliKey,
   parseCliModelCatalog,
   parseSkillCatalog,
@@ -41,6 +43,8 @@ import {
   type CliErrorCode,
   type CliForkPoint,
   type CliGitBranches,
+  type CliHarnessStatus,
+  type CliHarnessUpgradeResult,
   type CliItem,
   type CliLaunchOptions,
   type CliModelCatalog,
@@ -476,6 +480,18 @@ export async function setDefaultAccount(deviceId: string, id: string): Promise<{
 export async function probeAccounts(deviceId: string, id?: string, includeQuota = true): Promise<CliAccountView[]> {
   const data = await call<{ accounts?: unknown }>("/accounts/probe", { deviceId, ...(id ? { id } : {}), includeQuota });
   return parseCliAccountViews(data.accounts) ?? [];
+}
+
+export async function fetchHarnessStatus(deviceId: string, refresh = false): Promise<CliHarnessStatus[]> {
+  const data = await call<{ harnesses?: unknown }>("/harnesses/status", { deviceId, ...(refresh ? { refresh: true } : {}) });
+  return parseCliHarnessStatuses(data.harnesses) ?? [];
+}
+
+export async function upgradeHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessUpgradeResult> {
+  const data = await call<unknown>("/harnesses/upgrade", { deviceId, engine });
+  const parsed = parseCliHarnessUpgradeResult(data);
+  if (!parsed) throw new CliApiError("升级结果格式不对");
+  return parsed;
 }
 
 export async function authStart(deviceId: string, input: CliAuthStartInput): Promise<CliAuthFlowView> {

@@ -1061,6 +1061,18 @@ public final class WorkspaceStore {
     }
 
     @discardableResult
+    public func renameDevice(_ device: ManagedDevice, name: String) async throws -> String {
+        let updated: String
+        do {
+            updated = try await client.renameDevice(deviceID: device.deviceId, sessionID: device.sessionId, name: name)
+        } catch {
+            throw report(error)
+        }
+        try await loadSessions()
+        return updated
+    }
+
+    @discardableResult
     public func cleanOfflineDevices() async throws -> Int {
         let removed: Int
         do { removed = try await client.cleanOfflineDevices() } catch { throw report(error) }

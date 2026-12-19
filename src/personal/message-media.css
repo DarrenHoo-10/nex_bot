@@ -36,6 +36,58 @@
 .rk-workspace.rk-workspace .message-image:not(.is-fitted):not([data-local]) img { visibility: hidden; }
 .cli-app .message-media { align-items: flex-start; gap: 6px; }
 .cli-app .cli-msg.is-user .message-media { max-width: 100%; margin-bottom: 4px; }
+/* Single-row cumulative image queue rendered below each image-bearing message (newest on the far left). */
+.rk-workspace .message.user:has(.message-media-queue) .message-body {
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.rk-workspace .message-media.message-media-queue,
+.rk-workspace .message.user .message-media.message-media-queue,
+.cli-app .cli-msg.is-user > .message-media.message-media-queue,
+.cli-app .cli-msg.is-user .message-media.message-media-queue {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-start;
+  justify-self: stretch;
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  gap: 8px;
+  margin: 6px 0 0;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.rk-workspace .message.user .message-media.message-media-queue,
+.cli-app .cli-msg.is-user > .message-media.message-media-queue,
+.cli-app .cli-msg.is-user .message-media.message-media-queue {
+  justify-content: safe flex-end;
+}
+.rk-workspace .message-media.message-media-queue::-webkit-scrollbar { display: none; }
+.rk-workspace.rk-workspace .message-media-queue .message-image {
+  --message-image-max-width: 68px;
+  --message-image-max-height: 68px;
+  width: 68px;
+  height: 68px;
+  aspect-ratio: 1;
+  flex: 0 0 68px;
+  border-radius: 10px;
+}
+.rk-workspace.rk-workspace .message-media-queue .message-image img,
+.rk-workspace.rk-workspace .message-media-queue .message-image:not(.is-fitted):not([data-local]) img {
+  position: static;
+  visibility: visible;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
 .rk-workspace .message-image {
   position: relative; display: block; width: min(240px, 64vw); aspect-ratio: 3 / 2;
   flex: 0 0 auto; padding: 0; overflow: hidden; cursor: zoom-in;
@@ -91,6 +143,7 @@
 
 .rk-workspace .image-lightbox {
   position: fixed; inset: 0; z-index: 130; display: flex; align-items: center; justify-content: center;
+  touch-action: pan-y pinch-zoom; overscroll-behavior: contain;
   padding: calc(env(safe-area-inset-top, 0px) + 56px) 24px calc(env(safe-area-inset-bottom, 0px) + 72px);
   background: color-mix(in srgb, var(--background) 78%, transparent);
   backdrop-filter: blur(10px);
@@ -293,6 +346,15 @@
     --message-image-max-height: 36px;
     aspect-ratio: 1;
     border-radius: 5px;
+  }
+  .rk-workspace.rk-workspace .message-media-queue .message-image,
+  .cli-app.rk-workspace .message-media-queue .message-image {
+    --message-image-max-width: 60px;
+    --message-image-max-height: 60px;
+    width: 60px;
+    height: 60px;
+    flex: 0 0 60px;
+    border-radius: 9px;
   }
   .cli-app.rk-workspace .message-video {
     --message-image-max-width: 160px;
