@@ -20,6 +20,7 @@ interface Notifier {
         accountDigest: String?,
         eventId: String? = null,
         preview: String? = null,
+        urgent: Boolean = false,
     ) = reply(botId, botName)
 
     fun cliSession(

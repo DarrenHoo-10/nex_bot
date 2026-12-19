@@ -2989,11 +2989,10 @@ public final class CliAgentsModel {
         for request in newRequests {
             #if os(iOS)
             guard mobileRoot(request.key)?.online == true, !notified.contains(request.key) else { continue }
-            #endif
-            let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
-            #if os(iOS)
+            let title = CliNotify.mobileTitle(request.mobileTitle)
             let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
             #else
+            let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
             let body = CliNotify.requestBody(request)
             #endif
             notifier.notify(title: title, body: body, key: request.key, kind: .request)
@@ -3002,11 +3001,13 @@ public final class CliAgentsModel {
         for session in newlyWaiting where !notified.contains(session.key) {
             #if os(iOS)
             guard mobileRoot(session.key) != nil else { continue }
+            let title = CliNotify.mobileTitle(attention(for: session.key)?.mobileTitle)
             let waitingBody = "需要你确认一下"
             #else
+            let title = CliSessions.title(session)
             let waitingBody = "等你处理"
             #endif
-            notifier.notify(title: CliSessions.title(session), body: waitingBody, key: session.key, kind: .waiting)
+            notifier.notify(title: title, body: waitingBody, key: session.key, kind: .waiting)
         }
     }
 
@@ -3364,7 +3365,7 @@ public final class CliAgentsModel {
                         let hasCue = errorReasonCues.contains { preview.contains($0) }
                         return hasCue ? preview : "出错：" + preview
                     }
-                    notifier.notify(title: view.mobileTitle ?? CliSessions.title(row), body: detail ?? text, key: row.key,
+                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle), body: detail ?? text, key: row.key,
                                     kind: view.phase == .done ? .reply : view.phase == .asked ? .question : .error)
                 }
             }

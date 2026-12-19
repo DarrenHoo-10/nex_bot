@@ -701,6 +701,7 @@ export interface CliRequestWire {
 
 /** What Core sends to browsers. */
 export interface CliRequestView {
+  mobileTitle?: string;
   mobilePreview?: string;
   id: string;
   key: CliSessionKey;
@@ -2301,6 +2302,7 @@ function requestView(value: unknown): CliRequestView {
     kind: fields.kind,
     tool: fields.tool,
     summary: fields.summary,
+    mobileTitle: optStr(o, "mobileTitle", 120),
     mobilePreview: optStr(o, "mobilePreview", 280),
     detail: fields.detail,
     options: fields.options,

@@ -1,5 +1,5 @@
 import type { CliRequestView } from "../../shared/cli-agents.ts";
-import { looksSecret, maskText } from "../../shared/secrets.ts";
+import { hasSecretMatch, looksSecret } from "../../shared/secrets.ts";
 import type { Vault } from "./vault.ts";
 
 export function clipPreview(text: string, limit: number) {
@@ -17,10 +17,12 @@ export function stripReportHeading(value: string) {
 export function notificationText(vault: Pick<Vault, "allMaskEntries">, value: string, question = false) {
   if (!value) return "";
   try {
-    const masked = maskText(value, vault.allMaskEntries(), { external: true });
-    if (masked.count || looksSecret(value) || /(?:验证码|校验码|动态口令)\D{0,8}\d{4,8}/.test(value) ||
-        /(?:bearer\s+\S+|(?:token|secret|验证码|口令|密码|密钥|passw(?:or)?d|api[_ -]?key)\s*[:=：]\s*\S+|\b(?:gh[pousr]_|github_pat_|AKIA|xox[baprs]-)\w+)/i.test(value)) return "";
-    const lines = masked.text.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
+    const entries = vault.allMaskEntries();
+    const sensitive = (text: string) => hasSecretMatch(text, entries) || looksSecret(text) ||
+      /(?:验证码|校验码|动态口令)\D{0,8}\d{4,8}/.test(text) ||
+      /(?:bearer\s+\S+|(?:token|secret|验证码|口令|密码|密钥|passw(?:or)?d|api[_ -]?key)\s*[:=：]\s*\S+|\b(?:gh[pousr]_|github_pat_|AKIA|xox[baprs]-)\w+)/i.test(text);
+    if (sensitive(value)) return "";
+    const lines = value.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
       .replace(/!?\[([^\]\n]*)\]\([^\n)]*\)/g, "$1")
       .replace(/`[^`\n]*`/g, " ").replace(/https?:\/\/\S+/gi, " ")
       .split(/\r?\n/).filter(line => !/^(?: {4}|\t|\s*(?:\$ |>|\{|\[\{|at \S+\s*\())/.test(line))
@@ -32,8 +34,14 @@ export function notificationText(vault: Pick<Vault, "allMaskEntries">, value: st
     const last = lines[lines.length - 1];
     const conclusion = lines.findIndex(s => /^(?:结论|最终结果|处理结果|总结|结果|summary|result|conclusion)(?:[：:]|$)/i.test(s));
     const selected = question ? last : conclusion >= 0 ? lines.slice(conclusion).join(" ") : lines.join(" ");
+    // Removing Markdown or invisible characters can reassemble a secret that didn't match in the source.
+    if (selected !== value && sensitive(selected)) return "";
     return clipPreview(selected, 140);
   } catch { return ""; }
+}
+
+export function mobileSessionTitle(title: string, clean: (value: string) => string) {
+  return clipPreview(clean(title) || "Agent 会话", 48);
 }
 
 export const approvalLabels = new Map([

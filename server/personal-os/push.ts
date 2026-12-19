@@ -1,19 +1,24 @@
 import type { CliAttentionView, CliRequestView } from "../../shared/cli-agents.ts";
-import { looksSecret, maskText } from "../../shared/secrets.ts";
+import { looksSecret } from "../../shared/secrets.ts";
 import type { ApnsProvider } from "./apns.ts";
+import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
 import type { CliAttention } from "./cli-agents/attention.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 import { hash, isExternalGroupConversationSql, now, type CoreStore, type Row } from "./store.ts";
 import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
-import { publicModelFailure } from "./model-errors.ts";
-import { formatApprovalLine, formatErrorLine, notificationText, requestPreview, stripReportHeading } from "./notification-preview.ts";
+import { formatApprovalLine, formatErrorLine, notificationText, requestPreview } from "./notification-preview.ts";
 import { LiveActivities, type LiveActivityItem } from "./live-activity.ts";
 import type { Vault } from "./vault.ts";
 
 type Alert = { title: string; body: string; event: string } & (
-  | { cliSessionKey: string; completed?: boolean }
-  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; liveKey?: string }
+  | { cliSessionKey: string; completedAt?: number }
+  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; reportMessageId?: string }
 );
+
+function subscribed(device: Row, alert: Alert) {
+  return "cliSessionKey" in alert ? Boolean(device.cli_enabled)
+    : alert.kind === "approval" || JSON.parse(String(device.reply_bot_ids)).includes(alert.botID);
+}
 
 export function pushLine(value: string, fallback: string) {
   const line = value.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ").replace(/\s+/g, " ").trim();
@@ -44,6 +49,7 @@ export class WorkspacePush {
 
   observeBots(botSnapshot: () => LiveActivityItem[]) {
     this.live.botSnapshot = botSnapshot;
+    this.live.changed();
   }
 
   register(sessionId: string, data: Record<string, unknown>) {
@@ -116,16 +122,17 @@ export class WorkspacePush {
     const phases = (sessions: CliAttentionView[]) => new Map(sessions.map(s => [s.key, phase(s)]));
     let previous = phases(attention.snapshot().sessions);
     for (const card of hub.requests()) this.remember("card:" + card.id);
-    const newCards = (cards: CliRequestView[], title: string) => {
+    const newCards = (cards: CliRequestView[]) => {
       for (const card of cards) {
         if (card.expiresAt <= now()) continue;
-        this.enqueue({ event: "card:" + card.id, cliSessionKey: card.key, title, body: requestPreview(card, text => notificationText(this.vault, text)) });
+        this.enqueue({ event: "card:" + card.id, cliSessionKey: card.key, title: card.mobileTitle || "Agent 会话",
+          body: requestPreview(card, text => notificationText(this.vault, text)) });
       }
     };
     hub.onRequests(message => {
       if (this.closed || message.type !== "requests") return;
       const session = root(message.key);
-      if (session?.online && !session.hidden && !session.archived) newCards(message.requests.filter(c => c.key === message.key), session.title);
+      if (session?.online && !session.hidden && !session.archived) newCards(message.requests.filter(c => c.key === message.key));
     });
     attention.onChange(({ sessions }) => {
       this.live.changed();
@@ -139,7 +146,7 @@ export class WorkspacePush {
           // A card may precede the first list delta. Only show user-visible requests, never a held review.
           if (!session.online) continue;
           const cards = hub.requests(view.key);
-          if (cards.length) { newCards(cards, session.title); continue; }
+          if (cards.length) { newCards(cards); continue; }
           if (session.state !== "waiting" || hub.requests(view.key, { includeHidden: true }).length) continue;
         }
         const fallback = view.phase === "error" ? "运行出错" : view.phase === "decide" ? "需要你拍板决定"
@@ -148,7 +155,7 @@ export class WorkspacePush {
           ? formatErrorLine(view.mobilePreview, fallback)
           : view.mobilePreview || fallback;
         this.enqueue({ event: [view.key, phase(view), view.since].join(":"), cliSessionKey: view.key,
-          title: view.mobileTitle ?? session.title, body, completed: view.phase === "done" });
+          title: view.mobileTitle || "Agent 会话", body, completedAt: view.phase === "done" ? view.since : undefined });
       }
     });
   }
@@ -163,75 +170,12 @@ export class WorkspacePush {
   }
 
   published(messageId: string) {
-    const row = this.store.get(
-      `SELECT b.id, b.name, m.content, m.role, m.kind, m.source_key,
-              r.state AS job_state, r.summary AS job_summary, r.question AS job_question,
-              t.status AS task_status
-       FROM visible_agent_messages m
-       JOIN bots b ON b.id = m.bot_id
-       JOIN agent_inboxes i ON i.bot_id = b.id
-       LEFT JOIN agent_topics p ON p.conversation_id = m.conversation_id
-       LEFT JOIN agent_job_reports r ON m.source_key = 'job-report:' || r.id
-       LEFT JOIN tasks t ON t.id = m.task_id
-       WHERE m.id = ? AND b.status = 'active'
-         AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}
-         AND m.content <> '[已遗忘]'
-         AND m.seq > COALESCE(p.read_seq, i.read_seq)
-         AND (
-           (m.source_key LIKE 'answer:%' AND m.role = 'assistant')
-           OR ((m.source_key LIKE 'routine-report:%' OR m.source_key LIKE 'job-report:%')
-               AND (m.role = 'assistant' OR (m.role = 'system' AND m.kind = 'error')))
-         )`,
-      messageId,
-    );
-    if (!row || !String(row.content).trim()) return;
-    const sourceKey = String(row.source_key ?? "");
-    const isJobReport = sourceKey.startsWith("job-report:");
-    const isRoutineReport = sourceKey.startsWith("routine-report:");
-    if (isRoutineReport && row.task_status === "cancelled") return;
-    if (isJobReport || isRoutineReport) this.live.changed();
-
-    const botID = String(row.id);
-    let body: string;
-    let urgent = false;
-    let liveKey: string | undefined;
-
-    if (isJobReport) {
-      const state = String(row.job_state ?? "");
-      const fallbackBody = stripReportHeading(String(row.content));
-      if (state === "failed" || state === "blocked" || row.kind === "error") {
-        const raw = state === "failed" ? publicModelFailure(String(row.job_summary ?? fallbackBody)) : String(row.job_summary ?? fallbackBody);
-        body = formatErrorLine(notificationText(this.vault, raw), state === "blocked" ? "任务暂时受阻" : "运行出错");
-        urgent = true;
-      } else if (state === "question") {
-        body = notificationText(this.vault, String(row.job_question || row.job_summary || fallbackBody), true) || "有个问题等你确认";
-        urgent = true;
-      } else {
-        body = notificationText(this.vault, String(row.job_summary ?? fallbackBody)) || "查看最新回复";
-        liveKey = `bot:${botID}:report:${messageId}`;
-      }
-    } else if (isRoutineReport) {
-      const stripped = stripReportHeading(String(row.content));
-      if (row.kind === "error" || row.task_status === "failed") {
-        body = formatErrorLine(notificationText(this.vault, stripped), "运行出错");
-        urgent = true;
-      } else {
-        body = notificationText(this.vault, stripped) || "查看最新回复";
-        liveKey = `bot:${botID}:report:${messageId}`;
-      }
-    } else {
-      body = notificationText(this.vault, String(row.content)) || "发来新消息";
-    }
-
-    this.enqueue({
-      event: "reply:" + messageId,
-      title: String(row.name),
-      body,
-      botID,
-      kind: "reply",
-      ...(urgent ? { urgent: true } : {}),
-      ...(liveKey ? { liveKey } : {}),
-    });
+    const row = unreadBotMessage(this.store, { messageId });
+    if (!row) return;
+    const { report, urgent, body } = botMessagePreview(this.vault, row);
+    if (report) this.live.changed();
+    this.enqueue({ event: "reply:" + messageId, title: String(row.name), body, botID: String(row.bot_id),
+      kind: "reply", urgent, reportMessageId: report && !urgent ? messageId : undefined });
   }
 
   private remember(event: string) {
@@ -248,42 +192,58 @@ export class WorkspacePush {
   async deliver(alert: Alert) {
     if (this.closed || !this.remember(alert.event)) return;
     const devices = this.store.all(`SELECT * FROM apns_devices WHERE workspace_id=? AND owner_user_id=? AND bundle_id=? AND retry_after<=?`,
-      this.store.workspace, this.store.owner, this.provider.topic, now()).filter(device => "cliSessionKey" in alert
-        ? device.cli_enabled : alert.kind === "approval" || JSON.parse(String(device.reply_bot_ids)).includes(alert.botID));
+      this.store.workspace, this.store.owner, this.provider.topic, now()).filter(device => subscribed(device, alert));
     if (!devices.length) return;
-    const entries = this.vault.allMaskEntries();
-    const line = (text: string, fallback: string) => pushLine(maskText(text, entries, { external: true }).text, fallback);
     const thread = hash("cliSessionKey" in alert ? "cli:" + alert.cliSessionKey : "bot:" + alert.botID);
-    const at = now();
-    const quiet = ("cliSessionKey" in alert ? Boolean(alert.completed) : alert.kind === "reply" && !alert.urgent)
-      || at - (this.lastSound.get(thread) ?? 0) < 30_000;
-    if (!quiet) {
-      this.lastSound.set(thread, at);
-      for (const [key, time] of this.lastSound) if (at - time >= 30_000) this.lastSound.delete(key);
-    }
-    const aps = { alert: { title: line(alert.title, "NexBot"), body: line(alert.body, "有新消息") },
-      "thread-id": thread, ...(quiet ? { "interruption-level": "passive" } : { sound: "default" }) };
-    const link = "cliSessionKey" in alert ? { cliSessionKey: alert.cliSessionKey } : { botID: alert.botID, kind: alert.kind };
-    const collapseId = "cliSessionKey" in alert || alert.kind === "reply" ? thread : hash(alert.event);
     await Promise.allSettled(devices.map(device => {
-      const send = () => this.send(device, collapseId, JSON.stringify({ aps, ...link, pushSession: device.session_id }));
-      if ("cliSessionKey" in alert && alert.completed && device.activity_token && device.cli_enabled) {
-        this.live.onFailure(device, alert.cliSessionKey, send);
-        return;
+      if (device.activity_token) {
+        const send = () => this.send(device, alert, thread, true);
+        if ("cliSessionKey" in alert && alert.completedAt !== undefined) {
+          this.live.onFailure(device, { key: alert.cliSessionKey, since: alert.completedAt, send });
+          return;
+        }
+        if ("botID" in alert && alert.reportMessageId && device.activity_bot_enabled) {
+          this.live.onFailure(device, { key: `bot:${alert.botID}:report:${alert.reportMessageId}`, send });
+          return;
+        }
       }
-      if (!("cliSessionKey" in alert) && alert.liveKey && device.activity_token && device.activity_bot_enabled) {
-        this.live.onFailure(device, alert.liveKey, send);
-        return;
-      }
-      return send();
+      return this.send(device, alert, thread, false);
     }));
   }
 
-  private async send(device: Row, collapseId: string, payload: string) {
+  private stillUnread(alert: Alert): boolean {
+    if ("cliSessionKey" in alert) {
+      return this.live.snapshot?.().some(view => view.key === alert.cliSessionKey && view.phase === "done" && view.since === alert.completedAt) ?? false;
+    }
+    return alert.reportMessageId !== undefined && unreadBotMessage(this.store, { messageId: alert.reportMessageId })?.bot_id === alert.botID;
+  }
+
+  private async send(original: Row, alert: Alert, thread: string, deferred: boolean) {
+    if (this.closed || !await this.authorize(String(original.session_id)) || this.closed) return;
+    // Only a deferred completion can follow a token rotation, never a change of login or installation.
+    const device = this.store.get(`SELECT * FROM apns_devices WHERE workspace_id=? AND owner_user_id=? AND device_id=?
+      AND session_id=? AND bundle_id=? AND environment=? AND retry_after<=?`, this.store.workspace, this.store.owner,
+      original.device_id, original.session_id, this.provider.topic, original.environment, now());
+    if (!device || !subscribed(device, alert)) return;
+    if (deferred) {
+      if (!this.stillUnread(alert)) return;
+    } else if (device.token_hash !== original.token_hash || device.updated_at !== original.updated_at) return;
     const binding = [device.token_hash, device.session_id, device.updated_at];
     const where = "token_hash=? AND session_id=? AND updated_at=?";
-    if (!await this.authorize(String(device.session_id)) || this.closed ||
-      !this.store.get("SELECT 1 FROM apns_devices WHERE " + where + " AND retry_after<=?", ...binding, now())) return;
+    const at = now();
+    const soundKey = JSON.stringify([device.session_id, device.device_id, device.environment, thread]);
+    const passive = "cliSessionKey" in alert ? alert.completedAt !== undefined : alert.kind === "reply" && !alert.urgent;
+    const quiet = passive || at - (this.lastSound.get(soundKey) ?? -Infinity) < 30_000;
+    if (!quiet) {
+      this.lastSound.set(soundKey, at);
+      for (const [key, time] of this.lastSound) if (at - time >= 30_000) this.lastSound.delete(key);
+    }
+    const aps = { alert: { title: pushLine(notificationText(this.vault, alert.title), "NexBot"),
+      body: pushLine(notificationText(this.vault, alert.body), "有新消息") },
+      "thread-id": thread, ...(quiet ? { "interruption-level": "passive" } : { sound: "default" }) };
+    const link = "cliSessionKey" in alert ? { cliSessionKey: alert.cliSessionKey } : { botID: alert.botID, kind: alert.kind };
+    const collapseId = "cliSessionKey" in alert || alert.kind === "reply" ? thread : hash(alert.event);
+    const payload = JSON.stringify({ aps, ...link, pushSession: device.session_id });
     let status = 0, reason: string | undefined;
     try {
       ({ status, reason } = await this.provider.send({

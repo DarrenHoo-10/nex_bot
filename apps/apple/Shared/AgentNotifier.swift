@@ -147,23 +147,23 @@ final class AgentNotifier: NSObject, CliNotifying {
         UNUserNotificationCenter.current().add(request) { _ in }
     }
 
-    func notifyBot(title: String, body: String, botID: String, kind: String) {
+    func notifyBot(title: String, body: String, botID: String, kind: BotNotificationKind) {
         #if os(iOS)
         if Self.foreground || remoteRegistered { return }
         #endif
-        if Self.foreground && activeBotID?() == botID && kind != "approval" { return }
+        if Self.foreground && activeBotID?() == botID && kind != .approval { return }
         installDelegate()
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
-        content.userInfo = ["botID": botID, "kind": kind]
+        content.userInfo = ["botID": botID, "kind": kind.rawValue]
         #if os(iOS)
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
-        configure(content, thread: "bot:" + botID, passive: kind == "reply")
+        configure(content, thread: "bot:" + botID, passive: kind.passive)
         #endif
-        let id = kind == "approval" ? "nexbot-approval-\(botID)-\(Int(Date().timeIntervalSince1970))" : "nexbot-reply-\(botID)"
+        let id = kind == .approval ? "nexbot-approval-\(botID)-\(Int(Date().timeIntervalSince1970))" : "nexbot-reply-\(botID)"
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in }
     }

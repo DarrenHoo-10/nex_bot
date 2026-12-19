@@ -1,5 +1,5 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
-import { requestPreview } from "../notification-preview.ts";
+import { mobileSessionTitle, requestPreview } from "../notification-preview.ts";
 import { markMobileRoots } from "./mobile-notify.ts";
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
 import { canQueueCodexAnswer } from "../codex-delivery.ts";
@@ -1584,8 +1584,16 @@ export class CliAgentHub {
       : rows.map((row) => this.requestView(row));
     const secretViews = this.secretRequestsProvider ? this.secretRequestsProvider(key) : [];
     const cards = !secretViews.length ? dbViews : [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-    if (this.notificationText && !options?.includeHidden) {
-      for (const card of cards) card.mobilePreview = requestPreview(card, this.notificationText);
+    const clean = this.notificationText;
+    if (cards.length && clean && !options?.includeHidden) {
+      const titles = new Map(this.store.all(
+        "SELECT key, title FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))",
+        JSON.stringify(cards.map(card => card.key)),
+      ).map(row => [String(row.key), mobileSessionTitle(String(row.title), clean)]));
+      for (const card of cards) {
+        card.mobileTitle = titles.get(card.key) ?? "Agent 会话";
+        card.mobilePreview = requestPreview(card, clean);
+      }
     }
     return cards;
   }

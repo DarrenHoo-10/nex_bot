@@ -2418,15 +2418,15 @@ class Repository(
         } else {
             null
         }
+        fun notificationName(bot: BotRow?): String = bot?.notificationTitle?.takeIf { it.isNotBlank() } ?: "NexBot"
         val knownApprovals = previous.approvals.map { it.id }.toSet()
         val approvedBots = mutableSetOf<String>()
         for (approval in next.approvals) {
             if (approval.externalGroup != 0 || approval.id in knownApprovals || approval.botId == suppressedBotId) continue
             if (!approvedBots.add(approval.botId)) continue
-            val botName = next.bots.firstOrNull { it.id == approval.botId }?.name ?: "Agent"
             notifier.approval(
                 botId = approval.botId,
-                botName = botName,
+                botName = notificationName(next.bots.firstOrNull { it.id == approval.botId }),
                 accountDigest = accountDigest,
                 preview = approval.toolName.takeIf { Regex("[A-Za-z0-9_.-]{1,48}").matches(it) }?.let { tool ->
                     when (tool) {
@@ -2448,15 +2448,16 @@ class Repository(
         }
         for (bot in next.bots) {
             if (bot.id == suppressedBotId || bot.id in approvedBots) continue
-            val prior = previous.bots.firstOrNull { it.id == bot.id } ?: continue
+            val prior = previous.bots.firstOrNull { it.id == bot.id }
             val seq = bot.notificationSeq
-            if (seq != null && seq <= (prior.notificationSeq ?: 0L)) continue
-            if (bot.unreadCount > prior.unreadCount) {
+            if (seq != null && seq <= (prior?.notificationSeq ?: 0L)) continue
+            if (bot.unreadCount > (prior?.unreadCount ?: 0L)) {
                 notifier.reply(
                     botId = bot.id,
-                    botName = bot.name,
+                    botName = notificationName(bot),
                     accountDigest = accountDigest,
                     preview = bot.notificationPreview,
+                    urgent = bot.notificationUrgent == true,
                     eventId = "bot-reply:${bot.id}:${bot.unreadCount}:${bot.lastMessageAt ?: 0L}",
                 )
             }

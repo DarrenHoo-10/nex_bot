@@ -9,7 +9,7 @@ import { ClientIdentity } from "./clients.ts";
 import { createPersonalApp } from "./index.ts";
 import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
 import { formatErrorLine, notificationText, requestPreview } from "./notification-preview.ts";
-import { activityState, botActivityItems } from "./live-activity.ts";
+import { activityState, botActivityItems, type LiveActivityItem } from "./live-activity.ts";
 import { pushLine } from "./push.ts";
 import { hash, id } from "./store.ts";
 
@@ -266,6 +266,10 @@ describe("APNs", () => {
     expect(clean("已检查全部任务。\n**结论**：修复了重复提醒。\n```sh\nrm private\n```")).toBe("结论：修复了重复提醒。");
     expect(notificationText(vault, "已经完成。\n要立即发布吗？", true)).toBe("要立即发布吗？");
     expect(clean("结果：private-example-value")).toBe("");
+    expect(clean("结果：private-**example**-value")).toBe("");
+    expect(clean("结果：private-\u200bexample-value")).toBe("");
+    expect(clean("密**码**：synthetic")).toBe("");
+    expect(clean("结果：" + "a".repeat(140) + "private-**example**-value")).toBe("");
     expect(clean("Authorization: Bearer sensitive")).toBe("");
     const card: CliRequestView = { key: "d:codex:s", id: "a", kind: "permission", tool: "Bash",
       summary: "curl https://example.com", detail: "never include", createdAt: 1, expiresAt: 2 };
@@ -280,6 +284,33 @@ describe("APNs", () => {
     expect(formatErrorLine("HTTP 502")).toBe("出错：HTTP 502");
   });
 
+  it("never uses a credential-bearing session or bot name as the mobile title", async () => {
+    const { app } = await fixture();
+    const key = "d:codex:s";
+    const title = "验证码：123456";
+    app.store.insert("cli_agent_sessions", { key, device_id: "d", engine: "codex", native_id: "s", config_dir: "/",
+      cwd: "/", title, state: "waiting", last_activity_at: 1, first_seen_at: 1, updated_at: 1 });
+    app.store.insert("cli_agent_requests", { id: "test", session_key: key, kind: "permission", tool: "Bash",
+      summary_json: app.store.encrypt(JSON.stringify({ summary: "允许吗？" })), status: "pending", created_at: 1, expires_at: Date.now() + 60_000 });
+    expect(app.cliHub.requests(key)[0]?.mobileTitle).toBe("Agent 会话");
+    const botId = app.store.createBot(title);
+    app.agents.ensure(botId);
+    expect(app.agents.contacts(false, true).find(row => row.id === botId)?.notification_title).toBe("助手");
+  });
+
+  it("applies the sound cooldown only to devices that received the previous alert", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, client, login } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const secondToken = "ef".repeat(32);
+    app.push!.register(client.sessionId, registration);
+    app.push!.register(login().sessionId, { ...registration, token: secondToken, replyBotIds: [] });
+    await app.push!.deliver({ ...reply, urgent: true });
+    await app.push!.deliver({ ...reply, kind: "approval", event: "approval:2" });
+    const sounds = (token: string) => sent.filter(req => req.token === token).map(req => JSON.parse(req.payload).aps.sound);
+    expect(sounds(registration.token)).toEqual(["default", undefined]);
+    expect(sounds(secondToken)).toEqual(["default"]);
+  });
+
   it("aggregates only public status, prioritizes questions and keeps ordinary completions passive", async () => {
     const sent: ApnsRequest[] = [];
     const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
@@ -291,10 +322,10 @@ describe("APNs", () => {
       key: "d:codex:q", phase: "asked", waiting: 1, working: 1, unread: 1,
     });
     await post("register", registration);
-    const cli = { event: "done:1", title: "开发", body: "有新回复", cliSessionKey: view.key, completed: true };
-    await app.push!.deliver(cli);
-    await app.push!.deliver({ ...cli, event: "ask:1", completed: false });
-    await app.push!.deliver({ ...cli, event: "ask:2", completed: false });
+    const cli = { event: "done:1", title: "开发", body: "有新回复", cliSessionKey: view.key };
+    await app.push!.deliver({ ...cli, completedAt: 1 });
+    await app.push!.deliver({ ...cli, event: "ask:1" });
+    await app.push!.deliver({ ...cli, event: "ask:2" });
     expect(sent.map(r => JSON.parse(r.payload).aps.sound)).toEqual([undefined, "default", undefined]);
     expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
     expect(JSON.parse(sent[0].payload).aps["interruption-level"]).toBe("passive");
@@ -347,6 +378,130 @@ describe("APNs", () => {
     expect(devices()[0].activity_token).toBeNull();
     expect(devices()[0].activity_bot_enabled).toBe(0);
     expect(devices()[0].token_ciphertext).toBeTruthy();
+  });
+
+  it.each(["omitted", "disabled", "rotated", "unsubscribed", "logged-out"])("rechecks unread reports and the same installation before fallback: %s", async scenario => {
+    const sent: ApnsRequest[] = [];
+    const { app, client, clients } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const botId = app.store.createBot("助手");
+    const options = { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [botId] };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.register(client.sessionId, options);
+    app.push!.observeBots(() => []);
+    const messageId = app.agents.publish(botId, "assistant", "result", "月报已整理", "routine-report:one")!;
+    app.push!.published(messageId);
+    const rotated = "ac".repeat(32);
+    if (scenario === "logged-out") clients.revoke(client.sessionId);
+    if (scenario === "disabled") app.push!.register(client.sessionId, { ...options, activityBotEnabled: false, activityToken: undefined });
+    if (scenario === "rotated") app.push!.register(client.sessionId, { ...options, token: rotated, activityToken: "cb".repeat(32) });
+    if (scenario === "unsubscribed") app.push!.register(client.sessionId, { ...options, replyBotIds: [] });
+    await vi.advanceTimersByTimeAsync(1500);
+    const alerts = sent.filter(request => !request.activity);
+    if (scenario === "logged-out" || scenario === "unsubscribed") {
+      expect(alerts).toEqual([]);
+    } else {
+      expect(alerts.map(r => r.token)).toEqual([scenario === "rotated" ? rotated : registration.token]);
+      expect(JSON.parse(alerts[0].payload).aps).toMatchObject({ alert: { body: "月报已整理" }, "interruption-level": "passive" });
+    }
+  });
+
+  it("falls back only for the current unread Agent turn when ActivityKit rejects an update", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, client } = await fixture({ topic, send: async request => {
+      sent.push(request);
+      return { status: request.activity ? 410 : 200 };
+    } });
+    const view: CliAttentionView = { key: "d:codex:s", phase: "done", since: 2, rank: 20, counted: false };
+    app.push!.observe({
+      mobileRoots: () => new Set([view.key]), session: () => null, requests: () => [], onRequests: () => () => {},
+    }, { snapshot: () => ({ sessions: [view], needsYou: 0, unread: 1 }), onChange: () => () => {} });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.register(client.sessionId, { ...registration, activityToken: "de".repeat(32) });
+    for (const since of [1, 2]) {
+      await app.push!.deliver({ cliSessionKey: view.key, event: `turn:${since}`, title: "开发", body: `第 ${since} 轮`, completedAt: since });
+    }
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(sent.filter(r => !r.activity).map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["第 2 轮"]);
+  });
+
+  it("does not fall back for a message read while its Live Activity update was in flight", async () => {
+    const sent: ApnsRequest[] = [];
+    let finish!: (value: { status: number }) => void;
+    const { app, client } = await fixture({ topic, send: request => {
+      sent.push(request);
+      return new Promise(resolve => { finish = resolve; });
+    } });
+    const botId = app.store.createBot("助手");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.register(client.sessionId, { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [botId] });
+    app.agents.publish(botId, "assistant", "result", "完成", "routine-report:one");
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(sent.map(r => r.activity)).toEqual([true]);
+    app.agents.read(botId, 100);
+    finish({ status: 503 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("serializes A-B-A updates and rechecks an expired empty timer against the newest unread state", async () => {
+    const sent: ApnsRequest[] = [];
+    let finish!: (value: { status: number }) => void;
+    const { app, client } = await fixture({ topic, send: request => {
+      sent.push(request);
+      if (sent.length === 2) return new Promise(resolve => { finish = resolve; });
+      return Promise.resolve({ status: 200 });
+    } });
+    const item: LiveActivityItem = { source: "bot", botId: "b", phase: "working", key: "job", title: "任务", preview: "", since: 1, rank: 30 };
+    let items = [item];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.observeBots(() => items);
+    app.push!.register(client.sessionId, { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [] });
+    await vi.advanceTimersByTimeAsync(1500);
+    items = [{ ...item, phase: "needs_you" }];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1500);
+    items = [item];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(sent).toHaveLength(2);
+    finish({ status: 200 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent.map(r => JSON.parse(r.payload).aps["content-state"].phase)).toEqual(["working", "needs_you", "working"]);
+    items = [];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1500 + 59_000);
+    items = [{ ...item, key: "report", phase: "done" }];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(JSON.parse(sent.at(-1)!.payload).aps).toMatchObject({ event: "update", "content-state": { unread: 1 } });
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(JSON.parse(sent.at(-1)!.payload).aps.event).toBe("end");
+  });
+
+  it("keeps another routine's unread failure behind more than thirty reports of the same routine", async () => {
+    const { app } = await fixture();
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botId = app.store.createBot("助手");
+    app.agents.ensure(botId);
+    const at = Date.now();
+    app.store.insert("agent_routines", { id: "daily", bot_id: botId, name: "巡检", prompt: "巡检", schedule_kind: "interval",
+      interval_ms: 300_000, time_zone: "UTC", enabled: 0, created_at: at });
+    app.agents.publish(botId, "system", "error", "同步失败", "routine-report:other", null, null, at - 3600_000);
+    const conv = app.store.createConversation(botId, "巡检");
+    for (let i = 0; i < 31; i++) {
+      const task = app.store.accept(conv, "巡检", `run:${i}`);
+      app.store.run("UPDATE tasks SET status='succeeded', ended_at=? WHERE id=?", at, task);
+      app.store.insert("routine_occurrences", { id: `run:${i}`, routine_id: "daily", routine_version: 1, scheduled_at: at + i,
+        status: "succeeded", task_id: task, created_at: at, name: "巡检", prompt: "巡检", task_kind: "monitor", trigger_source: "manual" });
+      app.agents.publish(botId, "assistant", "result", `第 ${i} 次`, `routine-report:${task}`, task, null, at + i);
+    }
+    const rows = botActivityItems(app.store, app.vault, { at: at + 31 });
+    expect(rows.map(r => r.phase)).toEqual(["error", "done"]);
+    expect(rows[1].preview).toBe("第 30 次");
   });
 
   it("aggregates Bot jobs, approvals and reports without double-counting, chat leaks or stale history", async () => {
@@ -478,6 +633,8 @@ describe("APNs", () => {
     await vi.waitFor(() => expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "表格格式不兼容，未能导出。")).toBe(true));
     const errAlert = sent.find(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "表格格式不兼容，未能导出。")!;
     expect(JSON.parse(errAlert.payload).aps.sound).toBe("default");
+    const snapshot = app.stateBody({ user_id: app.store.owner }, "summary", app.origin);
+    expect(snapshot.bots).toContainEqual(expect.objectContaining({ id: botId, notification_title: "财务助理", notification_urgent: true }));
 
     // Mark the error read so a subsequent ready report fits inside the top-2 Live Activity items.
     const errSeq = Number(app.store.get("SELECT MAX(seq) seq FROM agent_messages WHERE bot_id=?", botId)?.seq ?? 0);

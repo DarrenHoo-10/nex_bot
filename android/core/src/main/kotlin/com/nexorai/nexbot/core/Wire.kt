@@ -143,6 +143,8 @@ data class BotRow(
     @SerialName("approval_setting_version") val approvalSettingVersion: Long = 0,
     @SerialName("notification_seq") val notificationSeq: Long? = null,
     @SerialName("notification_preview") val notificationPreview: String? = null,
+    @SerialName("notification_title") val notificationTitle: String? = null,
+    @SerialName("notification_urgent") val notificationUrgent: Boolean? = null,
 )
 
 @Serializable

@@ -7,7 +7,7 @@ import {
   type CliAttentionView,
 } from "../../../shared/cli-agents.ts";
 import type { TurnDigest } from "../../../shared/cli-timeline.ts";
-import { clipPreview } from "../notification-preview.ts";
+import { mobileSessionTitle } from "../notification-preview.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
 import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
@@ -623,7 +623,7 @@ export class CliAttention {
       const cards = pendingRequests.size ? this.hub.requestsByKey() : undefined;
       for (const view of candidates) {
         if (!roots.has(view.key)) continue;
-        view.mobileTitle = clipPreview(clean(titles.get(view.key) ?? "") || "Agent 会话", 48);
+        view.mobileTitle = mobileSessionTitle(titles.get(view.key) ?? "", clean);
         const detail = view.phase === "error" ? clean(view.error ?? "")
           : view.phase === "needs_you" ? cards?.get(view.key)?.[0]?.mobilePreview
           : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;

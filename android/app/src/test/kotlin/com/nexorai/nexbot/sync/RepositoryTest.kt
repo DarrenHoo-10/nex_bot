@@ -10,6 +10,7 @@ import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
 import java.util.ArrayDeque
 import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -88,16 +89,33 @@ class RepositoryTest {
         }
     }
 
+    private data class ReplyNotice(val id: String, val title: String, val preview: String?, val urgent: Boolean)
+
     private class RecordingNotifier : Notifier {
-        val approvals = mutableListOf<String>()
-        val replies = mutableListOf<String>()
+        val approvals = CopyOnWriteArrayList<Pair<String, String>>()
+        val replies = CopyOnWriteArrayList<ReplyNotice>()
 
         override fun approval(botId: String, botName: String) {
-            approvals.add(botId)
+            approvals.add(botId to botName)
         }
 
         override fun reply(botId: String, botName: String) {
-            replies.add(botId)
+            reply(botId, botName, accountDigest = null)
+        }
+
+        override fun reply(
+            botId: String,
+            botName: String,
+            accountDigest: String?,
+            eventId: String?,
+            preview: String?,
+            urgent: Boolean,
+        ) {
+            replies.add(ReplyNotice(botId, botName, preview, urgent))
+        }
+
+        suspend fun awaitReplies(count: Int) = withTimeout(5_000) {
+            while (replies.size < count) delay(5)
         }
     }
 
@@ -633,14 +651,39 @@ class RepositoryTest {
         val repo = readyRepo(notifier)
         fixture.enqueue(json(stateBody(bots = listOf(bot("bot-2", "Beta", unread = 1)))))
         repo.retry()
-        await(repo) { it.bots.firstOrNull { bot -> bot.id == "bot-2" }?.unreadCount == 1L }
-        assertTrue(notifier.replies.contains("bot-2"), notifier.replies.toString())
-        // A snapshot with the same unread count must not announce again.
-        fixture.enqueue(json(stateBody(bots = listOf(bot("bot-2", "Beta", unread = 1)))))
+        notifier.awaitReplies(1)
+        assertEquals(ReplyNotice("bot-2", "NexBot", null, false), notifier.replies.single())
+        // Wait for a later reply, not just the state flow update that precedes announce().
+        fixture.enqueue(json(stateBody(bots = listOf(bot("bot-2", "Beta", unread = 1), bot("bot-3", "Gamma", unread = 1)))))
         repo.retry()
-        delay(150)
-        assertEquals(1, notifier.replies.count { it == "bot-2" })
+        notifier.awaitReplies(2)
+        assertEquals(listOf("bot-2", "bot-3"), notifier.replies.map { it.id })
         repo.close()
+    }
+
+    @Test
+    fun `Bot replies propagate Core urgency and only notification titles reach the notifier`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            val bots = listOf(
+                """{"id":"bot-1","name":"private","unread_count":1,"notification_seq":11,"notification_title":"日程","notification_preview":"任务暂时受阻","notification_urgent":true}""",
+                """{"id":"bot-2","name":"private","unread_count":1,"notification_seq":12,"notification_urgent":false}""",
+                """{"id":"bot-3","name":"private","notification_title":"账本"}""",
+                bot("bot-4", "private"),
+            )
+            val approvals = listOf(approval("a1", "h1", "bot-3"), approval("a2", "h2", "bot-4"))
+            fixture.enqueue(json(stateBody(bots = bots, approvals = approvals)))
+            repo.retry()
+            notifier.awaitReplies(2)
+            assertEquals(
+                listOf(ReplyNotice("bot-1", "日程", "任务暂时受阻", true), ReplyNotice("bot-2", "NexBot", null, false)),
+                notifier.replies.toList(),
+            )
+            assertEquals(listOf("bot-3" to "账本", "bot-4" to "NexBot"), notifier.approvals.toList())
+        } finally {
+            repo.close()
+        }
     }
 
     @Test

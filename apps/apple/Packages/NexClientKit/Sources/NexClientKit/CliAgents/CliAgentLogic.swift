@@ -1800,6 +1800,12 @@ public struct CliRequestStore: Sendable, Equatable {
 public enum CliNotify {
     static let bodyMax = 80
 
+    /// Lock-screen titles must come from Core's sanitized projection, never the session row.
+    public static func mobileTitle(_ value: String?) -> String {
+        guard let title = value?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return "Agent 会话" }
+        return title
+    }
+
     /// Sessions waiting now that were not before. Nothing on the first list (`previous` nil).
     public static func newlyWaiting(previous: [CliSessionKey: CliSessionState]?, sessions: [CliSession]) -> [CliSession] {
         guard let previous else { return [] }

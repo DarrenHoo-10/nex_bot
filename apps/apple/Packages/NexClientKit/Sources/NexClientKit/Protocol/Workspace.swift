@@ -11,11 +11,32 @@ extension RowBacked {
     public var id: String { row.string("id") ?? "" }
 }
 
+public enum BotNotificationKind: String, Sendable {
+    case approval, reply, urgentReply
+
+    public var requiresReplyOptIn: Bool { self != .approval }
+    public var passive: Bool { self == .reply }
+}
+
 /// An agent contact (`bots[]` of `/api/state`, merged with the contact summary).
 public struct Bot: RowBacked {
     public let row: Row
     public init(row: Row) { self.row = row }
     public var name: String { row.string("name") ?? id }
+    /// Unlike `name`, this is safe to put on the lock screen. Older Cores omit it.
+    var notificationTitle: String {
+        guard case .string(let value) = row["notification_title"] else { return "助手" }
+        let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "助手" : title
+    }
+    /// Explicit null excludes internal receipts; missing preview means an older Core.
+    func mobileReply(after prior: Bot) -> (body: String, kind: BotNotificationKind)? {
+        if let seq = row.int("notification_seq"), seq <= (prior.row.int("notification_seq") ?? 0) { return nil }
+        let preview = row["notification_preview"] ?? .string("")
+        guard case .string(let text) = preview else { return nil }
+        let urgent = row["notification_urgent"] == .bool(true)
+        return (text.isEmpty ? "发来新消息" : text, urgent ? .urgentReply : .reply)
+    }
     public var instructions: String { row.string("instructions") ?? "" }
     /// Highest message seq the owner has read in the main conversation.
     public var readSeq: Int { row.int("read_seq") ?? 0 }

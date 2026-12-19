@@ -62,7 +62,7 @@ struct AgentActivityObserver: View {
                         key: item.key,
                         phase: item.phase.rawValue,
                         rank: item.rank,
-                        title: item.mobileTitle ?? "Agent 会话",
+                        title: CliNotify.mobileTitle(item.mobileTitle),
                         preview: item.phase == .working ? "" : (item.mobilePreview ?? ""),
                         since: item.since,
                         source: "agent",
@@ -75,7 +75,8 @@ struct AgentActivityObserver: View {
             let cliBusyInState = (cliSummary?.running ?? 0) + (cliSummary?.waiting ?? 0) + (cliSummary?.needsYou ?? 0) > 0
             let agentReady = !cliEnabled || agentSnapshot != nil || (botReady && !cliBusyInState)
 
-            if (botReady && (agentReady || !candidates.isEmpty)) || agentSnapshot != nil {
+            // A partial snapshot can show active work, but must not clear the other source's work.
+            if (botReady && agentReady) || candidates.contains(where: { $0.phase != "done" }) {
                 candidates.sort {
                     if $0.rank != $1.rank { return $0.rank < $1.rank }
                     if $0.since != $1.since { return $0.since > $1.since }
@@ -118,6 +119,7 @@ struct AgentActivityObserver: View {
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
             .onChange(of: input, initial: true) { _, next in
+                guard AgentNotifier.shared.connectedWorkspace === workspace else { return }
                 AgentActivity.shared.apply(scope: next.scope, foreground: next.foreground, state: next.state)
             }
     }
@@ -129,17 +131,15 @@ final class AgentActivity {
     typealias Card = Activity<NexActivityAttributes>
     typealias State = NexActivityAttributes.ContentState
 
-    private enum EndingMode: Equatable {
-        case empty
-        case unread
-    }
-
     private var card: Card?
+    private var retiring = Set<String>()
     private var tokens: Task<Void, Never>?
     private var lifecycle: Task<Void, Never>?
+    private var contents: Task<Void, Never>?
+    private var update: Task<Void, Never>?
+    private var localState: State?
     private var ending: Task<Void, Never>?
-    private var endingMode: EndingMode?
-    private var endingState: State?
+    private var endingState: State.Ending?
     private var suppressed = false
 
     func apply(scope: String?, foreground: Bool, state: State?) {
@@ -147,51 +147,62 @@ final class AgentActivity {
         if card?.attributes.scope != scope {
             detach()
             for existing in Card.activities where existing.activityState == .active || existing.activityState == .stale {
+                guard !retiring.contains(existing.id) else { continue }
                 if existing.attributes.scope == scope && card == nil { watch(existing) }
-                else { Task { await existing.end(nil, dismissalPolicy: .immediate) } }
+                else { Task { await endIfDetached(existing) } }
             }
         }
         guard let state else { return } // A reconnect is not an empty snapshot.
-        let ongoing = state.working + state.waiting > 0
-        if ongoing {
-            cancelEnding()
-        } else {
-            suppressed = false
-        }
-        let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(1800))
+        let ongoing = state.working > 0 || state.waiting > 0
+        if !ongoing { suppressed = false }
         if let card {
-            if card.content.state != state || card.activityState == .stale {
-                Task { await card.update(content) }
+            // A scene-phase change can replay an old snapshot after APNs updated the card.
+            let current = card.content.state
+            let changed = localState != state
+            localState = state
+            guard update == nil else { return }
+            let shouldUpdate = current == state ? card.activityState == .stale : changed
+            guard shouldUpdate else {
+                refreshEnding(for: card)
+                return
             }
-            if !ongoing {
-                let mode: EndingMode = state.unread > 0 ? .unread : .empty
-                let shouldReset = ending == nil || endingMode != mode || (mode == .unread && endingState != state)
-                if shouldReset {
-                    cancelEnding()
-                    endingMode = mode
-                    endingState = state
-                    let delaySeconds = mode == .unread ? 180 : 60
-                    ending = Task {
-                        // Keep completed reports visible briefly, or let Core's read grace settle when empty.
-                        try? await Task.sleep(for: .seconds(delaySeconds))
-                        guard !Task.isCancelled, self.card?.id == card.id else { return }
-                        self.stop()
-                    }
+            cancelEnding()
+            // Serialize local writes, coalescing changes while an update is in flight. If the
+            // card advanced independently, don't overwrite the remote update with queued work.
+            update = Task {
+                var expected = current
+                while !Task.isCancelled, self.card?.id == card.id, let next = self.localState,
+                      card.content.state == expected {
+                    await card.update(ActivityContent(state: next, staleDate: Date().addingTimeInterval(1800)))
+                    if self.localState == next { break }
+                    expected = next
                 }
+                guard !Task.isCancelled, self.card?.id == card.id else { return }
+                self.update = nil
+                self.refreshEnding(for: card)
             }
         } else if foreground && ongoing && !suppressed {
             // APNs updates an existing card. Never push-to-start for ordinary chat or passive reports.
             let attributes = NexActivityAttributes(scope: scope)
+            let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(1800))
             if let created = try? Card.request(attributes: attributes, content: content, pushType: .token) {
-                watch(created)
+                watch(created, localState: state)
             } else if let local = try? Card.request(attributes: attributes, content: content, pushType: nil) {
-                watch(local)
+                watch(local, localState: state)
             }
         }
     }
 
-    private func watch(_ activity: Card) {
+    private func watch(_ activity: Card, localState: State? = nil) {
         card = activity
+        self.localState = localState
+        contents = Task {
+            for await _ in activity.contentUpdates {
+                guard !Task.isCancelled, self.card?.id == activity.id else { return }
+                self.refreshEnding(for: activity)
+            }
+        }
+        refreshEnding(for: activity)
         if let token = activity.pushToken { RemoteNotifications.shared.setActivityToken(token) }
         tokens = Task {
             for await token in activity.pushTokenUpdates {
@@ -211,25 +222,57 @@ final class AgentActivity {
         }
     }
 
+    private func refreshEnding(for activity: Card) {
+        guard update == nil else { return }
+        guard let scheduled = activity.content.state.ending else { cancelEnding(); return }
+        guard endingState != scheduled else { return }
+        cancelEnding()
+        endingState = scheduled
+        ending = Task {
+            try? await Task.sleep(for: scheduled.delay)
+            guard !Task.isCancelled, self.card?.id == activity.id, self.endingState == scheduled,
+                  self.update == nil else { return }
+            self.ending = nil
+            self.endingState = nil
+            // The app may have slept through APNs updates. Never end new work, and give
+            // a different unread report its own full grace period, even at the same count.
+            guard activity.content.state.ending == scheduled else {
+                self.refreshEnding(for: activity)
+                return
+            }
+            self.detach()
+            await self.endIfDetached(activity)
+        }
+    }
+
     private func cancelEnding() {
         ending?.cancel()
         ending = nil
-        endingMode = nil
         endingState = nil
     }
 
     private func detach() {
         tokens?.cancel()
         lifecycle?.cancel()
+        contents?.cancel()
+        update?.cancel()
+        update = nil
+        localState = nil
         cancelEnding()
         card = nil
         RemoteNotifications.shared.setActivityToken(nil)
+    }
+
+    private func endIfDetached(_ activity: Card) async {
+        guard card?.id != activity.id, retiring.insert(activity.id).inserted else { return }
+        await activity.end(nil, dismissalPolicy: .immediate)
+        retiring.remove(activity.id)
     }
 
     func stop() {
         suppressed = false
         let existing = Card.activities
         detach()
-        for old in existing { Task { await old.end(nil, dismissalPolicy: .immediate) } }
+        for old in existing { Task { await endIfDetached(old) } }
     }
 }

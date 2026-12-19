@@ -75,6 +75,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
         accountDigest: String?,
         eventId: String?,
         preview: String?,
+        urgent: Boolean,
     ) {
         if (botId.isBlank()) return
         val safeName = sanitizeNotificationLine(botName, context.getString(R.string.app_name), MAX_TITLE_CHARS)
@@ -85,7 +86,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
             targetId = botId,
             title = context.getString(R.string.notification_reply, safeName),
             text = sanitizeNotificationLine(preview, context.getString(R.string.notification_reply_body), MAX_BODY_CHARS),
-            passive = true,
+            passive = !urgent,
             accountDigest = accountDigest,
             eventId = eventId,
         )

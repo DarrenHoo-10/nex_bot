@@ -20,7 +20,6 @@ import org.json.JSONObject
 
 internal data class CliSessionSnapshot(
     val key: String,
-    val title: String,
     val state: String,
     val online: Boolean,
     val hidden: Boolean,
@@ -47,6 +46,7 @@ internal data class CliRequestSnapshot(
     val hasSecret: Boolean = false,
     val mobilePreview: String? = null,
     val expiresAt: Long = 0L,
+    val mobileTitle: String? = null,
 )
 
 internal data class CliNotificationEvent(
@@ -68,10 +68,13 @@ internal data class CliNotificationEvent(
 internal class CliNotificationTracker(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
+    // Every live card suppresses a generic needs_you. Only new, unclassified cards
+    // retain their notification content while waiting for a batched list delta.
+    private data class PendingRequest(val expiresAt: Long, var unclassified: CliRequestSnapshot?)
+
     private val sessions = mutableMapOf<String, CliSessionSnapshot>()
-    private val workbenchTitles = mutableMapOf<String, String>()
     private val attentionPhases = mutableMapOf<String, String>()
-    private val pendingRequestsByKey = mutableMapOf<String, MutableSet<String>>()
+    private val pendingRequestsByKey = mutableMapOf<String, MutableMap<String, PendingRequest>>()
     private val knownRequestIds = LinkedHashSet<String>()
     private var seeded = false
 
@@ -90,10 +93,6 @@ internal class CliNotificationTracker(
                 val upserts = parseSessions(obj.optJSONArray("upserts"))
                 val removes = parseStringList(obj.optJSONArray("removes"))
                 onListDelta(upserts, removes)
-            }
-            "workbench" -> {
-                onWorkbench(parseWorkbenchTitles(obj.optJSONArray("sessions")))
-                emptyList()
             }
             "attention" -> {
                 onAttention(parseAttention(obj.optJSONArray("sessions")))
@@ -119,53 +118,52 @@ internal class CliNotificationTracker(
 
     internal fun onList(rows: List<CliSessionSnapshot>): List<CliNotificationEvent> {
         sessions.clear()
-        for (row in rows) {
-            sessions[row.key] = row
-        }
-        return emptyList()
-    }
-
-    internal fun onWorkbench(titles: Map<String, String>) {
-        workbenchTitles.clear()
-        workbenchTitles.putAll(titles)
+        return onListDelta(rows, emptyList())
     }
 
     internal fun onRequests(key: String, requests: List<CliRequestSnapshot>): List<CliNotificationEvent> {
-        val now = clock()
-        val activeIds = requests
-            .filter { it.id.isNotBlank() && (it.expiresAt == 0L || it.expiresAt > now) }
-            .mapTo(mutableSetOf()) { it.id }
-        if (key.isNotBlank()) {
-            if (activeIds.isEmpty()) pendingRequestsByKey.remove(key)
-            else pendingRequestsByKey[key] = activeIds
-        }
-        val fresh = mutableListOf<CliRequestSnapshot>()
+        if (key.isBlank()) return emptyList()
+        // A requests frame replaces the entire queue for this session. A repeated
+        // snapshot must neither lose a deferred card nor re-arm one already seen.
+        val previous = pendingRequestsByKey.remove(key)
+        val active = linkedMapOf<String, PendingRequest>()
         for (request in requests) {
-            if (request.id.isBlank()) continue
-            val isNew = rememberRequestId(request.id)
-            if (isNew && (request.expiresAt == 0L || request.expiresAt > now)) {
-                fresh.add(request)
-            }
+            if (request.id.isBlank() || request.key != key) continue
+            val fresh = previous?.get(request.id)?.let { it.unclassified != null } ?: rememberRequestId(request.id)
+            val notify = seeded && fresh && attentionPhases[key] != "dispatched"
+            active[request.id] = PendingRequest(request.expiresAt, if (notify) request else null)
         }
-        if (!seeded || fresh.isEmpty()) return emptyList()
-        val latest = fresh.last()
-        if (latest.key != key || attentionPhases[key] == "dispatched") return emptyList()
-        val targetKey = key
-        val session = sessions[targetKey] ?: return emptyList()
-        if (!isMobileNotifyEligible(session) || !session.online) return emptyList()
+        if (active.isEmpty()) return emptyList()
+        pendingRequestsByKey[key] = active
+        return listOfNotNull(takeCard(key))
+    }
+
+    private fun activeRequests(key: String): Collection<PendingRequest> {
+        val active = pendingRequestsByKey[key] ?: return emptyList()
+        val now = clock()
+        active.values.removeAll { it.expiresAt != 0L && it.expiresAt <= now }
+        if (active.isEmpty()) pendingRequestsByKey.remove(key)
+        return active.values
+    }
+
+    private fun takeCard(key: String): CliNotificationEvent? {
+        val active = activeRequests(key)
+        val session = sessions[key] ?: return null
+        val latest = active.lastOrNull { it.unclassified != null }?.unclassified ?: return null
+        // Once classified, even a muted/offline card must never replay on an upsert.
+        active.forEach { it.unclassified = null }
+        if (!isMobileNotifyEligible(session) || !session.online) return null
         val body = when {
             latest.hasSecret || latest.kind.startsWith("secret-") -> if (latest.kind == "secret-fill") "请填写密钥" else "允许使用密钥吗？"
             latest.kind == "question" -> latest.mobilePreview ?: "有个问题等你确认"
             latest.kind == "plan" -> latest.mobilePreview ?: "方案已整理好，可以开始吗？"
             else -> latest.mobilePreview ?: "有一项操作待你批准"
         }
-        return listOf(
-            CliNotificationEvent(
-                sessionKey = targetKey,
-                title = resolveTitle(targetKey, session),
-                body = body,
-                eventId = "card:${latest.id}",
-            ),
+        return CliNotificationEvent(
+            sessionKey = key,
+            title = notificationTitle(latest.mobileTitle),
+            body = body,
+            eventId = "card:${latest.id}",
         )
     }
 
@@ -179,7 +177,13 @@ internal class CliNotificationTracker(
     internal fun onAttention(views: List<CliAttentionSnapshot>): List<CliNotificationEvent> {
         val nextPhases = HashMap<String, String>(views.size)
         for (view in views) {
-            if (view.key.isNotBlank()) nextPhases[view.key] = if (view.hasDispatch) "dispatched" else attentionPhaseKey(view)
+            if (view.key.isBlank()) continue
+            if (view.hasDispatch) {
+                pendingRequestsByKey[view.key]?.values?.forEach { it.unclassified = null }
+                nextPhases[view.key] = "dispatched"
+            } else {
+                nextPhases[view.key] = attentionPhaseKey(view)
+            }
         }
         if (!seeded) {
             attentionPhases.clear()
@@ -196,7 +200,7 @@ internal class CliNotificationTracker(
             if (!isMobileNotifyEligible(session)) continue
             if (view.phase == "needs_you") {
                 if (!session.online || session.state != "waiting") continue
-                if (!pendingRequestsByKey[view.key].isNullOrEmpty()) continue
+                if (activeRequests(view.key).isNotEmpty()) continue
             }
             val body = when (view.phase) {
                 "error" -> view.mobilePreview?.let { formatErrorPreview(it) } ?: "运行出错"
@@ -208,7 +212,7 @@ internal class CliNotificationTracker(
             events.add(
                 CliNotificationEvent(
                     sessionKey = view.key,
-                    title = view.mobileTitle ?: resolveTitle(view.key, session),
+                    title = notificationTitle(view.mobileTitle),
                     passive = view.phase == "done",
                     body = body,
                     eventId = "att:${view.key}:$nextFp",
@@ -228,18 +232,15 @@ internal class CliNotificationTracker(
             sessions.remove(removedKey)
             attentionPhases.remove(removedKey)
             pendingRequestsByKey.remove(removedKey)
-            workbenchTitles.remove(removedKey)
         }
-        // Only Core attention knows whether a waiting session is held for
-        // automated review. List deltas on their own must never alert.
+        // A list update may classify a previously received card, but a waiting
+        // state alone is never enough: it may be held for automated review.
         for (session in upserts) sessions[session.key] = session
-        return emptyList()
+        return upserts.mapNotNull { takeCard(it.key) }
     }
 
-    private fun resolveTitle(key: String, session: CliSessionSnapshot): String {
-        val preferred = workbenchTitles[key]?.takeIf { it.isNotBlank() } ?: session.title
-        return sanitizeNotificationLine(preferred, "Agent 会话", 60)
-    }
+    private fun notificationTitle(mobileTitle: String?): String =
+        sanitizeNotificationLine(mobileTitle, "Agent 会话", 60)
 
     private fun rememberRequestId(id: String): Boolean {
         if (!knownRequestIds.add(id)) return false
@@ -292,7 +293,6 @@ internal class CliNotificationTracker(
                 out.add(
                     CliSessionSnapshot(
                         key = key,
-                        title = item.optString("title"),
                         state = item.optString("state"),
                         online = item.optBoolean("online", false),
                         hidden = item.optBoolean("hidden", false),
@@ -303,18 +303,6 @@ internal class CliNotificationTracker(
                         lastActivityAt = item.optLong("lastActivityAt", 0L),
                     ),
                 )
-            }
-            return out
-        }
-
-        private fun parseWorkbenchTitles(array: JSONArray?): Map<String, String> {
-            if (array == null) return emptyMap()
-            val out = HashMap<String, String>(array.length())
-            for (index in 0 until array.length()) {
-                val item = array.optJSONObject(index) ?: continue
-                val key = optNullableString(item, "sessionKey") ?: continue
-                val title = optNullableString(item, "title") ?: continue
-                out[key] = title
             }
             return out
         }
@@ -354,6 +342,7 @@ internal class CliNotificationTracker(
                         id = id,
                         key = key,
                         kind = item.optString("kind"),
+                        mobileTitle = optNullableString(item, "mobileTitle"),
                         mobilePreview = optNullableString(item, "mobilePreview"),
                         hasSecret = item.has("secret") && !item.isNull("secret"),
                         expiresAt = item.optLong("expiresAt", 0L),

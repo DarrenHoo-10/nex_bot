@@ -23,6 +23,7 @@ private struct ConnectedWorkspace: View {
     @AppStorage("nexbot.skippedUpdate") private var skipped = ""
     @AppStorage("nexbot.liveActivity") private var liveActivity = true
     @State private var agents: CliAgentsModel
+    @State private var activityReady = false
     @Environment(\.openURL) private var openURL
 
     init(model: AppModel, workspace: WorkspaceStore) {
@@ -47,7 +48,11 @@ private struct ConnectedWorkspace: View {
 
     var body: some View {
         lifecycleBoundContacts
-            .background { AgentActivityObserver(workspace: workspace, agents: agents, session: model.credential?.sessionId) }
+            .background {
+                if activityReady && model.workspace === workspace {
+                    AgentActivityObserver(workspace: workspace, agents: agents, session: model.credential?.sessionId)
+                }
+            }
             .environment(workspace)
             .environment(nav)
             .environment(preferences)
@@ -138,7 +143,11 @@ private struct ConnectedWorkspace: View {
     }
 
     private func handleTokenChange(_ old: String?, _ new: String?) {
-        if new == nil { agents.stop(); AgentActivity.shared.stop(); return }
+        if new == nil {
+            agents.stop()
+            if AgentNotifier.shared.connectedWorkspace === workspace { AgentActivity.shared.stop() }
+            return
+        }
         if old != nil, old != new {
             syncPush()
             syncAgentStream(reconnect: true, forceReplace: true)
@@ -180,6 +189,8 @@ private struct ConnectedWorkspace: View {
             notifier.disconnect()
         }
         notifier.connectedWorkspace = workspace
+        // Only mount the observer after retiring the previous workspace's activity.
+        activityReady = true
         agents.installNotifier()
         agents.onSessionRekey = { oldKey, newKey in
             AgentDrafts.adopt(from: oldKey, to: newKey)
@@ -217,7 +228,7 @@ private struct ConnectedWorkspace: View {
         workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
             guard let workspace, model?.workspace === workspace else { return }
             let push = RemoteNotifications.shared
-            if kind == "reply" && !push.replyBotIDs.contains(botID) { return }
+            if kind.requiresReplyOptIn && !push.replyBotIDs.contains(botID) { return }
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
         Task {

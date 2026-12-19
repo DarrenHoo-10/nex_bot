@@ -14,7 +14,8 @@ import { universalActions } from '../../shared/personal-capabilities.ts';
 import { parseAppearance } from "../../shared/personal-appearance.ts";
 import { phoneOperationLabel } from "../../shared/phone-control.ts";
 import { secretRefsIn } from "../../shared/secrets.ts";
-import { formatErrorLine, notificationText, stripReportHeading } from "./notification-preview.ts";
+import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
+import { notificationText } from "./notification-preview.ts";
 import { Vault } from "./vault.ts";
 
 // The contact and its inbox survive any number of execution contexts. Pi
@@ -928,47 +929,15 @@ export class AgentModule {
     return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
       .map((row): Row => {
         if (row.last_message_kind === "error") row.last_message = publicModelFailure(String(row.last_message ?? ""));
-        if (mobilePreviews && this.runtime.vault && Number(row.unread_count) > 0) {
-          // A contact's last_message can be the user's own text or a tool receipt.
-          const message = this.store.get(`SELECT m.seq, m.content, m.kind, m.source_key, r.state AS job_state, r.summary AS job_summary, r.question AS job_question, t.status AS task_status
-            FROM visible_agent_messages m JOIN agent_inboxes i ON i.bot_id=m.bot_id
-            LEFT JOIN agent_topics p ON p.conversation_id=m.conversation_id
-            LEFT JOIN agent_job_reports r ON m.source_key='job-report:'||r.id
-            LEFT JOIN tasks t ON t.id=m.task_id
-            WHERE m.bot_id=? AND m.seq>COALESCE(p.read_seq,i.read_seq) AND m.content<>'[已遗忘]'
-            AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}
-            AND (
-              (m.source_key LIKE 'answer:%' AND m.role='assistant')
-              OR ((m.source_key LIKE 'routine-report:%' OR m.source_key LIKE 'job-report:%')
-                  AND (m.role='assistant' OR (m.role='system' AND m.kind='error')))
-            )
-            AND NOT (m.source_key LIKE 'routine-report:%' AND COALESCE(t.status,'')='cancelled')
-            ORDER BY m.seq DESC LIMIT 1`, row.id);
-          // Unread counts also grow for internal receipts. Only a newer eligible message should alert.
-          row.notification_seq = message?.seq ?? 0;
-          if (message) {
-            const sourceKey = String(message.source_key ?? "");
-            if (sourceKey.startsWith("job-report:")) {
-              const state = String(message.job_state ?? "");
-              const fallback = stripReportHeading(String(message.content ?? ""));
-              if (state === "failed" || state === "blocked" || message.kind === "error") {
-                const raw = state === "failed" ? publicModelFailure(String(message.job_summary ?? fallback)) : String(message.job_summary ?? fallback);
-                row.notification_preview = formatErrorLine(notificationText(this.runtime.vault, raw), state === "blocked" ? "任务暂时受阻" : "运行出错");
-              } else if (state === "question") {
-                row.notification_preview = notificationText(this.runtime.vault, String(message.job_question || message.job_summary || fallback), true);
-              } else {
-                row.notification_preview = notificationText(this.runtime.vault, String(message.job_summary ?? fallback));
-              }
-            } else if (sourceKey.startsWith("routine-report:")) {
-              const body = stripReportHeading(String(message.content ?? ""));
-              row.notification_preview = message.kind === "error" || message.task_status === "failed"
-                ? formatErrorLine(notificationText(this.runtime.vault, body), "运行出错")
-                : notificationText(this.runtime.vault, body);
-            } else {
-              row.notification_preview = notificationText(this.runtime.vault, String(message.content ?? ""));
-            }
-          } else {
-            row.notification_preview = null;
+        if (mobilePreviews && this.runtime.vault) {
+          row.notification_title = notificationText(this.runtime.vault, String(row.name)) || "助手";
+          if (Number(row.unread_count) > 0) {
+            // Unread counts also grow for internal receipts. Only a newer eligible message should alert.
+            const message = unreadBotMessage(this.store, { botId: String(row.id) });
+            const preview = message && botMessagePreview(this.runtime.vault, message);
+            row.notification_seq = message?.seq ?? 0;
+            row.notification_preview = preview?.body ?? null;
+            row.notification_urgent = preview?.urgent ? 1 : 0;
           }
         }
         return row;

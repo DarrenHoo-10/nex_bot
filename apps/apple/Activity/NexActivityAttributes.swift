@@ -1,11 +1,11 @@
 import ActivityKit
 import Foundation
 
-struct NexActivityAttributes: ActivityAttributes {
+struct NexActivityAttributes: ActivityAttributes, Sendable {
     // A digest of the login session, never a credential.
     let scope: String
 
-    struct Item: Codable, Hashable {
+    struct Item: Codable, Hashable, Sendable {
         let key: String
         let phase: String
         let title: String
@@ -26,7 +26,7 @@ struct NexActivityAttributes: ActivityAttributes {
         }
     }
 
-    struct ContentState: Codable, Hashable {
+    struct ContentState: Codable, Hashable, Sendable {
         var working = 0
         var unread = 0
         var waiting = 0
@@ -35,5 +35,18 @@ struct NexActivityAttributes: ActivityAttributes {
         var source: String?
         var botId: String?
         var items: [Item]?
+
+        /// The full unread projection identifies the timer, not just the unread count.
+        enum Ending: Equatable, Sendable {
+            case empty
+            case unread(ContentState)
+
+            var delay: Duration { .seconds(self == .empty ? 60 : 180) }
+        }
+
+        var ending: Ending? {
+            guard working == 0, waiting == 0 else { return nil }
+            return unread > 0 ? .unread(self) : .empty
+        }
     }
 }

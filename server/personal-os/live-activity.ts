@@ -178,7 +178,7 @@ export function botActivityItems(
        AND m.content <> '[已遗忘]'
        AND m.seq > COALESCE(p.read_seq, i.read_seq)
        AND m.created_at >= ?
-       AND r.state IN ('ready', 'question', 'blocked', 'failed')
+       AND (r.state IN ('ready', 'question', 'blocked', 'failed') OR (r.state = 'dropped' AND j.todo_id IS NOT NULL))
        AND NOT EXISTS (SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id = r.task_id)
      ORDER BY m.created_at DESC, m.rowid DESC`,
     alertSince,
@@ -188,7 +188,7 @@ export function botActivityItems(
     if (representedJobs.has(jobId)) continue;
     const state = String(row.report_state ?? "");
     const reportedAt = Number(row.reported_at ?? at);
-    if (state === "ready" && reportedAt < doneSince) continue;
+    if ((state === "ready" || state === "dropped") && reportedAt < doneSince) continue;
     representedJobs.add(jobId);
     const botId = String(row.bot_id);
     const title = formatBotTitle(clean, row.bot_name, row.job_title);
@@ -223,35 +223,33 @@ export function botActivityItems(
 
   // 4. Unread recent `routine-report` per routine (excluding cancelled runs and older duplicates).
   const routineReports = store.all(
-    `SELECT m.id AS message_id, m.bot_id, m.kind, m.content, m.created_at,
-            b.name AS bot_name, o.routine_id, o.name AS routine_name, t.status AS task_status
-     FROM visible_agent_messages m
-     JOIN bots b ON b.id = m.bot_id
-     JOIN agent_inboxes i ON i.bot_id = m.bot_id
-     LEFT JOIN agent_topics p ON p.conversation_id = m.conversation_id
-     LEFT JOIN tasks t ON t.id = m.task_id
-     LEFT JOIN routine_occurrences o ON o.task_id = m.task_id
-     WHERE b.status = 'active'
-       AND m.source_key LIKE 'routine-report:%'
-       AND (m.role = 'assistant' OR (m.role = 'system' AND m.kind = 'error'))
-       AND COALESCE(t.status, '') <> 'cancelled'
-       AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}
-       AND m.content <> '[已遗忘]'
-       AND m.seq > COALESCE(p.read_seq, i.read_seq)
-       AND m.created_at >= ?
-       AND (m.task_id IS NULL OR NOT EXISTS (SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id = m.task_id))
-     ORDER BY m.created_at DESC, m.rowid DESC
-     LIMIT 30`,
-    alertSince,
+    `WITH ranked AS (
+       SELECT m.id AS message_id, b.name AS bot_name, o.name AS routine_name, t.status AS task_status,
+              ROW_NUMBER() OVER (PARTITION BY o.routine_id, CASE WHEN o.routine_id IS NULL THEN m.id END
+                                 ORDER BY m.created_at DESC, m.rowid DESC) AS position
+       FROM visible_agent_messages m
+       JOIN bots b ON b.id = m.bot_id
+       JOIN agent_inboxes i ON i.bot_id = m.bot_id
+       LEFT JOIN agent_topics p ON p.conversation_id = m.conversation_id
+       LEFT JOIN tasks t ON t.id = m.task_id
+       LEFT JOIN routine_occurrences o ON o.task_id = m.task_id
+       WHERE b.status = 'active'
+         AND m.source_key LIKE 'routine-report:%'
+         AND (m.role = 'assistant' OR (m.role = 'system' AND m.kind = 'error'))
+         AND COALESCE(t.status, '') <> 'cancelled'
+         AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}
+         AND m.content <> '[已遗忘]'
+         AND m.seq > COALESCE(p.read_seq, i.read_seq)
+         AND m.created_at >= CASE WHEN m.kind = 'error' OR t.status = 'failed' THEN ? ELSE ? END
+         AND NOT EXISTS (SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id = m.task_id)
+     )
+     SELECT r.*, m.bot_id, m.kind, m.content, m.created_at FROM ranked r
+     JOIN visible_agent_messages m ON m.id = r.message_id WHERE r.position = 1`,
+    alertSince, doneSince,
   );
-  const seenRoutines = new Set<string>();
   for (const row of routineReports) {
-    const routineKey = row.routine_id ? String(row.routine_id) : String(row.message_id);
-    if (seenRoutines.has(routineKey)) continue;
     const isError = row.kind === "error" || row.task_status === "failed";
     const reportedAt = Number(row.created_at ?? at);
-    if (!isError && reportedAt < doneSince) continue;
-    seenRoutines.add(routineKey);
     const botId = String(row.bot_id);
     const content = String(row.content ?? "");
     const headingName = /^定时任务「([^」\n]+)」/.exec(content)?.[1];
@@ -334,7 +332,7 @@ function buildPayload(state: ActivityState, timestamp: number, end: boolean) {
     },
   });
   let payload = encode(state);
-  if (Buffer.byteLength(payload, "utf8") <= MAX_APNS_BYTES) return payload;
+  if (Buffer.byteLength(payload, "utf8") <= MAX_APNS_BYTES) return { payload, items: state.items };
   for (const previewLimit of [80, 40, 0]) {
     const trimmed: ActivityState = {
       ...state,
@@ -345,22 +343,30 @@ function buildPayload(state: ActivityState, timestamp: number, end: boolean) {
       })),
     };
     payload = encode(trimmed);
-    if (Buffer.byteLength(payload, "utf8") <= MAX_APNS_BYTES) return payload;
+    if (Buffer.byteLength(payload, "utf8") <= MAX_APNS_BYTES) return { payload, items: trimmed.items };
   }
-  return encode({ ...state, items: [] });
+  return { payload: encode({ ...state, items: [] }), items: [] };
 }
 
-type EndingEntry = { timer: NodeJS.Timeout; mode: "empty" | "unread"; fingerprint: string };
+type EndingEntry = { timer: NodeJS.Timeout; expired: boolean; fingerprint: string };
+type Fallback = { key: string; since?: number; send: () => Promise<void> };
+
+// Device and activity tokens can both rotate during the batching window.
+function registrationKey(device: Row) {
+  return JSON.stringify([device.session_id, device.device_id, device.environment, device.bundle_id]);
+}
 
 // A Live Activity token has a separate lifetime from the device token. Failure
 // must never disable ordinary APNs alerts, particularly approvals.
 export class LiveActivities {
   private timer?: NodeJS.Timeout;
   private ending = new Map<string, EndingEntry>();
-  private sent = new Map<string, string>();
+  private sent = new Map<string, { fingerprint: string; items: ActivityRow[] }>();
+  private sending = new Set<string>();
+  private dirty = new Set<string>();
   private closed = false;
   private hasActiveDevices = false;
-  private fallbacks = new Map<string, Array<{ key: string; send: () => Promise<void> }>>();
+  private fallbacks = new Map<string, Fallback[]>();
   snapshot?: () => CliAttentionView[];
   botSnapshot?: () => LiveActivityItem[];
 
@@ -404,10 +410,10 @@ export class LiveActivities {
 
   // A registration is not proof of delivery. If the activity was dismissed or
   // its update fails, still put the final reply in Notification Center.
-  onFailure(device: Row, key: string, send: () => Promise<void>) {
-    const id = String(device.activity_hash);
+  onFailure(device: Row, fallback: Fallback) {
+    const id = registrationKey(device);
     const pending = this.fallbacks.get(id) ?? [];
-    pending.push({ key, send });
+    pending.push(fallback);
     this.fallbacks.set(id, pending);
     this.hasActiveDevices = true;
     this.changed();
@@ -431,20 +437,26 @@ export class LiveActivities {
     this.ending.delete(id);
   }
 
-  private scheduleEnding(id: string, mode: "empty" | "unread", fingerprint: string) {
+  private shouldEnd(id: string, state: ActivityState, fingerprint: string) {
+    if (state.waiting || state.working) {
+      this.clearEnding(id);
+      return false;
+    }
     const existing = this.ending.get(id);
-    if (existing && existing.mode === mode && (mode === "empty" || existing.fingerprint === fingerprint)) return;
+    if (existing?.fingerprint === fingerprint) return existing.expired;
     this.clearEnding(id);
-    const delay = mode === "unread" ? ENDING_UNREAD_MS : ENDING_EMPTY_MS;
     const timer = setTimeout(() => {
-      this.ending.delete(id);
+      const entry = this.ending.get(id);
+      if (entry?.timer !== timer) return;
+      entry.expired = true;
       this.flush(id);
-    }, delay);
+    }, state.unread ? ENDING_UNREAD_MS : ENDING_EMPTY_MS);
     timer.unref();
-    this.ending.set(id, { timer, mode, fingerprint });
+    this.ending.set(id, { timer, fingerprint, expired: false });
+    return false;
   }
 
-  private flush(endDeviceId?: string) {
+  private flush(onlyId?: string) {
     if (this.closed || (!this.snapshot && !this.botSnapshot)) return;
     const devices = this.store.all(
       `SELECT * FROM apns_devices WHERE workspace_id=? AND owner_user_id=?
@@ -455,84 +467,80 @@ export class LiveActivities {
     const hashes = new Set(devices.map(d => String(d.activity_hash)));
     for (const key of this.sent.keys()) if (!hashes.has(key)) this.sent.delete(key);
     for (const key of this.ending.keys()) if (!hashes.has(key)) this.clearEnding(key);
-    const orphanedFallbacks: Array<{ key: string; send: () => Promise<void> }> = [];
+    const registrations = new Set(devices.map(registrationKey));
     for (const [key, pending] of this.fallbacks) {
-      if (!hashes.has(key)) {
-        this.fallbacks.delete(key);
-        orphanedFallbacks.push(...pending);
-      }
+      if (registrations.has(key)) continue;
+      this.fallbacks.delete(key);
+      void Promise.allSettled(pending.map(p => p.send()));
     }
-    const targets = endDeviceId ? devices.filter(d => String(d.activity_hash) === endDeviceId) : devices;
-    if (!targets.length && !orphanedFallbacks.length) return;
 
-    const needsAgent = targets.some(d => Boolean(d.cli_enabled)) || orphanedFallbacks.some(p => !p.key.startsWith("bot:"));
-    const needsBot = targets.some(d => Boolean(d.activity_bot_enabled)) || orphanedFallbacks.some(p => p.key.startsWith("bot:"));
-    const agentViews = needsAgent && this.snapshot ? this.snapshot() : [];
-    const botItems = needsBot && this.botSnapshot ? this.botSnapshot() : [];
-
-    if (orphanedFallbacks.length) {
-      const stillUnread = (key: string) =>
-        agentViews.some(v => v.key === key && v.phase === "done")
-        || botItems.some(b => b.key === key && b.phase === "done");
-      void Promise.allSettled(orphanedFallbacks.filter(p => stillUnread(p.key)).map(p => p.send()));
-    }
-    if (!targets.length) return;
-
-    for (const device of targets) {
+    let agentViews: CliAttentionView[] | undefined;
+    let botItems: LiveActivityItem[] | undefined;
+    for (const device of devices) {
       const id = String(device.activity_hash);
-      const pending = this.fallbacks.get(id);
-      if (pending) this.fallbacks.delete(id);
-      const deviceAgent = device.cli_enabled ? agentViews : [];
-      const deviceBot = device.activity_bot_enabled ? botItems : [];
-      const state = activityState(deviceAgent, deviceBot);
-      const stateFingerprint = JSON.stringify(state);
-      let ending = endDeviceId === id && !pending?.length;
-      if (state.waiting || state.working) {
-        this.clearEnding(id);
-        ending = false;
-      } else if (!ending) {
-        this.scheduleEnding(id, state.unread > 0 ? "unread" : "empty", stateFingerprint);
+      if (onlyId && onlyId !== id) continue;
+      // A pending B can make the last acknowledged A obsolete even if the latest state is A again.
+      if (this.sending.has(id)) {
+        this.dirty.add(id);
+        continue;
       }
-      void this.update(device, state, ending).catch(() => false).then(ok => {
-        if (!pending || this.closed) return;
-        // A completion behind two higher-priority rows would otherwise never
-        // surface. Only fall back while it is still unread.
-        const stillUnread = (key: string) =>
-          deviceAgent.some(v => v.key === key && v.phase === "done")
-          || deviceBot.some(b => b.key === key && b.phase === "done");
-        void Promise.allSettled(pending.filter(p =>
-          stillUnread(p.key) && (!ok || !state.items.some(row => row.key === p.key && row.phase === "done")),
-        ).map(p => p.send()));
+      const key = registrationKey(device);
+      const pending = this.fallbacks.get(key);
+      this.fallbacks.delete(key);
+      const state = activityState(
+        device.cli_enabled ? (agentViews ??= this.snapshot?.() ?? []) : [],
+        device.activity_bot_enabled ? (botItems ??= this.botSnapshot?.() ?? []) : [],
+      );
+      const fingerprint = JSON.stringify(state);
+      const end = this.shouldEnd(id, state, fingerprint);
+      this.sending.add(id);
+      void this.update(device, state, fingerprint, end).catch(() => undefined).then(displayed => {
+        this.sending.delete(id);
+        if (this.closed) return;
+        if (!displayed) this.sent.delete(id);
+        if (pending) {
+          const missed = pending.filter(p => !displayed?.some(row => row.key === p.key && row.phase === "done"
+            && (p.since === undefined || p.since === row.since)));
+          void Promise.allSettled(missed.map(p => p.send()));
+        }
+        if (this.dirty.delete(id)) this.flush(id);
       });
     }
   }
 
-  private async update(device: Row, state: ActivityState, end: boolean) {
+  private async update(device: Row, state: ActivityState, fingerprint: string, end: boolean) {
     const id = String(device.activity_hash);
-    const fingerprint = JSON.stringify({ state, end });
-    if (this.sent.get(id) === fingerprint) return true;
+    const previous = this.sent.get(id);
+    if (!end && previous?.fingerprint === fingerprint) return previous.items;
     const binding = [device.token_hash, device.session_id, device.updated_at, id];
     const where = "token_hash=? AND session_id=? AND updated_at=? AND activity_hash=? AND (cli_enabled=1 OR activity_bot_enabled=1)";
-    if (!await this.authorize(String(device.session_id)) || this.closed ||
-        !this.store.get("SELECT 1 FROM apns_devices WHERE " + where, ...binding)) return false;
-    const timestamp = Math.floor(now() / 1000);
+    const bound = () => this.store.get("SELECT 1 FROM apns_devices WHERE " + where, ...binding);
+    if (!await this.authorize(String(device.session_id)) || this.closed || !bound()) return;
+    if (end) {
+      // A new report can arrive while authorization is in flight, before the next batched flush.
+      const current = activityState(device.cli_enabled ? this.snapshot?.() ?? [] : [],
+        device.activity_bot_enabled ? this.botSnapshot?.() ?? [] : []);
+      if (JSON.stringify(current) !== fingerprint) {
+        this.dirty.add(id);
+        return;
+      }
+    }
+    const { payload, items } = buildPayload(state, Math.floor(now() / 1000), end);
     const result = await this.provider.send({
       activity: true,
       environment: device.environment === "sandbox" ? "sandbox" : "production",
       token: this.store.decrypt(String(device.activity_token)),
-      collapseId: hash("activity:" + id),
-      payload: buildPayload(state, timestamp, end),
+      collapseId: hash("activity:" + id), payload,
     });
-    if (this.closed) return false;
+    if (this.closed || !bound()) return;
     if (result.status === 410 || result.reason === "BadDeviceToken" || result.reason === "Unregistered" ||
         (end && result.status === 200)) {
       this.store.run("UPDATE apns_devices SET activity_token=NULL,activity_hash=NULL WHERE " + where, ...binding);
-      this.sent.delete(id);
       this.clearEnding(id);
       this.refreshHasActiveDevices();
     } else if (result.status === 200) {
-      this.sent.set(id, fingerprint);
+      this.sent.set(id, { fingerprint, items });
+      return items;
     }
-    return result.status === 200;
   }
 }
