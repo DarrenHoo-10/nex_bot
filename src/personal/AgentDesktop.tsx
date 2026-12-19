@@ -2783,8 +2783,8 @@ export function AgentDesktop() {
         <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
         {page === "agent" && displayBot
           ? <AssistantSwitcher key={botId} assistants={bot ? state.bots : [...state.bots, displayBot]} activeId={botId} onSelect={select}>
-              <strong>{displayBot.name}</strong>
               <Avatar bot={displayBot} allBots={state.bots} size={30} state={avatarState} animate/>
+              <strong>{displayBot.name}</strong>
             </AssistantSwitcher>
           : <div className="contact-heading who"><strong>你的 Agent</strong></div>}
         <div className="header-actions">

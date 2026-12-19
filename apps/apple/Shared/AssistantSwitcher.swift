@@ -42,38 +42,100 @@ struct AssistantSwitcher: View {
     }
     #else
     @State private var centered: Int?
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if os(iOS)
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    #endif
 
     private let rowHeight: CGFloat = 44
     private let copies = 9
+    private let maxVisibleRows = 8
     private var assistants: [Bot] { workspace.bots }
     private var count: Int { assistants.count }
+    private var searchable: Bool { count > maxVisibleRows }
     private var middle: Int { (copies / 2) * count }
+    private var filtered: [Bot] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return assistants }
+        return assistants.filter { $0.name.localizedStandardContains(term) }
+    }
+    private var maxRows: Int {
+        let screenLimit = Int(((NSScreen.main?.visibleFrame.height ?? 600) - (searchable ? 210 : 160)) / rowHeight)
+        return max(1, min(maxVisibleRows, screenLimit))
+    }
     private var visibleRows: Int {
-        #if os(macOS)
-        let limit = Int(((NSScreen.main?.visibleFrame.height ?? 600) - 160) / rowHeight)
-        #else
-        let limit = verticalSizeClass == .compact ? 4 : 9
-        #endif
-        return min(count, max(1, limit))
+        min(count, maxRows)
     }
     private var leadingRows: Int { (visibleRows - 1) / 2 }
     private var fittingWidth: CGFloat {
-        #if os(macOS)
         let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        #else
-        let font = UIFont.systemFont(ofSize: 14, weight: .semibold)
-        #endif
         let nameWidth = assistants.map { ($0.name as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-        return min(240, ceil(nameWidth) + 56)
+        let base = min(240, ceil(nameWidth) + 56)
+        return searchable ? max(204, base) : base
     }
 
     var body: some View {
         Group {
-            if count == 1, let assistant = assistants.first {
+            if searchable {
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                        TextField("搜索助手", text: $query)
+                            .textFieldStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(Theme.font(13))
+                            .focused($searchFocused)
+                            .accessibilityLabel("搜索助手")
+                            .onSubmit {
+                                if let first = filtered.first { choose(first.id) }
+                            }
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                                searchFocused = true
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.muted)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清空搜索")
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 32)
+                    .background(Theme.trough, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.horizontal, 2)
+                    .padding(.top, 2)
+
+                    if filtered.isEmpty {
+                        Text("未找到助手")
+                            .font(Theme.font(13))
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity, minHeight: rowHeight)
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(filtered) { assistant in
+                                        option(assistant, highlighted: assistant.id == selectedID)
+                                            .id(assistant.id)
+                                    }
+                                }
+                            }
+                            .scrollIndicators(.visible)
+                            .frame(height: rowHeight * CGFloat(min(filtered.count, maxRows)))
+                            .onAppear {
+                                searchFocused = true
+                                if filtered.contains(where: { $0.id == selectedID }) {
+                                    proxy.scrollTo(selectedID, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if count == 1, let assistant = assistants.first {
                 option(assistant, highlighted: true)
             } else if count > 1 {
                 ScrollView {

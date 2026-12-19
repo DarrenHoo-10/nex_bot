@@ -228,10 +228,10 @@ struct ConversationView: View {
 
             Button { switchingAssistant.toggle() } label: {
                 HStack(spacing: 7) {
-                    Text(bot?.name ?? "NexBot").font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
                     if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
+                    Text(bot?.name ?? "NexBot").font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
                 }
-                .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 4)
+                .padding(.leading, 5).padding(.trailing, 12).padding(.vertical, 4)
                 .background(switchingAssistant ? Theme.wash : .clear, in: Capsule())
                 .contentShape(Capsule())
             }

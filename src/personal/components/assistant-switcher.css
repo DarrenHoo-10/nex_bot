@@ -1,4 +1,4 @@
-.rk-workspace .assistant-switch-trigger.who { padding: 4px 5px 4px 12px; gap: 7px; }
+.rk-workspace .assistant-switch-trigger.who { padding: 4px 12px 4px 5px; gap: 7px; }
 .rk-workspace .assistant-switch-trigger strong {
   min-width: 0;
   overflow: hidden;
@@ -20,6 +20,44 @@
   box-shadow: var(--shadow-float, 0 12px 28px #10192724);
   overflow: hidden;
 }
+.assistant-switch-panel[data-searchable] {
+  min-width: min(216px, calc(100vw - 24px));
+}
+.assistant-switch-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: 2px 2px 4px;
+  padding: 0 9px;
+  border-radius: 10px;
+  background: var(--trough, var(--secondary));
+  color: var(--muted-foreground);
+}
+.assistant-switch-search > svg { flex: none; }
+.assistant-switch-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 13px;
+  outline: none;
+}
+.assistant-switch-search input::placeholder { color: var(--muted-foreground); }
+.assistant-switch-clear {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.assistant-switch-clear:hover { color: var(--foreground); background: var(--wash, var(--secondary)); }
 .assistant-switch-list {
   box-sizing: border-box;
   position: relative;
@@ -35,6 +73,18 @@
   height: calc(var(--assistant-visible-rows) * var(--assistant-row));
   padding-block: var(--assistant-scroll-inset) calc(var(--assistant-trailing-rows) * var(--assistant-row));
   scroll-padding-block-start: var(--assistant-scroll-inset);
+}
+.assistant-switch-list[data-searchable] {
+  scroll-snap-type: none;
+  scrollbar-width: thin;
+  max-height: calc(var(--assistant-visible-rows) * var(--assistant-row));
+}
+.assistant-switch-empty {
+  display: grid;
+  place-items: center;
+  height: var(--assistant-row);
+  color: var(--muted-foreground);
+  font-size: 13px;
 }
 .assistant-switch-option {
   display: flex;
