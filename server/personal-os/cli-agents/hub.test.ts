@@ -242,6 +242,25 @@ describe("session list", () => {
     expect(f.app.cliHub.list().devices[0]).toMatchObject({ id: device.id, online: false });
   });
 
+  it("publishes the terminal effort and pushes effort-only changes without assuming high for older executors", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "effort");
+    const key = keyOf(device, "worker");
+    const changes: (string | undefined)[] = [];
+    f.app.cliHub.onList(delta => {
+      for (const row of delta.upserts) if (row.key === key) changes.push(row.effort);
+    });
+    const row = wire("worker", { liveIn: "nexbot", terminal: "t1", model: "cpa/fixture" });
+    device.sessions([{ ...row, effort: "xhigh" }], { full: true });
+    await until(() => changes.length === 1, "worker listed");
+    expect((await f.call("cli-agents")).data.sessions[0]).toMatchObject({ model: "cpa/fixture", effort: "xhigh" });
+    device.sessions([{ ...row, effort: "medium" }]);
+    await until(() => changes.length === 2, "effort changed");
+    device.sessions([row]);
+    await until(() => changes.length === 3, "effort cleared");
+    expect(changes).toEqual(["xhigh", "medium", undefined]);
+  });
+
   it("shows how a session takes messages, follows the device's rows, and forgets it on removal and disconnect", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "via");

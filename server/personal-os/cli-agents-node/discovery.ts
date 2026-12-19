@@ -58,6 +58,7 @@ export interface SessionDiscoveryOptions {
   repoRoots?: RepoRootLookup;
   /** sessions that run in a nex_bot terminal: ref to herdr-core terminal address */
   nexbotTerminals?: () => ReadonlyMap<string, string>;
+  terminalEffort?: (address: string) => string | undefined;
   /** Codex threads loaded in a shared app-server daemon, per CODEX_HOME: `threads` is the last known
    * set (undefined: no daemon), `refresh` asks the daemon again. Never starts one. */
   codexDaemon?: {
@@ -479,7 +480,7 @@ export class SessionDiscovery {
       for (const [ref, row] of merged) {
         const address = terminals.get(ref);
         if (!address) continue;
-        const next: Row = { ...row, liveIn: "nexbot", terminal: address, sendVia: "terminal" };
+        const next: Row = { ...row, liveIn: "nexbot", terminal: address, sendVia: "terminal", effort: this.options.terminalEffort?.(address) };
         if (next.route?.via !== "inbox") delete next.route;
         // a session in a live nex_bot terminal is not stopped, whatever its files say
         if (next.state === "stopped") next.state = "idle";
@@ -576,6 +577,7 @@ function toWire(row: Row, resolveAccountId?: (row: Row) => string | undefined): 
   if (row.forkOf !== undefined) wire.forkOf = row.forkOf;
   if (row.sideOf !== undefined) wire.sideOf = row.sideOf;
   if (row.model !== undefined) wire.model = row.model;
+  if (row.effort !== undefined) wire.effort = row.effort;
   if (row.cliVersion !== undefined) wire.cliVersion = row.cliVersion;
   if (row.context !== undefined) wire.context = { ...row.context };
   if (row.archived === true) wire.archived = true;

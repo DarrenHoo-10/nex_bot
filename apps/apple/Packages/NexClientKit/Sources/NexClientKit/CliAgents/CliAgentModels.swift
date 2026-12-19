@@ -91,6 +91,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var terminal: String?
     public var sendVia: String?
     public var model: String?
+    public var effort: String?
     public var cliVersion: String?
     /// The repository's main checkout this session's folder belongs to; absent outside Git.
     public var repoRoot: String?
@@ -131,19 +132,19 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
 
     public init(key: CliSessionKey, deviceId: String, hidden: Bool = false, archived: Bool = false, online: Bool = true, engine: CliEngine = .claude, nativeId: String,
                 configDir: String = "", cwd: String, title: String = "", gitBranch: String? = nil, state: CliSessionState = .idle,
-                waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, cliVersion: String? = nil,
+                waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, effort: String? = nil, cliVersion: String? = nil,
                 lastActivityAt: Int = 0, createdAt: Int? = nil, sortOrder: Double? = nil, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
                 telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
                 forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
         self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
-        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt; self.sortOrder = sortOrder
+        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.effort = effort; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt; self.sortOrder = sortOrder
         self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
         self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions; self.accountId = accountId
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
+        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model, effort
         case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, mobileNotify, sideOf, permissions, commands, accountId
     }
 
@@ -166,6 +167,9 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         terminal = try c.decodeIfPresent(String.self, forKey: .terminal)
         sendVia = try? c.decodeIfPresent(String.self, forKey: .sendVia)
         model = try c.decodeIfPresent(String.self, forKey: .model)
+        if let level = try? c.decode(String.self, forKey: .effort), CliLaunches.efforts[engine]?.contains(level) == true {
+            effort = level
+        }
         cliVersion = try c.decodeIfPresent(String.self, forKey: .cliVersion)
         createdAt = try? c.decodeIfPresent(Int.self, forKey: .createdAt)
         sortOrder = try? c.decodeIfPresent(Double.self, forKey: .sortOrder)

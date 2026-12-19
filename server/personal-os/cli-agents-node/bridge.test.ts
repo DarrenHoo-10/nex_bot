@@ -1701,7 +1701,7 @@ describe("pause and detach", () => {
     claudeTranscript(CID(1), "persisted");
     const first = setup();
     await first.start();
-    const started = await first.call("continue", { ref: `claude:${CID(1)}` });
+    const started = await first.call("continue", { ref: `claude:${CID(1)}`, effort: "xhigh" });
     const address = (started.result as { terminal: string }).terminal;
     await first.bridge.detach();
     bridges.length = 0;
@@ -1709,8 +1709,8 @@ describe("pause and detach", () => {
     const second = setup();
     await second.start();
     await until(() => second.sessions().find((row) => row.nativeId === CID(1))?.terminal === address);
-    expect(second.sessions().find((row) => row.nativeId === CID(1))).toMatchObject({ liveIn: "nexbot", state: "idle" });
-    const again = await second.call("continue", { ref: `claude:${CID(1)}` });
+    expect(second.sessions().find((row) => row.nativeId === CID(1))).toMatchObject({ liveIn: "nexbot", state: "idle", effort: "xhigh" });
+    const again = await second.call("continue", { ref: `claude:${CID(1)}` }, "reuse-terminal");
     expect((again.result as { terminal: string }).terminal).toBe(address);
     expect(hc.runs).toHaveLength(1);
   });
@@ -1970,6 +1970,19 @@ describe("launch options, search and attachments", () => {
     expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"]);
   });
 
+  it.each([["effort,xhigh_effort", "xhigh"], ["effort", "high"]])("reports the Claude launch flag after resolving %s", async (capabilities, expected) => {
+    claudeWritesTranscript();
+    const model = "cpa/fixture";
+    const t = setup({ env: { ANTHROPIC_CUSTOM_MODEL_OPTION: model, CLAUDE_CODE_MODEL_CAPABILITIES: `${model}=${capabilities}` } });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir, model, effort: "xhigh" });
+    const { terminal } = started.result as { terminal: string };
+    const { argv } = hc.last();
+    expect(argv[argv.indexOf("--effort") + 1]).toBe(expected);
+    expect(t.sessions().find(row => row.terminal === terminal)?.effort).toBe(expected);
+    expect(t.messages.some(m => m.type === "cli.sessions" && m.upserts.some(row => row.terminal === terminal && row.effort === expected))).toBe(true);
+  });
+
   it("starts and continues with the model and effort the user picked", async () => {
     claudeWritesTranscript();
     codexRollout(XID(1), "resume codex");
@@ -2046,6 +2059,7 @@ describe("launch options, search and attachments", () => {
     await t.start();
     expect((await t.call("continue", { ref: `codex:${XID(1)}` })).ok).toBe(true);
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=medium", "-c", "check_for_update_on_startup=false"]);
+    expect(t.sessions().find(row => row.nativeId === XID(1))?.effort).toBe("medium");
   });
 
   it("refuses an effort the engine lacks, and fails cleanly when ZCode is unavailable", async () => {
@@ -2493,6 +2507,7 @@ describe("media localization and startup prompts", () => {
   });
 
   it("uses the session picker even for an older client's standalone effort switch", async () => {
+    claudeWritesTranscript();
     const t = await settingSession();
     hc.onSend = term => { term.screen = slider; };
     hc.onKeys = (term, keys) => {
@@ -2501,5 +2516,6 @@ describe("media localization and startup prompts", () => {
     expect(await t.call("send", { ref: t.ref, text: "/effort max" })).toMatchObject({ ok: true, result: { started: false } });
     expect(t.fake.sent.map(item => item.text)).toEqual(["/effort"]);
     expect(t.fake.pressed.at(-1)).toBe("enter");
+    expect(t.sessions().find(row => row.terminal === t.fake.address)?.effort).toBe("max");
   });
 });

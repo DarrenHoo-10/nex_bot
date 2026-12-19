@@ -58,6 +58,8 @@ export interface TerminalRow {
   nativeId: string;
   cwd: string;
   accountId: string | null;
+  instance?: string;
+  effort?: string;
   createdAt: number;
   endedAt: number | null;
   exitCode: number | null;
@@ -103,8 +105,8 @@ export class CliLocalStore {
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;");
     this.db.exec(SCHEMA);
     const termCols = this.db.prepare("PRAGMA table_info(terminals)").all() as Row[];
-    if (!termCols.some((c) => String(c.name) === "account_id")) {
-      this.db.exec("ALTER TABLE terminals ADD COLUMN account_id TEXT");
+    for (const column of ["account_id", "instance", "effort"]) {
+      if (!termCols.some(c => c.name === column)) this.db.exec(`ALTER TABLE terminals ADD COLUMN ${column} TEXT`);
     }
     // A row still `running` at open belongs to a process that no longer exists.
     const fail = JSON.stringify({ ok: false, error: { code: "unknown", message: "the device restarted during the operation" } });
@@ -192,14 +194,18 @@ export class CliLocalStore {
 
   // -- terminals ------------------------------------------------------------
 
-  upsertTerminal(row: { address: string; engine: string; nativeId: string; cwd: string; accountId?: string | null; createdAt?: number }): void {
+  upsertTerminal(row: { address: string; engine: string; nativeId: string; cwd: string; accountId?: string | null; createdAt?: number; instance?: string; effort?: string }): void {
     this.db
       .prepare(
-        `INSERT INTO terminals(address, engine, native_id, cwd, account_id, created_at) VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO terminals(address, engine, native_id, cwd, account_id, created_at, instance, effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(address) DO UPDATE SET engine=excluded.engine, native_id=excluded.native_id, cwd=excluded.cwd,
-           account_id=COALESCE(excluded.account_id, terminals.account_id), ended_at=NULL, exit_code=NULL`,
+           instance=excluded.instance, effort=excluded.effort, account_id=COALESCE(excluded.account_id, terminals.account_id), ended_at=NULL, exit_code=NULL`,
       )
-      .run(row.address, row.engine, row.nativeId, row.cwd, row.accountId ?? null, row.createdAt ?? this.clock());
+      .run(row.address, row.engine, row.nativeId, row.cwd, row.accountId ?? null, row.createdAt ?? this.clock(), row.instance ?? null, row.effort ?? null);
+  }
+
+  setTerminalEffort(address: string, instance: string, effort: string | undefined): void {
+    this.db.prepare("UPDATE terminals SET effort=? WHERE address=? AND instance=? AND ended_at IS NULL").run(effort ?? null, address, instance);
   }
 
   // -- session_accounts -----------------------------------------------------
@@ -411,6 +417,8 @@ function toTerminal(row: Row): TerminalRow {
     nativeId: String(row.native_id),
     cwd: String(row.cwd),
     accountId: row.account_id === null || row.account_id === undefined ? null : String(row.account_id),
+    ...(typeof row.instance === "string" ? { instance: row.instance } : {}),
+    ...(typeof row.effort === "string" ? { effort: row.effort } : {}),
     createdAt: Number(row.created_at),
     endedAt: row.ended_at === null || row.ended_at === undefined ? null : Number(row.ended_at),
     exitCode: row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),

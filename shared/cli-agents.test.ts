@@ -313,6 +313,13 @@ describe("parseCliSessionWire", () => {
     expect(parseCliSessionWire(full)).toEqual(full);
   });
 
+  it("retains reported session effort and ignores unknown levels without inventing a default", () => {
+    expect(parseCliSessionWire(wire({ effort: "xhigh" }))?.effort).toBe("xhigh");
+    expect(parseCliSessionView(view({ effort: "xhigh" }))?.effort).toBe("xhigh");
+    expect(parseCliSessionView(view({ effort: "ultra" }))).toEqual(view());
+    expect(parseCliSessionWire(wire({ effort: 1 }))).toEqual(wire());
+  });
+
   it("carries repoRoot and forkOf, and validates them", () => {
     const placed = wire({ repoRoot: "D:\\ProgrammingProjects\\nex_bot", forkOf: UUID });
     expect(parseCliSessionWire(placed)).toEqual(placed);

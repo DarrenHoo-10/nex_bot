@@ -479,8 +479,9 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const [launch, setLaunch] = useState<LaunchChoice>(() => getLaunch(session.key));
   /** what the running CLI was started with or last told, so a send only switches when the choice changed.
    * Unknown (a session from before this was kept): the saved choice, which it was started with. */
-  const applied = useRef<string>(JSON.stringify(getApplied(session.key) ?? launch));
-  const markApplied = (key: string, value: LaunchChoice) => { applied.current = JSON.stringify(value); saveApplied(key, value); };
+  const [applied, setApplied] = useState<LaunchChoice>(() => getApplied(session.key) ?? launch);
+  const markApplied = (key: string, value: LaunchChoice) => { setApplied(value); saveApplied(key, value); };
+  const launchChanged = launch.model !== applied.model || launch.effort !== applied.effort;
   const [pendingSettings, setPendingSettings] = useState<{ id: string; key: string; choice: LaunchChoice }>();
   useEffect(() => {
     if (!pendingSettings || session.key !== pendingSettings.key) return;
@@ -533,7 +534,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   }
   const chooseLaunch = (next: LaunchChoice) => {
     // a change not sent yet stays a change after the page reopens
-    if (!getApplied(session.key)) saveApplied(session.key, JSON.parse(applied.current) as LaunchChoice);
+    if (session.effort && session.effort !== applied.effort) markApplied(session.key, { ...applied, effort: session.effort });
+    else if (!getApplied(session.key)) saveApplied(session.key, applied);
     setLaunch(next); saveLaunch(session.key, next);
   };
   // From a send until the session answers: a resumed CLI can take a while to
@@ -634,15 +636,15 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         if (pendingMode) tookPermission(key, pendingMode);
       }
     }
-    if (!retry && ((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
+    if (!retry && ((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (launchChanged || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
       if (Object.keys(next).length) await continueSession(key, next);
-      applied.current = JSON.stringify(launch);
+      setApplied(launch);
       if (pendingMode) tookPermission(key, pendingMode);
     }
     let claudeSettings = retry?.options.claudeSettings;
     // When a handoff is still pending, update via /continue instead so config commands never consume the first handoff message.
-    if (!retry && !direct && delivery !== "steer" && !review && managedClaude && session.state !== "stopped" && !isHiddenQueueCommand(text) && applied.current !== JSON.stringify(launch)) {
+    if (!retry && !direct && delivery !== "steer" && !review && managedClaude && session.state !== "stopped" && !isHiddenQueueCommand(text) && launchChanged) {
       if (hasPendingHandoff) {
         const next: CliLaunchOptions = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
         if (Object.keys(next).length) {
@@ -653,10 +655,9 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           }
         }
       } else {
-        const before = JSON.parse(applied.current) as LaunchChoice;
         const change: ClaudeSessionSettings = {};
-        if (launch.model !== before.model) change.model = launch.model || "default";
-        if (launch.effort && (change.model || launch.effort !== before.effort)) change.effort = launch.effort;
+        if (launch.model !== applied.model) change.model = launch.model || "default";
+        if (launch.effort && (change.model || launch.effort !== applied.effort)) change.effort = launch.effort;
         if (change.model || change.effort) {
           if (!features?.includes("claudeSettings")) throw new CliApiError(CLI_OUTDATED_TEXT);
           claudeSettings = change;
@@ -678,17 +679,16 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
       // Keep the local queue bubble until the outbox stream takes over.
       const outcome = result as Awaited<ReturnType<typeof sendMessage>>;
       if (claudeSettings) {
-        const prior = JSON.parse(applied.current) as LaunchChoice;
         const choice = {
-          model: claudeSettings.model === "default" ? "" : claudeSettings.model ?? prior.model,
-          effort: claudeSettings.effort ?? (claudeSettings.model ? "" : prior.effort),
+          model: claudeSettings.model === "default" ? "" : claudeSettings.model ?? applied.model,
+          effort: claudeSettings.effort ?? (claudeSettings.model ? "" : applied.effort),
         };
         if (outcome.status === "sent" || outcome.status === "confirmed") {
           markApplied(key, choice);
           setPendingSettings(undefined);
         } else {
           // A queued or partially failed switch makes the previous selection uncertain too.
-          markApplied(key, { model: claudeSettings.model ? "" : prior.model, effort: "" });
+          markApplied(key, { model: claudeSettings.model ? "" : applied.model, effort: "" });
           if (outcome.messageId) setPendingSettings({ id: outcome.messageId, key, choice });
         }
       }
@@ -968,7 +968,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
           compactOutstanding={compactOutstanding}
           queueBusy={compactBlocksMessages}
-          features={features} launch={launch} onLaunch={chooseLaunch}
+          features={features} launch={launch} appliedEffort={applied.effort} onLaunch={chooseLaunch}
           permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
           onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
           onInterrupt={() => review ? interruptSession(session.key) : stop()}
