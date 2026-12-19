@@ -37,6 +37,13 @@ private struct ConnectedWorkspace: View {
         return nav.rootTab == .bot && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
     }
 
+    private func openGeneralSettings() {
+        if !nav.regularWidth && nav.rootTab == .agent {
+            nav.rootTab = .me
+        }
+        nav.openSettings(.general, direct: true)
+    }
+
     var body: some View {
         lifecycleBoundContacts
             .environment(workspace)
@@ -48,6 +55,12 @@ private struct ConnectedWorkspace: View {
                 nav.selectedTodo = id
                 nav.push(.todos)
             })
+            .modifier(CompanionsUndoToastModifier {
+                openGeneralSettings()
+            })
+            .onReceive(NotificationCenter.default.publisher(for: .nexOpenGeneralSettings)) { _ in
+                openGeneralSettings()
+            }
             // iOS cannot install itself: tell the person once per version and link the installer.
             .task(id: scenePhase) { await pollUpdates() }
             .iosToneConfirmSheet(

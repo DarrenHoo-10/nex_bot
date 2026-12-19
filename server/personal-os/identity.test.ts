@@ -571,4 +571,34 @@ describe("browser and Apple sign-in", () => {
     expect((await request(app, "account/delete", { confirm: "yes" }, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(400);
     expect((await request(app, "state", undefined, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(200);
   });
+  it("caps active client sessions at 10 and evicts the least-recently-active session on new login", async () => {
+    const { app } = await fixture({ trustProxy: true });
+    const first = await login(app, { ...(await bootstrap(app)), "X-Forwarded-For": "198.51.100.1" }, undefined, undefined, { name: "设备-1", clientInstanceId: "00000001-0000-4000-8000-000000000001" });
+    expect(first.status).toBe(200);
+    const sessions: Array<{ sessionId: string; token: string }> = [{ sessionId: first.body.sessionId, token: first.body.token }];
+    const baseTime = Date.now() - 100_000;
+    app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime, first.body.sessionId);
+    for (let i = 2; i <= 10; i++) {
+      const hex = i.toString(16).padStart(8, "0");
+      const res = await login(app, { "X-Forwarded-For": `198.51.100.${i}` }, undefined, undefined, { name: `设备-${i}`, clientInstanceId: `${hex}-0000-4000-8000-000000000001` });
+      expect(res.status).toBe(200);
+      app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime + i * 1_000, res.body.sessionId);
+      sessions.push({ sessionId: res.body.sessionId, token: res.body.token });
+    }
+    // Make 设备-2 the stalest session so eviction picks by last_seen_at, not insertion order.
+    app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime - 50_000, sessions[1]!.sessionId);
+
+    const eleventh = await login(app, { "X-Forwarded-For": "198.51.100.11" }, undefined, undefined, { name: "设备-11", clientInstanceId: "0000000b-0000-4000-8000-000000000001" });
+    expect(eleventh.status).toBe(200);
+    const listRes = await request(app, "clients", undefined, { Authorization: `Bearer ${eleventh.body.token}` });
+    expect(listRes.status).toBe(200);
+    const listBody = listRes.body as unknown as { sessions: Array<{ session_id: string }>; maxSessions: number };
+    expect(listBody.maxSessions).toBe(10);
+    expect(listBody.sessions).toHaveLength(10);
+    expect(listBody.sessions.map((s) => s.session_id)).not.toContain(sessions[1]!.sessionId);
+    expect(listBody.sessions.map((s) => s.session_id)).toContain(sessions[0]!.sessionId);
+    expect(listBody.sessions.map((s) => s.session_id)).toContain(eleventh.body.sessionId);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${sessions[1]!.token}` })).status).toBe(401);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${sessions[0]!.token}` })).status).toBe(200);
+  });
 });

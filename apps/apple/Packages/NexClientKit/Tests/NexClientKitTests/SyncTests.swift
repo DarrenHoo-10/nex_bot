@@ -466,7 +466,7 @@ final class SyncTests: XCTestCase {
         core.handle { r in
             switch r.path {
             case "/api/state": var s = stateJSON(); s["approvals"] = [["id": "ap1", "argument_hash": hash, "tool_name": "device.exec", "bot_id": "b1", "arguments_json": "{}"]]; return .json(s)
-            case "/api/clients": return .json(["sessions": [["session_id": "s1", "client_name": "Mac"], ["session_id": "s2", "client_name": "iPhone"]], "currentSessionId": "s1"])
+            case "/api/clients": return .json(["sessions": [["session_id": "s1", "client_name": "Mac"], ["session_id": "s2", "client_name": "iPhone"]], "currentSessionId": "s1", "maxSessions": 10])
             default: return .json(["ok": true])
             }
         }
@@ -476,7 +476,7 @@ final class SyncTests: XCTestCase {
         let body = core.recorded("/api/approvals")[0].json
         XCTAssertEqual(body["id"] as? String, "ap1"); XCTAssertEqual(body["hash"] as? String, hash); XCTAssertEqual(body["allow"] as? Bool, true)
         try await store.loadSessions()
-        XCTAssertEqual(store.sessions.map(\.sessionID), ["s1", "s2"]); XCTAssertEqual(store.currentSessionID, "s1")
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["s1", "s2"]); XCTAssertEqual(store.currentSessionID, "s1"); XCTAssertEqual(store.maxClientSessions, 10)
         try await store.revokeSession("s2")
         XCTAssertEqual(core.recorded("/api/clients/revoke")[0].json["sessionId"] as? String, "s2")
     }

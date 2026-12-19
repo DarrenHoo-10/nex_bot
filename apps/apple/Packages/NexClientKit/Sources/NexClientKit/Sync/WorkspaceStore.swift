@@ -51,9 +51,11 @@ public final class WorkspaceStore {
     public var financeBotID: String? { bots.first(where: \.startsNewTopic)?.id }
     /// The bot whose conversation is kept in sync. Set with ``select(_:)``.
     public private(set) var selectedBotID: String?
+    public static let defaultMaxClientSessions = 10
     public private(set) var sessions: [ClientSession] = []
     public private(set) var managedDevices: [ManagedDevice] = []
     public private(set) var currentSessionID: String?
+    public private(set) var maxClientSessions: Int = WorkspaceStore.defaultMaxClientSessions
     /// The signed-in NexorAI account (display name), loaded when the store starts; nil until then or if unavailable.
     public private(set) var account: AccountStatus?
     /// Changing a model can leave translation enabled while invalidating its result text.
@@ -1139,6 +1141,9 @@ public final class WorkspaceStore {
             let list = try await client.clientSessions()
             sessions = list.sessions
             currentSessionID = list.currentSessionId
+            if let max = list.maxSessions, max > 0 {
+                maxClientSessions = max
+            }
             managedDevices = list.devices ?? ManagedDevice.synthesize(from: list.sessions, currentSessionID: list.currentSessionId)
         } catch {
             throw report(error)

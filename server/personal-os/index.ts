@@ -66,7 +66,7 @@ import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsigh
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
 import { RoutineModule } from "./routines.ts";
-import { ClientIdentity } from "./clients.ts";
+import { ClientIdentity, MAX_ACTIVE_CLIENT_SESSIONS } from "./clients.ts";
 import { CoreIdentity } from "./identity.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { ClientSync } from "./sync.ts";
@@ -591,6 +591,14 @@ export async function createPersonalApp(options: AppOptions) {
     await ownedDictationProvider?.close?.();
   }
   const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, computerPreview: computerPreview.handleUpgrade, dictation: dictation.handleUpgrade });
+  clients.protectedSessionIds = () => gateway.onlineDeviceSessionIds();
+  clients.onSessionEvicted = (sessionId) => {
+    gateway.closePhoneSession(sessionId);
+    cliStream.closeSession(sessionId);
+    computerPreview.closeSession(sessionId);
+    dictation.closeSession(sessionId);
+    cliRoutes.files.closeSession(sessionId);
+  };
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
   // A plan waits for its owner to approve it in the app: never from Feishu, a group, a background job or a public topic.
   runtime.planAllowed = task => runtime.taskOrigin(task) === "owner" && !runtime.isExternalTask(task) && !groups.isExecution(task) && !runtime.isTopicTask(task);
@@ -1225,6 +1233,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, {
           sessions: list,
           currentSessionId: session.id,
+          maxSessions: MAX_ACTIVE_CLIENT_SESSIONS,
           devices: gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads()),
         });
         return;

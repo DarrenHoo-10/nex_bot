@@ -1,8 +1,58 @@
 // Plush companions shared by the NexBot and NexAgent composers.
-// React gently to idle breathing/blinking, pointer proximity gaze, streaming hops, turn completion, and clicks.
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+// React gently to idle breathing/blinking, pointer proximity gaze, streaming hops, turn completion,
+// left-click pokes, and right-click quick-hide menu.
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import { createPortal } from "react-dom";
+import { EyeOff, SlidersHorizontal } from "lucide-react";
 import type { PlushId } from "../../../shared/personal-appearance";
 import { plushArt, plushEyes } from "../../../shared/plush-art";
+
+export const COMPANIONS_PREF_KEY = "nexbot.companions";
+export const OPEN_GENERAL_SETTINGS_EVENT = "nex-open-general-settings";
+
+const companionListeners = new Set<() => void>();
+
+function readCompanionsEnabled(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    return window.localStorage.getItem(COMPANIONS_PREF_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function subscribeCompanionsEnabled(listener: () => void): () => void {
+  companionListeners.add(listener);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === COMPANIONS_PREF_KEY) listener();
+  };
+  if (typeof window !== "undefined") window.addEventListener("storage", onStorage);
+  return () => {
+    companionListeners.delete(listener);
+    if (typeof window !== "undefined") window.removeEventListener("storage", onStorage);
+  };
+}
+
+export function setCompanionsEnabled(enabled: boolean): void {
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(COMPANIONS_PREF_KEY, enabled ? "1" : "0");
+    } catch {
+      // Storage may be unavailable in restricted contexts.
+    }
+  }
+  for (const listener of companionListeners) listener();
+}
+
+export function useCompanionsEnabled(): boolean {
+  return useSyncExternalStore(subscribeCompanionsEnabled, readCompanionsEnabled, () => true);
+}
+
+export function openGeneralSettings(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(OPEN_GENERAL_SETTINGS_EVENT));
+  }
+}
 
 export interface PixelCompanionsProps {
   running?: boolean;
@@ -64,18 +114,111 @@ function readWideViewport(): boolean {
   return window.innerWidth >= 1024;
 }
 
+const UNDO_TOAST_MS = 4500;
+const CTX_MENU_WIDTH = 176;
+const CTX_MENU_HEIGHT = 112;
+
 export function PixelCompanions({ running = false, celebrateNonce = 0, active = true }: PixelCompanionsProps) {
+  const enabled = useCompanionsEnabled();
   const rootRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const timersRef = useRef<Partial<Record<PlushId, ReturnType<typeof setTimeout>>>>({});
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [bursts, setBursts] = useState<BurstMap>(initialBursts);
   const [visible, setVisible] = useState(() => (typeof document === "undefined" ? true : !document.hidden));
   const [reducedMotion, setReducedMotion] = useState(readReducedMotion);
   const [wideEnough, setWideEnough] = useState(readWideViewport);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [undoVisible, setUndoVisible] = useState(false);
+  const [portalHost, setPortalHost] = useState<HTMLElement | null>(null);
 
-  const shown = active && visible && wideEnough;
+  const shown = enabled && active && visible && wideEnough;
   const canAnimate = shown && !reducedMotion;
   const canAnimateRef = useRef(canAnimate);
   canAnimateRef.current = canAnimate;
+
+  useEffect(() => {
+    if (enabled) {
+      setUndoVisible(false);
+      if (undoTimerRef.current !== undefined) {
+        clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = undefined;
+      }
+    } else {
+      setMenuPos(null);
+    }
+  }, [enabled]);
+
+  useEffect(() => () => {
+    if (undoTimerRef.current !== undefined) clearTimeout(undoTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!menuPos) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuPos(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setMenuPos(null);
+      }
+    };
+    const close = () => setMenuPos(null);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [menuPos]);
+
+  const handleContextMenu = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const host = (rootRef.current?.closest(".workspace-stage") as HTMLElement | null) ?? document.body;
+    setPortalHost(host);
+    const left = Math.max(12, Math.min(event.clientX, window.innerWidth - CTX_MENU_WIDTH - 12));
+    const top = Math.max(12, Math.min(event.clientY - CTX_MENU_HEIGHT - 6, window.innerHeight - CTX_MENU_HEIGHT - 12));
+    setMenuPos({ left: Math.round(left), top: Math.round(top) });
+  }, []);
+
+  const hideFromMenu = useCallback(() => {
+    const host = (rootRef.current?.closest(".workspace-stage") as HTMLElement | null) ?? portalHost ?? document.body;
+    setPortalHost(host);
+    setMenuPos(null);
+    setCompanionsEnabled(false);
+    setUndoVisible(true);
+    if (undoTimerRef.current !== undefined) clearTimeout(undoTimerRef.current);
+    undoTimerRef.current = setTimeout(() => {
+      undoTimerRef.current = undefined;
+      setUndoVisible(false);
+    }, UNDO_TOAST_MS);
+  }, [portalHost]);
+
+  const undoHide = useCallback(() => {
+    if (undoTimerRef.current !== undefined) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = undefined;
+    }
+    setUndoVisible(false);
+    setCompanionsEnabled(true);
+  }, []);
+
+  const openSettingsFromPet = useCallback(() => {
+    setMenuPos(null);
+    setUndoVisible(false);
+    if (undoTimerRef.current !== undefined) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = undefined;
+    }
+    openGeneralSettings();
+  }, []);
 
   useEffect(() => {
     const onVisibility = () => setVisible(!document.hidden);
@@ -243,59 +386,98 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
     };
   }, [canAnimate]);
 
-  return (
-    <div
-      ref={rootRef}
-      className="na-pets"
-      data-running={running ? "1" : "0"}
-      data-visible={shown ? "1" : "0"}
-      onMouseDown={(event) => event.preventDefault()}
-      aria-hidden="true"
-    >
-      {PLUSH_ROSTER.map(({ id, slot }) => {
-        const art = plushArt[id];
-        const burst = bursts[id];
-        const eyeWidth = PET_SIZE <= 36 ? art.width * 1.11 : art.width;
-        const eyesStyle = {
-          left: `${art.x}%`,
-          top: `${art.y}%`,
-          width: `${eyeWidth}%`,
-          "--tilt": `${art.tilt}deg`,
-        } as CSSProperties;
-        const petStyle = {
-          "--pet-tint": art.tint,
-          "--pet-delay": `${burst.delayMs}ms`,
-        } as CSSProperties;
-        const jumpParity = burst.active && canAnimate ? (burst.nonce % 2 === 0 ? "even" : "odd") : undefined;
+  const host = portalHost ?? (typeof document !== "undefined" ? document.body : null);
 
-        return (
-          <button
-            key={id}
-            type="button"
-            tabIndex={-1}
-            className={`na-pet na-pet-${slot}`}
-            data-plush={id}
-            data-jump={jumpParity}
-            style={petStyle}
-            onClick={() => triggerPet(id, 0)}
-            title={`逗逗${art.name}`}
-          >
-            {burst.active && canAnimate ? (
-              <span key={`${id}-${burst.nonce}`} className="na-pet-plus">
-                ✦
-              </span>
-            ) : null}
-            <span className="na-pet-body">
-              <img className="na-pet-coat" src={`/companions/plush/${id}.webp`} alt="" draggable={false} />
-              <span className="na-pet-eyes" style={eyesStyle}>
-                <span className="na-pet-gaze">
-                  <img className="na-pet-eyes-img" src={`/companions/plush/${plushEyes(id)}.webp`} alt="" draggable={false} />
+  const undoToast = !enabled && undoVisible && host ? createPortal(
+    <div className="na-pet-undo-toast" role="status" aria-live="polite">
+      <span>已隐藏桌宠 · 可在「设置 → 通用」重新开启</span>
+      <button type="button" className="na-pet-toast-undo" onClick={undoHide}>撤销</button>
+      <button type="button" className="na-pet-toast-link" onClick={openSettingsFromPet}>通用设置</button>
+    </div>,
+    host,
+  ) : null;
+
+  if (!enabled) return undoToast;
+
+  const contextMenu = menuPos && host ? createPortal(
+    <div
+      ref={menuRef}
+      className="na-pet-ctx-menu"
+      role="menu"
+      aria-label="桌宠菜单"
+      style={{ left: menuPos.left, top: menuPos.top }}
+    >
+      <div className="na-pet-ctx-head">输入框桌宠</div>
+      <button type="button" className="na-pet-ctx-item is-danger" role="menuitem" onClick={hideFromMenu}>
+        <EyeOff size={14} aria-hidden="true"/>
+        <span>隐藏桌宠</span>
+      </button>
+      <div className="na-pet-ctx-sep" role="separator"/>
+      <button type="button" className="na-pet-ctx-item" role="menuitem" onClick={openSettingsFromPet}>
+        <SlidersHorizontal size={14} aria-hidden="true"/>
+        <span>通用设置…</span>
+      </button>
+    </div>,
+    host,
+  ) : null;
+
+  return (
+    <>
+      <div
+        ref={rootRef}
+        className="na-pets"
+        data-running={running ? "1" : "0"}
+        data-visible={shown ? "1" : "0"}
+        onMouseDown={(event) => event.preventDefault()}
+        onContextMenu={handleContextMenu}
+        aria-hidden="true"
+      >
+        {PLUSH_ROSTER.map(({ id, slot }) => {
+          const art = plushArt[id];
+          const burst = bursts[id];
+          const eyeWidth = PET_SIZE <= 36 ? art.width * 1.11 : art.width;
+          const eyesStyle = {
+            left: `${art.x}%`,
+            top: `${art.y}%`,
+            width: `${eyeWidth}%`,
+            "--tilt": `${art.tilt}deg`,
+          } as CSSProperties;
+          const petStyle = {
+            "--pet-tint": art.tint,
+            "--pet-delay": `${burst.delayMs}ms`,
+          } as CSSProperties;
+          const jumpParity = burst.active && canAnimate ? (burst.nonce % 2 === 0 ? "even" : "odd") : undefined;
+
+          return (
+            <button
+              key={id}
+              type="button"
+              tabIndex={-1}
+              className={`na-pet na-pet-${slot}`}
+              data-plush={id}
+              data-jump={jumpParity}
+              style={petStyle}
+              onClick={() => triggerPet(id, 0)}
+              title={`逗逗${art.name}（右键可隐藏）`}
+            >
+              {burst.active && canAnimate ? (
+                <span key={`${id}-${burst.nonce}`} className="na-pet-plus">
+                  ✦
+                </span>
+              ) : null}
+              <span className="na-pet-body">
+                <img className="na-pet-coat" src={`/companions/plush/${id}.webp`} alt="" draggable={false} />
+                <span className="na-pet-eyes" style={eyesStyle}>
+                  <span className="na-pet-gaze">
+                    <img className="na-pet-eyes-img" src={`/companions/plush/${plushEyes(id)}.webp`} alt="" draggable={false} />
+                  </span>
                 </span>
               </span>
-            </span>
-          </button>
-        );
-      })}
-    </div>
+            </button>
+          );
+        })}
+      </div>
+      {contextMenu}
+    </>
   );
 }

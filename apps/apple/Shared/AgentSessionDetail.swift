@@ -8012,6 +8012,7 @@ private struct AgentComposer: View {
     let focusBridge: IOSKeyboardDismissBridge
     let onKeyChange: (CliSessionKey) -> Void
 
+    @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var localCelebrate = 0
     @State private var composerWideEnough = false
     @State private var editedQueueText = ""
@@ -8559,7 +8560,13 @@ private struct AgentComposer: View {
     }
     private var hasQueueTray: Bool { !trayMessages.isEmpty || queuePausedNotice || !queueError.isEmpty }
     private var hasCompactStatus: Bool { model.queues[session.key]?.compactEntry != nil }
-    private var showCompanions: Bool { !hideCompanions && composerWideEnough && !hasQueueTray && !hasCompactStatus }
+    private var showCompanions: Bool {
+        !hideCompanions
+            && ComposerCompanionsPref.isEnabled(raw: companionsRaw)
+            && composerWideEnough
+            && !hasQueueTray
+            && !hasCompactStatus
+    }
 
     private var trayPendingRequests: [CliRequestRecord] { model.cards(session.key).filter { model.cardState($0) == .pending } }
     private var traySteerQuestionId: String? {

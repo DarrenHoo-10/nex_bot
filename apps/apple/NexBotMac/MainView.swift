@@ -339,6 +339,9 @@ struct MainView: View {
             selectedTodo = id
             ui.page = .todos
         })
+        .modifier(CompanionsUndoToastModifier {
+            ui.openSettings(.general)
+        })
         .onChange(of: ui.page == .todos) { _, visible in
             if !visible { selectedTodo = nil }
         }
@@ -357,6 +360,7 @@ struct MainView: View {
         .task { await runDebugCommands(workspace: workspace, ui: ui) }
         #endif
         .onAppear {
+            ui.activeAgents = agents
             agents.installNotifier()
             let store = pinnedSessions
             agents.onSessionRekey = { [weak store] oldKey, newKey in
@@ -404,6 +408,7 @@ struct MainView: View {
         }
         .onDisappear {
             if model.workspace !== workspace {
+                if ui.activeAgents === agents { ui.activeAgents = nil }
                 FloatingPanelController.shared.detachIfMatching(workspace)
                 agents.stop()
                 if ui.page == .library { ui.page = .conversation }
@@ -534,7 +539,7 @@ func message(of error: Error) -> String {
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["general": .general, "account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }

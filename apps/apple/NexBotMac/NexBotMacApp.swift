@@ -7,11 +7,11 @@ enum InspectorTab: String, CaseIterable { case work = "工作", settings = "设�
 
 /// Categories of the Settings window. Raw values double as the `@AppStorage("nexbot.settingsCategory")` value.
 enum SettingsCategory: String, CaseIterable {
-    case account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     static let storageKey = "nexbot.settingsCategory"
     var icon: String {
         switch self {
-        case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
+        case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
         }
     }
 }
@@ -75,6 +75,8 @@ final class UIState {
     var libraryItemID: String?
     /// Active in-place topic / external group conversation per Bot, shared between `ConversationView` and `InspectorWorkTab`.
     var openTopics: [String: String] = [:]
+    /// Active NexAgent model owned by `MainView`, referenced weakly so Settings -> 通用 stays in sync with `AccountMenu`.
+    weak var activeAgents: CliAgentsModel?
 
     func openTopic(botID: String, topicID: String) {
         page = .conversation
@@ -257,6 +259,10 @@ struct RootView: View {
             guard model.workspace != nil else { return }
             NSApp.activate()
             openWindow(id: "settings")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nexOpenGeneralSettings)) { _ in
+            guard model.workspace != nil else { return }
+            ui.openSettings(.general)
         }
     }
 }

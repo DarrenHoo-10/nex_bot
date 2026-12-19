@@ -48,7 +48,7 @@ import { todoListRevision, useTodoCache, type TodoVersion } from "./todo/todo-ap
 import { StatsCacheContext, useStatsCache } from "./cli-agents/stats-cache";
 import { DailyTodoPanel } from "./todo/DailyTodoPanel";
 import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./todo/TodoSurfaces";
-import { PixelCompanions } from "./components/PixelCompanions";
+import { OPEN_GENERAL_SETTINGS_EVENT, PixelCompanions } from "./components/PixelCompanions";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
 import { MemoryLibrary } from "./MemoryLibrary";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
@@ -505,7 +505,8 @@ export function AgentDesktop() {
     if (target === "feishu") return "connectors";
     if (target === "team") return "team";
     if (target === "stats") return "stats";
-    return "account";
+    if (target === "account") return "account";
+    return "general";
   });
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
@@ -533,6 +534,13 @@ export function AgentDesktop() {
     setSidebarOpen(false);
   };
   const openStatsDate = (date: string) => openSettings("stats", date);
+  const openGeneralRef = useRef(() => {});
+  openGeneralRef.current = () => openSettings("general");
+  useEffect(() => {
+    const onOpenGeneral = () => openGeneralRef.current();
+    window.addEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
+    return () => window.removeEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
+  }, []);
   const closeSettings = useCallback(() => {
     const nextPage = settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage;
     setSettingsDirectOpen(false);
@@ -2747,7 +2755,7 @@ export function AgentDesktop() {
           : null
     )}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
   </> : undefined;
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace

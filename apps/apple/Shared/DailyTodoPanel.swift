@@ -4,14 +4,15 @@ import NexClientKit
 struct DailyPanelToggle: View {
     let workspace: WorkspaceStore
     var inSettings = true
+    var labelHidden = false
     @State private var busy = false
     @State private var errorText = ""
 
     var body: some View {
         if let summary = workspace.state?.todoSummary {
-            VStack(alignment: .leading) {
-                if inSettings { Text("今日待办").font(.headline).accessibilityAddTraits(.isHeader) }
-                Toggle("每天首次打开时显示", isOn: Binding(get: { summary.dailyPanelEnabled }, set: { enabled in
+            VStack(alignment: labelHidden ? .trailing : .leading, spacing: 4) {
+                if inSettings && !labelHidden { Text("今日待办").font(.headline).accessibilityAddTraits(.isHeader) }
+                let toggle = Toggle("每天首次打开时显示", isOn: Binding(get: { summary.dailyPanelEnabled }, set: { enabled in
                     guard !busy else { return }
                     busy = true
                     errorText = ""
@@ -21,6 +22,11 @@ struct DailyPanelToggle: View {
                         catch { errorText = CoreError.wrap(error).message }
                     }
                 })).disabled(busy)
+                if labelHidden {
+                    toggle.labelsHidden()
+                } else {
+                    toggle
+                }
                 if !errorText.isEmpty { Text(errorText).font(.caption).foregroundStyle(Theme.danger) }
             }
         }
