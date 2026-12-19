@@ -358,8 +358,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   // snapshot still points at a previous session. Normal forks keep their tree.
   const parentOf = useCallback((s: CliSessionView) => {
     const lead = workerBinding(s.key)?.run.leadKey;
-    return (narrow && lead) || meta(s.key)?.parent || lead || forkParentKey(s);
-  }, [workerBinding, narrow, meta]);
+    return lead || meta(s.key)?.parent || forkParentKey(s);
+  }, [workerBinding, meta]);
   const workerLiveNow=useCallback((s:CliSessionView,binding:TeamWorkerBinding|undefined)=>{
     const asked=pending?.get(s.key)||0;
     const shown=askedSession(s,asked);
@@ -468,7 +468,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const spacePeek = canSpacePeek ?? !narrow;
   const now = Date.now();
   /** One session row, and under it the conversation line a content search matched. */
-  function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
+  function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;reserveTwist?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
       visibleKeys.add(s.key);
       const view = attention?.byKey.get(s.key);
       const asked=pending?.get(s.key)||0;
@@ -524,7 +524,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           {narrow && options?.guides?.map(level =>
             <span className="na-tree-guide" aria-hidden key={level}
               style={{ insetInlineStart: treeIndent(level) - 11, top: level === depth ? "var(--tree-joint)" : 0 }} />)}
-          {!narrow && (has?twist(s.key,label(s)):<span className="na-twist"/>)}
+          {!narrow && (has?twist(s.key,label(s)):options?.reserveTwist===false?null:<span className="na-twist"/>)}
           {editing?.key===s.key && editing.slot===slot ? <div className="cli-row-main na-editing-name">
             <HarnessMark agentId={s.engine} size="sm"/>
             <input autoFocus aria-label="会话名称" maxLength={200} value={editing.title}
@@ -763,11 +763,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return sortedRecent.filter(s=>found(s,projectOf(s,review?.checkouts?.[s.cwd]?.project)));
   },[byTime,emptyMessage,filter,sortedRecent,found,review]);
   const outline=useMemo(()=>{
-    if(!narrow||!byTime||emptyMessage)return null;
+    if(!byTime||emptyMessage)return null;
     return recentSessionOutline(allListedSessions,flat,parentOf,key=>!filter&&closed.has(key));
-  },[narrow,byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed]);
+  },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed]);
   const splitOutline=useMemo(()=>{
-    if(!outline||filter||archived)return null;
+    if(!narrow||!outline||filter||archived)return null;
     const pinned:typeof outline=[], rest:typeof outline=[];
     let pinnedRoots=0, restRoots=0;
     const isLive=(s:CliSessionView)=>Boolean(attention?.byKey.get(s.key)?.counted)||workerLiveNow(s,workerBinding(s.key));
@@ -780,7 +780,60 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       i=end;
     }
     return pinnedRoots>0?{pinned,rest,pinnedRoots,restRoots}:null;
-  },[outline,filter,archived,attention,workerLiveNow,workerBinding]);
+  },[narrow,outline,filter,archived,attention,workerLiveNow,workerBinding]);
+  const hasDesktopHierarchy = !narrow && Boolean(
+    outline?.some(entry => entry.childCount > 0 || entry.depth > 0)
+    || (forking && !forkReady && outline?.some(entry => entry.session.key === forking.parent.key)),
+  );
+  function desktopRecentContext(s: CliSessionView): string {
+    const binding = workerBinding(s.key);
+    if (binding) {
+      const role = binding.worker.role ?? "";
+      const asked = pending?.get(s.key) || 0;
+      const shown = askedSession(s, asked);
+      const baseTone = sessionTone(shown);
+      const waiting = asked > 0 || baseTone === "waiting" || binding.worker.status === "waiting";
+      const failed = binding.worker.status === "failed";
+      const showsRoleBadge = Boolean(role) && !waiting && !failed;
+      return showsRoleBadge || !role ? "协作" : `协作 · ${role}`;
+    }
+    return sessionContext(s);
+  }
+  function renderDesktopOutline(items: NonNullable<typeof outline>, reserveTwist: boolean): ReactNode {
+    let cursor = 0;
+    const renderLevel = (targetDepth: number): ReactNode[] => {
+      const nodes: ReactNode[] = [];
+      while (cursor < items.length && items[cursor]!.depth === targetDepth) {
+        const { session: s, depth, childCount } = items[cursor]!;
+        cursor++;
+        const creatingChild = forking?.parent.key === s.key && !forkReady;
+        const totalChildren = childCount + Number(creatingChild);
+        const has = totalChildren > 0;
+        const binding = workerBinding(s.key);
+        const ctx = depth === 0 ? desktopRecentContext(s) : undefined;
+        const historyStyle = depth > 0 && Boolean(binding) && !binding!.isActiveRun;
+        const branchOpen = has && (filter || !closed.has(s.key));
+        // Call row() before recursing so visibleKeys records top-to-bottom preorder.
+        const rowNode = row(s, has, ctx, { depth, childCount: totalChildren, historyStyle, reserveTwist });
+        const children = cursor < items.length && items[cursor]!.depth > targetDepth
+          ? renderLevel(targetDepth + 1)
+          : null;
+        nodes.push(
+          <div key={s.key} className="na-node">
+            {rowNode}
+            {branchOpen && (creatingChild || (children && children.length > 0)) ? <div className="na-branch">
+              {creatingChild && <div className="na-node"><div className="cli-row" role="status" aria-label="正在创建分支"><span className="na-twist"/>
+                <div className="cli-row-main"><LoaderCircle className="na-busy-icon" size={14}/><span className="cli-row-title">{forking.title}</span></div>
+              </div></div>}
+              {children}
+            </div> : null}
+          </div>,
+        );
+      }
+      return nodes;
+    };
+    return renderLevel(0);
+  }
   const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - (onPeek || onPin ? 320 : 265))) : 0;
   const updateDeviceStripMask=()=>{
     const strip=deviceStripRef.current;
@@ -876,7 +929,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         <span>{item.label}</span><small>{item.count}</small>
       </button>)}
     </div>}
-    {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{outline ? (splitOutline ? <>
+    {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat" data-flat-only={!narrow && !hasDesktopHierarchy ? "1" : undefined}>{outline ? (narrow ? (splitOutline ? <>
       <div className="na-section-label">进行中 · {splitOutline.pinnedRoots}</div>
       {splitOutline.pinned.map(({ session, childCount, depth, guides }) => (
         <div key={session.key} className="na-node">{row(session, childCount > 0, depth === 0 ? sessionContext(session) : undefined, { childCount, depth, guides })}</div>
@@ -889,11 +942,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       </>}
     </> : outline.map(({ session, childCount, depth, guides }) => (
       <div key={session.key} className="na-node">{row(session, childCount > 0, depth === 0 ? sessionContext(session) : undefined, { childCount, depth, guides })}</div>
-    ))) : flat.map(s=>{
-      const binding=workerBinding(s.key);
-      const ctx=binding?(binding.worker.role?`协作 · ${binding.worker.role}`:"协作"):sessionContext(s);
-      return <div key={s.key} className="na-node">{row(s,false,ctx)}</div>;
-    })}
+    ))) : renderDesktopOutline(outline, hasDesktopHierarchy)) : null}
       {!flat.length&&!archived?<p className="cli-empty">{filter?"没有匹配的会话":<>{groups.length===1||activeDeviceId?"这台电脑上还没有会话":"电脑上还没有会话"}{onCreate?<button type="button" className="text-button cli-empty-action" onClick={()=>activeDeviceId?onNew(activeDeviceId):onCreate()}>新建会话</button>:null}</>}</p>:null}
     </div>:directorySections?.sections.map(({device,grouped,saved,projects})=>{
       const hideDeviceHeader=single||showDeviceBar||!!activeDeviceId;
