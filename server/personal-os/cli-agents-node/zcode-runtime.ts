@@ -1226,6 +1226,22 @@ export class ZcodeRuntime {
     }
   }
 
+  private assertAppliedSettings(
+    settings: ZcodeRecord | undefined,
+    expected: { modelId?: string; thoughtLevel?: string },
+  ): { observedModelId?: string; observedThoughtLevel?: string } {
+    if (!settings) return {};
+    const observedModelId = formatModelRef(asZcodeRecord(asZcodeRecord(settings.model).current))?.id;
+    if (expected.modelId && observedModelId && observedModelId !== expected.modelId) {
+      throw new ZcodeError("invalid", "ZCode 未确认切换目标模型，请检查模型配置后重试");
+    }
+    const observedThoughtLevel = readExplicitCurrentThoughtLevel(settings.thoughtLevel);
+    if (expected.thoughtLevel && observedThoughtLevel && observedThoughtLevel !== expected.thoughtLevel) {
+      throw new ZcodeError("invalid", "ZCode 未确认切换思考强度，请重试");
+    }
+    return { observedModelId, observedThoughtLevel };
+  }
+
   private async applySettings(server: ZcodeAppServer, session: Session, settings: CliLaunchOptions): Promise<void> {
     try {
       if (settings.permissions) {
@@ -1244,21 +1260,20 @@ export class ZcodeRuntime {
             : undefined);
         const resolved = this.resolveSelection(settings.model, inheritedEffort);
         if (resolved.selection) {
+          const appliedModelId = resolved.fullId ?? settings.model;
           const result = await server.request(
             "session/setModel",
             { sessionId: session.id, model: this.toWireModelParam(resolved.selection) },
             10_000,
           );
           const resultSettings = result.settings ? asZcodeRecord(result.settings) : undefined;
+          // Validate target model before mutating session state via absorbSettings.
+          // `session/setModel` does not take a top-level `thoughtLevel` parameter (only optional
+          // `model.options.reasoningLevel`), so thoughtLevel mismatches are resolved by `session/setThoughtLevel` below.
+          const { observedModelId, observedThoughtLevel } = this.assertAppliedSettings(resultSettings, {
+            modelId: appliedModelId,
+          });
           if (resultSettings) this.absorbSettings(session, resultSettings);
-          const observedCurrentModel = resultSettings
-            ? formatModelRef(asZcodeRecord(asZcodeRecord(resultSettings.model).current))
-            : undefined;
-          const appliedModelId = resolved.fullId ?? settings.model;
-          if (observedCurrentModel && observedCurrentModel.id !== appliedModelId) {
-            throw new ZcodeError("invalid", "ZCode 未确认切换目标模型，请检查模型配置后重试");
-          }
-          const observedThoughtLevel = resultSettings ? readExplicitCurrentThoughtLevel(resultSettings.thoughtLevel) : undefined;
           const postMeta = this.modelMeta.get(appliedModelId);
           const postSupportsReasoning = postMeta
             ? (postMeta.requiresReasoning && postMeta.efforts.length > 0)
@@ -1275,7 +1290,7 @@ export class ZcodeRuntime {
             delete session.settings.effort;
           } else if (resolved.thoughtLevel) {
             const absorbedMatchesTarget =
-              observedCurrentModel?.id === appliedModelId &&
+              observedModelId === appliedModelId &&
               session.modelSelection?.providerId === targetBaseSelection.providerId &&
               session.modelSelection?.modelId === targetBaseSelection.modelId;
             const preThoughtSelection: ModelSelection = absorbedMatchesTarget && session.modelSelection
@@ -1299,17 +1314,11 @@ export class ZcodeRuntime {
                 10_000,
               );
               const thoughtSettings = thoughtResult.settings ? asZcodeRecord(thoughtResult.settings) : undefined;
+              this.assertAppliedSettings(thoughtSettings, {
+                modelId: appliedModelId,
+                thoughtLevel: resolved.thoughtLevel,
+              });
               if (thoughtSettings) this.absorbSettings(session, thoughtSettings);
-              const postThoughtModel = thoughtSettings
-                ? formatModelRef(asZcodeRecord(asZcodeRecord(thoughtSettings.model).current))
-                : undefined;
-              if (postThoughtModel && postThoughtModel.id !== appliedModelId) {
-                throw new ZcodeError("invalid", "ZCode 未确认目标模型与思考强度，请检查模型配置后重试");
-              }
-              const postThoughtLevel = thoughtSettings ? readExplicitCurrentThoughtLevel(thoughtSettings.thoughtLevel) : undefined;
-              if (postThoughtLevel && postThoughtLevel !== resolved.thoughtLevel) {
-                throw new ZcodeError("invalid", "ZCode 未确认切换思考强度，请重试");
-              }
               session.model = appliedModelId;
               session.modelSelection = this.normalizeModelSelection({
                 ...targetBaseSelection,
@@ -1323,12 +1332,19 @@ export class ZcodeRuntime {
           }
         }
       } else if (settings.effort) {
+        const expectedModelId =
+          session.model ?? (session.modelSelection ? `${session.modelSelection.providerId}/${session.modelSelection.modelId}` : undefined);
         const result = await server.request(
           "session/setThoughtLevel",
           { sessionId: session.id, thoughtLevel: settings.effort },
           10_000,
         );
-        if (result.settings) this.absorbSettings(session, asZcodeRecord(result.settings));
+        const resultSettings = result.settings ? asZcodeRecord(result.settings) : undefined;
+        this.assertAppliedSettings(resultSettings, {
+          modelId: expectedModelId,
+          thoughtLevel: settings.effort,
+        });
+        if (resultSettings) this.absorbSettings(session, resultSettings);
         const currentMeta = session.model ? this.modelMeta.get(session.model) : undefined;
         if (currentMeta && (!currentMeta.requiresReasoning || currentMeta.efforts.length === 0)) {
           delete session.settings.effort;
