@@ -76,7 +76,15 @@ struct AgentSessionInfoCard: View {
     @State private var summary: CliSessionSummary?
     private struct SummaryQuery: Equatable { let key: String; let revision: Int }
     @State private var summaryKey: String?
+    @Environment(\.scenePhase) private var scenePhase
+    private struct GitQuery: Equatable {
+        let key: CliSessionKey
+        let active: Bool
+        let revision: Int
+    }
     @State private var git: CliGitInfo?
+    @State private var gitRevision = 0
+    @State private var branchExpanded = false
     @State private var loading = false
     @State private var error = ""
     @State private var filesExpanded = false
@@ -184,7 +192,19 @@ struct AgentSessionInfoCard: View {
             }
         }
         .background(Theme.nexAgentSurface)
-        .task(id: session.key) { await load() }
+        .task(id: GitQuery(key: session.key, active: scenePhase == .active && deviceOnline, revision: gitRevision)) {
+            guard scenePhase == .active, deviceOnline else {
+                if !deviceOnline { git = nil }
+                error = ""
+                loading = false
+                return
+            }
+            while !Task.isCancelled {
+                await load()
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            }
+        }
+        .onChange(of: branchName) { _, _ in branchExpanded = false }
         .onChange(of: latestActivity, initial: true) { _, query in watchActivity(query) }
         .onDisappear { watchActivity(nil) }
         .task(id: SummaryQuery(key: session.key, revision: model.summarySettingsRevision)) {
@@ -241,7 +261,7 @@ struct AgentSessionInfoCard: View {
                     Text(agentName(session.engine))
                         .font(Theme.font(12))
                         .foregroundStyle(Theme.nexAgentMuted)
-                    Button { Task { await load() } } label: {
+                    Button { gitRevision += 1 } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12.5))
                             .foregroundStyle(Theme.nexAgentMuted)
@@ -250,7 +270,7 @@ struct AgentSessionInfoCard: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(loading)
+                    .disabled(loading || !deviceOnline)
                     .help(loading ? "正在读取…" : "刷新 Git 状态")
                     .accessibilityLabel("刷新 Git 状态")
                 }
@@ -298,15 +318,24 @@ struct AgentSessionInfoCard: View {
                         .font(Theme.font(13))
                         .foregroundStyle(Theme.nexAgentInk)
                     Spacer(minLength: 8)
-                    Text(branchName)
-                        .font(Theme.font(13, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentInk)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    Button { branchExpanded.toggle() } label: {
+                        Text(branchName)
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(branchExpanded ? nil : 1)
+                            .truncationMode(.middle)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(branchName == "—")
+                    .help(branchName)
                     if let head = git?.head, !head.isEmpty {
                         Text(head)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .frame(minHeight: 31)
@@ -469,8 +498,7 @@ struct AgentSessionInfoCard: View {
                     }
                 }
 
-                // Footer: 打开远程终端 (matches Android/Web `.na-info-card footer`)
-                if let onOpenTerminal {
+                if canOpenTerminal, let onOpenTerminal {
                     Divider().overlay(Theme.nexAgentBorder)
                         .padding(.top, 8)
                         .padding(.bottom, 7)
@@ -489,9 +517,7 @@ struct AgentSessionInfoCard: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!canOpenTerminal)
-                    .opacity(canOpenTerminal ? 1 : 0.55)
-                    .help(canOpenTerminal ? "连接当前会话的终端" : "当前会话没有可连接的终端")
+                    .help("连接当前会话的终端")
                 }
             }
             .padding(15)
@@ -564,20 +590,22 @@ struct AgentSessionInfoCard: View {
     }
 
     private func load() async {
-        loading = true; error = ""
-        defer { loading = false }
+        loading = true
         do {
             let result = try await model.gitInfo(for: session.key)
+            guard !Task.isCancelled else { return }
             if result.source == "none" {
                 git = nil; error = "当前目录没有 Git 信息"
             } else if result.source == "failed" {
                 git = nil; error = result.error ?? "Git 状态读取失败"
             } else {
-                git = result
+                git = result; error = ""
             }
         } catch {
+            guard !Task.isCancelled else { return }
             git = nil; self.error = CliErrorText.text(for: error, fallback: "Git 状态读取失败")
         }
+        loading = false
     }
 }
 

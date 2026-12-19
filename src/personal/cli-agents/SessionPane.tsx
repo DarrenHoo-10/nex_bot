@@ -144,12 +144,12 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const [modelMenuSignal,setModelMenuSignal]=useState(0);
   const [teamOpen,setTeamOpen]=useState(false);
   const labels = terminalLabels();
-  const blocker = terminalBlocker(session, hasPendingHandoff);
+  const terminalAvailable = !!terminal && !terminalBlocker(session, hasPendingHandoff);
   const closePanels = useCallback(() => {
     setWorkspaceOpen(false);
     setTeamOpen(false);
   }, []);
-  const { view, mounted, select: changeView, shortcut } = useSessionView(session.key, !!terminal && !blocker, !!terminal?.visible, closePanels,
+  const { view, mounted, select: changeView, shortcut } = useSessionView(session.key, terminalAvailable, !!terminal?.visible, closePanels,
     hasPendingHandoff ? prepareTerminal : undefined);
   const inTerminal = view === "terminal";
   const workspaceId=useId();
@@ -999,12 +999,11 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         </div>
         {status?<span className="cli-chip" data-tone={sessionTone(shown)}>{status}</span>
           :(!shown.online||shown.state==="running")?<span className="cli-chip" data-tone={sessionTone(shown)}>{sessionStatusLabel(shown)}</span>:null}
-        {terminal && <SegmentedControl<SessionView> className="cli-view-switch" label={labels.sessionView} value={view}
+        {terminalAvailable && <SegmentedControl<SessionView> className="cli-view-switch" label={labels.sessionView} value={view}
           onChange={changeView} options={[
             { value: "chat", ariaLabel: labels.chat, title: labels.chat,
               label: <><MessageSquare size={16} aria-hidden="true"/><span>{labels.chat}</span></> },
-            { value: "terminal", ariaLabel: labels.terminal, disabled: !!blocker,
-              title: blocker ? labels[blocker] : `${labels.terminal} ${shortcut}`,
+            { value: "terminal", ariaLabel: labels.terminal, title: `${labels.terminal} ${shortcut}`,
               label: <><SquareTerminal size={16} aria-hidden="true"/><span>{labels.terminal}</span></> },
           ]}/>}
         {showTeamControl ? (
@@ -1101,8 +1100,9 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         ) : null}
         <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
           onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
-          <SessionInfoCard stream={stream} session={session} device={device} items={workspaceOpen ? itemsRef.current : NO_ITEMS} open={workspaceOpen} onTerminalOpen={terminal && (() => changeView("terminal"))}
-            accounts={device?.accounts} activeAccountId={activeAccountId} hasPendingHandoff={hasPendingHandoff}
+          <SessionInfoCard key={session.key} stream={stream} session={session} device={device} items={workspaceOpen ? itemsRef.current : NO_ITEMS} open={workspaceOpen && paneVisible && terminal?.visible !== false}
+            onTerminalOpen={terminalAvailable ? () => changeView("terminal") : undefined}
+            accounts={device?.accounts} activeAccountId={activeAccountId}
             onOpenAccountSwitch={onSwitchAccount ? () => { changeView("chat"); setModelMenuSignal((n) => n + 1); } : undefined}/>
         </div>
       </div>}
