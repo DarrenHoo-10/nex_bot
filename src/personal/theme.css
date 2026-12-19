@@ -943,8 +943,12 @@
     overflow: visible;
     margin-top: 29px;
   }
-  .rk-workspace[data-motion="off"] .conversation-input .na-pets[data-running] :is(.na-pet, .na-pet-plus) {
+  .rk-workspace[data-motion="off"] .conversation-input .na-pets[data-running] :is(.na-pet, .na-pet-body, .na-pet-eyes-img, .na-pet-plus) {
     animation: none;
+  }
+  .rk-workspace[data-motion="off"] .conversation-input .na-pet-gaze {
+    translate: none;
+    transition: none;
   }
   .rk-workspace .composer .send.stop {
     background: var(--foreground);
@@ -4609,16 +4613,16 @@
   }
 
   /* ==========================================================================
-     10c. Composer Pixel Companions, Live Telemetry Pills & Liquid Test Tube
+     10c. Composer Plush Companions, Live Telemetry Pills & Liquid Test Tube
      ========================================================================== */
 
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets {
     position: absolute;
-    top: -23px;
+    top: -24px;
     right: 20px;
     display: inline-flex;
     align-items: flex-end;
-    gap: 5px;
+    gap: 4px;
     z-index: 2;
     pointer-events: none;
     user-select: none;
@@ -4646,6 +4650,8 @@
     display: inline-flex;
     align-items: flex-end;
     justify-content: center;
+    width: 30px;
+    height: 30px;
     padding: 0;
     margin: 0;
     border: 0;
@@ -4654,49 +4660,132 @@
     pointer-events: auto;
     filter: drop-shadow(0 2px 3px rgba(15, 23, 42, 0.16));
     transform-origin: center bottom;
-    animation: na-pet-bob 3.6s ease-in-out infinite;
-    transition: transform 0.16s ease;
+    animation: na-pet-bob 4.2s ease-in-out infinite;
+    transition: translate 0.18s ease, scale 0.18s ease;
   }
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet:hover {
-    transform: translateY(-3px) scale(1.06);
+    translate: 0 -2px;
+    scale: 1.07;
   }
-  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-1 { animation-delay: 0s; margin-right: 1px; }
-  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-2 { animation-delay: 0.45s; }
-  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-3 { animation-delay: 0.9s; }
-  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-4 { animation-delay: 1.35s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-body {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    align-items: center;
+    transform-origin: 50% 93%;
+    pointer-events: none;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet img {
+    display: block;
+    width: 100%;
+    height: auto;
+    pointer-events: none;
+    user-select: none;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-eyes {
+    position: absolute;
+    transform: translate(-50%, -50%) rotate(var(--tilt, 0deg));
+    pointer-events: none;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-gaze {
+    display: block;
+    translate: var(--gaze, 0% 0%);
+    transition: translate 0.2s ease-out;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-eyes-img {
+    transform-origin: center center;
+    animation: na-pet-blink 4.8s ease-in-out infinite;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-1 { animation-delay: 0s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-2 { animation-delay: 0.55s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-3 { animation-delay: 1.1s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-4 { animation-delay: 1.65s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-1 .na-pet-eyes-img { animation-delay: 0.2s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-2 .na-pet-eyes-img { animation-delay: 1.5s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-3 .na-pet-eyes-img { animation-delay: 2.8s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-4 .na-pet-eyes-img { animation-delay: 3.9s; }
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet {
     animation: na-pet-hop 1.05s cubic-bezier(0.35, 0.1, 0.35, 1) infinite;
   }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-1 { animation-delay: 0s; }
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-2 { animation-delay: 0.16s; }
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-3 { animation-delay: 0.32s; }
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-4 { animation-delay: 0.48s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running] .na-pet[data-jump] {
+    animation: none;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet[data-jump="odd"] .na-pet-body {
+    animation: na-pet-jump-odd 0.92s var(--pet-delay, 0ms) both;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet[data-jump="even"] .na-pet-body {
+    animation: na-pet-jump-even 0.92s var(--pet-delay, 0ms) both;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet[data-jump="odd"] .na-pet-eyes-img {
+    animation: na-pet-smile-odd 0.92s var(--pet-delay, 0ms) both;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet[data-jump="even"] .na-pet-eyes-img {
+    animation: na-pet-smile-even 0.92s var(--pet-delay, 0ms) both;
+  }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-visible="0"] :is(.na-pet, .na-pet-body, .na-pet-eyes-img, .na-pet-plus) {
+    animation-play-state: paused;
+  }
   :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-plus {
     position: absolute;
-    top: -15px;
+    top: -13px;
     left: 50%;
     transform: translateX(-50%);
-    font-family: var(--font-mono);
-    font-size: 14px;
-    font-weight: 800;
+    font-size: 13px;
+    font-weight: 700;
     line-height: 1;
-    color: #f59e0b;
-    text-shadow: 0 1px 4px rgba(245, 158, 11, 0.45);
+    color: var(--pet-tint, #ffa40e);
+    text-shadow: 0 1px 5px color-mix(in srgb, var(--pet-tint, #ffa40e) 55%, transparent);
+    opacity: 0;
     pointer-events: none;
-    animation: na-pet-sparkle 1.15s ease-out forwards;
+    animation: na-pet-sparkle 1.05s var(--pet-delay, 0ms) ease-out forwards;
   }
   @keyframes na-pet-bob {
-    0%, 100% { transform: translateY(0); }
-    50% { transform: translateY(-2px); }
+    0%, 100% { transform: translateY(0) scale(1, 0.988); }
+    50% { transform: translateY(-2px) scale(0.992, 1.018); }
+  }
+  @keyframes na-pet-blink {
+    0%, 46%, 50%, 100% { transform: scaleY(1); }
+    48% { transform: scaleY(0.086); }
   }
   @keyframes na-pet-hop {
-    0%, 100% { transform: translateY(0) scaleY(1); }
-    35% { transform: translateY(-5px) scaleY(1.04); }
-    70% { transform: translateY(0) scaleY(0.96); }
+    0%, 100% { transform: translateY(0) scale(1, 1); }
+    35% { transform: translateY(-5px) scale(0.96, 1.05); }
+    70% { transform: translateY(0) scale(1.04, 0.95); }
+  }
+  @keyframes na-pet-jump-odd {
+    0%, 100% { transform: none; }
+    14% { transform: scale(1.07, 0.89); }
+    22% { transform: scale(0.95, 1.05); }
+    44% { transform: translateY(-7px) rotate(-6deg); animation-timing-function: ease-in; }
+    68% { transform: scale(1.07, 0.88) rotate(3deg); }
+    82% { transform: translateY(-1.5px) scale(0.98, 1.02); }
+    92% { transform: scale(1.01, 0.985); }
+  }
+  @keyframes na-pet-jump-even {
+    0%, 100% { transform: none; }
+    14% { transform: scale(1.07, 0.89); }
+    22% { transform: scale(0.95, 1.05); }
+    44% { transform: translateY(-7px) rotate(-6deg); animation-timing-function: ease-in; }
+    68% { transform: scale(1.07, 0.88) rotate(3deg); }
+    82% { transform: translateY(-1.5px) scale(0.98, 1.02); }
+    92% { transform: scale(1.01, 0.985); }
+  }
+  @keyframes na-pet-smile-odd {
+    0%, 24%, 72%, 100% { transform: scaleY(1); }
+    38%, 54% { transform: scaleY(0.19); }
+  }
+  @keyframes na-pet-smile-even {
+    0%, 24%, 72%, 100% { transform: scaleY(1); }
+    38%, 54% { transform: scaleY(0.19); }
   }
   @keyframes na-pet-sparkle {
-    0% { opacity: 0; transform: translate(-50%, 5px) scale(0.7); }
-    22% { opacity: 1; transform: translate(-50%, -2px) scale(1.1); }
-    100% { opacity: 0; transform: translate(-50%, -14px) scale(0.95); }
+    0% { opacity: 0; transform: translate(-50%, 6px) scale(0.65); }
+    22% { opacity: 1; transform: translate(-50%, -2px) scale(1.12); }
+    100% { opacity: 0; transform: translate(-50%, -15px) scale(0.92); }
   }
 
   /* Inline Telemetry Strip (5h quota, TPS + hover card, cache hit rate, context %) */
@@ -5444,10 +5533,16 @@
   }
   @media (prefers-reduced-motion: reduce) {
     :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running] .na-pet,
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets .na-pet-body,
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets .na-pet-eyes-img,
     :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-plus,
     .na-stage .cli-app .na-tube-meniscus,
     .na-stage .cli-app .na-tube-bubble {
       animation: none;
+    }
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-gaze {
+      translate: none;
+      transition: none;
     }
   }
 
@@ -7512,7 +7607,6 @@
   }
   html[data-platform="android"] :is(
     .acct-menu,
-    .na-skin-popover,
     .create-hub-vessel,
     .account-menu,
     .composer-popover,

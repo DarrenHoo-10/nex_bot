@@ -241,8 +241,10 @@ export interface ComposerProps {
   permissions?: { modes: readonly CliPermissionMode[]; value?: CliPermissionMode; pending?: string; onChange(mode: CliPermissionMode): void };
   /** live & historical quota / TPS / TTFT / cache metrics for the composer bar and popover */
   telemetry?: ComposerTelemetryData;
-  /** show pixel companions perched on the composer top border (default true) */
-  companionsEnabled?: boolean;
+  /** hide plush companions perched on the composer top border (e.g. floating window, queue tray, or compact status) */
+  hideCompanions?: boolean;
+  /** pause companion motion and pointer gaze while obscured (e.g. scroll pill, minimized modal, or terminal view) */
+  companionsActive?: boolean;
   /** focus the textarea when mounted (e.g. continuing straight from the new-session composer) */
   autoFocus?: boolean;
   /** bumped on turn completion to play a celebration sparkle on companions */
@@ -256,7 +258,7 @@ export interface ComposerProps {
   modelMenuSignal?: number;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -788,8 +790,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
 
   return (
     <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
-      {!draft && !starter && companionsEnabled !== false ? (
-        <MemoPixelCompanions running={running} celebrateNonce={celebrateNonce ?? 0} />
+      {!draft && !starter && !hideCompanions ? (
+        <MemoPixelCompanions running={running} celebrateNonce={celebrateNonce ?? 0} active={companionsActive} />
       ) : null}
       <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);

@@ -65,7 +65,7 @@ describe("workbench tree styles", () => {
     expect(list).toContain("overflow-x:hidden");
   });
 
-  it("hides pixel companions below 1024px and fades them out for bottom pills (U2)", () => {
+  it("hides plush companions below 1024px and fades them out for bottom pills (U2)", () => {
     expect(themeCss).toMatch(/\.na-pets\s*\{[^}]*transition:\s*opacity 160ms ease/);
     expect(themeCss).toMatch(/@media\s*\(max-width:\s*1023px\)\s*\{[\s\S]*?\.na-pets\s*\{[^}]*display:\s*none/);
     expect(themeCss).toMatch(/\.composer-dock:has\(>\s*\.scroll-pill\)\s+\.na-pets[\s\S]*?\.cli-pane:has\(\.na-scroll-pill,\s*\.na-request-minimized-pill\)\s+\.na-pets\s*\{[^}]*opacity:\s*0;[^}]*pointer-events:\s*none/);

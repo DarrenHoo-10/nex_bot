@@ -98,7 +98,7 @@ export interface SessionPaneProps extends DispatchActions {
   permissionDetail?: TeamPanelProps["permissionDetail"];
   onTeamAnswer?: TeamPanelProps["onAnswer"];
   workspaceTelemetry?: WorkspaceTelemetryState;
-  companionsEnabled?: boolean;
+  hideCompanions?: boolean;
   /** Keep the composer focused when opening right after a new-session send. */
   autoFocusComposer?: boolean;
   /** Opens a pasted long-text card in the right-side preview window. */
@@ -138,7 +138,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   return <TeamPanel runs={runs} {...props} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -287,6 +287,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const activeModalCard = visibleCards.find(isModalRequest);
   const inlineCards = visibleCards.filter((record) => record !== activeModalCard);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
+  const [scrollPillVisible, setScrollPillVisible] = useState(false);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
   const phone = usePhoneWidth();
@@ -774,13 +775,16 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     [],
   );
 
+  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === activeModalCard.view.id));
+  const companionsActive = paneVisible && !inTerminal && !scrollPillVisible && !modalMinimized;
+
   const chat = (
     <>
       <div className="cli-pane-main">
         <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
           <TranscriptView hidden={inTerminal} paneVisible={paneVisible} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries} teamRuns={!compact ? teamRuns : undefined}
             pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={handleSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? handleRegenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
-            onStop={session.state === "running" ? handleStop : undefined} />
+            onStop={session.state === "running" ? handleStop : undefined} onScrollPillChange={setScrollPillVisible} />
         </div>
         {startFailure ? (
           <div className="cli-requests" role="region" aria-label="会话没有启动">
@@ -877,7 +881,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           onInterrupt={() => review ? interruptSession(session.key) : stop()}
           steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
           telemetry={telemetry}
-          companionsEnabled={companionsEnabled !== false && !hasQueueTray}
+          hideCompanions={Boolean(hideCompanions || hasQueueTray || compactEntry)}
+          companionsActive={companionsActive}
           autoFocus={!inTerminal && autoFocusComposer}
           celebrateNonce={celebrateNonce}
           onInspectPaste={onInspectPaste}

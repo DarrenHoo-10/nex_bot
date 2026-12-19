@@ -1643,6 +1643,8 @@ struct AgentSessionDetail: View {
     @State private var guidanceError: String?
     @State private var terminalError: String?
     @State private var executionTarget: CliAgentsModel.ExecutionTarget?
+    @State private var transcriptScrollPillVisible = false
+    @State private var sidePaneOverlayVisible = false
 
     private var sendState: AgentSessionSendState? { AgentSendStore.shared.existingState(for: key) }
     private var sending: Bool { sendState?.sending ?? false }
@@ -2067,6 +2069,7 @@ struct AgentSessionDetail: View {
             paneFile = nil
             paneFileReturn = nil
             executionTarget = nil
+            transcriptScrollPillVisible = false
             if inspectorTab == .execution {
                 inspectorTab = .sideChats
                 if sidePaneMode == .inspector { sidePaneOpen = false }
@@ -2425,6 +2428,8 @@ struct AgentSessionDetail: View {
 
         #if os(iOS)
         let hideComposer = !usesSidePane && revision != nil
+        let phoneTerminalVisible = !usesSidePane && attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal
+        let phoneExecutionVisible = !usesSidePane && executionTarget != nil
         #endif
         let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
             ? cards
@@ -2437,6 +2442,21 @@ struct AgentSessionDetail: View {
         let keyboardDismissBlocked = sessionInfoOpen || teamPanelOpen
             || (activeModalCard != nil && !modalMinimized)
             || (!usesSidePane && (executionTarget != nil || (attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal)))
+        #if os(iOS)
+        let companionsHidden = compact
+            || !usesSidePane
+            || hideComposer
+            || phoneTerminalVisible
+            || phoneExecutionVisible
+            || sidePaneOverlayVisible
+            || modalMinimized
+            || transcriptScrollPillVisible
+        #else
+        let companionsHidden = compact
+            || sidePaneOverlayVisible
+            || modalMinimized
+            || transcriptScrollPillVisible
+        #endif
 
         let conversationColumn = ZStack {
         VStack(spacing: 0) {
@@ -2517,6 +2537,7 @@ struct AgentSessionDetail: View {
                 suppressWaiting: launchFailure != nil || !pendingCards.isEmpty,
                 pending: pendingBinding,
                 revision: $revision,
+                scrollPillVisible: $transcriptScrollPillVisible,
                 onSelectSession: { onKeyChange($0) },
                 branching: branchingSession,
                 branch: canForkCliSession ? { itemId in
@@ -2616,6 +2637,7 @@ struct AgentSessionDetail: View {
                 refreshQuotas: { await refreshQuotas(force: true) },
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
+                hideCompanions: companionsHidden,
                 notes: $notes,
                 guides: $guides,
                 editingQueue: $editingQueue,
@@ -3075,6 +3097,10 @@ struct AgentSessionDetail: View {
                     .allowsHitTesting(visible)
                     .accessibilityHidden(!visible)
             }
+            .onChange(of: showOverlay, initial: true) { _, next in
+                if sidePaneOverlayVisible != next { sidePaneOverlayVisible = next }
+            }
+            .onDisappear { sidePaneOverlayVisible = false }
         }
         .environment(\.agentFilePresenter, AgentFilePresenter { openFilePane($0) })
     }
@@ -4519,6 +4545,7 @@ private struct AgentTranscript: View {
     var suppressWaiting = false
     @Binding var pending: [AgentPendingSend]
     @Binding var revision: AgentRevision?
+    @Binding var scrollPillVisible: Bool
     @State private var selectedMessageID: String?
     @State private var settledWaitID: String?
     @State private var lastRegenerated: AgentRevisionTarget?
@@ -4660,6 +4687,11 @@ private struct AgentTranscript: View {
         let findScrollHits: Set<String> = []
         #endif
 
+        let hasTranscriptContent = !(t.error != nil && displayList.isEmpty && t.items.isEmpty && echo == nil && sent.isEmpty)
+            && !(!t.loaded && displayList.isEmpty && echo == nil && sent.isEmpty)
+            && !(displayList.isEmpty && echo == nil && sent.isEmpty && working == nil && !t.more)
+        let showsJumpButton = hasTranscriptContent && follow.showJump && !followPaused
+
         Group {
             if let error = t.error, displayList.isEmpty, t.items.isEmpty && echo == nil && sent.isEmpty {
                 VStack(spacing: 8) {
@@ -4786,6 +4818,10 @@ private struct AgentTranscript: View {
                 }
             }
         }
+        .onChange(of: showsJumpButton, initial: true) { _, next in
+            if scrollPillVisible != next { scrollPillVisible = next }
+        }
+        .onDisappear { scrollPillVisible = false }
         .chatFeedback(.send, trigger: pending.map(\.id)) { old, ids in
             guard let id = ids.last else { return false }
             return !old.contains(id)
@@ -7930,6 +7966,7 @@ private struct AgentComposer: View {
     let refreshQuotas: @MainActor () async -> Void
     let celebrateNonce: Int
     var autoFocus: Bool = false
+    var hideCompanions: Bool = false
     @Binding var notes: [CliNote]
     @Binding var guides: [AgentGuide]
     @Binding var editingQueue: CliQueuedEntry?
@@ -7944,8 +7981,8 @@ private struct AgentComposer: View {
     let focusBridge: IOSKeyboardDismissBridge
     let onKeyChange: (CliSessionKey) -> Void
 
-    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     @State private var localCelebrate = 0
+    @State private var composerWideEnough = false
     @State private var editedQueueText = ""
     @State private var queueError = ""
     @State private var draft = ""
@@ -8192,21 +8229,21 @@ private struct AgentComposer: View {
         let nextOffered = offeredEfforts(for: nextModel)
         if nextOffered.isEmpty {
             effort = nil
-            AgentDrafts.efforts[session.key] = nil
+            AgentDrafts.efforts[canonicalSessionKey] = nil
         } else if session.engine == .agy || session.engine == .zcode {
             if !nextModel.isEmpty {
                 let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
                 let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first
                 effort = calibrated
-                AgentDrafts.efforts[session.key] = calibrated
+                AgentDrafts.efforts[canonicalSessionKey] = calibrated
             } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
                 effort = nil
-                AgentDrafts.efforts[session.key] = nil
+                AgentDrafts.efforts[canonicalSessionKey] = nil
             }
         } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
             let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high")
             effort = calibrated
-            AgentDrafts.efforts[session.key] = calibrated
+            AgentDrafts.efforts[canonicalSessionKey] = calibrated
         }
     }
     private var effortLevels: [String] { session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
@@ -8424,7 +8461,8 @@ private struct AgentComposer: View {
         return !trayMessages.isEmpty || queue.compactEntry?.status == "pending"
     }
     private var hasQueueTray: Bool { !trayMessages.isEmpty || queuePausedNotice || !queueError.isEmpty }
-    private var showCompanions: Bool { companionsEnabled && !hasQueueTray }
+    private var hasCompactStatus: Bool { model.queues[session.key]?.compactEntry != nil }
+    private var showCompanions: Bool { !hideCompanions && composerWideEnough && !hasQueueTray && !hasCompactStatus }
 
     private var trayPendingRequests: [CliRequestRecord] { model.cards(session.key).filter { model.cardState($0) == .pending } }
     private var traySteerQuestionId: String? {
@@ -8599,10 +8637,13 @@ private struct AgentComposer: View {
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 380 } action: { next in
+            if composerWideEnough != next { composerWideEnough = next }
+        }
         #if os(macOS)
-        .padding(.horizontal, 18).padding(.top, showCompanions ? 18 : 4).padding(.bottom, 14)
+        .padding(.horizontal, 18).padding(.top, showCompanions ? 24 : 4).padding(.bottom, 14)
         #else
-        .padding(.horizontal, 16).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
+        .padding(.horizontal, 16).padding(.top, showCompanions ? 22 : 4).padding(.bottom, 10)
         #endif
     }
 
@@ -9350,7 +9391,7 @@ private struct AgentComposer: View {
         .overlay(alignment: .topTrailing) {
             if showCompanions {
                 AgentPixelCompanions(running: running, celebrateNonce: celebrateNonce + localCelebrate)
-                    .offset(x: -18, y: -22)
+                    .offset(x: -18, y: -24)
             }
         }
     }

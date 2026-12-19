@@ -19,6 +19,7 @@ struct Composer: View {
     let bot: Bot?
     let onOpenImage: (ChatImagePreview) -> Void
     let onOpenVideo: (ChatVideoPreview) -> Void
+    var hideCompanions: Bool = false
     @Environment(UIState.self) private var ui
     @FocusState private var focused: Bool
     @State private var showSkills = false
@@ -75,7 +76,7 @@ struct Composer: View {
             if !mentions.isEmpty { mentionMenu }
             if let menuError { errorLine(menuError) }
             field
-                .modifier(ChatComposerCompanions(state: workspace.companionState(botID)))
+                .modifier(ChatComposerCompanions(state: workspace.companionState(botID), hidden: hideCompanions))
         }
         .onChange(of: ui.composerFocusTick) { focused = true }
         .onChange(of: ui.composerMenu) { old, new in if old != nil, new == nil { focused = true } }

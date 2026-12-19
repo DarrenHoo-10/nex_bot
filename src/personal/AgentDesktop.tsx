@@ -49,7 +49,6 @@ import { StatsCacheContext, useStatsCache } from "./cli-agents/stats-cache";
 import { DailyTodoPanel } from "./todo/DailyTodoPanel";
 import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./todo/TodoSurfaces";
 import { PixelCompanions } from "./components/PixelCompanions";
-import { readCompanionsEnabled, writeCompanionsEnabled } from "./cli-agents/composer-telemetry";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
 import { MemoryLibrary } from "./MemoryLibrary";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
@@ -496,7 +495,7 @@ export function AgentDesktop() {
     if ((params.get("workspace") === "nexagent-review" || params.get("page") === "cli") && agentSection) return "cli";
     return "agent";
   });
-  const showComposerPets = useMemo(() => page === "agent" && readCompanionsEnabled(), [page]);
+  const showComposerPets = page === "agent";
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("stats") === "1") return "stats";
@@ -2474,8 +2473,6 @@ export function AgentDesktop() {
     setMessages((shown) => withPendingOptimistic(merged, shown));
   };
   const agentCreateRef = useRef<(() => void) | null>(null);
-  const [companionsEnabled, setCompanionsEnabled] = useState(readCompanionsEnabled);
-  const toggleCompanions = (next: boolean) => { setCompanionsEnabled(next); writeCompanionsEnabled(next); };
   if (!state) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error || "正在连接你的 Agent…"}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
   const botUsage = state.usage?.find((u) => u.bot_id === botId);
   const exportTranscript = async () => {
@@ -2566,7 +2563,6 @@ export function AgentDesktop() {
     : undefined;
   const accountBar = wide
     ? <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={false} settingsSelected={page === "settings"}
-        companionsEnabled={companionsEnabled} onCompanionsChange={toggleCompanions}
         onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
     : null;
   const railBadge = botUnread > 0 || agentWaiting > 0;
@@ -2761,7 +2757,7 @@ export function AgentDesktop() {
             onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}
             fileInput={<input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>}
             beforeField={<>
-              {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0}/>}
+              {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0} active={motion && !showScrollPill}/>}
               {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
               {attachments.map((file) => file.previewUrl
                 ? <div className={`attachment-image-draft ${file.mediaKind === "video" ? "is-video" : ""}`} key={file.id} role="listitem">
