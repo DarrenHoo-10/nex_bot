@@ -2,7 +2,8 @@
 // the project, CLI, branch/worktree, and (when supported) permission chips sit in a row above it, and sending
 // starts the session with that message.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, GitBranch, Layers, PanelLeftOpen, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { Check, GitBranch, Layers, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { SidebarToggleIcon } from "../components/SidebarToggleIcon";
 import {
   CLI_WORKTREE_NAME_MAX,
   cliPermissionLabel,
@@ -510,7 +511,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   return (
     <section className="cli-pane na-new" aria-label="新建会话" data-testid="cli-new-session">
       <header className="cli-pane-head">
-        <button type="button" className="icon-button cli-back" aria-label="打开会话目录" onClick={onShowDirectory}><PanelLeftOpen size={19}/></button>
+        <button type="button" className="icon-button cli-back" aria-label="打开会话目录" onClick={onShowDirectory}><SidebarToggleIcon direction="expand" size={19}/></button>
         <div className="cli-pane-title"><strong>新建会话</strong></div>
       </header>
       <div className="na-new-shell">

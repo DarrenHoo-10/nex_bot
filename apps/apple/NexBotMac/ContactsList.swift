@@ -10,6 +10,8 @@ struct ContactsList: View {
     let agents: CliAgentsModel
     let botUnread: Int
     let agentWaiting: Int
+    var isPeeking: Bool = false
+    var onToggleRail: (() -> Void)? = nil
     @Environment(UIState.self) private var ui
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
@@ -25,18 +27,36 @@ struct ContactsList: View {
     // Retain the last computed directory across mode switches without keeping its UI active.
     @State private var agentDirectory = AgentSessionList.DirectoryCache()
 
-    private var collapsed: Bool { !ui.railOpen }
+    private var collapsed: Bool { !ui.railOpen && !isPeeking }
     private var query: String { ui.contactSearch }
     private var groups: (pinned: [Bot], rest: [Bot]) { preferences.groups(of: workspace.bots) }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searching: Bool { !collapsed && !trimmedQuery.isEmpty }
+
+    private func toggleRail() {
+        if let onToggleRail { onToggleRail() } else { ui.railOpen.toggle() }
+    }
+
+    private var compactAgentSessions: [CliSession] {
+        let starting = Set(agents.launches.compactMap(\.target))
+        let removals = agents.pendingRemovalKeys
+        let combined = agents.launches.map(CliLaunches.row) + agents.sessions.filter {
+            !starting.contains($0.key) && !removals.contains($0.key)
+        }
+        let visible = combined.filter { session in
+            guard !agents.isDeleted(session), !agents.isArchived(session), !agents.isSideSession(session) else { return false }
+            if agents.isTeamWorker(session), session.key != agents.selectedKey { return false }
+            return true
+        }
+        return Array(visible.sorted { $0.lastActivityAt > $1.lastActivityAt }.prefix(24))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             topBar
             if ui.agentsVisible {
                 if collapsed {
-                    Spacer(minLength: 0)
+                    agentDockList
                     dockAgentAdd
                 } else {
                     let canViewTimeline = false
@@ -56,18 +76,7 @@ struct ContactsList: View {
                     .transition(.opacity)
                 }
             } else {
-                if collapsed {
-                    searchRow
-                    VStack(spacing: 2) {
-                        WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: true,
-                                            summary: workspace.state?.todoSummary) { ui.page = .todos }
-                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: true) {
-                            ui.page = .library
-                        }
-                    }
-                    .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
-                    .disabled(workspace.state == nil)
-                } else {
+                if !collapsed {
                     macBotToolbar
                         .disabled(workspace.state == nil)
                 }
@@ -152,22 +161,34 @@ struct ContactsList: View {
     @ViewBuilder private var topBar: some View {
         if collapsed {
             VStack(spacing: 8) {
+                RailToggleButton(glyph: .sidebarExpand, label: "展开左栏 (⌘B)", highlighted: false) {
+                    toggleRail()
+                }
+                .accessibilityIdentifier("rail-toggle")
                 SidebarModeSwitch(
                     active: ui.rootTab,
                     botUnread: botUnread,
                     agentWaiting: agentWaiting,
                     compact: true
                 ) { ui.selectTab($0) }
-                RailIconButton(symbol: "sidebar.left", label: "展开左栏") { ui.railOpen = true }
-                    .accessibilityIdentifier("rail-toggle")
+                Rectangle()
+                    .fill(Theme.borderStrong)
+                    .frame(width: 28, height: 1)
+                    .padding(.vertical, 2)
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 10)
-            .padding(.bottom, 10)
+            .padding(.bottom, 4)
         } else {
             HStack(spacing: 4) {
-                RailIconButton(symbol: "sidebar.leading", label: "收起左栏") { ui.railOpen = false }
-                    .accessibilityIdentifier("rail-toggle")
+                RailToggleButton(
+                    glyph: ui.railOpen ? .sidebarCollapse : .sidebarExpand,
+                    label: ui.railOpen ? "收起左栏 (⌘B)" : "固定展开左栏 (⌘B)",
+                    highlighted: isPeeking
+                ) {
+                    toggleRail()
+                }
+                .accessibilityIdentifier("rail-toggle")
                 SidebarModeSwitch(
                     active: ui.rootTab,
                     botUnread: botUnread,
@@ -419,20 +440,54 @@ struct ContactsList: View {
         }
     }
 
+    private var agentDockList: some View {
+        let items = compactAgentSessions
+        let pending = agents.pendingCounts
+        let selectedKey = ui.agentComposing == nil && !ui.agentBoard ? agents.selectedKey : nil
+        return ScrollView {
+            LazyVStack(spacing: 4) {
+                ForEach(items) { session in
+                    let asked = pending[session.key] ?? 0
+                    let shown = CliSessions.asked(session, pending: asked)
+                    let tone = asked > 0 ? CliTone.waiting : CliSessions.tone(shown)
+                    let selected = selectedKey == session.key
+                    let title = agents.displayTitle(for: session)
+                    Button {
+                        ui.agentTimeline = false
+                        ui.agentBoard = false
+                        ui.agentComposing = nil
+                        agents.select(session.key)
+                    } label: {
+                        AgentDockRow(engine: session.engine, tone: tone, selected: selected)
+                    }
+                    .buttonStyle(TonePressStyle(.row))
+                    .help(title)
+                    .accessibilityLabel(title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 2)
+            .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.lg, border: Theme.hoverLensEdge)
+        }
+        .scrollIndicators(.never)
+        .padding(.horizontal, -8)
+        .frame(maxHeight: .infinity)
+    }
+
     private var dockAdd: some View {
-        RailIconButton(symbol: "plus", label: "新建", size: 36) { AgentUI.shared.showCreateHub = true }
+        DockAddButton(label: "新建") { AgentUI.shared.showCreateHub = true }
             .disabled(workspace.state == nil)
-            .padding(.top, 4)
+            .padding(.top, 6)
     }
 
     private var dockAgentAdd: some View {
-        RailIconButton(symbol: "plus", label: "新建会话", size: 36) {
+        DockAddButton(label: "新建会话") {
             ui.agentTimeline = false
             ui.agentBoard = false
             ui.agentComposing = AgentNewTarget(session: agents.selected)
         }
         .disabled(agents.devices.isEmpty)
-        .padding(.top, 4)
+        .padding(.top, 6)
     }
 }
 
@@ -711,6 +766,79 @@ private struct WorkspaceRailButton: View {
         .help(collapsed ? title : "")
         .accessibilityLabel(count > 0 ? "\(title)，\(count) 项需要处理" : title)
         .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+/// Option A sidebar expand/collapse button (`> ≡` / `< ≡`) with subtle hover cue.
+private struct RailToggleButton: View {
+    let glyph: LucideGlyph
+    let label: String
+    let highlighted: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        Button(action: action) {
+            LucideIcon(glyph: glyph, size: 17, lineWidth: 1.75)
+                .foregroundStyle(highlighted ? Theme.brandInk : (hovering ? Theme.foreground : Theme.muted))
+                .frame(width: 32, height: 32)
+                .background(highlighted || hovering ? Theme.wash : .clear, in: shape)
+                .contentShape(shape)
+        }
+        .buttonStyle(TonePressStyle(.icon))
+        .onHover { hovering = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Soft rounded `+` button at the bottom of the collapsed icon rail.
+private struct DockAddButton: View {
+    let label: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        Button(action: action) {
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Theme.foreground)
+                .frame(width: 42, height: 40)
+                .background(hovering ? Theme.wash : Theme.secondary, in: shape)
+                .contentShape(shape)
+        }
+        .buttonStyle(TonePressStyle(.icon))
+        .onHover { hovering = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Compact Agent session icon tile for the collapsed narrow rail.
+private struct AgentDockRow: View {
+    let engine: CliEngine
+    let tone: CliTone
+    let selected: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        AgentEngineIcon(
+            engine: engine,
+            tone: tone,
+            size: 30,
+            showStatusDot: tone == .running || tone == .waiting || tone == .offline,
+            dotHalo: selected ? Theme.selectedRow : Theme.sidebar
+        )
+        .frame(width: 44, height: 44)
+        .background {
+            if selected {
+                shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+            }
+        }
+        .contentShape(shape)
+        .frame(maxWidth: .infinity)
     }
 }
 

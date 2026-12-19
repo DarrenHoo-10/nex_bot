@@ -20,7 +20,8 @@ import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
-import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
+import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { HarnessMark } from "./tokendance/HarnessMark";
 import { localCacheScope } from "../local-content-cache";
 import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "../idle-gate";
 import { useSeen, useWorkbench } from "./use-workbench";
@@ -390,7 +391,7 @@ function writeSelected(key: Selection): void {
 }
 
 /** What the NexAgent sidebar shows in place of the contacts. */
-export interface CliSidebarSlot { list: ReactNode; onCreate(): void; }
+export interface CliSidebarSlot { list: ReactNode; compactList?: ReactNode; onCreate(): void; }
 
 export interface CliAgentsWorkspaceProps {
   /** a renderer puts the session list into the app sidebar; a plain node keeps the list in its own column */
@@ -693,7 +694,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [returnLead, select, fromBoard, setMobileView]);
   const visibleOrder = useRef<CliSessionKey[]>([]);
   const slotted = typeof sidebar === "function" && sidebarList;
-  const listMounted = slotted ? !collapsed : !settingsView;
+  const listMounted = slotted ? true : !settingsView;
   const listVisible = active && listMounted && (sidebarList || mobileView === "list");
   const [listForkPending, setListForkPending] = useState(false);
   const listNeedsSync = listVisible || listForkPending;
@@ -1216,8 +1217,51 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         onCreate={openComposer}
       />
   );
+  const compactRailSessions = useMemo(() => {
+    if (!active || !slotted) return EMPTY_LISTED;
+    const rows = listed.filter((session) => {
+      const meta = listMeta.get(session.key);
+      if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
+      if (meta?.archived || session.archived || session.hidden) return false;
+      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
+      const worker = teams.index.workerBySession.get(session.key);
+      if (worker && session.key !== selectedKey) return false;
+      return true;
+    });
+    rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+    return rows.slice(0, 24);
+  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+  const compactList = (
+    <div className="rail-session-list" role="list" aria-label="最近会话">
+      {compactRailSessions.map((session) => {
+        const meta = listMeta.get(session.key);
+        const label = meta?.title?.trim() || listTitle(session);
+        const asked = pending.get(session.key) ?? 0;
+        const baseTone = asked > 0 ? "waiting" : sessionTone(session);
+        const isSelected = !showingSettings && !creating && selectedKey === session.key;
+        const statusText = asked > 0 ? `等你处理 ${asked}` : sessionStatusLabel(session);
+        const dotTone = baseTone === "running" || baseTone === "waiting" || baseTone === "offline" ? baseTone : "idle";
+        return (
+          <button
+            key={session.key}
+            type="button"
+            className={`rail-session-btn ${isSelected ? "is-selected" : ""}`}
+            aria-label={label}
+            aria-current={isSelected ? "true" : undefined}
+            title={statusText ? `${label} · ${statusText}` : label}
+            onClick={() => select(session.key)}
+          >
+            <span className={`na-engine ${session.engine}`} data-tone={baseTone}>
+              <HarnessMark agentId={session.engine} size="md" />
+            </span>
+            {dotTone !== "idle" ? <i className="rail-session-dot" data-tone={dotTone} aria-hidden="true" /> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
-  const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
+  const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, compactList: slotted ? compactList : null, onCreate: openComposer }) : sidebar;
   const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
   // A pinned session opens the right-hand workspace even with nothing selected in the main pane.
   const showSideWorkspace = Boolean(sideChats.selected && !creating && (selected || sideChats.selected.pinned));

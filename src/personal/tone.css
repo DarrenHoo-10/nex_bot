@@ -721,70 +721,268 @@
   opacity: 1;
 }
 
-/* ---------- Full sidebar collapse (0px) + single top-left expand button ---------- */
+/* ---------- Sidebar toggle icon micro-motion ---------- */
+.rail-toggle-icon .rail-toggle-arrow {
+  transition: transform 180ms var(--ease-spring);
+}
+button:hover > .rail-toggle-icon[data-dir="collapse"] .rail-toggle-arrow {
+  transform: translateX(-1.3px);
+}
+button:hover > .rail-toggle-icon[data-dir="expand"] .rail-toggle-arrow {
+  transform: translateX(1.3px);
+}
+
+/* ---------- Collapsible 62px icon rail + zero-reflow hover-peek overlay ---------- */
 .app.rk-workspace {
   position: relative;
 }
-.rk-workspace .rail-expand {
+.rk-workspace .rail-divider {
+  width: 28px;
+  height: 1px;
+  background: var(--border-strong);
+  margin: 2px auto 6px;
+  flex: none;
+}
+.rk-workspace .rail-peek-scrim {
   display: none;
 }
+.rk-workspace .rail-session-groups {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px 0 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+}
+.rk-workspace .rail-session-groups::-webkit-scrollbar {
+  display: none;
+}
+.rk-workspace .rail-session-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+.rk-workspace .rail-session-btn {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 13px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out), transform 100ms var(--ease-out);
+}
+.rk-workspace .rail-session-btn:hover {
+  background: color-mix(in srgb, var(--card) 58%, transparent);
+}
+.rk-workspace .rail-session-btn:active {
+  transform: scale(0.95);
+}
+.rk-workspace .rail-session-btn.is-selected {
+  background: var(--card);
+  box-shadow: var(--shadow-raised);
+}
+.rk-workspace .rail-session-btn .na-engine {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.rk-workspace .rail-session-btn .na-engine[data-tone="offline"] {
+  opacity: 0.45;
+}
+.rk-workspace .rail-session-btn .rail-session-dot {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid var(--sidebar);
+  background: var(--muted-foreground);
+  pointer-events: none;
+}
+.rk-workspace .rail-session-btn.is-selected .rail-session-dot {
+  border-color: var(--card);
+}
+.rk-workspace .rail-session-btn .rail-session-dot[data-tone="running"] {
+  background: var(--success);
+}
+.rk-workspace .rail-session-btn .rail-session-dot[data-tone="waiting"] {
+  background: var(--warning);
+}
+.rk-workspace .rail-session-btn .rail-session-dot[data-tone="offline"] {
+  background: var(--muted-foreground);
+}
+
 @media (min-width: 721px) {
   .app.rk-workspace[data-left="closed"],
   .todo-app[data-left="closed"] {
-    --lw: 0px;
-    --workspace-title-inset: 52px;
+    --lw: 62px;
   }
-  .app.rk-workspace[data-left="closed"] .contact-sidebar {
-    width: 0;
-    min-width: 0;
+  .app.rk-workspace[data-left="closed"]:not([data-sidebar-hidden="1"]) > main {
+    grid-column: 2;
+  }
+
+  /* Collapsed 62px icon rail */
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] {
+    width: var(--lw);
+    min-width: var(--lw);
+    padding: 0 9px 10px;
+    background: color-mix(in srgb, var(--sidebar) 96%, var(--foreground));
+    border-right: 1px solid var(--sidebar-border);
+    overflow: hidden;
+    transition: width 220ms var(--ease-spring), box-shadow 200ms var(--ease-out), background-color 180ms var(--ease-out);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-groups {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 0 8px;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-groups > section {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .assistant-contact-row {
+    width: auto;
+    display: flex;
+    justify-content: center;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item {
+    width: 44px;
+    height: 44px;
     padding: 0;
     margin: 0;
-    border-width: 0;
-    opacity: 0;
-    overflow: hidden;
-    pointer-events: none;
-    visibility: hidden;
-    box-shadow: none;
+    border-radius: 13px;
+    justify-content: center;
   }
-  .app.rk-workspace[data-left="closed"] > main {
-    margin-left: 0;
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item.is-selected::before {
+    display: none;
   }
-  .app.rk-workspace[data-left="closed"] :is(.todo-main > header, .group-chat > header, .group-editor > header),
-  .app.rk-workspace[data-left="closed"][data-page="settings"] > main > header,
-  .app.rk-workspace[data-left="closed"][data-page="settings"] .cli-main > header,
-  .workspace-frame[data-left="closed"][data-page="agent"] > main > header {
-    padding-left: 52px;
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item[data-unread]::after {
+    top: 4px;
+    right: 4px;
+    width: 8px;
+    height: 8px;
+    border: 2px solid var(--sidebar);
   }
-  .rk-workspace .rail-expand {
-    position: absolute;
-    top: calc((var(--workspace-title-height, 60px) - 32px) / 2);
-    left: 12px;
-    z-index: 25;
-    display: inline-grid;
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item.is-selected[data-unread]::after {
+    border-color: var(--card);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .dock-add {
+    display: grid;
     place-items: center;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    border-radius: 8px;
-    color: var(--muted-foreground);
-    background: transparent;
-    -webkit-app-region: no-drag;
-  }
-  .rk-workspace .rail-expand:hover {
-    background: var(--wash);
+    width: 42px;
+    height: 40px;
+    flex: none;
+    margin: 6px auto 6px;
+    border: 0;
+    border-radius: 13px;
+    background: var(--secondary);
     color: var(--foreground);
   }
-  .rk-workspace .rail-expand-dot {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--brand, var(--identity-accent));
-    box-shadow: 0 0 0 2px var(--card, var(--background));
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .dock-add:hover {
+    background: var(--accent);
   }
-  .rk-workspace .rail-expand[data-badge-tone="agent"] .rail-expand-dot {
-    background: var(--na-accent, var(--success, #16a34a));
+
+  /* Hover-peek floating overlay: keeps grid column 1 at 62px so main chat never shifts */
+  .app.rk-workspace[data-left="closed"] .rail-peek-scrim {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    background: rgba(20, 20, 18, 0.04);
+  }
+  .app.rk-workspace[data-dark="1"][data-left="closed"] .rail-peek-scrim {
+    background: rgba(0, 0, 0, 0.2);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] {
+    position: absolute;
+    top: var(--gap, 0px);
+    bottom: var(--gap, 0px);
+    left: var(--gap, 0px);
+    z-index: 35;
+    width: var(--lw-open, 286px);
+    max-width: min(var(--lw-open, 286px), calc(100vw - 80px));
+    padding: 0 12px 10px;
+    background: var(--sidebar);
+    border-right: 1px solid var(--border-strong);
+    border-radius: 0 16px 16px 0;
+    box-shadow: var(--shadow-float);
+    overflow: hidden;
+    animation: rail-peek-in 200ms var(--ease-spring) both;
+  }
+  @keyframes rail-peek-in {
+    from { width: var(--lw, 62px); box-shadow: none; }
+    to { width: var(--lw-open, 286px); box-shadow: var(--shadow-float); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] {
+      animation: none;
+    }
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-brand.side-switch {
+    flex-direction: row;
+    justify-content: space-between;
+    height: var(--workspace-title-height, 60px);
+    min-height: var(--workspace-title-height, 60px);
+    padding: 0 4px;
+    margin: 0;
+    gap: 6px;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .rail-toggle[data-peeking="1"] {
+    color: var(--brand-ink, var(--brand));
+    background: var(--wash);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-groups {
+    display: block;
+    padding: 0 0 8px;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item {
+    width: 100%;
+    height: auto;
+    justify-content: flex-start;
+    padding: 9px 8px;
+    border-radius: 15px;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item-copy {
+    display: block;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item.is-selected::before,
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item[data-unread]::after {
+    display: none;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .dock-add {
+    display: none;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-account {
+    justify-content: flex-start;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-account-name {
+    flex: 1;
+    justify-content: flex-start;
+    padding: 6px 8px;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-account-copy {
+    display: grid;
   }
 }

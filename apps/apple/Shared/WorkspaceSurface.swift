@@ -42,8 +42,7 @@ struct MacRailExpandButton: View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         Button(action: action.open) {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 14, weight: .medium))
+                LucideIcon(glyph: .sidebarExpand, size: 16, lineWidth: 1.75)
                     .foregroundStyle(hovering ? Theme.foreground : Theme.muted)
                     .frame(width: 32, height: 32)
                 if action.hasBadge {

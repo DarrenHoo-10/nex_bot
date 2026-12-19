@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDownWideNarrow, ArrowLeft, BookOpen, Bot, Check, ChevronRight, History, Inbox, Layers, LayoutGrid,
-  List, LockKeyhole, Menu, PanelLeftClose, PanelLeftOpen, Plus, Search, SquareTerminal, Star, X,
+  List, LockKeyhole, Menu, Plus, Search, SquareTerminal, Star, X,
 } from "lucide-react";
+import { SidebarToggleIcon } from "./components/SidebarToggleIcon";
 import type { LibraryBookSummary, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { BrandMark } from "./components/BrandMark";
@@ -193,7 +194,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
       <div className="lib-brand">
         <button type="button" title="返回 NexBot" aria-label="返回 NexBot" onClick={onExit}><ArrowLeft size={16}/><BrandMark size={34}/><strong>NexBot</strong></button>
         <button className="lib-icon lib-collapse" type="button" aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
-          aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}>{collapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}</button>
+          aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}><SidebarToggleIcon direction={collapsed ? "expand" : "collapse"} size={18}/></button>
         <button className="lib-icon lib-mobile" type="button" ref={menu === "nav" ? closeMenu : undefined} aria-label="收起侧栏" onClick={dismiss}><X size={18}/></button>
       </div>
       <nav aria-label="我的知识库">

@@ -8,6 +8,10 @@ enum LucideGlyph {
     case gitBranch
     /// `share-2`: three joined dots, the hand-off (交给助手) icon.
     case share
+    /// Option A sidebar expand (`> ≡`): three uneven horizontal lines with a right-pointing chevron.
+    case sidebarExpand
+    /// Option A sidebar collapse (`< ≡`): three uneven horizontal lines with a left-pointing chevron.
+    case sidebarCollapse
 }
 
 struct LucideIcon: View {
@@ -65,6 +69,26 @@ private struct LucideShape: Shape {
             path.addLine(to: point(15.42, 17.49))
             path.move(to: point(15.41, 6.51))
             path.addLine(to: point(8.59, 10.49))
+        case .sidebarExpand:
+            path.move(to: point(9.5, 6.5))
+            path.addLine(to: point(20.5, 6.5))
+            path.move(to: point(11.5, 12))
+            path.addLine(to: point(20.5, 12))
+            path.move(to: point(9.5, 17.5))
+            path.addLine(to: point(20.5, 17.5))
+            path.move(to: point(3.5, 8.5))
+            path.addLine(to: point(7, 12))
+            path.addLine(to: point(3.5, 15.5))
+        case .sidebarCollapse:
+            path.move(to: point(9.5, 6.5))
+            path.addLine(to: point(20.5, 6.5))
+            path.move(to: point(11.5, 12))
+            path.addLine(to: point(20.5, 12))
+            path.move(to: point(9.5, 17.5))
+            path.addLine(to: point(20.5, 17.5))
+            path.move(to: point(7, 8.5))
+            path.addLine(to: point(3.5, 12))
+            path.addLine(to: point(7, 15.5))
         }
         return path
     }

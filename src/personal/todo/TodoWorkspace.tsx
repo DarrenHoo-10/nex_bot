@@ -27,7 +27,6 @@ import {
   Image as ImageIcon,
   ListTodo,
   Loader2,
-  PanelLeftOpen,
   Plus,
   RotateCcw,
   Search,
@@ -38,6 +37,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
+import { SidebarToggleIcon } from "../components/SidebarToggleIcon";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { UserAvatar } from "../components/UserAvatar";
 import { desktop, statuses, type State } from "../api";
@@ -760,7 +760,7 @@ function TodoCalendar({
                 aria-label="打开导航"
                 onClick={onNavigation}
               >
-                <PanelLeftOpen size={19} />
+                <SidebarToggleIcon direction="expand" size={19} />
               </button>
               <label className="todo-header-search">
                 <Search size={15} />

@@ -2710,7 +2710,7 @@ export function AgentDesktop() {
     ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
     : undefined;
   const accountBar = wide
-    ? <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={false} settingsSelected={page === "settings"}
+    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
         onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
     : null;
   const railBadge = botUnread > 0 || agentWaiting > 0;

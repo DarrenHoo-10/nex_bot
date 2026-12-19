@@ -44,7 +44,7 @@ export function WorkspaceFrame({ sidebar, collapsed, resizable, className = "", 
     try { localStorage.setItem(widthKey, String(value)); } catch { /* Keep the current layout. */ }
   }
   return <div {...props} className={`app rk-workspace workspace-frame ${className}`} data-left={collapsed ? "closed" : "open"}
-    style={open ? { ...props.style, "--lw": `${width}px` } as CSSProperties : props.style}>
+    style={resizable ? { ...props.style, ...(open ? { "--lw": `${width}px` } : {}), "--lw-open": `${width}px` } as CSSProperties : props.style}>
     {sidebar}
     {open && <div className="na-resize" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical"
       aria-valuemin={minimum} aria-valuemax={limit} aria-valuenow={width} tabIndex={0}

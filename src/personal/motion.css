@@ -87,7 +87,7 @@
   padding: 0;
   box-shadow: 0 0 0 2px var(--sidebar);
 }
-.app.rk-workspace[data-left="closed"] .workspace-brand.side-switch { flex-direction: column; height: auto; min-height: 0; gap: 8px; padding-top: 10px; margin-bottom: 10px; }
+.app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .workspace-brand.side-switch { flex-direction: column; height: auto; min-height: 0; gap: 8px; padding-top: 10px; margin-bottom: 6px; }
 .rk-workspace .sidebar-search-row { display: flex; align-items: center; gap: 4px; flex: none; margin: 0 0 var(--directory-gap, 6px); }
 .rk-workspace .sidebar-search-row > .sidebar-search { flex: 1; min-width: 0; margin: 0; }
 .rk-workspace .sidebar-create { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }
@@ -121,8 +121,8 @@
 .rk-workspace .workspace-account .account-avatar { width: 28px; height: 28px; flex: 0 0 28px; font-size: 12px; font-weight: 600; }
 .rk-workspace .workspace-account-settings { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }
 .rk-workspace .workspace-account-settings[aria-current="page"] { background: var(--wash); color: var(--foreground); }
-.app.rk-workspace[data-left="closed"] .workspace-account { justify-content: center; }
-.app.rk-workspace[data-left="closed"] .workspace-account-name { flex: none; justify-content: center; padding: 6px; }
+.app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .workspace-account { justify-content: center; }
+.app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .workspace-account-name { flex: none; justify-content: center; padding: 6px; }
 
 .acct-menu {
   position: fixed;

@@ -12,11 +12,16 @@ struct MainView: View {
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
+    @State private var railPeeking = false
+    @State private var railHoverInside = false
+    @State private var railSuppressHoverUntilLeave = false
+    @State private var railHoverTask: Task<Void, Never>?
     @State private var selectedTodo: String?
     @State private var pinnedSessions: AgentPinnedSessionsStore
     @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let inspectorWidth: CGFloat = 296
+    private let collapsedRailWidth: CGFloat = 64
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
@@ -77,24 +82,92 @@ struct MainView: View {
         )
     }
 
+    private func toggleRailFromSidebar() {
+        railHoverTask?.cancel()
+        railHoverTask = nil
+        if ui.railOpen {
+            // Suppress immediate hover re-open until pointer leaves the collapsed rail.
+            railSuppressHoverUntilLeave = true
+            railPeeking = false
+            ui.railOpen = false
+        } else {
+            railSuppressHoverUntilLeave = false
+            railPeeking = false
+            ui.railOpen = true
+        }
+    }
+
+    private func handleRailHover(_ inside: Bool) {
+        railHoverInside = inside
+        railHoverTask?.cancel()
+        railHoverTask = nil
+        if inside {
+            guard !ui.railOpen, !railPeeking, !railSuppressHoverUntilLeave else { return }
+            railHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled, railHoverInside, !ui.railOpen, !railSuppressHoverUntilLeave else { return }
+                railPeeking = true
+            }
+        } else {
+            railSuppressHoverUntilLeave = false
+            guard !ui.railOpen, railPeeking, !ui.accountMenuOpen else { return }
+            railHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, !railHoverInside, !ui.railOpen, !ui.accountMenuOpen else { return }
+                railPeeking = false
+            }
+        }
+    }
+
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
-        if ui.page != .library && ui.railOpen {
+        if ui.page != .library {
             let expandedWidth = min(ui.railWidth, widthLimit)
+            let peeking = !ui.railOpen && railPeeking
+            let visualWidth = (ui.railOpen || peeking) ? expandedWidth : collapsedRailWidth
+            let peekShape = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: peeking ? 16 : 0,
+                topTrailingRadius: peeking ? 16 : 0,
+                style: .continuous
+            )
             ZStack(alignment: .trailing) {
                 ContactsList(
                     workspace: workspace,
                     agents: agents,
                     botUnread: totalBotUnread,
-                    agentWaiting: agentWaitingCount
+                    agentWaiting: agentWaitingCount,
+                    isPeeking: peeking,
+                    onToggleRail: toggleRailFromSidebar
                 )
-                    .frame(width: expandedWidth)
+                    .frame(width: visualWidth)
                     .padding(.top, topInset)
-                    .background(Theme.sidebar.ignoresSafeArea())
-                    .overlay(alignment: .trailing) {
-                        Rectangle()
-                            .fill(Theme.border)
-                            .frame(width: 0.5)
+                    .background {
+                        peekShape
+                            .fill(Theme.sidebar)
+                            .ignoresSafeArea()
                     }
+                    .overlay {
+                        if peeking {
+                            peekShape
+                                .strokeBorder(Theme.borderStrong, lineWidth: 0.75)
+                                .ignoresSafeArea()
+                        }
+                    }
+                    .overlay(alignment: .trailing) {
+                        if !peeking {
+                            Rectangle()
+                                .fill(Theme.border)
+                                .frame(width: 0.5)
+                        }
+                    }
+                    .clipShape(peekShape)
+                    .shadow(
+                        color: peeking ? Theme.shadowInk.opacity(0.22) : .clear,
+                        radius: peeking ? 24 : 0,
+                        x: peeking ? 6 : 0,
+                        y: peeking ? 8 : 0
+                    )
                 if ui.railOpen {
                     Color.clear
                         .frame(width: 8)
@@ -130,6 +203,14 @@ struct MainView: View {
                         .offset(x: 4)
                 }
             }
+            .onHover(perform: handleRailHover)
+            .onDisappear {
+                railHoverTask?.cancel()
+                railHoverTask = nil
+                railHoverInside = false
+                railPeeking = false
+                railSuppressHoverUntilLeave = false
+            }
         }
     }
 
@@ -157,17 +238,18 @@ struct MainView: View {
         let trailingDrawerTransition: AnyTransition = reduceMotion
             ? .opacity
             : .move(edge: .trailing).combined(with: .opacity)
-        let railExpandAction: MacRailExpandAction? = (!ui.railOpen && ui.page != .library)
-            ? MacRailExpandAction(
-                hasBadge: totalBotUnread > 0 || agentWaitingCount > 0,
-                isAgentBadge: agentWaitingCount > 0,
-                open: { ui.railOpen = true }
-            )
-            : nil
-        return HStack(spacing: 0) {
-            contactRail(widthLimit: widthLimit, topInset: topInset)
-                .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
-            VStack(spacing: 0) {
+        let expandedWidth = min(ui.railWidth, widthLimit)
+        let railSlotWidth: CGFloat = ui.page == .library ? 0 : (ui.railOpen ? expandedWidth : collapsedRailWidth)
+        let peeking = ui.page != .library && !ui.railOpen && railPeeking
+        let railExpandAction: MacRailExpandAction? = nil
+        return ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                if railSlotWidth > 0 {
+                    Color.clear
+                        .frame(width: railSlotWidth)
+                        .allowsHitTesting(false)
+                }
+                VStack(spacing: 0) {
                 ZStack {
                     Group {
                         switch ui.page {
@@ -288,6 +370,19 @@ struct MainView: View {
                 }
                 .transition(trailingDrawerTransition)
             }
+            }
+            if peeking {
+                Color.black.opacity(0.04)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        railHoverTask?.cancel()
+                        railHoverTask = nil
+                        railPeeking = false
+                    }
+                    .zIndex(15)
+            }
+            contactRail(widthLimit: widthLimit, topInset: topInset)
+                .zIndex(20)
         }
         .agentMultiSessionActions(agentMultiActions)
         .environment(\.agentOpenFloat) { key in
@@ -305,8 +400,22 @@ struct MainView: View {
         .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
+        .animation(motion, value: railPeeking)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
+        .onChange(of: ui.railOpen) { _, open in
+            if open {
+                railHoverTask?.cancel()
+                railHoverTask = nil
+                railPeeking = false
+                railSuppressHoverUntilLeave = false
+            }
+        }
+        .onChange(of: ui.accountMenuOpen) { _, open in
+            if !open && !ui.railOpen && railPeeking && !railHoverInside {
+                railPeeking = false
+            }
+        }
         .onChange(of: pinnedScope, initial: true) { _, scope in
             pinnedSessions.setScope(scope)
             reconcilePinnedSessionsIfReady()
