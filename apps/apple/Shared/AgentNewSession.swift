@@ -923,6 +923,10 @@ struct AgentNewSessionPage: View {
             catalogScope = scope
             catalogState = options.models.isEmpty ? .loadedEmpty : .loadedNonEmpty
             modelError = ""
+            if isDynamicCatalogEngine && !chosenModel.isEmpty
+                && (options.models.isEmpty || !options.models.contains(where: { $0.id == chosenModel })) {
+                chosenModelFromUser = false
+            }
         } catch {
             if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
                 if modelLoadGeneration == generation && deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount && modelError.isEmpty {

@@ -325,6 +325,13 @@ function readThoughtLevel(value: unknown): string {
   return asZcodeString(obj.current).trim() || asZcodeString(obj.defaultLevel).trim();
 }
 
+function readExplicitCurrentThoughtLevel(value: unknown): string | undefined {
+  const direct = asZcodeString(value).trim();
+  if (direct) return direct;
+  const current = asZcodeString(asZcodeRecord(value).current).trim();
+  return current || undefined;
+}
+
 function parseAvailableModels(
   settings: ZcodeRecord,
   providerMeta: ReadonlyMap<string, ZcodeProviderConfigMeta> = new Map(),
@@ -359,7 +366,8 @@ function parseAvailableModels(
       .map((item) => (typeof item === "string" ? item.trim() : asZcodeString(asZcodeRecord(item).value).trim()))
       .filter(Boolean);
     const efforts = CLI_EFFORTS.zcode.filter((level) => rawLevels.includes(level));
-    const defaultLevel = asZcodeString(reasoning.defaultLevel).trim() || efforts[0];
+    const rawDefaultLevel = asZcodeString(reasoning.defaultLevel).trim();
+    const defaultLevel = rawDefaultLevel && efforts.includes(rawDefaultLevel) ? rawDefaultLevel : efforts[0];
     const inputFormat = asZcodeRecord(asZcodeRecord(rec.properties).inputFormat);
     const supportsImage = inputFormat.supportsImage !== false;
     const contextWindow = Number(rec.contextWindow);
@@ -1243,24 +1251,41 @@ export class ZcodeRuntime {
           );
           const resultSettings = result.settings ? asZcodeRecord(result.settings) : undefined;
           if (resultSettings) this.absorbSettings(session, resultSettings);
-          const observedThoughtLevel = resultSettings ? (readThoughtLevel(resultSettings.thoughtLevel) || undefined) : undefined;
+          const observedCurrentModel = resultSettings
+            ? formatModelRef(asZcodeRecord(asZcodeRecord(resultSettings.model).current))
+            : undefined;
+          const observedThoughtLevel = resultSettings ? readExplicitCurrentThoughtLevel(resultSettings.thoughtLevel) : undefined;
           const appliedModelId = resolved.fullId ?? settings.model;
           const postMeta = this.modelMeta.get(appliedModelId);
           const postSupportsReasoning = postMeta
             ? (postMeta.requiresReasoning && postMeta.efforts.length > 0)
             : resolved.supportsReasoning;
           const normalizedSelection = this.normalizeModelSelection(resolved.selection) ?? resolved.selection;
+          const targetBaseSelection: ModelSelection = {
+            providerId: normalizedSelection.providerId,
+            modelId: normalizedSelection.modelId,
+          };
           session.model = appliedModelId;
           session.settings.model = settings.model;
           if (postSupportsReasoning === false) {
-            session.modelSelection = { providerId: normalizedSelection.providerId, modelId: normalizedSelection.modelId };
+            session.modelSelection = targetBaseSelection;
             delete session.settings.effort;
           } else if (resolved.thoughtLevel) {
-            if (!resultSettings) {
-              session.modelSelection = normalizedSelection;
-            } else {
-              session.modelSelection = this.normalizeModelSelection(session.modelSelection ?? normalizedSelection);
-            }
+            const absorbedMatchesTarget =
+              observedCurrentModel?.id === appliedModelId &&
+              session.modelSelection?.providerId === targetBaseSelection.providerId &&
+              session.modelSelection?.modelId === targetBaseSelection.modelId;
+            const preThoughtSelection: ModelSelection = absorbedMatchesTarget && session.modelSelection
+              ? session.modelSelection
+              : {
+                  ...targetBaseSelection,
+                  ...(observedThoughtLevel
+                    ? { reasoningLevel: observedThoughtLevel }
+                    : normalizedSelection.reasoningLevel
+                      ? { reasoningLevel: normalizedSelection.reasoningLevel }
+                      : {}),
+                };
+            session.modelSelection = this.normalizeModelSelection(preThoughtSelection) ?? normalizedSelection;
             if (observedThoughtLevel === resolved.thoughtLevel) {
               session.modelSelection = normalizedSelection;
               session.settings.effort = resolved.thoughtLevel;
@@ -1272,7 +1297,7 @@ export class ZcodeRuntime {
               );
               if (thoughtResult.settings) this.absorbSettings(session, asZcodeRecord(thoughtResult.settings));
               session.modelSelection = this.normalizeModelSelection({
-                ...(session.modelSelection ?? normalizedSelection),
+                ...targetBaseSelection,
                 reasoningLevel: resolved.thoughtLevel,
               });
               session.settings.effort = resolved.thoughtLevel;

@@ -6290,17 +6290,28 @@ private struct AgentComposer: View {
         hydratedKey == session.key ? chosenModel : (AgentDrafts.savedModel(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? chosenModel)
     }
     private var isDynamicCatalogEngine: Bool { session.engine == .agy || session.engine == .zcode }
-    private var isDynamicChosenModelOmitted: Bool {
+    private var isDynamicChosenModelConfirmedUnavailable: Bool {
         let modelId = effectiveChosenModel
         guard isDynamicCatalogEngine, !modelId.isEmpty else { return false }
-        let userPicked = hydratedKey == session.key && chosenModelFromUser
         switch activeCatalogState {
         case .loadedNonEmpty:
             return !activeCatalog.models.contains(where: { $0.id == modelId })
         case .loadedEmpty:
             return true
         case .unloaded, .failed:
+            return false
+        }
+    }
+    private var isDynamicChosenModelOmitted: Bool {
+        if isDynamicChosenModelConfirmedUnavailable { return true }
+        let modelId = effectiveChosenModel
+        guard isDynamicCatalogEngine, !modelId.isEmpty else { return false }
+        let userPicked = hydratedKey == session.key && chosenModelFromUser
+        switch activeCatalogState {
+        case .unloaded, .failed:
             return !userPicked
+        case .loadedNonEmpty, .loadedEmpty:
+            return false
         }
     }
     private var outboundChosenModel: String {
@@ -7490,6 +7501,7 @@ private struct AgentComposer: View {
             modelError = ""
             if isDynamicCatalogEngine && !chosenModel.isEmpty
                 && (options.models.isEmpty || !options.models.contains(where: { $0.id == chosenModel })) {
+                chosenModelFromUser = false
                 if let currentEffort = effort, !currentEffort.isEmpty {
                     let fallbackEfforts = offeredEfforts(for: "")
                     if fallbackEfforts.isEmpty || !fallbackEfforts.contains(currentEffort) {
@@ -7793,6 +7805,7 @@ private struct AgentComposer: View {
         defer { sending = false }
 
         var targetKey = session.key
+        var deferredUnavailableCleanup: (submittedKey: CliSessionKey, version: Int, chosenModel: String, effort: String?, clearEffort: Bool)?
         do {
             // Auto-continue stopped session on send!
             if wasStopped {
@@ -7800,7 +7813,7 @@ private struct AgentComposer: View {
                 let submittedSelectionVersion = modelSelectionVersion
                 let submittedChosenModel = chosenModel
                 let submittedEffort = effort
-                let staleDynamicModel = isDynamicChosenModelOmitted
+                let confirmedUnavailableDynamicModel = isDynamicChosenModelConfirmedUnavailable
                 let activeModel = outboundChosenModel
                 let level = canSetOnResume ? outboundEffort : nil
                 let requestedModel = canSetOnResume && !activeModel.isEmpty ? activeModel : nil
@@ -7814,7 +7827,7 @@ private struct AgentComposer: View {
                     && modelSelectionVersion == submittedSelectionVersion
                     && chosenModel == submittedChosenModel
                     && effort == submittedEffort
-                if staleDynamicModel && selectionUnchanged {
+                if confirmedUnavailableDynamicModel && selectionUnchanged {
                     chosenModel = ""
                     chosenModelFromUser = false
                     userExplicitlySelectedDefaultModel = false
@@ -7829,16 +7842,16 @@ private struct AgentComposer: View {
                 if continued.pendingHandoff != true {
                     if let mode { tookPermission(targetKey, mode) }
                     if let level {
-                        AgentDrafts.efforts[targetKey] = level
                         AgentDrafts.appliedEfforts[targetKey] = level
-                    } else if staleDynamicModel && selectionUnchanged {
+                        if selectionUnchanged { AgentDrafts.efforts[targetKey] = level }
+                    } else if confirmedUnavailableDynamicModel && selectionUnchanged {
                         AgentDrafts.appliedEfforts[submittedKey] = nil
                         AgentDrafts.appliedEfforts[targetKey] = nil
                     }
                     if let requestedModel {
-                        AgentDrafts.models[targetKey] = requestedModel
                         AgentDrafts.appliedModels[targetKey] = requestedModel
-                    } else if staleDynamicModel && selectionUnchanged {
+                        if selectionUnchanged { AgentDrafts.models[targetKey] = requestedModel }
+                    } else if confirmedUnavailableDynamicModel && selectionUnchanged {
                         AgentDrafts.appliedModels[submittedKey] = nil
                         AgentDrafts.appliedModels[targetKey] = nil
                     }
@@ -7862,12 +7875,13 @@ private struct AgentComposer: View {
                 let submittedChosenModel = chosenModel
                 let submittedEffort = effort
                 let previousModel = AgentDrafts.appliedModels[targetKey]
-                let staleDynamicModel = isDynamicChosenModelOmitted
+                let omittedDynamicModel = isDynamicChosenModelOmitted
+                let confirmedUnavailableDynamicModel = isDynamicChosenModelConfirmedUnavailable
                 let activeModel = outboundChosenModel
                 let requestedModel: String?
                 if !activeModel.isEmpty {
                     requestedModel = activeModel
-                } else if !staleDynamicModel && userExplicitlySelectedDefaultModel && previousModel != nil {
+                } else if !omittedDynamicModel && userExplicitlySelectedDefaultModel && previousModel != nil {
                     requestedModel = activeCatalog.current
                 } else {
                     requestedModel = nil
@@ -7880,7 +7894,7 @@ private struct AgentComposer: View {
                         && modelSelectionVersion == submittedSelectionVersion
                         && chosenModel == submittedChosenModel
                         && effort == submittedEffort
-                    if staleDynamicModel && selectionUnchanged {
+                    if confirmedUnavailableDynamicModel && selectionUnchanged {
                         chosenModel = ""
                         chosenModelFromUser = false
                         userExplicitlySelectedDefaultModel = false
@@ -7895,13 +7909,13 @@ private struct AgentComposer: View {
                     if continued.pendingHandoff != true {
                         if let requestedModel {
                             AgentDrafts.appliedModels[targetKey] = requestedModel
-                        } else if staleDynamicModel && selectionUnchanged {
+                        } else if confirmedUnavailableDynamicModel && selectionUnchanged {
                             AgentDrafts.appliedModels[submittedKey] = nil
                             AgentDrafts.appliedModels[targetKey] = nil
                         }
                         if let level {
                             AgentDrafts.appliedEfforts[targetKey] = level
-                        } else if staleDynamicModel && selectionUnchanged {
+                        } else if confirmedUnavailableDynamicModel && selectionUnchanged {
                             AgentDrafts.appliedEfforts[submittedKey] = nil
                             AgentDrafts.appliedEfforts[targetKey] = nil
                         }
@@ -7910,27 +7924,8 @@ private struct AgentComposer: View {
                             userExplicitlySelectedDefaultModel = false
                         }
                     }
-                } else if staleDynamicModel {
-                    let selectionUnchanged = session.key == submittedKey
-                        && modelSelectionVersion == submittedSelectionVersion
-                        && chosenModel == submittedChosenModel
-                        && effort == submittedEffort
-                    if selectionUnchanged {
-                        chosenModel = ""
-                        chosenModelFromUser = false
-                        userExplicitlySelectedDefaultModel = false
-                        AgentDrafts.models[submittedKey] = nil
-                        AgentDrafts.models[targetKey] = nil
-                        AgentDrafts.appliedModels[submittedKey] = nil
-                        AgentDrafts.appliedModels[targetKey] = nil
-                        if level == nil {
-                            effort = nil
-                            AgentDrafts.efforts[submittedKey] = nil
-                            AgentDrafts.efforts[targetKey] = nil
-                            AgentDrafts.appliedEfforts[submittedKey] = nil
-                            AgentDrafts.appliedEfforts[targetKey] = nil
-                        }
-                    }
+                } else if confirmedUnavailableDynamicModel {
+                    deferredUnavailableCleanup = (submittedKey, submittedSelectionVersion, submittedChosenModel, submittedEffort, level == nil)
                 }
             }
             if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.compactBlocksMessages(targetKey) {
@@ -8016,6 +8011,28 @@ private struct AgentComposer: View {
                 }
             }
             pendingSendRetry = nil
+            if let cleanup = deferredUnavailableCleanup {
+                let selectionUnchanged = session.key == cleanup.submittedKey
+                    && modelSelectionVersion == cleanup.version
+                    && chosenModel == cleanup.chosenModel
+                    && effort == cleanup.effort
+                if selectionUnchanged {
+                    chosenModel = ""
+                    chosenModelFromUser = false
+                    userExplicitlySelectedDefaultModel = false
+                    AgentDrafts.models[cleanup.submittedKey] = nil
+                    AgentDrafts.models[targetKey] = nil
+                    AgentDrafts.appliedModels[cleanup.submittedKey] = nil
+                    AgentDrafts.appliedModels[targetKey] = nil
+                    if cleanup.clearEffort {
+                        effort = nil
+                        AgentDrafts.efforts[cleanup.submittedKey] = nil
+                        AgentDrafts.efforts[targetKey] = nil
+                        AgentDrafts.appliedEfforts[cleanup.submittedKey] = nil
+                        AgentDrafts.appliedEfforts[targetKey] = nil
+                    }
+                }
+            }
             // Clear only the accepted draft/attachments/cards so any new typing while sending stays intact.
             let sourceKey = session.key
             let remainingDraft = draft == rawDraft ? "" : draft
