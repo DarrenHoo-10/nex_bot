@@ -1139,6 +1139,10 @@ internal class AndroidWorkspace(
                             }
                             reply(generation, id, JSONObject().put("error", "会话已刷新"), port)
                             return@launch
+                        } else {
+                            val err = repository.state.value.error ?: "本地登录状态清除失败，请重试"
+                            reply(generation, id, JSONObject().put("error", err), port)
+                            return@launch
                         }
                     }
                     "copy" -> {

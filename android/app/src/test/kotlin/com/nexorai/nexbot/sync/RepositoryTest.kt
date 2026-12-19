@@ -948,6 +948,8 @@ class RepositoryTest {
     @Test
     fun `delayed workspaceCoreId save after logout or forgetWorkspace never writes back old token`() = runBlocking {
         for (useForget in listOf(false, true)) {
+            // Use an isolated store per iteration so iteration 1's bumped storageEpoch never invalidates iteration 2.
+            store = FakeStore()
             val persist = HoldablePersistDispatcher()
             val logoutSeen = CountDownLatch(1)
             store.saved = StoredConnection(
@@ -957,6 +959,7 @@ class RepositoryTest {
                 token = "token-old",
                 sessionId = "s1",
                 expiresAt = System.currentTimeMillis() + 3_600_000,
+                storageEpoch = store.webStorageEpoch(),
             )
             fixture.onRequest = { request ->
                 val path = request.path.orEmpty()
@@ -2098,6 +2101,238 @@ class RepositoryTest {
             assertTrue("Bearer token-rotated" in logoutAuthHeaders)
             assertFalse(repo.isLogoutInFlight("s1"))
             logoutJob.cancel()
+        } finally {
+            releaseRefresh.countDown()
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `failed atomic commit reports false on forget and logout, surfaces error, and recovers on retry`() = runBlocking {
+        val initialConnection = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000,
+        )
+        store.saved = initialConnection
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            when {
+                path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                path.startsWith("/api/session") -> json(resumeBody())
+                path.startsWith("/api/state") -> json(stateBody())
+                path.startsWith("/api/auth/logout") || path.startsWith("/api/client/logout") -> json("""{"ok":true}""")
+                path.startsWith("/api/client/identity") -> json(identityBody())
+                path.startsWith("/api/auth/start") -> json("""{"transactionId":"tx-c","bindingToken":"bind-c","stepId":"step-c","challenge":"password","expiresAt":0}""")
+                path.startsWith("/api/auth/respond") -> json("""{"token":"token-new","sessionId":"s2","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"protocol":"native-v1","version":1}""")
+                else -> null
+            }
+        }
+        val repo1 = repository(onClearWorkspaceData = { _, _ -> true })
+        var repo2: Repository? = null
+        try {
+            repo1.start()
+            await(repo1) { it.phase == Repository.Phase.Ready }
+
+            // Simulate atomic SharedPreferences.Editor.commit() failure during forgetWorkspace.
+            store.failClearCommit = true
+            val forgot = repo1.forgetWorkspace(
+                expectedSessionId = "s1",
+                expectedStorageEpoch = initialConnection.storageEpoch,
+            )
+            assertFalse(forgot)
+            assertEquals(Repository.Phase.Login, repo1.state.value.phase)
+            assertEquals("本地登录状态清除失败，请重试", repo1.state.value.error)
+            assertNotNull(store.saved)
+
+            // Premature process restart before retry succeeds still sees the uncommitted credential on disk.
+            repo1.close()
+            repo2 = repository(onClearWorkspaceData = { _, _ -> true })
+            repo2.start()
+            await(repo2) { it.phase == Repository.Phase.Ready }
+            assertEquals("token-old", repo2.state.value.connection?.token)
+
+            // Failed atomic commit on logoutAndAwait also reports false and surfaces error until retry succeeds.
+            val loggedOut = repo2.logoutAndAwait()
+            assertFalse(loggedOut)
+            assertEquals(Repository.Phase.Login, repo2.state.value.phase)
+            assertEquals("本地登录状态清除失败，请重试", repo2.state.value.error)
+            assertNotNull(store.saved)
+
+            store.failClearCommit = false
+            repo2.retry()
+            await(repo2) { it.phase == Repository.Phase.Login && it.error == null }
+            assertNull(store.saved)
+            assertTrue(store.loadPendingCleanupNamespaces().isEmpty())
+
+            repo2.login(origin(), "owner@example.test", "secret")
+            val ready = await(repo2) { it.phase == Repository.Phase.Ready }
+            assertEquals("token-new", ready.connection?.token)
+            assertEquals("token-new", store.saved?.token)
+        } finally {
+            store.failClearCommit = false
+            fixture.onRequest = null
+            repo1.close()
+            repo2?.close()
+        }
+    }
+
+    @Test
+    fun `failed explicit logout or delete restores paused native and bridge streams when session stays Ready`() = runBlocking {
+        val baseNow = System.currentTimeMillis()
+        val clockNow = AtomicLong(baseNow)
+        val initialExpiry = baseNow + 60 * 60_000L
+        val refreshedExpiry = baseNow + 180 * 60_000L
+        val oldNativeStreamConnected = CountDownLatch(1)
+        val rotatedNativeStreamConnected = CountDownLatch(1)
+        val refreshEntered = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        val beforeRefreshHook = CountDownLatch(1)
+        val afterRefreshHook = CountDownLatch(1)
+        val refreshReleasedOk = AtomicBoolean(false)
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            workspaceCoreId = "ws-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = initialExpiry,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            val auth = request.getHeader("Authorization").orEmpty()
+            when {
+                path.startsWith("/api/session") -> json("""{"authenticated":true,"protocol":"native-v1","sessionId":"s1","coreId":"core-1","expiresAt":$initialExpiry}""")
+                path.startsWith("/api/state") -> json(stateBody(coreId = "ws-1"))
+                path.startsWith("/api/events") && auth == "Bearer token-old" -> {
+                    oldNativeStreamConnected.countDown()
+                    MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                }
+                path.startsWith("/api/events") && auth == "Bearer token-rotated" -> {
+                    rotatedNativeStreamConnected.countDown()
+                    MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                }
+                path.startsWith("/api/auth/refresh") -> {
+                    refreshEntered.countDown()
+                    refreshReleasedOk.set(releaseRefresh.await(5, TimeUnit.SECONDS))
+                    json("""{"token":"token-rotated","sessionId":"s1","coreId":"core-1","expiresAt":$refreshedExpiry,"protocol":"native-v1","version":1}""")
+                }
+                else -> null
+            }
+        }
+        val repo = repository(clock = { clockNow.get() }, tickMs = 20)
+        val unregisterHooks = repo.registerBridgeStreamHooks(
+            onBeforeRefresh = { beforeRefreshHook.countDown() },
+            onAfterRefresh = { afterRefreshHook.countDown() },
+        )
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Ready && it.connected }
+            assertTrue(oldNativeStreamConnected.await(5, TimeUnit.SECONDS))
+
+            // Start refresh so native & bridge streams are paused, then enter explicit logout/delete barrier.
+            clockNow.set(baseNow + 55 * 60_000L)
+            assertTrue(beforeRefreshHook.await(5, TimeUnit.SECONDS))
+            assertTrue(refreshEntered.await(5, TimeUnit.SECONDS))
+
+            val rejected = CompletableDeferred<Boolean>()
+            val deleteAttempt = scope.launch {
+                val failed = runCatching {
+                    repo.withExplicitLogoutBarrier("s1") {
+                        // Simulate server rejecting delete (e.g. primary owner 403) while session stays Ready.
+                        throw CoreException(403, "主管理员不支持自助注销")
+                    }
+                }.isFailure
+                rejected.complete(failed)
+            }
+            withTimeout(5_000) { while (!repo.isLogoutInFlight("s1")) delay(10) }
+
+            // Refresh completes while logout barrier is active (deferring stream resume), then barrier fails with 403.
+            releaseRefresh.countDown()
+            assertTrue(withTimeout(5_000) { rejected.await() })
+            assertFalse(repo.isLogoutInFlight("s1"))
+
+            // Both bridge and native streams must resume automatically for the still-Ready rotated session.
+            assertTrue(afterRefreshHook.await(5, TimeUnit.SECONDS))
+            assertTrue(rotatedNativeStreamConnected.await(5, TimeUnit.SECONDS))
+            assertTrue(refreshReleasedOk.get())
+            assertEquals(Repository.Phase.Ready, repo.state.value.phase)
+            assertEquals("token-rotated", repo.state.value.connection?.token)
+            deleteAttempt.cancel()
+        } finally {
+            unregisterHooks()
+            releaseRefresh.countDown()
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `standalone Repository logout awaits in-flight token refresh and revokes rotated token on server`() = runBlocking {
+        val baseNow = System.currentTimeMillis()
+        val clockNow = AtomicLong(baseNow)
+        val initialExpiry = baseNow + 60 * 60_000L
+        val refreshedExpiry = baseNow + 180 * 60_000L
+        val refreshEntered = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        val rotatedLogoutSeen = CountDownLatch(1)
+        val refreshReleasedOk = AtomicBoolean(false)
+        val logoutAuthHeaders = Collections.synchronizedList(mutableListOf<String>())
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            workspaceCoreId = "ws-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = initialExpiry,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            val auth = request.getHeader("Authorization").orEmpty()
+            when {
+                path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                path.startsWith("/api/session") -> json("""{"authenticated":true,"protocol":"native-v1","sessionId":"s1","coreId":"core-1","expiresAt":$initialExpiry}""")
+                path.startsWith("/api/state") -> json(stateBody(coreId = "ws-1"))
+                path.startsWith("/api/auth/refresh") -> {
+                    refreshEntered.countDown()
+                    refreshReleasedOk.set(releaseRefresh.await(5, TimeUnit.SECONDS))
+                    json("""{"token":"token-rotated","sessionId":"s1","coreId":"core-1","expiresAt":$refreshedExpiry,"protocol":"native-v1","version":1}""")
+                }
+                path.startsWith("/api/auth/logout") || path.startsWith("/api/client/logout") -> {
+                    logoutAuthHeaders.add(auth)
+                    if (auth == "Bearer token-rotated") rotatedLogoutSeen.countDown()
+                    json("""{"ok":true}""")
+                }
+                else -> null
+            }
+        }
+        val repo = repository(clock = { clockNow.get() }, tickMs = 20)
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Ready && it.connected }
+
+            clockNow.set(baseNow + 55 * 60_000L)
+            assertTrue(refreshEntered.await(5, TimeUnit.SECONDS))
+
+            // Standalone logout enters the shared barrier, waits for the real refresh to finish,
+            // revokes the newly rotated token on Core, and only then clears local state.
+            repo.logout()
+            assertTrue(repo.isLogoutInFlight("s1"))
+            assertEquals(Repository.Phase.Ready, repo.state.value.phase)
+
+            releaseRefresh.countDown()
+            assertTrue(rotatedLogoutSeen.await(5, TimeUnit.SECONDS))
+            await(repo) { it.phase == Repository.Phase.Login }
+            assertTrue(refreshReleasedOk.get())
+            assertTrue("Bearer token-rotated" in logoutAuthHeaders)
+            assertNull(store.saved)
+            assertFalse(repo.isLogoutInFlight("s1"))
         } finally {
             releaseRefresh.countDown()
             fixture.onRequest = null

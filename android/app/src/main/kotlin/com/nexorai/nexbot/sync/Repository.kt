@@ -100,6 +100,8 @@ class Repository(
 
     internal enum class BridgeInterruptionAction { RECONNECT_IMMEDIATELY, FORWARD_REVOKED, ERROR_BACKOFF, STOP }
 
+    private enum class ExpireOutcome { IGNORED, COMMITTED, PERSIST_FAILED }
+
     private enum class UnauthorizedOutcome { EXPIRED, IGNORED_ROTATED, DEFERRED_TRANSIENT }
 
     data class UiState(
@@ -150,6 +152,7 @@ class Repository(
     @Volatile private var refreshInFlight = false
     private var refreshDeferred: CompletableDeferred<Unit>? = null
     private val logoutBarrierCounts = mutableMapOf<String, Int>()
+    private val streamResumeDeferredByLogout = mutableSetOf<String>()
     @Volatile private var streamGeneration = 0L
     private val _sessionStreamEpoch = MutableStateFlow(0L)
     val sessionStreamEpoch: StateFlow<Long> = _sessionStreamEpoch.asStateFlow()
@@ -169,12 +172,6 @@ class Repository(
         val webOrigins: List<String>,
         val teardown: (suspend () -> Boolean)? = null,
         val pendingStoreCommit: PendingStoreCommit? = null,
-    )
-    private data class LogoutContext(
-        val client: CoreClient?,
-        val sessionKey: String,
-        val initialToken: String,
-        val inFlightRefresh: CompletableDeferred<Unit>?,
     )
     private val cleanupLock = Any()
     private var pendingCleanupJob: Job? = null
@@ -761,45 +758,73 @@ class Repository(
     }
 
     fun logout() {
-        // Block any concurrent refresh from starting, drop local authority immediately,
-        // and revoke on the server using the latest token (including any just-rotated token).
-        val ctx = synchronized(persistenceLock) {
-            val prev = client
+        val (targetClient, targetSessionId, targetStorageEpoch) = synchronized(persistenceLock) {
+            val activeClient = client
             val active = _state.value.connection
-            val sessionKey = active?.sessionId.orEmpty()
-            enterLogoutBarrierLocked(sessionKey)
-            val initialToken = prev?.token ?: active?.token.orEmpty()
-            val deferred = if (refreshInFlight) refreshDeferred else null
-            LogoutContext(prev, sessionKey, initialToken, deferred)
-        }
-        var launched = false
-        try {
-            expire(connection = null, message = null, clearAccount = true)
-            val previous = ctx.client
-            if (previous != null) {
-                launched = true
-                scope.launch {
-                    try {
-                        ctx.inFlightRefresh?.await()
-                        val tokenBeforeCall = previous.token.orEmpty()
-                        runCatching { previous.logout() }
-                        val tokenAfterCall = previous.token.orEmpty()
-                        if (tokenAfterCall.isNotBlank() &&
-                            tokenAfterCall != tokenBeforeCall &&
-                            tokenAfterCall != ctx.initialToken
-                        ) {
-                            runCatching { previous.logout() }
-                        }
-                    } finally {
-                        synchronized(persistenceLock) { exitLogoutBarrierLocked(ctx.sessionKey) }
-                    }
-                }
+            if (activeClient != null && active != null && active.sessionId.isNotEmpty()) {
+                enterLogoutBarrierLocked(active.sessionId)
             }
-        } finally {
-            if (!launched) {
-                synchronized(persistenceLock) { exitLogoutBarrierLocked(ctx.sessionKey) }
-            }
+            Triple(activeClient, active?.sessionId, active?.storageEpoch)
         }
+        if (targetClient == null || targetSessionId.isNullOrEmpty()) {
+            expireInternal(connection = null, message = null, clearAccount = true)
+            return
+        }
+        val launched = scope.launch {
+            logoutWithinBarrier(
+                targetClient = targetClient,
+                targetSessionId = targetSessionId,
+                targetStorageEpoch = targetStorageEpoch,
+                barrierAlreadyEntered = true,
+            )
+        }
+        if (launched.isCancelled) {
+            synchronized(persistenceLock) { exitLogoutBarrierLocked(targetSessionId) }
+        }
+    }
+
+    internal suspend fun logoutAndAwait(): Boolean {
+        val (targetClient, targetSessionId, targetStorageEpoch) = synchronized(persistenceLock) {
+            Triple(client, _state.value.connection?.sessionId, _state.value.connection?.storageEpoch)
+        }
+        if (targetClient == null || targetSessionId.isNullOrEmpty()) {
+            return expireInternal(connection = null, message = null, clearAccount = true) == ExpireOutcome.COMMITTED
+        }
+        return logoutWithinBarrier(
+            targetClient = targetClient,
+            targetSessionId = targetSessionId,
+            targetStorageEpoch = targetStorageEpoch,
+            barrierAlreadyEntered = false,
+        )
+    }
+
+    private suspend fun logoutWithinBarrier(
+        targetClient: CoreClient,
+        targetSessionId: String,
+        targetStorageEpoch: Long?,
+        barrierAlreadyEntered: Boolean,
+    ): Boolean = withExplicitLogoutBarrier(
+        expectedSessionId = targetSessionId,
+        barrierAlreadyEntered = barrierAlreadyEntered,
+    ) { entered ->
+        val activeClient = synchronized(persistenceLock) {
+            if (client === targetClient && _state.value.connection?.sessionId == targetSessionId) targetClient else null
+        }
+        if (activeClient != null) {
+            runCatching { activeClient.logout() }
+        }
+        if (entered != null) {
+            revokeIfSessionRotated(entered.sessionId, entered.token)
+        }
+        expireInternal(
+            connection = null,
+            message = null,
+            clearAccount = true,
+            expectedClient = targetClient,
+            expectedSessionId = targetSessionId,
+            expectedStorageEpoch = targetStorageEpoch,
+            fromRefresh = false,
+        ) == ExpireOutcome.COMMITTED
     }
 
     private suspend fun enterReady(expectedClient: CoreClient) {
@@ -995,12 +1020,15 @@ class Repository(
      */
     internal suspend fun <T> withExplicitLogoutBarrier(
         expectedSessionId: String? = null,
+        barrierAlreadyEntered: Boolean = false,
         block: suspend (SessionSnapshot?) -> T,
     ): T {
         val sessionKey = expectedSessionId ?: synchronized(persistenceLock) {
             _state.value.connection?.sessionId.orEmpty()
         }
-        synchronized(persistenceLock) { enterLogoutBarrierLocked(sessionKey) }
+        if (!barrierAlreadyEntered) {
+            synchronized(persistenceLock) { enterLogoutBarrierLocked(sessionKey) }
+        }
         try {
             awaitRefreshIfInFlight()
             val (entered, usedToken) = synchronized(persistenceLock) {
@@ -1032,7 +1060,28 @@ class Repository(
             }
             return result
         } finally {
-            synchronized(persistenceLock) { exitLogoutBarrierLocked(sessionKey) }
+            var shouldRestartStream = false
+            var shouldNotifyBridge = false
+            synchronized(persistenceLock) {
+                exitLogoutBarrierLocked(sessionKey)
+                val barrierCleared = !isLogoutInFlightForLocked(sessionKey)
+                if (barrierCleared) {
+                    val active = _state.value.connection
+                    val sameActiveSession = _state.value.phase == Phase.Ready &&
+                        client != null &&
+                        active != null &&
+                        (sessionKey.isEmpty() || active.sessionId == sessionKey)
+                    val activeSessionId = active?.sessionId.orEmpty()
+                    val wasDeferred = streamResumeDeferredByLogout.remove(activeSessionId) ||
+                        (sessionKey.isNotEmpty() && streamResumeDeferredByLogout.remove(sessionKey))
+                    if (sameActiveSession && (wasDeferred || streamJob?.isActive != true)) {
+                        shouldRestartStream = foreground && streamJob?.isActive != true
+                        shouldNotifyBridge = wasDeferred || shouldRestartStream
+                    }
+                }
+            }
+            if (shouldNotifyBridge) notifyBridgeAfterRefresh()
+            if (shouldRestartStream) startStream()
         }
     }
 
@@ -1116,6 +1165,11 @@ class Repository(
                     false
                 }
                 val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
+                if (completed) {
+                    _state.update {
+                        if (it.phase == Phase.Login && it.error == PERSIST_CLEAR_ERROR) it.copy(error = null) else it
+                    }
+                }
                 val cleanedSet = mergedNamespaces.toSet()
                 synchronized(cleanupLock) {
                     failedCleanupSpec = if (completed) {
@@ -1197,6 +1251,11 @@ class Repository(
                     false
                 }
                 val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
+                if (completed) {
+                    _state.update {
+                        if (it.phase == Phase.Login && it.error == PERSIST_CLEAR_ERROR) it.copy(error = null) else it
+                    }
+                }
                 val cleanedSet = retrySpec.namespaces.toSet()
                 synchronized(cleanupLock) {
                     failedCleanupSpec = if (completed) {
@@ -1280,7 +1339,35 @@ class Repository(
         expectedStreamGeneration: Long? = null,
         expectedStartingConnection: StoredConnection? = null,
         fromRefresh: Boolean = false,
-    ): Boolean {
+    ): Boolean = expireInternal(
+        connection = connection,
+        message = message,
+        endedForCleanup = endedForCleanup,
+        clearAccount = clearAccount,
+        expectedClient = expectedClient,
+        expectedSessionId = expectedSessionId,
+        expectedToken = expectedToken,
+        expectedGeneration = expectedGeneration,
+        expectedStorageEpoch = expectedStorageEpoch,
+        expectedStreamGeneration = expectedStreamGeneration,
+        expectedStartingConnection = expectedStartingConnection,
+        fromRefresh = fromRefresh,
+    ) == ExpireOutcome.COMMITTED
+
+    private fun expireInternal(
+        connection: StoredConnection?,
+        message: String?,
+        endedForCleanup: StoredConnection? = null,
+        clearAccount: Boolean = false,
+        expectedClient: CoreClient? = null,
+        expectedSessionId: String? = null,
+        expectedToken: String? = null,
+        expectedGeneration: Long? = null,
+        expectedStorageEpoch: Long? = null,
+        expectedStreamGeneration: Long? = null,
+        expectedStartingConnection: StoredConnection? = null,
+        fromRefresh: Boolean = false,
+    ): ExpireOutcome {
         var ignored = false
         var deferredToComplete: CompletableDeferred<Unit>? = null
         var nextStreamEpoch = 0L
@@ -1316,6 +1403,7 @@ class Repository(
             nextStreamEpoch = ++streamGeneration
             refreshInFlight = false
             deferredToComplete = refreshDeferred.also { refreshDeferred = null }
+            streamResumeDeferredByLogout.clear()
             workspaceStorageGeneration.incrementAndGet()
             // Atomically record pending cleanup namespaces, bump webStorageEpoch, and remove stored
             // credentials in a single SharedPreferences.Editor.commit() before publishing Phase.Login.
@@ -1325,12 +1413,18 @@ class Repository(
             }
             client = null
             val sanitized = if (clearAccount) clearedConnection(target) else (connection ?: active)?.copy(token = "", sessionId = "")
-            _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
+            val persistError = if (committed) null else PERSIST_CLEAR_ERROR
+            _state.value = UiState(
+                phase = Phase.Login,
+                connection = sanitized,
+                notice = message,
+                error = persistError,
+            )
             mergedPending.toList()
         }
         if (ignored) {
             onStaleExpireIgnored()
-            return false
+            return ExpireOutcome.IGNORED
         }
         _sessionStreamEpoch.update { maxOf(it, nextStreamEpoch) }
         deferredToComplete?.complete(Unit)
@@ -1344,7 +1438,7 @@ class Repository(
         scheduleWorkspaceCleanup(cleanupNamespaces, failedStoreCommit = failedStoreCommit)
         onSessionEnd()
         stopLive()
-        return true
+        return if (failedStoreCommit == null) ExpireOutcome.COMMITTED else ExpireOutcome.PERSIST_FAILED
     }
 
     private suspend fun handleUnauthorized(
@@ -1371,7 +1465,7 @@ class Repository(
                 UnauthorizedOutcome.IGNORED_ROTATED
             }
         }
-        val expired = expire(
+        val outcome = expireInternal(
             connection = owner.connection,
             message = "登录已过期，请重新登录",
             expectedClient = owner.client,
@@ -1381,7 +1475,7 @@ class Repository(
             expectedStreamGeneration = expectedStreamGeneration,
             fromRefresh = false,
         )
-        if (expired) return UnauthorizedOutcome.EXPIRED
+        if (outcome != ExpireOutcome.IGNORED) return UnauthorizedOutcome.EXPIRED
         val refreshNowInFlight = synchronized(persistenceLock) { refreshInFlight }
         if (refreshNowInFlight) {
             awaitRefreshIfInFlight()
@@ -1652,11 +1746,18 @@ class Repository(
     }
 
     fun retry() {
-        if (_state.value.phase == Phase.Starting) {
-            bootstrapWake.trySend(Unit)
-            return
+        when (_state.value.phase) {
+            Phase.Starting -> bootstrapWake.trySend(Unit)
+            Phase.Login -> scope.launch {
+                val cleaned = ensureWorkspaceCleanupComplete()
+                _state.update {
+                    if (it.phase == Phase.Login) {
+                        it.copy(error = if (cleaned) null else PERSIST_CLEAR_ERROR)
+                    } else it
+                }
+            }
+            Phase.Ready -> requestReload(forceSnapshot = true, immediate = true)
         }
-        requestReload(forceSnapshot = true, immediate = true)
     }
 
     fun setForeground(value: Boolean) {
@@ -2444,6 +2545,9 @@ class Repository(
                         if (client === refreshing) {
                             val stillReady = _state.value.phase == Phase.Ready
                             val loggingOut = isLogoutInFlightForLocked(connection.sessionId)
+                            if (stillReady && loggingOut) {
+                                streamResumeDeferredByLogout.add(connection.sessionId)
+                            }
                             shouldRestartStream = !loggingOut && foreground && stillReady && streamJob?.isActive != true
                             shouldNotifyBridge = !loggingOut && stillReady
                             if (stillReady) afterEpoch = ++streamGeneration
@@ -2491,6 +2595,7 @@ class Repository(
         lastStreamFrameAt = null
         val (refreshToCancel, deferredToComplete) = synchronized(persistenceLock) {
             refreshInFlight = false
+            streamResumeDeferredByLogout.clear()
             val job = refreshJob.also { refreshJob = null }
             val deferred = refreshDeferred.also { refreshDeferred = null }
             job to deferred
@@ -2506,6 +2611,7 @@ class Repository(
         /** Used when Core does not say how long to wait before texting another code. */
         const val DEFAULT_RESEND_SECONDS = 60
         const val CHOICE_EXPIRED = "验证已过期，请重新登录"
+        const val PERSIST_CLEAR_ERROR = "本地登录状态清除失败，请重试"
 
         /** The longest a browser login is polled when Core's expiry looks wrong (clock skew, missing). */
         const val BROWSER_LOGIN_MAX_MS = 15 * 60_000L
