@@ -248,7 +248,7 @@ struct AgentSessionsView: View {
                     .id(model.launchedFrom[current] ?? current)
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
-            .toolbar(.visible, for: .navigationBar)
+            // The detail controls its own navigation bar, including the execution page.
             // Both the root and its workers are pushed outside the phone's Route stack.
             .toolbar(.hidden, for: .tabBar)
         }

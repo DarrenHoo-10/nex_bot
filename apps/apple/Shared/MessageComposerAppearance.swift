@@ -842,19 +842,20 @@ final class ComposerUITextView: UITextView {
 #endif
 
 extension View {
-    func messageComposerSurface(focused: Bool, dictation: DictationController) -> some View {
-        modifier(MessageComposerSurface(focused: focused, dictation: dictation))
+    func messageComposerSurface(focused: Bool, dictation: DictationController, flat: Bool = false) -> some View {
+        modifier(MessageComposerSurface(focused: focused, flat: flat, dictation: dictation))
     }
 }
 
 private struct MessageComposerSurface: ViewModifier {
     let focused: Bool
+    let flat: Bool
     @ObservedObject var dictation: DictationController
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         #if os(iOS)
-        let radius = ToneRadius.xl
+        let radius: CGFloat = flat ? 19 : ToneRadius.xl
         #else
         let radius: CGFloat = 18
         #endif
@@ -867,8 +868,8 @@ private struct MessageComposerSurface: ViewModifier {
                     .allowsHitTesting(false)
             )
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: radius)
-            .shadow(color: Theme.shadowInk.opacity(dark ? 0.44 : 0.06), radius: dark ? 14 : 10, y: dark ? 6 : 4)
-            .shadow(color: Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
+            .shadow(color: flat ? .clear : Theme.shadowInk.opacity(dark ? 0.44 : 0.06), radius: dark ? 14 : 10, y: dark ? 6 : 4)
+            .shadow(color: flat ? .clear : Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
     }
 }
 
@@ -982,7 +983,7 @@ struct ComposerContextIndicator: View {
             }
         }
         .padding(.horizontal, fraction == nil ? 0 : 8)
-        .frame(minWidth: 32, height: 32)
+        .frame(minWidth: 32).frame(height: 32)
         .background(open ? Theme.nexAgentSoft : (hovering ? Theme.wash : .clear), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         #if os(macOS)
         .onHover { hovering = $0 }

@@ -1890,7 +1890,7 @@ struct AgentSessionDetail: View {
             defer {
                 AgentSendStore.shared.releaseSendLock(lockToken, sourceState: activeState, targetKey: targetKey)
             }
-            func refreshPendingBaselineIfRekeyed(_ nextKey: CliSessionKey) {
+            @MainActor func refreshPendingBaselineIfRekeyed(_ nextKey: CliSessionKey) {
                 guard !sendDispatched, nextKey != baselineKey else { return }
                 baselineKey = nextKey
                 let nextTranscript = model.transcript(nextKey)
@@ -1910,7 +1910,7 @@ struct AgentSessionDetail: View {
                     live.pending[idx].priorUnfinishedTurnUserID = nextUnfinished
                 }
             }
-            func isLapsedAlive(for checkKey: CliSessionKey? = nil) -> Bool {
+            @MainActor func isLapsedAlive(for checkKey: CliSessionKey? = nil) -> Bool {
                 let live = AgentSendStore.shared.resolveLiveState(activeState)
                 activeState = live
                 guard AgentSendStore.shared.isValid(live, expectedEpoch: capturedEpoch),
@@ -2000,6 +2000,9 @@ struct AgentSessionDetail: View {
                     .background(Theme.nexAgentCanvas)
             }
         }
+        #if os(iOS)
+        .toolbar(AgentSessionLayout.isPhone && session != nil && executionTarget == nil ? .hidden : .visible, for: .navigationBar)
+        #endif
         .onAppear {
             detailVisible = true
             mountState.mounted = true
@@ -2165,7 +2168,39 @@ struct AgentSessionDetail: View {
     }
 
     #if os(iOS)
-    @ViewBuilder private func phoneTitle(_ session: CliSession) -> some View {
+    private func phoneHeader(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool) -> some View {
+        let activeRun = teamRuns.first { $0.status.isLive }
+        let hasHistory = teamRuns.contains { !$0.visibleWorkers.isEmpty }
+        let teamLabel: String? = activeRun != nil ? "协作" : (hasHistory ? "协作记录" : nil)
+        return AgentPhoneSessionHeader(
+            title: model.displayTitle(for: session),
+            status: Self.headerStatus(session, launch: launch)?.text,
+            terminalVisible: attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal,
+            terminalAvailable: attach || (session.online && canMaterializeTerminal(session)),
+            teamLabel: teamLabel, teamOpen: teamPanelOpen, workspaceOpen: sessionInfoOpen,
+            openSessions: {
+                sessionInfoOpen = false
+                teamPanelOpen = false
+                projectSessionsOpen = true
+            },
+            selectTerminal: { terminal in
+                sessionInfoOpen = false
+                teamPanelOpen = false
+                if terminal { openTerminalOrMaterialize(session, attach: attach) }
+                else { sidePaneOpen = false }
+            },
+            toggleTeam: {
+                sessionInfoOpen = false
+                teamPanelOpen.toggle()
+            },
+            toggleWorkspace: {
+                teamPanelOpen = false
+                sessionInfoOpen.toggle()
+            }
+        )
+    }
+
+    @ViewBuilder private func compactPadTitle(_ session: CliSession) -> some View {
         if let phoneNavigation, !phoneNavigation.regularWidth {
             HStack(spacing: 0) {
                 Button { phoneNavigation.selectTab(.bot) } label: {
@@ -2225,6 +2260,12 @@ struct AgentSessionDetail: View {
             .padding(24).foregroundStyle(Theme.ink)
         }
         .modifier(PhoneWorkspaceSheet())
+    }
+
+    private func performPendingPhoneAction() {
+        let action = pendingPhoneAction
+        pendingPhoneAction = nil
+        action?()
     }
 
     private func actionRow(_ title: String, _ icon: String, perform: @escaping () -> Void) -> some View {
@@ -2391,6 +2432,7 @@ struct AgentSessionDetail: View {
 
     private func content(_ session: CliSession) -> some View {
         let attach = CliSessions.canAttach(session)
+        let phoneTerminal = AgentSessionLayout.isPhone && attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal
         let launch = self.launch
         let launchFailure: String? = {
             guard let launch, case .failed(let reason) = launch.phase else { return nil }
@@ -2677,27 +2719,9 @@ struct AgentSessionDetail: View {
                 } : nil
             )
 
-            if sessionInfoOpen {
-                floatingWorkspaceLayer(compact: !usesSidePane) {
-                    AgentSessionInfoCard(
-                        model: model,
-                        session: session,
-                        canOpenTerminal: attach || canMaterializeTerminal(session),
-                        onOpenTerminal: {
-                            sessionInfoOpen = false
-                            openTerminalOrMaterialize(session, attach: attach)
-                        },
-                        onAfterOpenFile: { sessionInfoOpen = false }
-                    )
-                }
+            if !phoneTerminal {
+                sessionPanels(session, teamRuns: teamRuns, attach: attach)
             }
-            #if os(iOS)
-            if !usesSidePane && teamPanelOpen {
-                floatingWorkspaceLayer(compact: true) {
-                    teamPanel(teamRuns, embedded: true)
-                }
-            }
-            #endif
             }
             // The iPhone file sheet must outlive the floating card that opened it.
             .agentFileLinks(model: model, key: key)
@@ -2760,7 +2784,12 @@ struct AgentSessionDetail: View {
             if regular {
                 sidePaneLayout(conversationColumn, session: session, attach: attach, visible: sidePaneVisible)
             } else {
-                phoneLayout(conversationColumn, session: session, attach: attach)
+                VStack(spacing: 0) {
+                    if AgentSessionLayout.isPhone && !pagedExecution {
+                        phoneHeader(session, teamRuns: teamRuns, attach: attach)
+                    }
+                    phoneLayout(conversationColumn, session: session, attach: attach, teamRuns: teamRuns)
+                }
             }
         }
         .navigationTitle(pagedExecution ? "执行详情" : model.displayTitle(for: session))
@@ -2771,18 +2800,21 @@ struct AgentSessionDetail: View {
             // a file panel has no iPhone form; the workspace and pasted text fall back to their sheets
             if size != .regular && sidePaneMode == .file { sidePaneOpen = false; paneFile = nil; paneFileReturn = nil }
         }
-        .toolbar { sessionToolbar(session, teamRuns: teamRuns, sideCount: sideCount, launch: launch, regular: regular, pagedExecution: pagedExecution) }
-        .sheet(isPresented: $projectSessionsOpen) {
-            ProjectSessionPicker(model: model, current: session) { target in
+        .toolbar {
+            if !AgentSessionLayout.isPhone || pagedExecution {
+                sessionToolbar(session, teamRuns: teamRuns, sideCount: sideCount, launch: launch, regular: regular, pagedExecution: pagedExecution)
+            }
+        }
+        .sheet(isPresented: $projectSessionsOpen, onDismiss: performPendingPhoneAction) {
+            ProjectSessionPicker(model: model, current: session, handoff: AgentSessionLayout.isPhone && !workspace.bots.isEmpty ? {
+                pendingPhoneAction = { forking = true }
+                projectSessionsOpen = false
+            } : nil) { target in
                 projectSessionsOpen = false
                 if target != key { onKeyChange(target) }
             }
         }
-        .sheet(isPresented: $phoneActionsOpen, onDismiss: {
-            let action = pendingPhoneAction
-            pendingPhoneAction = nil
-            action?()
-        }) {
+        .sheet(isPresented: $phoneActionsOpen, onDismiss: performPendingPhoneAction) {
             phoneActions(session, hasTeam: teamRuns.contains { $0.status.isLive || !$0.visibleWorkers.isEmpty })
         }
         .sheet(item: Binding(get: { regular ? nil : previewingPastedCard }, set: { previewingPastedCard = $0 })) { card in
@@ -2847,7 +2879,7 @@ struct AgentSessionDetail: View {
                             .foregroundStyle(Theme.muted).lineLimit(1)
                     }.frame(maxWidth: 192)
                 } else {
-                    phoneTitle(session)
+                    compactPadTitle(session)
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -2933,6 +2965,30 @@ struct AgentSessionDetail: View {
     }
     #endif
 
+    @ViewBuilder private func sessionPanels(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool) -> some View {
+        if sessionInfoOpen {
+            floatingWorkspaceLayer(compact: !usesSidePane) {
+                AgentSessionInfoCard(
+                    model: model,
+                    session: session,
+                    canOpenTerminal: attach || canMaterializeTerminal(session),
+                    onOpenTerminal: {
+                        sessionInfoOpen = false
+                        openTerminalOrMaterialize(session, attach: attach)
+                    },
+                    onAfterOpenFile: { sessionInfoOpen = false }
+                )
+            }
+        }
+        #if os(iOS)
+        if !usesSidePane && teamPanelOpen {
+            floatingWorkspaceLayer(compact: true) {
+                teamPanel(teamRuns, embedded: true)
+            }
+        }
+        #endif
+    }
+
     /// Top-right floating workspace/team overlay matching Android & Web `.na-workspace-layer`.
     private func floatingWorkspaceLayer<Card: View>(compact: Bool, @ViewBuilder card: @escaping () -> Card) -> some View {
         let topInset: CGFloat = compact ? 8 : 12
@@ -2994,8 +3050,10 @@ struct AgentSessionDetail: View {
     }
 
     /// iPhone: execution details as their own page and the terminal full screen, both kept over the mounted chat.
-    private func phoneLayout<Conversation: View>(_ conversation: Conversation, session: CliSession, attach: Bool) -> some View {
+    private func phoneLayout<Conversation: View>(_ conversation: Conversation, session: CliSession, attach: Bool,
+                                                 teamRuns: [CliTeamRunView]) -> some View {
         let terminalVisible = attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal
+        let terminalInteractive = terminalVisible && !(AgentSessionLayout.isPhone && (sessionInfoOpen || teamPanelOpen))
         return ZStack {
             conversation
                 // Keep the chat, its scroll position, and its single live subscription mounted
@@ -3013,11 +3071,17 @@ struct AgentSessionDetail: View {
 
             // Switch the surface, never the PTY. A hidden terminal receives no input.
             if attach && terminalMounted {
-                AgentTerminalPane(model: model, key: key, isVisible: terminalVisible, onClose: { sidePaneOpen = false })
+                AgentTerminalPane(model: model, key: key, isVisible: terminalInteractive, onClose: { sidePaneOpen = false })
                     .background(Theme.nexAgentCanvas)
                     .opacity(terminalVisible ? 1 : 0)
-                    .allowsHitTesting(terminalVisible)
-                    .accessibilityHidden(!terminalVisible)
+                    .allowsHitTesting(terminalInteractive)
+                    .accessibilityHidden(!terminalInteractive)
+                    .overlay {
+                        if AgentSessionLayout.isPhone && terminalVisible {
+                            sessionPanels(session, teamRuns: teamRuns, attach: attach)
+                        }
+                    }
+                    .agentFileLinks(model: model, key: key)
             }
         }
     }
@@ -3305,6 +3369,7 @@ struct AgentSessionDetail: View {
 private struct ProjectSessionPicker: View {
     let model: CliAgentsModel
     let current: CliSession
+    let handoff: (() -> Void)?
     let choose: (CliSessionKey) -> Void
 
     private var sessions: [CliSession] {
@@ -3326,6 +3391,12 @@ private struct ProjectSessionPicker: View {
             HStack {
                 Image(systemName: "folder")
                 Text(CliSessions.projectLabel(current)).lineLimit(1).truncationMode(.middle)
+                if let handoff {
+                    Spacer(minLength: 4)
+                    Button("交给助手", action: handoff)
+                        .font(Theme.font(14, weight: .medium))
+                        .chatPress(.button).fixedSize()
+                }
             }
             .font(Theme.font(18, weight: .semibold)).padding(.horizontal, 12).padding(.top, 24)
             PhoneSwitcherList(items: sessions, selected: current.id, prompt: "搜索会话、分支或引擎",
@@ -4545,11 +4616,11 @@ private struct AgentTranscript: View {
     private static let timelineTrailingInset: CGFloat = 10
     private static func trailingPad(hasTimeline: Bool) -> CGFloat { padH }
     #else
-    private static let turnSpacing: CGFloat = 14
+    private static let turnSpacing: CGFloat = AgentSessionLayout.isPhone ? 24 : 14
     private static let padH: CGFloat = 16
-    private static let padV: CGFloat = 12
+    private static let padV: CGFloat = AgentSessionLayout.isPhone ? 18 : 12
     private static let timelineTrailingInset: CGFloat = 2
-    private static func trailingPad(hasTimeline: Bool) -> CGFloat { hasTimeline ? 26 : padH }
+    private static func trailingPad(hasTimeline: Bool) -> CGFloat { hasTimeline ? (AgentSessionLayout.isPhone ? 24 : 26) : padH }
     #endif
 
     var body: some View {
@@ -7887,8 +7958,17 @@ private enum PastedCardAction: Equatable {
 
 private struct AgentComposer: View {
     let client: CoreClient
-    @StateObject private var dictation = DictationController()
+    @StateObject private var dictation = DictationController(waitForFinalBeforeEditing: AgentSessionLayout.isPhone)
+    @State private var dictationFailureID: UUID?
     private var dictating: Bool { dictation.isActive }
+
+    private func dictationFailed(_ message: String) {
+        if AgentSessionLayout.isPhone {
+            dictationFailureID = UUID()
+        } else {
+            setSessionError(message, for: session.key)
+        }
+    }
     let model: CliAgentsModel
     let session: CliSession
     let telemetry: AgentComposerTelemetrySnapshot?
@@ -8472,7 +8552,8 @@ private struct AgentComposer: View {
         #if os(macOS)
         .padding(.horizontal, 18).padding(.top, showCompanions ? 18 : 4).padding(.bottom, 14)
         #else
-        .padding(.horizontal, 16).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
+        .padding(.horizontal, AgentSessionLayout.isPhone ? 9 : 16)
+        .padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
         #endif
     }
 
@@ -9078,6 +9159,9 @@ private struct AgentComposer: View {
                         text: $draft,
                         isFocused: $composerFocused,
                         input: composerInput,
+                        fontSize: AgentSessionLayout.isPhone ? 15 : 14,
+                        lineLimitRange: AgentSessionLayout.isPhone ? 2...6 : 1...6,
+                        minimumHeight: AgentSessionLayout.isPhone ? 54 : 24,
                         onSubmit: {
                             if !dictating && !composerInput.composing { triggerSend() }
                         },
@@ -9091,7 +9175,9 @@ private struct AgentComposer: View {
                             setSessionError(err, for: session.key)
                         }
                     )
-                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .padding(.horizontal, AgentSessionLayout.isPhone ? 18 : 14)
+                        .padding(.top, AgentSessionLayout.isPhone ? 16 : 10)
+                        .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 10)
                         .layoutPriority(1)
                         // typing closes the context card, as a click outside does on Web
                         .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
@@ -9101,10 +9187,11 @@ private struct AgentComposer: View {
                             draft: $draft,
                             focused: composerFocused,
                             disabled: sending || state.hasCompact,
+                            keepPlaceholder: AgentSessionLayout.isPhone,
                             onTapToType: { composerFocused = true },
                             onSend: { triggerSend() },
                             onInsert: markProgrammaticDraftInsert,
-                            onError: { setSessionError($0, for: session.key) }
+                            onError: dictationFailed
                         )
                     #else
                     ChatComposerField(
@@ -9168,7 +9255,7 @@ private struct AgentComposer: View {
                         .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || state.hasCompact,
                                         onSend: { triggerSend() },
-                                        onInsert: markProgrammaticDraftInsert) { setSessionError($0, for: session.key) }
+                                        onInsert: markProgrammaticDraftInsert, onError: dictationFailed)
                             .id(session.key)
                         let showStop = running && !sending && !state.hasPayload
                         let sendMode: ComposerSendButton.Mode = showStop
@@ -9187,15 +9274,39 @@ private struct AgentComposer: View {
                         #endif
                     }
                     #if os(iOS)
-                    .padding(.horizontal, 5).padding(.bottom, 3)
+                    .padding(.horizontal, AgentSessionLayout.isPhone ? 10 : 5)
+                    .padding(.bottom, AgentSessionLayout.isPhone ? 6 : 3)
                     #else
                     .padding(.horizontal, 10).padding(.bottom, 9)
                     #endif
                 }
             }
         }
-        .messageComposerSurface(focused: composerFocused, dictation: dictation)
-        .onChange(of: session.key) { dictation.cancel() }
+        .messageComposerSurface(focused: composerFocused, dictation: dictation, flat: AgentSessionLayout.isPhone)
+        .onChange(of: session.key) {
+            dictation.cancel()
+            dictationFailureID = nil
+        }
+        #if os(iOS)
+        .onChange(of: dictating) { _, active in if active { dictationFailureID = nil } }
+        .overlay(alignment: .top) {
+            if let failure = dictationFailureID {
+                let message = "语音识别失败"
+                Text(message)
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.onInk)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Theme.ink, in: Capsule())
+                    .offset(y: -54)
+                    .allowsHitTesting(false)
+                    .task(id: failure) {
+                        UIAccessibility.post(notification: .announcement, argument: message)
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        if dictationFailureID == failure { dictationFailureID = nil }
+                    }
+            }
+        }
+        #endif
         .overlay(alignment: .topTrailing) {
             if showCompanions {
                 AgentPixelCompanions(running: running, celebrateNonce: celebrateNonce + localCelebrate)
@@ -9458,7 +9569,7 @@ private struct AgentComposer: View {
             if interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
                 Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
             }
-            if interactive && (canSetOnResume || canSetOnSend) {
+            if !AgentSessionLayout.isPhone && interactive && (canSetOnResume || canSetOnSend) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
         }

@@ -143,9 +143,9 @@ struct AgentMessageTimeline: View {
     private static let railWidth: CGFloat = 22
     private static let cardWidth: CGFloat = 240
     #else
-    private static let rowHeight: CGFloat = 16
+    private static let rowHeight: CGFloat = AgentSessionLayout.isPhone ? 14 : 16
     private static let dotSize: CGFloat = 5.5
-    private static let railWidth: CGFloat = 22
+    private static let railWidth: CGFloat = AgentSessionLayout.isPhone ? 20 : 22
     private static let cardWidth: CGFloat = 216
     #endif
 

@@ -803,6 +803,11 @@ struct AgentImageMessage: View {
         return (caption, pairs)
     }
 
+    private var userBubble: UnevenRoundedRectangle {
+        guard AgentSessionLayout.isPhone else { return Bubble.user }
+        return UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, bottomTrailingRadius: 5, topTrailingRadius: 16, style: .continuous)
+    }
+
     var body: some View {
         let (caption, images) = Self.contents(of: text)
         // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
@@ -822,8 +827,8 @@ struct AgentImageMessage: View {
                         AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
                             .equatable()
                             .padding(.horizontal, 15).padding(.vertical, 10)
-                            .background(Theme.nexAgentUserBubble, in: Bubble.user)
-                            .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                            .background(Theme.nexAgentUserBubble, in: userBubble)
+                            .overlay(userBubble.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
                     }
                     if !videos.isEmpty {
                         OutlineFlow(spacing: 6, trailing: true) {
@@ -922,7 +927,7 @@ private struct AgentReplyCaption: View, Equatable {
     let streaming: Bool
 
     var body: some View {
-        MarkdownText(source: caption, fontSize: 14.5, streaming: streaming)
+        MarkdownText(source: caption, fontSize: AgentSessionLayout.isPhone ? 15 : 14.5, streaming: streaming)
     }
 }
 
@@ -970,7 +975,7 @@ private struct AgentUserCaptionView: View, Equatable {
             #else
             Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
                 .font(Theme.font(15))
-                .lineSpacing(4)
+                .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
             #endif
@@ -1053,7 +1058,7 @@ private struct AgentUserInlineText: View {
 
     var body: some View {
         Text(attributed())
-            .lineSpacing(4)
+            .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
             .foregroundStyle(Theme.nexAgentInk)
             .textSelection(.enabled)
     }
