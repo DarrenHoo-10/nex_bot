@@ -1372,6 +1372,7 @@ struct AgentSessionList: View {
         pending: [CliSessionKey: Int],
         flat: [CliSession],
         outline: [CliSessionOutline],
+        hasHierarchy: Bool,
         phoneSplit: PhoneSplitOutline?,
         renderedDevices: [RenderedDevice],
         single: Bool,
@@ -1427,7 +1428,6 @@ struct AgentSessionList: View {
                     }
                     #else
                     let showDev = !single && activeDeviceID == nil
-                    let hasHierarchy = outline.contains { $0.childCount > 0 || $0.depth > 0 }
                     ForEach(outline) { node in
                         // Give the lazy stack one child per node so it can count rows without building their labels.
                         VStack(alignment: .leading, spacing: 0) {
@@ -1572,6 +1572,7 @@ struct AgentSessionList: View {
         let single: Bool
         let flat: [CliSession]
         var outline: [CliSessionOutline] = []
+        var hasHierarchy = false
         var phoneSplit: PhoneSplitOutline? = nil
         let devices: [RenderedDevice]
         let visibleOrder: [CliSessionKey]
@@ -1830,6 +1831,7 @@ struct AgentSessionList: View {
         #if os(iOS)
         result.phoneSplit = phoneSplit
         #else
+        result.hasHierarchy = outline.contains { $0.childCount > 0 || $0.depth > 0 }
         result.visibleAnchors = visibleAnchors
         #endif
         cache.key = input
@@ -1891,7 +1893,7 @@ struct AgentSessionList: View {
                     attentionResult: list.attention,
                     sessionsByKey: list.sessionsByKey,
                     pending: pending,
-                    flat: list.flat, outline: list.outline,
+                    flat: list.flat, outline: list.outline, hasHierarchy: list.hasHierarchy,
                     phoneSplit: list.phoneSplit,
                     renderedDevices: list.devices,
                     single: single,
@@ -2375,15 +2377,6 @@ struct AgentSessionList: View {
         }
     }
 
-    @ViewBuilder
-    private func directoryStack<Content: View>(spacing: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        #if os(iOS)
-        LazyVStack(alignment: .leading, spacing: spacing, content: content)
-        #else
-        VStack(alignment: .leading, spacing: spacing, content: content)
-        #endif
-    }
-
     private typealias TeamActivity = (working: Int, waiting: Int, paused: Bool)
 
     private func teamActivity(
@@ -2402,7 +2395,7 @@ struct AgentSessionList: View {
         let group = rendered.group
         let deviceNodeId = rendered.nodeId
         let hideHeader = true
-        return directoryStack(spacing: 4) {
+        return LazyVStack(alignment: .leading, spacing: 4) {
             if !hideHeader {
                 #if os(iOS)
                 HStack(spacing: 0) {
@@ -2467,7 +2460,7 @@ struct AgentSessionList: View {
                     let dragPayload = "\(group.device.id)\n\(folderId)"
                     let movable = !folder.scratch && query.isEmpty && !archivedMode
                     let dropHere = dropTarget?.id == folderNodeId
-                    directoryStack(spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
                         if dropHere && dropTarget?.after == false {
                             Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                         }

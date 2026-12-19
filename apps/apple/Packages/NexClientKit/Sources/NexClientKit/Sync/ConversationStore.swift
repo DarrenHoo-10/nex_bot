@@ -6,13 +6,17 @@ import Observation
 public final class ConversationStore {
     public let botID: String
     /// Oldest first, strictly increasing `seq`.
-    public private(set) var messages: [AgentMessage] = []
+    public private(set) var messages: [AgentMessage] = [] {
+        didSet { cachedTimeline = nil }
+    }
     public func hideDeletedMessages(_ ids: Set<String>) {
         messages.removeAll { ids.contains($0.id) }
         if let focusedMessageID, ids.contains(focusedMessageID) { self.focusedMessageID = nil }
     }
     /// Compact topic cards (Feishu / forked / private topics) interleaved inline in the main timeline.
-    public private(set) var topics: [FinanceTopic] = []
+    public private(set) var topics: [FinanceTopic] = [] {
+        didSet { cachedTimeline = nil }
+    }
     /// Live partial replies, one per running task.
     public private(set) var streaming: [StreamingText] = [] {
         didSet {
@@ -31,7 +35,9 @@ public final class ConversationStore {
     /// A search hit is being viewed: ``messages`` is the window around that message (up to 40 before, 60 from it), not the
     /// latest page. Older history, read receipts and "back to bottom" are off until ``WorkspaceStore/showLatest(botID:)``
     /// or a sent message ends the view.
-    public internal(set) var focusedMessageID: String?
+    public internal(set) var focusedMessageID: String? {
+        didSet { cachedTimeline = nil }
+    }
     /// Earliest unread message captured when entering this conversation before read receipts advance.
     public private(set) var unreadAnchorID: String?
     /// Earliest unread topic card when the earliest unread item in the merged timeline is a topic.
@@ -81,11 +87,18 @@ public final class ConversationStore {
 
     init(botID: String, workspace: WorkspaceStore) { self.botID = botID; self.workspace = workspace }
 
+    @ObservationIgnored private var cachedTimeline: [ChatTimelineItem]?
+
     /// Main timeline merging regular messages with inline Feishu/private topic cards chronologically
     /// (mirroring `topicTimeline()` in `src/personal/FinanceTopics.tsx`).
     public var timelineItems: [ChatTimelineItem] {
-        guard focusedMessageID == nil, !topics.isEmpty else {
-            return messages.map { .message($0) }
+        // Read all three observed inputs even on hits. A new view can open a warm conversation.
+        let messages = self.messages, topics = self.topics, focus = focusedMessageID
+        if let cachedTimeline { return cachedTimeline }
+        guard focus == nil, !topics.isEmpty else {
+            let items = messages.map(ChatTimelineItem.message)
+            cachedTimeline = items
+            return items
         }
         let topicIDs = Set(topics.map(\.id))
         var items: [ChatTimelineItem] = messages
@@ -93,6 +106,7 @@ public final class ConversationStore {
             .map { .message($0) }
         items.append(contentsOf: topics.map { .topic($0) })
         items.sort { $0.timestampMs < $1.timestampMs }
+        cachedTimeline = items
         return items
     }
 
