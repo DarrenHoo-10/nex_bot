@@ -18,12 +18,24 @@ struct AgentTimelineTurn: Identifiable, Equatable, Sendable {
 @MainActor final class AgentTimelineCache {
     private var users: [CliBlock] = []
     private var anchors: [AgentTimelineTurn] = []
+    private var indices: [String: Int] = [:]
 
     func turns(from blocks: [CliBlock]) -> [AgentTimelineTurn] {
-        guard blocks != users else { return anchors }
+        resolve(from: blocks).turns
+    }
+
+    func resolve(from blocks: [CliBlock]) -> (turns: [AgentTimelineTurn], indices: [String: Int]) {
+        guard blocks != users else { return (anchors, indices) }
         users = blocks
-        anchors = AgentTimelineBuilder.turns(from: blocks)
-        return anchors
+        let built = AgentTimelineBuilder.turns(from: blocks)
+        var map: [String: Int] = [:]
+        map.reserveCapacity(built.count)
+        for (offset, turn) in built.enumerated() where map[turn.id] == nil {
+            map[turn.id] = offset
+        }
+        anchors = built
+        indices = map
+        return (built, map)
     }
 }
 
@@ -117,6 +129,7 @@ enum AgentTimelineBuilder {
 struct AgentMessageTimeline: View {
     let sessionKey: CliSessionKey
     let turns: [AgentTimelineTurn]
+    var turnIndices: [String: Int] = [:]
     let activeTurn: AgentActiveTurn
     let onJump: (String) -> Void
 
@@ -140,9 +153,16 @@ struct AgentMessageTimeline: View {
         activeTurn.id ?? turns.last?.id
     }
 
+    private func index(of id: String) -> Int? {
+        if let idx = turnIndices[id], turns.indices.contains(idx), turns[idx].id == id {
+            return idx
+        }
+        return turns.firstIndex { $0.id == id }
+    }
+
     private var previewTurn: AgentTimelineTurn? {
-        guard let previewID else { return nil }
-        return turns.first { $0.id == previewID }
+        guard let previewID, let idx = index(of: previewID) else { return nil }
+        return turns[idx]
     }
 
     private var railHeight: CGFloat {
@@ -151,14 +171,27 @@ struct AgentMessageTimeline: View {
 
     var body: some View {
         if turns.count >= 2 {
+            let activeID = effectiveActiveID
+            #if os(iOS)
+            let visibleTurns = compactedTurns(activeID: activeID)
+            #endif
             HStack(alignment: .top, spacing: 8) {
                 if let turn = previewTurn {
+                    #if os(iOS)
+                    let offset = cardOffset(for: turn, in: visibleTurns)
+                    #else
+                    let offset = cardOffset(for: turn)
+                    #endif
                     previewCard(for: turn)
-                        .offset(y: cardOffset(for: turn))
+                        .offset(y: offset)
                         .transition(.opacity.combined(with: .offset(x: 4)))
                 }
 
-                dotRail
+                #if os(iOS)
+                dotRail(visibleTurns: visibleTurns, activeID: activeID)
+                #else
+                dotRail(activeID: activeID)
+                #endif
             }
             .animation(.easeOut(duration: 0.14), value: previewID)
             .onChange(of: sessionKey) { _, _ in
@@ -169,24 +202,24 @@ struct AgentMessageTimeline: View {
         }
     }
 
-    @ViewBuilder
-    private var dotRail: some View {
-        #if os(macOS)
+    #if os(macOS)
+    private func dotRail(activeID: String?) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 2) {
                 ForEach(turns) { turn in
-                    macDotRow(turn)
+                    macDotRow(turn, activeID: activeID)
                 }
             }
             .padding(.vertical, 6)
         }
         .frame(width: Self.railWidth, height: railHeight)
-        #else
-        let visibleTurns = compactedTurns
+    }
+    #else
+    private func dotRail(visibleTurns: [AgentTimelineTurn], activeID: String?) -> some View {
         let totalHeight = CGFloat(visibleTurns.count) * Self.rowHeight + 12
-        VStack(spacing: 2) {
+        return VStack(spacing: 2) {
             ForEach(visibleTurns) { turn in
-                dotGlyph(turn)
+                dotGlyph(turn, activeID: activeID)
                     .frame(width: Self.railWidth, height: Self.rowHeight - 2)
             }
         }
@@ -214,37 +247,48 @@ struct AgentMessageTimeline: View {
         )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("消息时间线，共 \(turns.count) 条用户消息")
-        #endif
     }
+    #endif
 
     #if os(iOS)
     /// Keeps the mobile touch-scrub rail comfortably within ~22 dots without scrolling conflicts.
-    private var compactedTurns: [AgentTimelineTurn] {
+    private func compactedTurns(activeID: String?) -> [AgentTimelineTurn] {
         guard turns.count > 22 else { return turns }
-        var picked: [AgentTimelineTurn] = []
         let step = Double(turns.count - 1) / 21.0
-        var indices = Set<Int>()
+        let activeIdx = activeID.flatMap(index(of:))
+        var picked: [AgentTimelineTurn] = []
+        picked.reserveCapacity(23)
+        var insertedActive = activeIdx == nil
+        var lastIdx = -1
         for i in 0..<22 {
-            indices.insert(Int((Double(i) * step).rounded()))
+            let idx = Int((Double(i) * step).rounded())
+            if !insertedActive, let activeIdx, activeIdx <= idx {
+                if activeIdx < idx && activeIdx != lastIdx {
+                    picked.append(turns[activeIdx])
+                    lastIdx = activeIdx
+                }
+                insertedActive = true
+            }
+            if idx != lastIdx {
+                picked.append(turns[idx])
+                lastIdx = idx
+            }
         }
-        if let activeID = effectiveActiveID, let activeIdx = turns.firstIndex(where: { $0.id == activeID }) {
-            indices.insert(activeIdx)
-        }
-        for idx in indices.sorted() {
-            picked.append(turns[idx])
+        if !insertedActive, let activeIdx, activeIdx != lastIdx {
+            picked.append(turns[activeIdx])
         }
         return picked
     }
     #endif
 
     #if os(macOS)
-    private func macDotRow(_ turn: AgentTimelineTurn) -> some View {
+    private func macDotRow(_ turn: AgentTimelineTurn, activeID: String?) -> some View {
         Button {
             closeTask?.cancel()
             previewID = nil
             onJump(turn.id)
         } label: {
-            dotGlyph(turn)
+            dotGlyph(turn, activeID: activeID)
                 .frame(width: Self.railWidth, height: Self.rowHeight - 2)
                 .contentShape(Rectangle())
         }
@@ -261,8 +305,8 @@ struct AgentMessageTimeline: View {
     }
     #endif
 
-    private func dotGlyph(_ turn: AgentTimelineTurn) -> some View {
-        let isActive = turn.id == effectiveActiveID
+    private func dotGlyph(_ turn: AgentTimelineTurn, activeID: String?) -> some View {
+        let isActive = turn.id == activeID
         let isPreview = turn.id == previewID
         let diameter: CGFloat = isPreview ? Self.dotSize * 1.32 : (isActive ? Self.dotSize * 1.18 : Self.dotSize)
         let color: Color = if isPreview {
@@ -315,18 +359,20 @@ struct AgentMessageTimeline: View {
         #endif
     }
 
+    #if os(macOS)
     private func cardOffset(for turn: AgentTimelineTurn) -> CGFloat {
-        #if os(macOS)
         let idx = max(0, turn.index - 1)
-        let maxHeight = railHeight
-        #else
-        let visible = compactedTurns
+        let raw = CGFloat(idx) * Self.rowHeight
+        return min(max(0, raw - 14), max(0, railHeight - 48))
+    }
+    #else
+    private func cardOffset(for turn: AgentTimelineTurn, in visible: [AgentTimelineTurn]) -> CGFloat {
         let idx = visible.firstIndex(where: { $0.id == turn.id }) ?? 0
         let maxHeight = CGFloat(visible.count) * Self.rowHeight + 12
-        #endif
         let raw = CGFloat(idx) * Self.rowHeight
         return min(max(0, raw - 14), max(0, maxHeight - 48))
     }
+    #endif
 
     private func scheduleClose(milliseconds: Int) {
         closeTask?.cancel()

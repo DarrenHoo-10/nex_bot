@@ -326,6 +326,7 @@ struct AgentSessionDetail: View {
     #endif
     @State private var editingQueue: CliQueuedEntry?
     @State private var sending = false
+    @State private var takingOver = false
     @State private var guides: [AgentGuide] = []
     @State private var pending: [AgentPendingSend] = []
     @State private var revision: AgentRevision?
@@ -348,7 +349,7 @@ struct AgentSessionDetail: View {
     @State private var notes: [CliNote] = []
     @State private var sideChatPrefill: String?
     @State private var previewingPastedCard: PastedTextCard?
-    @State private var expandPastedCardRequest: PastedTextCard?
+    @State private var pastedCardAction: PastedCardAction?
     @State private var discussionFocusRequest = 0
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
@@ -479,6 +480,7 @@ struct AgentSessionDetail: View {
             revision = nil
             terminalMounted = false
             previewingPastedCard = nil
+            pastedCardAction = nil
             if sidePaneMode == .terminal || sidePaneMode == .pastedText || sidePaneMode == .file {
                 sidePaneOpen = false
             }
@@ -1015,11 +1017,12 @@ struct AgentSessionDetail: View {
                 autoFocus: autoFocusComposer,
                 pending: $pending,
                 sending: $sending,
+                takingOver: $takingOver,
                 notes: $notes,
                 guides: $guides,
                 editingQueue: $editingQueue,
                 previewingPastedCard: $previewingPastedCard,
-                expandPastedCardRequest: $expandPastedCardRequest,
+                pastedCardAction: $pastedCardAction,
                 onPreviewPastedCard: { openPastedTextPreview($0) },
                 discussionFocusRequest: discussionFocusRequest,
                 editingRevision: revision != nil,
@@ -1154,9 +1157,15 @@ struct AgentSessionDetail: View {
             PastedTextPreviewPane(
                 card: card,
                 surface: .nexAgent,
+                actionsDisabled: sending || takingOver,
                 onShowInInput: {
-                    expandPastedCardRequest = card
+                    guard !(sending || takingOver) else { return }
+                    pastedCardAction = .expand(card.id)
                     previewingPastedCard = nil
+                },
+                onRemove: {
+                    guard !(sending || takingOver) else { return }
+                    pastedCardAction = .remove(card.id)
                 },
                 onClose: { previewingPastedCard = nil }
             )
@@ -1466,10 +1475,16 @@ struct AgentSessionDetail: View {
                 PastedTextPreviewPane(
                     card: card,
                     surface: .nexAgent,
+                    actionsDisabled: sending || takingOver,
                     onShowInInput: {
-                        expandPastedCardRequest = card
+                        guard !(sending || takingOver) else { return }
+                        pastedCardAction = .expand(card.id)
                         previewingPastedCard = nil
                         sidePaneOpen = false
+                    },
+                    onRemove: {
+                        guard !(sending || takingOver) else { return }
+                        pastedCardAction = .remove(card.id)
                     },
                     onClose: {
                         previewingPastedCard = nil
@@ -2461,6 +2476,7 @@ struct AgentGuide: Equatable {
         var rows: [DisplayRow]
         var queuedRows: [DisplayRow]?
         let turns: [AgentTimelineTurn]
+        let turnIndices: [String: Int]
         let target: AgentRevisionTarget?
         let conclusions: Set<String>
         let translatable: Set<String>
@@ -2645,8 +2661,10 @@ struct AgentGuide: Equatable {
         flushDispatches(before: nil)
         let queuedRows = rowsWithQueue(rows, items: t.items, context: context)
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: context.running) : []
-        return Presentation(rows: rows, queuedRows: queuedRows, turns: timelineCache.turns(from: userBlocks),
-                            target: target, conclusions: conclusions, translatable: translatable,
+        let resolvedTurns = timelineCache.resolve(from: userBlocks)
+        return Presentation(rows: rows, queuedRows: queuedRows, turns: resolvedTurns.turns,
+                            turnIndices: resolvedTurns.indices, target: target, conclusions: conclusions,
+                            translatable: translatable,
                             seenAssistant: seenAssistant && currentTurn == turns.last?.id, last: turns.last)
     }
 
@@ -2937,6 +2955,7 @@ private struct AgentTranscript: View {
                         AgentMessageTimeline(
                             sessionKey: key,
                             turns: timelineTurns,
+                            turnIndices: display.turnIndices,
                             activeTurn: activeTurn
                         ) { turnID in
                             jumpToTurn(turnID, proxy: proxy)
@@ -3134,7 +3153,7 @@ private struct AgentTranscript: View {
                 ScrollView {
                     stack.frame(minHeight: viewport.size.height, alignment: .bottom)
                 }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused)
+                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
                 .scrollDismissesKeyboard(.interactively)
             }
             #else
@@ -3148,7 +3167,14 @@ private struct AgentTranscript: View {
                 }
             #endif
         }
-        .onAppear { if !followPaused && !follow.reading { follow.latest(proxy) } }
+        .onAppear {
+            guard !followPaused, !follow.reading else { return }
+            #if os(iOS)
+            follow.refreshIfNeeded(proxy)
+            #else
+            follow.latest(proxy)
+            #endif
+        }
         .task(id: "\(t.epoch)|\(t.loaded)|\(!displayList.isEmpty || echo != nil || !sent.isEmpty)") {
             await settleInitialScroll(proxy: proxy, loaded: t.loaded, hasContent: !displayList.isEmpty || echo != nil || !sent.isEmpty)
         }
@@ -3175,6 +3201,20 @@ private struct AgentTranscript: View {
     private func settleInitialScroll(proxy: ScrollViewProxy, loaded: Bool, hasContent: Bool) async {
         guard hasContent, !follow.reading, !followPaused else { return }
         let generation = follow.generation
+        #if os(iOS)
+        // Rely on the system bottom anchor and actual layout geometry instead of fixed-delay sleeps.
+        if !follow.atBottom {
+            follow.refreshIfNeeded(proxy)
+        }
+        await follow.waitForFrame()
+        guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
+        if !follow.atBottom {
+            follow.refreshIfNeeded(proxy)
+            await follow.waitForFrame()
+            guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
+        }
+        if loaded && !initialScrollSettled { initialScrollSettled = true }
+        #else
         let delays: [UInt64] = loaded ? [0, 50_000_000, 250_000_000] : [0, 50_000_000]
         for delay in delays {
             if delay == 0 {
@@ -3187,6 +3227,7 @@ private struct AgentTranscript: View {
             follow.refresh(proxy)
         }
         if loaded { initialScrollSettled = true }
+        #endif
     }
 
     @ViewBuilder
@@ -3206,6 +3247,7 @@ private struct AgentTranscript: View {
         findMatchedScrollIDs: Set<String>,
         proxy: ScrollViewProxy
     ) -> some View {
+        let turnIndices = display.turnIndices
         LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
             if t.more {
                 Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") {
@@ -3270,15 +3312,13 @@ private struct AgentTranscript: View {
                     #endif
                 }
                 .onAppear {
-                    if let userTurnID {
-                        visibleTurns.ids.insert(userTurnID)
-                        updateActiveTurn(from: timelineTurns)
+                    if let userTurnID, turnIndices[userTurnID] != nil, visibleTurns.ids.insert(userTurnID).inserted {
+                        updateActiveTurn(using: turnIndices)
                     }
                 }
                 .onDisappear {
-                    if let userTurnID {
-                        visibleTurns.ids.remove(userTurnID)
-                        updateActiveTurn(from: timelineTurns)
+                    if let userTurnID, visibleTurns.ids.remove(userTurnID) != nil {
+                        updateActiveTurn(using: turnIndices)
                     }
                 }
             }
@@ -3290,7 +3330,11 @@ private struct AgentTranscript: View {
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
+        #if os(iOS)
+        .transcriptContent(follow, proxy: proxy, anchorSizeChanges: true)
+        #else
         .transcriptContent(follow, proxy: proxy)
+        #endif
     }
 
     private var claudeInbox: Bool { session.engine == .claude && session.sendVia == "inbox" && model.device(session.deviceId)?.cliAgents?.features.contains("inboxSteer") == true }
@@ -3353,9 +3397,18 @@ private struct AgentTranscript: View {
         }
     }
 
-    private func updateActiveTurn(from turns: [AgentTimelineTurn]) {
-        if let firstVisible = turns.first(where: { visibleTurns.ids.contains($0.id) }), activeTurn.id != firstVisible.id {
-            activeTurn.id = firstVisible.id
+    private func updateActiveTurn(using turnIndices: [String: Int]) {
+        guard !turnIndices.isEmpty, !visibleTurns.ids.isEmpty else { return }
+        var bestID: String?
+        var bestIndex = Int.max
+        for id in visibleTurns.ids {
+            if let index = turnIndices[id], index < bestIndex {
+                bestIndex = index
+                bestID = id
+            }
+        }
+        if let bestID, activeTurn.id != bestID {
+            activeTurn.id = bestID
         }
     }
 
@@ -5921,6 +5974,11 @@ struct AgentCompactStatus: View {
     }
 }
 
+private enum PastedCardAction: Equatable {
+    case expand(UUID)
+    case remove(UUID)
+}
+
 private struct AgentComposer: View {
     let client: CoreClient
     @StateObject private var dictation = DictationController()
@@ -5933,11 +5991,12 @@ private struct AgentComposer: View {
     var autoFocus: Bool = false
     @Binding var pending: [AgentPendingSend]
     @Binding var sending: Bool
+    @Binding var takingOver: Bool
     @Binding var notes: [CliNote]
     @Binding var guides: [AgentGuide]
     @Binding var editingQueue: CliQueuedEntry?
     @Binding var previewingPastedCard: PastedTextCard?
-    @Binding var expandPastedCardRequest: PastedTextCard?
+    @Binding var pastedCardAction: PastedCardAction?
     let onPreviewPastedCard: (PastedTextCard) -> Void
     let discussionFocusRequest: Int
     let editingRevision: Bool
@@ -5951,9 +6010,10 @@ private struct AgentComposer: View {
     @State private var queueError = ""
     @State private var draft = ""
     @State private var textCards: [PastedTextCard] = []
+    #if os(macOS)
     @State private var suppressPasteDetect = false
+    #endif
     @State private var pendingSendRetry: (key: CliSessionKey, payload: String, queued: Bool, clientMessageId: String, requestId: String)?
-    @State private var takingOver = false
     @State private var error = ""
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
@@ -5963,11 +6023,17 @@ private struct AgentComposer: View {
     @State private var chosenModel = ""
     @State private var showingSkills = false
     #if os(iOS)
+    @MainActor
+    private final class GeometryCache {
+        var roomAbove: CGFloat = 0
+    }
+
     /// The context window card, drawn above the box like Web's (Android, Windows) instead of an arrowed popover.
     @State private var contextOpen = false
     @State private var contextAccountID: String?
-    /// How far the box's top is below the conversation's top: the card's room.
+    /// How far the box's top is below the conversation's top: the card's room (only publishes while open).
     @State private var roomAbove: CGFloat = 0
+    @State private var geometryCache = GeometryCache()
     #endif
     /// The picked skill as a removable chip (`/name`, Codex `$name`), sent ahead of the message as on Web.
     @State private var skill = ""
@@ -5990,7 +6056,11 @@ private struct AgentComposer: View {
     @State private var reportedDraftKey: CliSessionKey?
     @State private var draftRenewTask: Task<Void, Never>?
     @State private var draftEditNonce = 0
+    #if os(iOS)
+    @State private var composerFocused = false
+    #else
     @FocusState private var composerFocused: Bool
+    #endif
     @State private var composerInput = ComposerInput()
 
     private static let draftActiveWindow: TimeInterval = 30
@@ -6020,13 +6090,6 @@ private struct AgentComposer: View {
         CliCompact.instructions(in: draft, engine: session.engine)
     }
     private var compactDisabled: Bool { sending || takingOver || model.hasCompact(session.key) }
-    private var compactIssue: String? {
-        guard let instructions = compactInstructions else { return nil }
-        if !textCards.isEmpty || !images.isEmpty || !files.isEmpty || !notes.isEmpty || goal != nil {
-            return "请单独发送压缩命令"
-        }
-        return model.compactBlocker(session, instructions: instructions)
-    }
     private var canConfigureProtocol: Bool { (session.managedProtocol || session.canTakeOverProtocol) && session.state == .idle && canSetOnResume }
     private var composerMode: CliComposerMode { CliSessions.composerMode(session) }
     private var blockedTakeoverHint: String? {
@@ -6095,13 +6158,101 @@ private struct AgentComposer: View {
         AgentDrafts.permissions[key] = (mode, false)
     }
 
+    private struct ComposerSnapshot {
+        let goalBlocked: Bool
+        let hasCompact: Bool
+        let compactIssue: String?
+        let hasPayload: Bool
+        let tooLong: Bool
+        let canSend: Bool
+    }
+
+    private var pastedCardStyle: PastedTextCardStyle {
+        #if os(iOS)
+        .minimal
+        #else
+        .detailed
+        #endif
+    }
+
+    private func skillPrefix() -> String? {
+        guard !skill.isEmpty else { return nil }
+        // Claude's native inbox does not expand slash skills; ask for the Skill tool instead, as Web does.
+        return session.engine == .claude && session.sendVia == "inbox"
+            ? "请调用 Skill 工具使用「\(skill.dropFirst())」技能。" : skill
+    }
+
+    private func extraComposedBytes(skillPrefix: String?, goal: String?, hasGoal: Bool, limit: Int) -> (bytes: Int, parts: Int) {
+        var bytes = 0
+        var parts = 0
+        if let skillPrefix, !skillPrefix.isEmpty {
+            parts += 1
+            bytes += PastedTextCard.cappedUTF8Count(of: skillPrefix, limit: limit)
+            if bytes > limit { return (bytes, parts) }
+        }
+        if hasGoal, let goal {
+            parts += 1
+            let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+            bytes += "当前目标：".utf8.count + PastedTextCard.cappedUTF8Count(of: trimmed, limit: limit)
+            if bytes > limit { return (bytes, parts) }
+        }
+        let wrapper = "引用「」\n注释：".utf8.count
+        for note in notes {
+            parts += 1
+            bytes += wrapper
+                + PastedTextCard.cappedUTF8Count(of: note.quote, limit: limit)
+                + PastedTextCard.cappedUTF8Count(of: note.body, limit: limit)
+            if bytes > limit { return (bytes, parts) }
+        }
+        return (bytes, parts)
+    }
+
+    private func evaluateComposer() -> ComposerSnapshot {
+        let hasDraft = PastedTextCard.hasNonWhitespace(draft)
+        let hasGoal = goal.map(PastedTextCard.hasNonWhitespace) ?? false
+        let goalBlocked = goal != nil && !hasGoal
+        let compact = hasDraft ? compactInstructions : nil
+        let isCompact = compact != nil
+        let compactIssue: String?
+        if let instructions = compact {
+            if !textCards.isEmpty || !images.isEmpty || !files.isEmpty || !notes.isEmpty || goal != nil {
+                compactIssue = "请单独发送压缩命令"
+            } else {
+                compactIssue = model.compactBlocker(session, instructions: instructions)
+            }
+        } else {
+            compactIssue = nil
+        }
+        let hasPayload = !images.isEmpty || !files.isEmpty || !textCards.isEmpty
+            || !skill.isEmpty || !notes.isEmpty || hasGoal || hasDraft
+        let limit = CoreClient.cliMaxSendBytes
+        let extra = extraComposedBytes(skillPrefix: skillPrefix(), goal: goal, hasGoal: hasGoal, limit: limit)
+        let tooLong = PastedTextCard.exceedsUTF8Limit(
+            extraBytes: extra.bytes,
+            extraParts: extra.parts,
+            draft: draft,
+            hasDraft: hasDraft,
+            cards: textCards,
+            limit: limit
+        )
+        let canSend = !dictating && hasPayload && !PastedTextCard.isBareSlash(draft)
+            && !goalBlocked && !tooLong && !sending && !takingOver && compactIssue == nil
+            && !editingRevision
+        return ComposerSnapshot(
+            goalBlocked: goalBlocked,
+            hasCompact: isCompact,
+            compactIssue: compactIssue,
+            hasPayload: hasPayload,
+            tooLong: tooLong,
+            canSend: canSend
+        )
+    }
+
     private var composedText: String {
         let trimmedGoal = goal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var parts: [String] = []
-        if !skill.isEmpty {
-            // Claude's native inbox does not expand slash skills; ask for the Skill tool instead, as Web does.
-            parts.append(session.engine == .claude && session.sendVia == "inbox"
-                ? "请调用 Skill 工具使用「\(skill.dropFirst())」技能。" : skill)
+        if let prefix = skillPrefix() {
+            parts.append(prefix)
         }
         if !trimmedGoal.isEmpty { parts.append("当前目标：" + trimmedGoal) }
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6115,23 +6266,26 @@ private struct AgentComposer: View {
         return parts.joined(separator: "\n\n")
     }
 
-    private var tooLong: Bool { composedText.utf8.count > CoreClient.cliMaxSendBytes }
-    private var goalBlocked: Bool { goal != nil && (goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-    private var hasPayload: Bool { !composedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty || !files.isEmpty || !textCards.isEmpty }
-    private var canSend: Bool {
-        !dictating && hasPayload && draft.trimmingCharacters(in: .whitespacesAndNewlines) != "/"
-            && !goalBlocked && !tooLong && !sending && !takingOver && compactIssue == nil
-            && !editingRevision
+    private func markProgrammaticDraftInsert() {
+        composerInput.finishComposing()
+        #if os(macOS)
+        suppressPasteDetect = true
+        #endif
     }
 
     private func setDraftProgrammatically(_ next: String) {
         if draft != next {
-            suppressPasteDetect = true
+            markProgrammaticDraftInsert()
             draft = next
         }
     }
 
     private func expandPastedCardToInput(_ card: PastedTextCard) {
+        guard !sending, !takingOver else { return }
+        guard textCards.contains(where: { $0.id == card.id }) else {
+            if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+            return
+        }
         setDraftProgrammatically(PastedTextCard.appendToDraft(draft, cardText: card.text))
         textCards.removeAll { $0.id == card.id }
         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
@@ -6139,6 +6293,7 @@ private struct AgentComposer: View {
     }
 
     private func removePastedCard(_ card: PastedTextCard) {
+        guard !sending, !takingOver else { return }
         textCards.removeAll { $0.id == card.id }
         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
     }
@@ -6237,7 +6392,8 @@ private struct AgentComposer: View {
     }
 
     private var composerMainStack: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let state = evaluateComposer()
+        return VStack(alignment: .leading, spacing: 6) {
             VStack(spacing: 0) {
                 if hasQueueTray {
                     AgentQueueTray(
@@ -6289,18 +6445,29 @@ private struct AgentComposer: View {
                     .padding(.bottom, -14)
                     .zIndex(1)
                 }
-                composerCard(running: canStop, stopped: session.state == .stopped)
+                composerCard(running: canStop, stopped: session.state == .stopped, state: state)
                     #if os(iOS)
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(AgentConversationSpace.name)).minY } action: { roomAbove = $0 }
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(AgentConversationSpace.name)).minY } action: { value in
+                        let rounded = value.rounded()
+                        geometryCache.roomAbove = rounded
+                        if contextOpen, roomAbove != rounded {
+                            roomAbove = rounded
+                        }
+                    }
+                    .onChange(of: contextOpen) { _, open in
+                        if open, roomAbove != geometryCache.roomAbove {
+                            roomAbove = geometryCache.roomAbove
+                        }
+                    }
                     .overlay(alignment: .topTrailing) { contextCard }
                     #endif
                     .zIndex(2)
             }
-            let issue = sending || model.hasCompact(session.key) ? error : (compactIssue ?? error)
+            let issue = sending || model.hasCompact(session.key) ? error : (state.compactIssue ?? error)
             if !issue.isEmpty {
                 HStack(spacing: 8) {
                     Text(issue).font(.caption).foregroundStyle(Theme.danger)
-                    if !error.isEmpty && compactIssue == nil && canSend {
+                    if !error.isEmpty && state.compactIssue == nil && state.canSend {
                         Button("重试") { Task { await send() } }
                             .font(.caption.weight(.medium))
                             .buttonStyle(.plain)
@@ -6343,10 +6510,16 @@ private struct AgentComposer: View {
             permission = AgentDrafts.permissions[nextKey]
             pendingSendRetry = nil
         }
-        .onChange(of: expandPastedCardRequest) { _, requested in
+        .onChange(of: pastedCardAction) { _, requested in
             guard let requested else { return }
-            expandPastedCardRequest = nil
-            expandPastedCardToInput(requested)
+            pastedCardAction = nil
+            guard !sending, !takingOver else { return }
+            switch requested {
+            case .expand(let id):
+                if let card = textCards.first(where: { $0.id == id }) { expandPastedCardToInput(card) }
+            case .remove(let id):
+                if let card = textCards.first(where: { $0.id == id }) { removePastedCard(card) }
+            }
         }
         .onChange(of: session.permissions) { _, active in
             if let active, permission?.pending == true, permission?.mode == active {
@@ -6361,6 +6534,7 @@ private struct AgentComposer: View {
         }
         .onChange(of: draft) { previous, text in
             let composing = composerFocused && composerInput.composing
+            #if os(macOS)
             if suppressPasteDetect {
                 suppressPasteDetect = false
             } else if !dictating, !composing, let pasted = PastedTextCard.detectInsertedPaste(old: previous, new: text) {
@@ -6369,14 +6543,22 @@ private struct AgentComposer: View {
                 textCards.append(PastedTextCard(text: pasted))
                 return
             }
+            #endif
             let stored = AgentDrafts.texts[session.key] ?? ""
             AgentDrafts.texts[session.key] = text
             if text != stored {
                 AgentDrafts.editedAt[session.key] = text.isEmpty ? nil : Date()
-                draftEditNonce &+= 1
+                // Empty <-> non-empty flips `draftPresence.nonempty`; only bump the nonce to restart an expired renew task.
+                let needsRenew = !text.isEmpty && !previous.isEmpty
+                    && (reportedDraftKey != session.key || draftRenewTask == nil)
+                    && model.attention != nil && model.connected
+                    && !CliLaunches.isLaunchKey(session.key) && composerVisible
+                if needsRenew {
+                    draftEditNonce &+= 1
+                }
             }
             if !composing && (canListSkills || !session.commands.isEmpty) && previous.isEmpty && text.hasPrefix("/") &&
-                !text.contains(where: \.isWhitespace) && text.count <= 129 && !showingSkills && composerFocused {
+                text.prefix(130).count <= 129 && !text.contains(where: \.isWhitespace) && !showingSkills && composerFocused {
                 slashSearch = true
                 skillQuery = String(text.dropFirst())
                 showingSkills = true
@@ -6458,7 +6640,8 @@ private struct AgentComposer: View {
     /// click outside does on Web.
     @ViewBuilder private var contextCard: some View {
         if contextOpen {
-            let room = max(200, roomAbove - 10)
+            let _ = roomAbove
+            let room = max(200, geometryCache.roomAbove - 10)
             ZStack(alignment: .bottomTrailing) {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
@@ -6555,7 +6738,7 @@ private struct AgentComposer: View {
         Task { _ = try? await client.reportDraft(key: previous, active: false) }
     }
 
-    private func composerCard(running: Bool, stopped: Bool) -> some View {
+    private func composerCard(running: Bool, stopped: Bool, state: ComposerSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if let entry = model.queues[session.key]?.compactEntry {
                 AgentCompactStatus(model: model, session: session, entry: entry, error: $error).disabled(sending)
@@ -6566,8 +6749,9 @@ private struct AgentComposer: View {
                     PastedTextCardStrip(
                         cards: textCards,
                         surface: .nexAgent,
+                        style: pastedCardStyle,
                         selectedID: previewingPastedCard?.id,
-                        disabled: sending,
+                        disabled: sending || takingOver,
                         onPreview: onPreviewPastedCard,
                         onShowInInput: expandPastedCardToInput,
                         onRemove: removePastedCard
@@ -6637,7 +6821,7 @@ private struct AgentComposer: View {
                             .background(Theme.nexAgentAccent, in: RoundedRectangle(cornerRadius: ToneRadius.sm, style: .continuous))
                     }
                     .chatPress()
-                    .disabled(sending || takingOver || compactInstructions != nil)
+                    .disabled(sending || takingOver || state.hasCompact)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -6692,43 +6876,69 @@ private struct AgentComposer: View {
             }
 
             // Text input + action bar (morphs inline during voice dictation)
-            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !tooLong) {
+            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !state.tooLong) {
                 VStack(spacing: 0) {
-                    ChatComposerField(
+                    #if os(iOS)
+                    IOSComposerTextView(
                         prompt: stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能",
-                        text: $draft, focus: $composerFocused, input: composerInput
-                    )
-                        .onSubmit {
-                            if !composerInput.composing && canSend { Task { await send() } }
+                        text: $draft,
+                        isFocused: $composerFocused,
+                        input: composerInput,
+                        onSubmit: {
+                            if !dictating && !composerInput.composing { Task { await send() } }
+                        },
+                        onPasteLongText: { longText in
+                            textCards.append(PastedTextCard(text: longText))
+                            return true
+                        },
+                        onPasteImage: { data, name in
+                            AgentComposerAdd.append(name: name, bytes: data, to: &images, error: &error)
                         }
-                        #if os(iOS)
+                    )
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .layoutPriority(1)
                         // typing closes the context card, as a click outside does on Web
                         .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
-                        #endif
-                        #if os(macOS)
-                        .onKeyPress(.return, phases: .down) { press in
-                            guard !notes.isEmpty, press.modifiers.isEmpty, canSend,
-                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
-                            Task { await send() }
-                            return .handled
-                        }
-                        #endif
                         .dictationHoldField(
                             controller: dictation,
                             client: client,
                             draft: $draft,
                             focused: composerFocused,
-                            disabled: sending || compactInstructions != nil,
+                            disabled: sending || state.hasCompact,
                             onTapToType: { composerFocused = true },
                             onSend: { Task { await send() } },
-                            onInsert: { suppressPasteDetect = true },
+                            onInsert: markProgrammaticDraftInsert,
                             onError: { error = $0 }
                         )
-                        #if os(macOS)
+                    #else
+                    ChatComposerField(
+                        prompt: stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能",
+                        text: $draft, focus: $composerFocused, input: composerInput
+                    )
+                        .onSubmit {
+                            if !composerInput.composing { Task { await send() } }
+                        }
+                        .onKeyPress(.return, phases: .down) { press in
+                            guard !notes.isEmpty, press.modifiers.isEmpty, state.canSend,
+                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
+                            Task { await send() }
+                            return .handled
+                        }
+                        .dictationHoldField(
+                            controller: dictation,
+                            client: client,
+                            draft: $draft,
+                            focused: composerFocused,
+                            disabled: sending || state.hasCompact,
+                            onTapToType: { composerFocused = true },
+                            onSend: { Task { await send() } },
+                            onInsert: markProgrammaticDraftInsert,
+                            onError: { error = $0 }
+                        )
                         .agentImagePaste(active: composerFocused, images: $images, error: $error) { longText in
                             textCards.append(PastedTextCard(text: longText))
                         }
-                        #endif
+                    #endif
 
                     #if os(iOS)
                     let toolSpacing: CGFloat = 2
@@ -6745,7 +6955,7 @@ private struct AgentComposer: View {
                             onToggleGoal: { goal = (goal == nil ? "" : nil) },
                             permissions: permissionChoice
                         )
-                        .disabled(compactInstructions != nil)
+                        .disabled(state.hasCompact)
                         // model beside the add button, as on Web, Windows and Android
                         modelChip
                             #if os(iOS)
@@ -6756,7 +6966,7 @@ private struct AgentComposer: View {
                             effortButton
                         }
                         #endif
-                        if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
+                        if state.tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
                         Spacer(minLength: 8)
                         AgentTelemetryControl(
                             usage: session.context,
@@ -6770,14 +6980,14 @@ private struct AgentComposer: View {
                             panel: contextPanel
                         )
                         .id(session.key)
-                        DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
+                        DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || state.hasCompact,
                                         onSend: { Task { await send() } },
-                                        onInsert: { suppressPasteDetect = true }) { error = $0 }
+                                        onInsert: markProgrammaticDraftInsert) { error = $0 }
                             .id(session.key)
-                        let showStop = running && !sending && !hasPayload
+                        let showStop = running && !sending && !state.hasPayload
                         let sendMode: ComposerSendButton.Mode = showStop
                             ? .stop
-                            : (canSend ? .ready : .disabled)
+                            : (state.canSend ? .ready : .disabled)
                         ComposerSendButton(
                             mode: sendMode,
                             helpText: showStop ? "停止" : "发送 (Return)",
@@ -7124,19 +7334,58 @@ private struct AgentComposer: View {
         return refs
     }
 
+    private static func storeDrafts(for key: CliSessionKey, text: String, images: [CliImageUpload], files: [CliFileUpload], cards: [PastedTextCard], notes: [CliNote]) {
+        AgentDrafts.texts[key] = text.isEmpty ? nil : text
+        if text.isEmpty { AgentDrafts.editedAt[key] = nil }
+        AgentDrafts.images[key] = images.isEmpty ? nil : images
+        AgentDrafts.files[key] = files.isEmpty ? nil : files
+        AgentDrafts.textCards[key] = cards.isEmpty ? nil : cards
+        AgentDrafts.notes[key] = notes.isEmpty ? nil : notes
+    }
+
     private func takeover() async {
-        guard !sending, !takingOver, compactInstructions == nil else { return }
-        if hasPayload {
-            if tooLong { error = "内容和附件内容超过可发送长度"; return }
-            if goalBlocked { error = "请填写会话目标"; return }
+        let state = evaluateComposer()
+        guard !sending, !takingOver, !state.hasCompact else { return }
+        if state.hasPayload {
+            if state.tooLong { error = "内容和附件内容超过可发送长度"; return }
+            if state.goalBlocked { error = "请填写会话目标"; return }
         }
+        let sourceKey = session.key
         let rawDraft = draft
-        let submittedBody = composedText
+        let submittedSkill = skill
+        let submittedBody = state.hasPayload ? composedText : ""
+        if state.hasPayload, submittedBody.utf8.count > CoreClient.cliMaxSendBytes {
+            error = "内容和附件内容超过可发送长度"
+            return
+        }
         let submittedImages = images
         let submittedFiles = files
         let submittedTextCards = textCards
         let submittedNotes = notes
-        let hasDraftPayload = hasPayload
+        let hasDraftPayload = state.hasPayload
+
+        // Remove only the submitted snapshot from the source session so edits/cards added while waiting stay intact.
+        func consumeSubmittedPayload() {
+            let sentImageIds = Set(submittedImages.map(\.id))
+            let sentFileIds = Set(submittedFiles.map(\.id))
+            let sentCardIds = Set(submittedTextCards.map(\.id))
+            let sentNoteIds = Set(submittedNotes.map(\.id))
+            let remainingDraft = draft == rawDraft ? "" : draft
+            let remainingImages = images.filter { !sentImageIds.contains($0.id) }
+            let remainingFiles = files.filter { !sentFileIds.contains($0.id) }
+            let remainingCards = textCards.filter { !sentCardIds.contains($0.id) }
+            let remainingNotes = notes.filter { !sentNoteIds.contains($0.id) }
+            if draft == rawDraft { setDraftProgrammatically("") }
+            if skill == submittedSkill { skill = "" }
+            images = remainingImages
+            files = remainingFiles
+            textCards = remainingCards
+            notes = remainingNotes
+            if let previewId = previewingPastedCard?.id, sentCardIds.contains(previewId) {
+                previewingPastedCard = nil
+            }
+            Self.storeDrafts(for: sourceKey, text: remainingDraft, images: remainingImages, files: remainingFiles, cards: remainingCards, notes: remainingNotes)
+        }
 
         takingOver = true; error = ""
         defer { takingOver = false }
@@ -7164,30 +7413,14 @@ private struct AgentComposer: View {
                     throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
                 }
                 _ = try await model.send(targetKey, text: message, preserveWhitespace: preserveWS)
-                if draft == rawDraft { setDraftProgrammatically("") }
-                images = []; files = []; textCards = []; notes = []; skill = ""
-                previewingPastedCard = nil
-                AgentDrafts.texts[session.key] = nil
-                AgentDrafts.editedAt[session.key] = nil
-                AgentDrafts.images[session.key] = nil
-                AgentDrafts.files[session.key] = nil
-                AgentDrafts.textCards[session.key] = nil
-                AgentDrafts.notes[session.key] = nil
+                consumeSubmittedPayload()
             }
             onKeyChange(targetKey)
         } catch {
             if let forkedKey {
-                if hasDraftPayload {
-                    AgentDrafts.texts[forkedKey] = rawDraft
-                    AgentDrafts.images[forkedKey] = submittedImages.isEmpty ? nil : submittedImages
-                    AgentDrafts.files[forkedKey] = submittedFiles.isEmpty ? nil : submittedFiles
-                    AgentDrafts.textCards[forkedKey] = submittedTextCards.isEmpty ? nil : submittedTextCards
-                    AgentDrafts.notes[forkedKey] = submittedNotes.isEmpty ? nil : submittedNotes
-                    setDraftProgrammatically(""); images = []; files = []; textCards = []; notes = []
-                    AgentDrafts.texts[session.key] = nil
-                    AgentDrafts.editedAt[session.key] = nil
-                    AgentDrafts.textCards[session.key] = nil
-                    AgentDrafts.notes[session.key] = nil
+                if hasDraftPayload, forkedKey != sourceKey {
+                    Self.storeDrafts(for: forkedKey, text: rawDraft, images: submittedImages, files: submittedFiles, cards: submittedTextCards, notes: submittedNotes)
+                    consumeSubmittedPayload()
                 }
                 onKeyChange(forkedKey)
             } else {
@@ -7215,12 +7448,13 @@ private struct AgentComposer: View {
     }
 
     private func send() async {
-        guard canSend else { return }
+        let state = evaluateComposer()
+        guard state.canSend else { return }
         #if os(iOS)
         contextOpen = false
         #endif
         onWillSend?()
-        if let instructions = compactInstructions {
+        if state.hasCompact, let instructions = compactInstructions {
             await requestCompact(instructions: instructions)
             return
         }
@@ -7228,6 +7462,10 @@ private struct AgentComposer: View {
         let rawDraft = draft
         let submittedSkill = skill
         let submittedBody = composedText
+        guard submittedBody.utf8.count <= CoreClient.cliMaxSendBytes else {
+            error = "内容和附件内容超过可发送长度"
+            return
+        }
         let submittedImages = images
         let submittedFiles = files
         let submittedTextCards = textCards
@@ -7379,27 +7617,29 @@ private struct AgentComposer: View {
             }
             pendingSendRetry = nil
             // Clear only the accepted draft/attachments/cards so any new typing while sending stays intact.
+            let sourceKey = session.key
+            let remainingDraft = draft == rawDraft ? "" : draft
             if draft == rawDraft { setDraftProgrammatically("") }
             if skill == submittedSkill { skill = "" }
             let sentImageIds = Set(submittedImages.map(\.id))
-            images.removeAll { sentImageIds.contains($0.id) }
+            let remainingImages = images.filter { !sentImageIds.contains($0.id) }
+            images = remainingImages
             let sentFileIds = Set(submittedFiles.map(\.id))
-            files.removeAll { sentFileIds.contains($0.id) }
+            let remainingFiles = files.filter { !sentFileIds.contains($0.id) }
+            files = remainingFiles
             let sentCardIds = Set(submittedTextCards.map(\.id))
-            textCards.removeAll { sentCardIds.contains($0.id) }
+            let remainingCards = textCards.filter { !sentCardIds.contains($0.id) }
+            textCards = remainingCards
             if let previewId = previewingPastedCard?.id, sentCardIds.contains(previewId) {
                 previewingPastedCard = nil
             }
             let sentNoteIds = Set(submittedNotes.map(\.id))
-            notes.removeAll { sentNoteIds.contains($0.id) }
-            if targetKey != session.key {
-                AgentDrafts.texts[session.key] = nil
-                AgentDrafts.images[session.key] = nil
-                AgentDrafts.files[session.key] = nil
-                AgentDrafts.textCards[session.key] = nil
-                AgentDrafts.notes[session.key] = nil
+            let remainingNotes = notes.filter { !sentNoteIds.contains($0.id) }
+            notes = remainingNotes
+            if targetKey != sourceKey {
+                Self.storeDrafts(for: sourceKey, text: remainingDraft, images: remainingImages, files: remainingFiles, cards: remainingCards, notes: remainingNotes)
+                onKeyChange(targetKey)
             }
-            if targetKey != session.key { onKeyChange(targetKey) }
         } catch {
             pending.removeAll { $0.id == entry.id }
             if let status = CoreError.wrap(error).status, (400..<500).contains(status) {

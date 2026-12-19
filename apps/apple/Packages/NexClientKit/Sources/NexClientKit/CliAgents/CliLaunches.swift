@@ -140,9 +140,11 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var accountId: String?
     public var images: [CliImageUpload]
     public var files: [CliLaunchFile]
+    /// Preserve leading/trailing whitespace verbatim even on single-line messages (e.g. pasted text cards); when false, multi-line messages keep the existing newline heuristic.
+    public var preserveWhitespace: Bool
     public init(deviceId: String, engine: CliEngine, cwd: String, repoRoot: String? = nil, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
                 permissions: CliPermissionMode? = nil, accountId: String? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false,
-                files: [CliLaunchFile] = []) {
+                files: [CliLaunchFile] = [], preserveWhitespace: Bool = false) {
         self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.repoRoot = repoRoot
         self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
@@ -150,6 +152,7 @@ public struct CliLaunchRequest: Sendable, Hashable {
         self.accountId = accountId
         self.images = images
         self.files = files
+        self.preserveWhitespace = preserveWhitespace
     }
 }
 

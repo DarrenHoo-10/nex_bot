@@ -108,6 +108,8 @@ public final class CliAgentsModel {
     public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:]
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
+    @ObservationIgnored private var nextCloseToken = 0
+    @ObservationIgnored private var closeTokens: [CliSessionKey: Int] = [:]
     public private(set) var supervision: CliSupervision?
     /// Workspace-wide automation pause toggle (Bot dispatches, Team deliveries, automatic supervision).
     public private(set) var automationPaused = false
@@ -488,6 +490,7 @@ public final class CliAgentsModel {
         sentPreviews.removeAllObjects()
         disconnect()
         closedTranscripts.removeAll()
+        closeTokens.removeAll()
         transcripts.removeAll()
         olderPageCursors.removeAll()
         prefetchedActivity.removeAll()
@@ -762,6 +765,7 @@ public final class CliAgentsModel {
     // MARK: Selection and subscriptions
 
     public func select(_ key: CliSessionKey?) {
+        guard selectedKey != key else { return }
         selectedKey = key
         // a session still starting has no key that outlives the app
         if CliLaunches.isLaunchKey(key) { return }
@@ -781,6 +785,7 @@ public final class CliAgentsModel {
 
     public func openSession(_ key: CliSessionKey) {
         guard !CliLaunches.isLaunchKey(key), !deletedKeys.contains(key), workbenchMeta[key]?.deleted != true else { return }
+        closeTokens.removeValue(forKey: key)
         if let closed = closedTranscripts.removeValue(forKey: key), Date().timeIntervalSince(closed) >= 300 { transcripts[key] = nil }
         subscribed[key, default: 0] += 1
         if subscribed[key] == 1 { beginSubscription(key) }
@@ -826,6 +831,7 @@ public final class CliAgentsModel {
         pendingSnapshots.remove(key)
         readingFirstPage.remove(key)
         closedTranscripts[key] = nil
+        closeTokens[key] = nil
         cachedTails[key] = nil
         olderPageCursors[key] = nil
         transcripts[key] = nil
@@ -844,52 +850,79 @@ public final class CliAgentsModel {
         guard let count = subscribed[key] else { return }
         if count <= 1 {
             subscribed[key] = nil
-            openGeneration[key] = nil
+            if openGeneration[key] != nil { openGeneration[key] = nil }
             pendingSnapshots.remove(key)
             readingFirstPage.remove(key)
             clearDetails(key)
             let prior = cachedTails.removeValue(forKey: key)
             if var cached = transcripts[key], cached.loaded {
-                cached.loadingOlder = false
-                cached.automaticPages = 0
-                cached.olderError = nil
                 let suffix = CliTranscript.cachedSuffix(cached.items)
-                if suffix.count < cached.items.count {
-                    cached.items = suffix
-                    let kept = Set(cached.items.map(\.id))
-                    cached.translationVerdicts = cached.translationVerdicts.filter { kept.contains($0.key) }
-                    cached.more = true
-                }
-                if authorized, let scope = authorizedScope {
-                    // Keep the last live deltas while preserving server marks for unchanged items.
-                    let hasCurrentTail = prior.map { $0.view == cached.view && $0.epoch == cached.epoch && !$0.items.isEmpty && cached.items.suffix($0.items.count).elementsEqual($0.items) } ?? false
-                    if !hasCurrentTail {
-                        let tail = StoredTail(
-                            marks: Self.preservedMarks(for: cached.items, prior: prior),
-                            items: cached.items,
-                            epoch: cached.epoch,
-                            translationEnabled: cached.translationEnabled,
-                            view: cached.view,
-                            syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
-                            olderCursors: storedOlderCursors(for: key)
-                        )
-                        Task {
-                            guard authorized, scope == authorizedScope, closedTranscripts[key] != nil else { return }
-                            await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
-                        }
+                let trimmed = suffix.count < cached.items.count
+                let needsUpdate = cached.loadingOlder || cached.automaticPages != 0 || cached.olderError != nil || trimmed
+                if needsUpdate {
+                    cached.loadingOlder = false
+                    cached.automaticPages = 0
+                    cached.olderError = nil
+                    if trimmed {
+                        cached.items = suffix
+                        let kept = Set(cached.items.map(\.id))
+                        cached.translationVerdicts = cached.translationVerdicts.filter { kept.contains($0.key) }
+                        cached.more = true
                     }
+                    transcripts[key] = cached
                 }
-                transcripts[key] = cached
+                nextCloseToken &+= 1
+                let closeToken = nextCloseToken
                 closedTranscripts[key] = Date()
+                closeTokens[key] = closeToken
                 if closedTranscripts.count > 8, let oldest = closedTranscripts.min(by: { $0.value < $1.value })?.key {
                     closedTranscripts.removeValue(forKey: oldest)
+                    closeTokens.removeValue(forKey: oldest)
                     transcripts.removeValue(forKey: oldest)
                 }
-            } else { transcripts[key] = nil }
-            queues[key] = nil
-            queueAnchors[key] = nil
+                if authorized, let scope = authorizedScope {
+                    let items = cached.items
+                    let epoch = cached.epoch
+                    let translationEnabled = cached.translationEnabled
+                    let view = cached.view
+                    let syncedActivityAt = sessionActivity(for: key) ?? prior?.syncedActivityAt
+                    let olderCursors = storedOlderCursors(for: key)
+                    // Keep the last live deltas while preserving server marks for unchanged items.
+                    // Compute equality, mark preservation, and legacy filtering off the main actor;
+                    // the close token prevents a stale close from overwriting a newer open/close.
+                    Task(priority: .utility) { @MainActor [weak self] in
+                        let persistable = await Task.detached(priority: .utility) { () -> StoredTail? in
+                            let hasCurrentTail = prior.map {
+                                $0.view == view && $0.epoch == epoch && !$0.items.isEmpty
+                                    && ($0.items == items
+                                        || (items.count > $0.items.count
+                                            && items.last == $0.items.last
+                                            && items.suffix($0.items.count).elementsEqual($0.items)))
+                            } ?? false
+                            guard !hasCurrentTail else { return nil }
+                            let tail = StoredTail(
+                                marks: CliAgentsModel.preservedMarks(for: items, prior: prior),
+                                items: items,
+                                epoch: epoch,
+                                translationEnabled: translationEnabled,
+                                view: view,
+                                syncedActivityAt: syncedActivityAt,
+                                olderCursors: olderCursors
+                            )
+                            return tail.persistable
+                        }.value
+                        guard let persistable, let self, self.authorized, scope == self.authorizedScope,
+                              self.closedTranscripts[key] != nil, self.closeTokens[key] == closeToken else { return }
+                        await self.contentCache.enqueue(persistable, scope: scope, key: "cli-tail:" + key)
+                    }
+                }
+            } else if transcripts[key] != nil {
+                transcripts[key] = nil
+            }
+            if queues[key] != nil { queues[key] = nil }
+            if queueAnchors[key] != nil { queueAnchors[key] = nil }
             fragments[key] = nil
-            telemetries[key] = nil
+            if telemetries[key] != nil { telemetries[key] = nil }
             if let stream { Task { await stream.unsubscribeSession(key) } }
         } else { subscribed[key] = count - 1 }
     }
@@ -1235,9 +1268,8 @@ public final class CliAgentsModel {
     // MARK: Actions (each throws a CoreError; `CliErrorText.text(for:)` is the line to show)
 
     @discardableResult public func send(_ key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil, preserveWhitespace: Bool = false) async throws -> CliSendResult? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let payload = preserveWhitespace ? text : trimmed
+        let payload = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !payload.isEmpty else { return nil }
         guard payload.utf8.count <= CoreClient.cliMaxSendBytes else { throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large") }
         return try await clientProvider().cliSend(key: key, text: payload, revisesMessageId: revisesMessageId, clientMessageId: clientMessageId, requestId: requestId)
     }
@@ -1373,8 +1405,7 @@ public final class CliAgentsModel {
         guard images.count <= ChatAttachment.maxCount else {
             throw CoreError(kind: .http, message: images.contains(where: \.isVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片", status: 400)
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let caption = trimmed.isEmpty ? "" : (preserveWhitespace ? text : trimmed)
+        let caption = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !images.isEmpty else { return caption }
         let client = clientProvider()
         let scope = cacheScope()
@@ -1590,10 +1621,15 @@ public final class CliAgentsModel {
                 await refresh()
             }
             try Task.checkCancellation()
-            let trimmedMessage = request.message.trimmingCharacters(in: .whitespacesAndNewlines)
-            let preserveLaunchWhitespace = request.message.contains("\n")
-            let text = trimmedMessage.isEmpty ? "" : (preserveLaunchWhitespace ? request.message : trimmedMessage)
-            if let target, !trimmedMessage.isEmpty || !request.images.isEmpty || !request.files.isEmpty {
+            let preserveLaunchWhitespace = request.preserveWhitespace || request.message.contains("\n")
+            let text: String
+            if request.preserveWhitespace {
+                text = request.message
+            } else {
+                let trimmed = request.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                text = preserveLaunchWhitespace && !trimmed.isEmpty ? request.message : trimmed
+            }
+            if let target, !text.isEmpty || !request.images.isEmpty || !request.files.isEmpty {
                 updateLaunch(id) { $0.phase = .sending }
                 echoes[target] = CliLaunchEcho(text: Self.launchPreview(request, text: text),
                                                localImages: request.images.filter { !$0.isVideo })
@@ -1603,7 +1639,7 @@ public final class CliAgentsModel {
                 while true {
                     do {
                         if outgoing == nil {
-                            let withImages = try await imageMessage(target, text: text, images: request.images, preserveWhitespace: preserveLaunchWhitespace)
+                            let withImages = request.images.isEmpty ? text : try await imageMessage(target, text: text, images: request.images, preserveWhitespace: preserveLaunchWhitespace)
                             let fileRefs = try await launchFileRefs(target, deviceId: request.deviceId, files: request.files)
                             let prepared = ([withImages] + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
                             guard prepared.utf8.count <= CoreClient.cliMaxSendBytes else {
@@ -2417,7 +2453,7 @@ public final class CliAgentsModel {
 
     // MARK: Bounded durable persistence
 
-    private static func preservedMarks(for items: [CliItem], prior: StoredTail?) -> [String] {
+    private nonisolated static func preservedMarks(for items: [CliItem], prior: StoredTail?) -> [String] {
         guard let prior, prior.marks.count == prior.items.count, !prior.marks.isEmpty else { return [] }
         var indexById: [String: Int] = [:]
         indexById.reserveCapacity(prior.items.count)

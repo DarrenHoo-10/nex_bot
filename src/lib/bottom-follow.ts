@@ -71,6 +71,8 @@ export interface TranscriptScrollOptions {
   pillHideDistance?: number;
   onFollowingChange?: (following: boolean) => void;
   onPillChange?: (showPill: boolean) => void;
+  /** Called when the scroller or content box changes dimensions (e.g. keyboard/window resize). */
+  onResize?: (info: { viewportChanged: boolean; following: boolean }) => void;
 }
 
 export interface TranscriptScrollController {
@@ -104,25 +106,44 @@ export function useTranscriptScroll({
   pillHideDistance = 200,
   onFollowingChange,
   onPillChange,
+  onResize,
 }: TranscriptScrollOptions): TranscriptScrollController {
   const followingRef = useRef(true);
   const anchorRef = useRef<{ height: number; top: number } | null>(null);
   const lastScrollTopRef = useRef(0);
+  const lastClientHeightRef = useRef<number | null>(null);
+  const lastScrollHeightRef = useRef<number | null>(null);
   const programmaticUntilRef = useRef(0);
   const userIntentUpUntilRef = useRef(0);
+  const suppressDetachUntilRef = useRef(0);
+  const suppressAutoPinUntilRef = useRef(0);
   const touchStartYRef = useRef<number | null>(null);
   const pillVisibleRef = useRef(false);
+  const deferredFollowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionGenRef = useRef(0);
+  const observeKeyRef = useRef(observeKey);
+  observeKeyRef.current = observeKey;
 
   const onFollowingChangeRef = useRef(onFollowingChange);
   onFollowingChangeRef.current = onFollowingChange;
   const onPillChangeRef = useRef(onPillChange);
   onPillChangeRef.current = onPillChange;
+  const onResizeRef = useRef(onResize);
+  onResizeRef.current = onResize;
+
+  const clearDeferredFollow = useCallback(() => {
+    if (deferredFollowTimerRef.current !== null) {
+      clearTimeout(deferredFollowTimerRef.current);
+      deferredFollowTimerRef.current = null;
+    }
+  }, []);
 
   const setFollowing = useCallback((next: boolean) => {
+    if (!next) clearDeferredFollow();
     if (followingRef.current === next) return;
     followingRef.current = next;
     onFollowingChangeRef.current?.(next);
-  }, []);
+  }, [clearDeferredFollow]);
 
   const updatePill = useCallback((distance: number, following: boolean) => {
     if (!onPillChangeRef.current) return;
@@ -140,19 +161,65 @@ export function useTranscriptScroll({
   const scrollToTail = useCallback((behavior: ScrollBehavior = "auto") => {
     const scroller = scrollRef.current;
     if (!scroller) return;
-    const targetTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    programmaticUntilRef.current = performance.now() + (behavior === "smooth" ? 450 : 90);
+    clearDeferredFollow();
+    const scrollHeight = scroller.scrollHeight;
+    const clientHeight = scroller.clientHeight;
+    const targetTop = Math.max(0, scrollHeight - clientHeight);
+    lastScrollHeightRef.current = scrollHeight;
+    lastClientHeightRef.current = clientHeight;
     if (behavior === "smooth") {
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+      programmaticUntilRef.current = performance.now() + 450;
+      scroller.scrollTo({ top: scrollHeight, behavior: "smooth" });
+      lastScrollTopRef.current = scroller.scrollTop;
     } else if (Math.abs(scroller.scrollTop - targetTop) > 0.5) {
-      scroller.scrollTop = scroller.scrollHeight;
+      programmaticUntilRef.current = performance.now() + 90;
+      scroller.scrollTop = targetTop;
+      lastScrollTopRef.current = targetTop;
+    } else {
+      lastScrollTopRef.current = scroller.scrollTop;
     }
-    lastScrollTopRef.current = scroller.scrollTop;
     updatePill(0, true);
-  }, [scrollRef, updatePill]);
+  }, [clearDeferredFollow, scrollRef, updatePill]);
+
+  // When growth/resize lands inside the brief upward-intent window while still following
+  // at the bottom, coalesce one deferred catch-up once the window expires.
+  const scheduleDeferredFollow = useCallback(() => {
+    if (deferredFollowTimerRef.current !== null) return;
+    const scrollerAtSchedule = scrollRef.current;
+    if (!scrollerAtSchedule) return;
+    const gen = sessionGenRef.current;
+    const key = observeKeyRef.current;
+    const scheduledTop = scrollerAtSchedule.scrollTop;
+    const arm = () => {
+      const delay = Math.max(1, Math.ceil(userIntentUpUntilRef.current - performance.now()) + 1);
+      deferredFollowTimerRef.current = setTimeout(() => {
+        deferredFollowTimerRef.current = null;
+        if (sessionGenRef.current !== gen || observeKeyRef.current !== key || !followingRef.current || anchorRef.current) return;
+        if (performance.now() <= userIntentUpUntilRef.current) {
+          arm();
+          return;
+        }
+        const scroller = scrollRef.current;
+        if (!scroller) return;
+        const distance = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+        if (distance <= 0.5) return;
+        const baselineTop = Math.max(lastScrollTopRef.current, scheduledTop);
+        if (scroller.scrollTop < baselineTop - BOTTOM_FOLLOW_THRESHOLD) {
+          lastScrollTopRef.current = scroller.scrollTop;
+          setFollowing(false);
+          updatePill(distance, false);
+          return;
+        }
+        scrollToTail("auto");
+      }, delay);
+    };
+    arm();
+  }, [scrollRef, scrollToTail, setFollowing, updatePill]);
 
   const pinToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
     userIntentUpUntilRef.current = 0;
+    suppressDetachUntilRef.current = 0;
+    suppressAutoPinUntilRef.current = 0;
     anchorRef.current = null;
     setFollowing(true);
     scrollToTail(behavior);
@@ -163,48 +230,74 @@ export function useTranscriptScroll({
   }, [setFollowing]);
 
   const capturePrependAnchor = useCallback(() => {
+    clearDeferredFollow();
     const scroller = scrollRef.current;
     if (!scroller) return;
     anchorRef.current = { height: scroller.scrollHeight, top: scroller.scrollTop };
-  }, [scrollRef]);
+  }, [clearDeferredFollow, scrollRef]);
 
   const reset = useCallback((pinned = true) => {
+    sessionGenRef.current += 1;
+    clearDeferredFollow();
     anchorRef.current = null;
     userIntentUpUntilRef.current = 0;
     programmaticUntilRef.current = 0;
+    suppressDetachUntilRef.current = 0;
+    suppressAutoPinUntilRef.current = 0;
     lastScrollTopRef.current = 0;
+    lastClientHeightRef.current = null;
+    lastScrollHeightRef.current = null;
     setFollowing(pinned);
     if (pillVisibleRef.current) {
       pillVisibleRef.current = false;
       onPillChangeRef.current?.(false);
     }
-  }, [setFollowing]);
+  }, [clearDeferredFollow, setFollowing]);
 
   const applyLayout = useCallback(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     const anchor = anchorRef.current;
     if (anchor) {
+      clearDeferredFollow();
       anchorRef.current = null;
+      const scrollHeight = scroller.scrollHeight;
+      const clientHeight = scroller.clientHeight;
+      lastScrollHeightRef.current = scrollHeight;
+      lastClientHeightRef.current = clientHeight;
       programmaticUntilRef.current = performance.now() + 90;
-      const nextTop = anchor.top + (scroller.scrollHeight - anchor.height);
+      const nextTop = Math.max(0, Math.min(anchor.top + (scrollHeight - anchor.height), Math.max(0, scrollHeight - clientHeight)));
       scroller.scrollTop = nextTop;
-      lastScrollTopRef.current = scroller.scrollTop;
+      lastScrollTopRef.current = nextTop;
       return;
     }
     if (followingRef.current) {
-      scrollToTail("auto");
+      if (performance.now() > userIntentUpUntilRef.current) {
+        scrollToTail("auto");
+      } else if (Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) > 0.5) {
+        scheduleDeferredFollow();
+      }
     }
-  }, [scrollRef, scrollToTail]);
+  }, [clearDeferredFollow, scheduleDeferredFollow, scrollRef, scrollToTail]);
 
   const onScroll = useCallback(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     const now = performance.now();
     const scrollTop = scroller.scrollTop;
-    const distance = Math.max(0, scroller.scrollHeight - scrollTop - scroller.clientHeight);
+    const scrollHeight = scroller.scrollHeight;
+    const clientHeight = scroller.clientHeight;
+    const distance = Math.max(0, scrollHeight - scrollTop - clientHeight);
     const prevTop = lastScrollTopRef.current;
+    const prevClientHeight = lastClientHeightRef.current;
+    const prevScrollHeight = lastScrollHeightRef.current;
     lastScrollTopRef.current = scrollTop;
+    lastClientHeightRef.current = clientHeight;
+    lastScrollHeightRef.current = scrollHeight;
+
+    const viewportChanged = prevClientHeight !== null && Math.abs(clientHeight - prevClientHeight) > 0.5;
+    const viewportGrew = prevClientHeight !== null && clientHeight > prevClientHeight + 0.5;
+    const contentShrank = prevScrollHeight !== null && scrollHeight < prevScrollHeight - 0.5;
 
     // Ignore scroll events directly emitted by our own scrollTop / scrollTo updates
     // unless the user actively gestured upward after the programmatic call.
@@ -219,17 +312,27 @@ export function useTranscriptScroll({
     const atBottom = distance <= BOTTOM_FOLLOW_THRESHOLD;
 
     if (followingRef.current) {
-      // Never detach when still at bottom (e.g. layout-shrink scrollTop clamping).
-      // Only detach on genuine upward user intent or a clear upward scroll away from the tail.
-      if (!atBottom && (userUp || (movedUp && distance > 20))) {
+      // Keep bottom-follow anchored across keyboard/viewport resizes when the user did not scroll up.
+      if (viewportChanged && !userUp) {
+        suppressDetachUntilRef.current = now + 120;
+        if (!atBottom && clientHeight > 0 && !anchorRef.current) {
+          scrollToTail("auto");
+        }
+      } else if (!atBottom && (userUp || (movedUp && distance > 20 && now > suppressDetachUntilRef.current))) {
         setFollowing(false);
       }
-    } else if (atBottom && (movedDown || distance <= 1)) {
-      setFollowing(true);
+    } else {
+      // Keyboard dismiss or content shrink can clamp scrollTop to the bottom without user downward scroll.
+      if (viewportGrew || contentShrank) {
+        suppressAutoPinUntilRef.current = now + 120;
+      }
+      if (atBottom && (movedDown || (distance <= 1 && !movedUp && now > suppressAutoPinUntilRef.current))) {
+        setFollowing(true);
+      }
     }
 
     updatePill(distance, followingRef.current);
-  }, [scrollRef, setFollowing, updatePill]);
+  }, [scrollRef, scrollToTail, setFollowing, updatePill]);
 
   // Passive user-intent listeners so upward scroll always detaches immediately,
   // while streaming content growth never falsely detaches follow mode.
@@ -243,6 +346,7 @@ export function useTranscriptScroll({
     };
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY < 0) markUp();
+      else if (event.deltaY > 0) userIntentUpUntilRef.current = 0;
     };
     const onTouchStart = (event: TouchEvent) => {
       touchStartYRef.current = event.touches[0]?.clientY ?? null;
@@ -252,8 +356,13 @@ export function useTranscriptScroll({
       if (y === undefined) return;
       if (touchStartYRef.current !== null && y - touchStartYRef.current > 3) {
         markUp();
+        touchStartYRef.current = y;
+      } else if (touchStartYRef.current === null) {
+        touchStartYRef.current = y;
+      } else if (y < touchStartYRef.current) {
+        if (touchStartYRef.current - y > 3) userIntentUpUntilRef.current = 0;
+        touchStartYRef.current = y;
       }
-      touchStartYRef.current = y;
     };
     const onTouchEnd = () => {
       touchStartYRef.current = null;
@@ -268,6 +377,8 @@ export function useTranscriptScroll({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "PageUp" || event.key === "ArrowUp" || event.key === "Home") {
         markUp();
+      } else if (event.key === "PageDown" || event.key === "ArrowDown" || event.key === "End") {
+        userIntentUpUntilRef.current = 0;
       }
     };
 
@@ -287,25 +398,60 @@ export function useTranscriptScroll({
     };
   }, [observeKey, scrollRef]);
 
+  useLayoutEffect(() => () => {
+    sessionGenRef.current += 1;
+    clearDeferredFollow();
+  }, [observeKey, clearDeferredFollow]);
+
   // Keep pinned transcript at tail when descendants or viewport resize (images, composer height, streaming).
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
     const content = contentRef.current;
     if (!scroller || !content || observeKey === null || typeof ResizeObserver === "undefined") return;
 
+    lastClientHeightRef.current = null;
+    lastScrollHeightRef.current = null;
     const observer = new ResizeObserver(() => {
-      if (anchorRef.current) return;
-      if (followingRef.current) {
-        scrollToTail("auto");
-      } else {
-        const distance = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
-        updatePill(distance, false);
+      const clientHeight = scroller.clientHeight;
+      const scrollHeight = scroller.scrollHeight;
+      const prevClientHeight = lastClientHeightRef.current;
+      const prevScrollHeight = lastScrollHeightRef.current;
+      if (clientHeight === prevClientHeight && scrollHeight === prevScrollHeight) return;
+      lastClientHeightRef.current = clientHeight;
+      lastScrollHeightRef.current = scrollHeight;
+      if (clientHeight === 0 && scrollHeight === 0) return;
+
+      const now = performance.now();
+      const viewportChanged = prevClientHeight !== null && Math.abs(clientHeight - prevClientHeight) > 0.5;
+      const viewportGrew = prevClientHeight !== null && clientHeight > prevClientHeight + 0.5;
+      const contentShrank = prevScrollHeight !== null && scrollHeight < prevScrollHeight - 0.5;
+
+      if (!anchorRef.current) {
+        if (followingRef.current) {
+          if (now > userIntentUpUntilRef.current) {
+            if (viewportChanged) {
+              suppressDetachUntilRef.current = now + 120;
+            }
+            scrollToTail("auto");
+          } else if (Math.max(0, scrollHeight - scroller.scrollTop - clientHeight) > 0.5) {
+            scheduleDeferredFollow();
+          }
+        } else {
+          if (viewportGrew || contentShrank) {
+            suppressAutoPinUntilRef.current = now + 120;
+          }
+          const distance = Math.max(0, scrollHeight - scroller.scrollTop - clientHeight);
+          updatePill(distance, false);
+        }
+      }
+      if (prevClientHeight !== null || prevScrollHeight !== null) {
+        onResizeRef.current?.({ viewportChanged, following: followingRef.current });
       }
     });
     observer.observe(content);
     observer.observe(scroller);
     return () => observer.disconnect();
-  }, [contentRef, observeKey, scrollRef, scrollToTail, updatePill]);
+  }, [contentRef, observeKey, scheduleDeferredFollow, scrollRef, scrollToTail, updatePill]);
 
   return {
     followingRef,

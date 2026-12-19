@@ -154,7 +154,7 @@ html.nex-float-host, .nex-float-host body, .nex-float-host #root, .float-stage.w
   padding: 8px; border-radius: 14px; border: 1px solid var(--float-line); background: var(--float-solid); box-shadow: 0 2px 6px #192e5007;
 }
 .float-conversation form.na-message-box:focus-within { border-color: var(--float-line); box-shadow: 0 2px 6px #192e5007; }
-.float-conversation .na-message-box textarea { flex-basis: 100%; min-height: 29px; max-height: min(25vh, 130px); line-height: 1.55; padding: 2px 4px; font-size: 14px; }
+.float-conversation .na-message-box textarea { box-sizing: border-box; flex-basis: 100%; width: 100%; min-height: 29px; max-height: min(25vh, 130px); line-height: 1.55; padding: 2px 4px; font-size: 14px; }
 .float-conversation .cli-composer-actions { display: flex; align-items: center; justify-content: start; width: 100%; gap: 3px; }
 .float-conversation .cli-composer-actions button { height: 31px; min-height: 31px; padding: 5px; border-radius: 8px; color: var(--float-sub); }
 .float-conversation .dictation-control { margin-left: auto; }

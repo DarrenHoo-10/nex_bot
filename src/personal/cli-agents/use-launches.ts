@@ -3,7 +3,7 @@
 // the computer builds the worktree and starts the CLI, and the message is sent as
 // soon as the session exists. A failure stays on the row with a retry.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CliEngine, CliErrorCode, CliPermissionMode, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, utf8ByteLength, type CliEngine, type CliErrorCode, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CliApiError, cliErrorText, sendMessage, startSession, uploadAttachment } from "./api";
 import type { LaunchChoice } from "./CliModelMenu";
 import { attachmentPreview, attachmentReferences, saveApplied, saveLaunch, savePermission, type PickedFile } from "./composer-additions";
@@ -35,6 +35,8 @@ export interface LaunchRequest {
   createDir?: boolean;
   /** the first message; may be empty */
   message: string;
+  /** preserve outer whitespace when `message` carries verbatim pasted-text cards (typed text is trimmed upstream) */
+  preserveWhitespace?: boolean;
   /** files picked in the message box: they go to the computer once the session runs, the message names them */
   files?: File[];
   /** the computer takes uploads (`attach`); without it only small text files go inline */
@@ -65,6 +67,12 @@ export interface LaunchEcho { text: string; at: number; images?: readonly File[]
 interface Attempt { requestId: string; clientMessageId: string; sendRequestId: string; files?: PickedFile[] }
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function launchPreview(message: string, files: readonly File[], preserveWhitespace?: boolean) {
+  if (!preserveWhitespace || !message) return attachmentPreview(message, files);
+  const rest = attachmentPreview("", files);
+  return { text: rest.text ? `${message}\n${rest.text}` : message, images: rest.images };
+}
 
 /** The list row a launch shows as until its session is listed. */
 export function launchRow(launch: Launch): CliSessionView {
@@ -136,6 +144,11 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     if (!attempt) attempts.current.set(launch.id, (attempt = { requestId: crypto.randomUUID(), clientMessageId: crypto.randomUUID(), sendRequestId: crypto.randomUUID() }));
     let target = launch.target;
     try {
+      const files = launch.files ?? [];
+      const message = launch.preserveWhitespace ? launch.message : launch.message.trim();
+      if (message.length > MAX_SEND_TEXT || utf8ByteLength(message) > MAX_SEND_TEXT) {
+        throw new Error("内容太长");
+      }
       if (!target) {
         patch(launch.id, { phase: "starting", error: undefined, errorCode: undefined });
         const options = {
@@ -181,10 +194,9 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
         patch(launch.id, { target });
         settled.current?.();
       }
-      const files = launch.files ?? [];
-      if (launch.message.trim() || files.length) {
+      if (message || files.length) {
         patch(launch.id, { phase: "sending", error: undefined, errorCode: undefined });
-        echoes.current.set(target, { ...attachmentPreview(launch.message, files), at: launch.createdAt });
+        echoes.current.set(target, { ...launchPreview(message, files, launch.preserveWhitespace), at: launch.createdAt });
         const key = target;
         const upload = launch.attach ? (file: File) => uploadAttachment(key, file) : false;
         if (!attempt.files) attempt.files = files.map((file) => ({ id: crypto.randomUUID(), file }));
@@ -192,7 +204,10 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
           try {
             // the session must be listed on the computer before files can go next to it
             const references = await attachmentReferences(attempt.files, key, upload);
-            const text = [launch.message.trim(), ...references].filter(Boolean).join("\n\n");
+            const text = [message, ...references].filter(Boolean).join("\n\n");
+            if (text.length > MAX_SEND_TEXT || utf8ByteLength(text) > MAX_SEND_TEXT) {
+              throw new Error("消息和附件内容超过可发送长度");
+            }
             if (!echoes.current.get(key)?.images?.length) echoes.current.set(key, { text, at: launch.createdAt });
             const outcome = await sendMessage(key, text, { delivery: "send", clientMessageId: attempt.clientMessageId, requestId: attempt.sendRequestId });
             // A held or failed entry already lives in the queue; show it there, not as an accepted first turn.
@@ -230,8 +245,11 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     const entry: Launch = { ...request, id, key: `${request.deviceId}:${request.engine}:${LAUNCH_PREFIX}${id.slice(0, 8)}` as CliSessionKey, createdAt: Date.now(), phase: "starting" };
     setLaunches((current) => [entry, ...current]);
     // the session's pane opens at once with the first message and the model it starts with
-    const first = attachmentPreview(request.message, request.files ?? []);
-    if (first.text || first.images.length) echoes.current.set(entry.key, { ...first, at: entry.createdAt });
+    const initialMessage = request.preserveWhitespace ? request.message : request.message.trim();
+    const first = launchPreview(initialMessage, request.files ?? [], request.preserveWhitespace);
+    if ((first.text || first.images.length) && initialMessage.length <= MAX_SEND_TEXT && utf8ByteLength(initialMessage) <= MAX_SEND_TEXT) {
+      echoes.current.set(entry.key, { ...first, at: entry.createdAt });
+    }
     saveLaunch(entry.key, request.choice);
     void run(entry);
     return entry;
