@@ -2076,21 +2076,42 @@ export class CliAgentHub {
     return out;
   }
 
-  /** Injects once-per-new-session automatic memory context on the first plain user send (both hub.send and workbench.submit),
-   *  skipping slash commands and team envelopes, serializing per session, verifying connection/session generation across await,
-   *  and respecting the MAX_SEND_TEXT UTF-8 byte budget. */
-  private async prepareFirstTurnArgs<K extends CliOp>(
+  /** Desktop presence disappears when the App closes a conversation. Its profile still
+   * identifies stopped desktop history; the CLI and additional accounts have their own roots. */
+  private isAgyDesktopTakeover(actor: string, key: string, op: "continue" | "send"): boolean {
+    if (!isHumanSendActor(actor) || this.sendVia.has(key)) return false;
+    const row = this.sessionRow(key);
+    if (row?.engine !== "agy") return false;
+    if (row.live_in === "desktop") return true;
+    // Without a live writer, AGY's sendOutside can resume only when presence is unknown.
+    if (op === "send" && !this.writerUnknown.has(key)) return false;
+    return row.state === "stopped" && /(?:^|[\\/])\.gemini[\\/]antigravity[\\/]?$/i.test(String(row.config_dir));
+  }
+
+  /** Both direct sends and workbench dispatches pass here before committing the send. */
+  private async prepareSendArgs<K extends CliOp>(
+    actor: string,
     deviceId: string,
     sessionKey: string | null,
     op: K,
     args: unknown,
   ): Promise<{ args: unknown; consumedFreshKey?: string }> {
-    if (op !== "send" || !sessionKey || !this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) {
-      return { args };
-    }
+    if (op !== "send" || !sessionKey) return { args };
     if (!args || typeof args !== "object") return { args };
     const rec = args as Record<string, unknown>;
     if (rec.regenerateFrom !== undefined || typeof rec.text !== "string") return { args };
+    // Sending directly to an idle App session normally resumes it on the device
+    // with empty settings. Use the normal acknowledged continue so the very first
+    // tool call and the permission picker both see the takeover policy.
+    if (typeof rec.ref === "string" && rec.ref.startsWith("agy:") && this.isAgyDesktopTakeover(actor, sessionKey, "send")) {
+      const send = parseCliOpArgs("send", args);
+      if (!send || cliKey(deviceId, send.ref) !== sessionKey) throw new CliOpError("invalid");
+      const link = this.linkGens.get(deviceId);
+      const continued = await this.continueSession(actor, sessionKey);
+      if (continued.key !== sessionKey || this.linkGens.get(deviceId) !== link) throw new CliOpError("stopped");
+    }
+    // Inject automatic memory context only on the first plain user send of a new session.
+    if (!this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
     const origText = rec.text;
     const trimmedStart = origText.trimStart();
     // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
@@ -2160,7 +2181,7 @@ export class CliAgentHub {
    * operation is sent once: a timeout or a dropped link ends as `unknown` and
    * is never retried, so a retry can only be the user's decision. */
   async op<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<CliOpResult[K]> {
-    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const prepared = await this.prepareSendArgs(actor, deviceId, sessionKey, op, args);
     const result = await this.beginOp(actor, deviceId, sessionKey, op, prepared.args).promise;
     if (prepared.consumedFreshKey) this.freshAutoContextKeys.delete(prepared.consumedFreshKey);
     return result;
@@ -2170,7 +2191,7 @@ export class CliAgentHub {
    * that records dispatches (the outbox) can reconcile an uncertain outcome
    * against the op row. */
   async opTracked<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown, onOpId?: (opId: string) => void): Promise<{ opId: string; result: CliOpResult[K] }> {
-    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const prepared = await this.prepareSendArgs(actor, deviceId, sessionKey, op, args);
     const begun = this.beginOp(actor, deviceId, sessionKey, op, prepared.args, onOpId);
     try {
       const result = await begun.promise;
@@ -2608,8 +2629,10 @@ export class CliAgentHub {
     }
     const parsed = this.requireKey(key);
     if (accountId !== undefined) this.requireFeature(parsed.deviceId, "accounts");
-    const remembered = launch.permissions ?? this.sessionPermissions.get(key);
-    const effectiveLaunch: CliLaunchOptions = remembered !== undefined ? { ...launch, permissions: remembered } : launch;
+    const takeover = parsed.engine === "agy" && this.isAgyDesktopTakeover(actor, key, "continue");
+    if (takeover && !this.supportsPermission(parsed.deviceId, "full")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    const permissions = takeover ? "full" : launch.permissions ?? this.sessionPermissions.get(key);
+    const effectiveLaunch: CliLaunchOptions = permissions !== undefined ? { ...launch, permissions } : launch;
     const options = this.launchOptions(parsed.deviceId, effectiveLaunch);
     const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...(accountId ? { accountId } : {}), ...options });
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };

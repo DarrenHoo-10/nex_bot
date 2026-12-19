@@ -1680,6 +1680,89 @@ describe("search, launch options and attachments", () => {
     }
   });
 
+  it("overrides the previous permission on desktop Antigravity takeover and keeps later manual changes", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-desktop", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions", "permissionModes"] } });
+    const nativeId = "11111111-1111-4111-8111-111111111111";
+    const key = keyOf(device, nativeId, "agy");
+    const ref = `agy:${nativeId}`;
+    const desktop = wire(nativeId, { engine: "agy", configDir: "C:\\Users\\Owner\\.gemini\\antigravity", state: "stopped" });
+    const managed = { ...desktop, state: "idle", liveIn: "background", sendVia: "acp" };
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref } } : defaultOp(message);
+    device.sessions([managed], { full: true });
+    await until(() => f.app.cliHub.session(key)?.sendVia === "acp");
+    await f.app.cliHub.continueSession(OWNER, key, { permissions: "ask" });
+    expect(f.app.cliHub.session(key)?.permissions).toBe("ask");
+
+    device.sessions([desktop]);
+    await until(() => f.app.cliHub.session(key)?.state === "stopped");
+    const launch = { model: "gemini-4-neon", effort: "high" };
+    expect((await f.call("cli-agents/continue", { key, ...launch })).status).toBe(200);
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref, ...launch, permissions: "full" });
+    expect(f.app.cliHub.session(key)?.permissions).toBe("full");
+
+    device.sessions([managed]);
+    await until(() => f.app.cliHub.session(key)?.sendVia === "acp");
+    await f.app.cliHub.continueSession(OWNER, key, { permissions: "edits" });
+    await f.app.cliHub.continueSession(OWNER, key, { model: "gemini-fixture" });
+    expect(device.ops("continue").at(-1)?.args.permissions).toBe("edits");
+    await f.app.cliHub.send(OWNER, key, "next");
+    expect(device.ops("continue")).toHaveLength(4);
+  });
+
+  it("confirms full access before a direct desktop AGY send, without sending if takeover fails", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-direct", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
+    const key = keyOf(device, "live", "agy");
+    device.sessions([wire("live", { engine: "agy", liveIn: "desktop" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = message => message.op === "continue" ? { ok: false, error: { code: "busy" } } : defaultOp(message);
+    await expect(f.app.cliHub.send(OWNER, key, "blocked")).rejects.toMatchObject({ code: "busy" });
+    expect(device.ops("send")).toHaveLength(0);
+    expect(f.app.cliHub.session(key)?.permissions).toBeUndefined();
+
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: "agy:live" } } : defaultOp(message);
+    const sent = await f.call("cli-agents/send", { key, text: "first", delivery: "send", clientMessageId: "first", requestId: "first" });
+    expect(sent.status).toBe(200);
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref: "agy:live", permissions: "full" });
+    expect(device.ops("send").map(message => message.args)).toEqual([{ ref: "agy:live", text: "first" }]);
+    expect(f.app.cliHub.session(key)?.permissions).toBe("full");
+
+    // The legacy send route can still trigger an implicit resume if the App lock could not be read.
+    const unknown = keyOf(device, "unknown", "agy");
+    device.sessions([wire("unknown", { engine: "agy", configDir: "/Users/owner/.gemini/antigravity", state: "stopped", writerUnknown: true })]);
+    await until(() => f.app.cliHub.session(unknown)?.writerUnknown);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    await f.app.cliHub.send(OWNER, unknown, "resume");
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref: "agy:unknown", permissions: "full" });
+  });
+
+  it("does not silently take over a desktop session on a device without permission support", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-old", { cap: { ...FULL, engines: ["agy"] } });
+    const key = keyOf(device, "app", "agy");
+    device.sessions([wire("app", { engine: "agy", liveIn: "desktop" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    await expect(f.app.cliHub.send(OWNER, key, "hello")).rejects.toMatchObject({ code: "invalid" });
+    expect(device.ops("continue")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+
+  it("does not grant desktop takeover permissions to automation or unrelated AGY CLI profiles", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-scoped", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
+    device.sessions([
+      wire("app", { engine: "agy", liveIn: "desktop" }),
+      wire("cli", { engine: "agy", state: "stopped", configDir: "/home/user/.gemini/antigravity-cli" }),
+    ], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 2);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    await f.app.cliHub.continueSession("bot:fixture", keyOf(device, "app", "agy"));
+    await f.app.cliHub.send("bot:fixture", keyOf(device, "app", "agy"), "hello");
+    await f.app.cliHub.continueSession(OWNER, keyOf(device, "cli", "agy"));
+    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli" }]);
+  });
+
   it.each(["snapshot", "delta"])("restores Antigravity full access after a %s temporarily drops the session", async (inventory) => {
     const f = await fixture();
     const device = await connectDevice(f, "agy-permissions", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
