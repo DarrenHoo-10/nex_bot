@@ -43,6 +43,13 @@
     border-radius: 15px 15px 0 0;
     margin-block: 6px 0;
   }
+  .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent] {
+    margin-top: 6px;
+    border-radius: 15px 15px 0 0;
+  }
+  .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent][data-end] {
+    border-radius: 15px;
+  }
   .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent]:not(.is-selected) {
     background: color-mix(in srgb, var(--na-ink) 5%, transparent);
   }

@@ -9,6 +9,7 @@ const css = readFileSync(fileURLToPath(new URL("./workbench.css", import.meta.ur
 const themeCss = readFileSync(fileURLToPath(new URL("../theme.css", import.meta.url)), "utf8");
 const plushCss = readFileSync(fileURLToPath(new URL("../plush.css", import.meta.url)), "utf8");
 const toneCss = readFileSync(fileURLToPath(new URL("../tone.css", import.meta.url)), "utf8");
+const motionCss = readFileSync(fileURLToPath(new URL("../motion.css", import.meta.url)), "utf8");
 const cliAgentsCss = readFileSync(fileURLToPath(new URL("./cli-agents.css", import.meta.url)), "utf8");
 const planCss = readFileSync(fileURLToPath(new URL("../plan.css", import.meta.url)), "utf8");
 const requestModalCss = readFileSync(fileURLToPath(new URL("./request-modal.css", import.meta.url)), "utf8");
@@ -102,5 +103,12 @@ describe("workbench tree styles", () => {
   it("keeps the Agent main pane on warm-paper canvas and avoids desktop white project slabs", () => {
     expect(toneCss).toMatch(/\.na-stage\s+\.cli-app\[data-page="cli"\]\s+\.cli-content\.glass\s*\{[^}]*background:\s*var\(--na-canvas\)/);
     expect(plushCss).not.toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.na-project\s*>\s*\.na-branch\s*\{[^}]*background:\s*var\(--na-paper\)/);
+  });
+
+  it("keeps the Bot/Agent switch prominent and desktop session rows compact", () => {
+    expect(motionCss).toMatch(/\.rk-workspace\s+\.mode-switch\s*>\s*button\s*\{[^}]*height:\s*42px;[^}]*font-size:\s*15px;/);
+    expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row\[data-level\]\s*\{[^}]*min-height:\s*44px;/);
+    expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row\[data-level\]:not\(\[data-level="0"\]\)\s*\{[^}]*min-height:\s*38px;/);
+    expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row-title\s*\{[^}]*font-size:\s*14px;/);
   });
 });

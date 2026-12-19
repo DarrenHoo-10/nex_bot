@@ -3362,7 +3362,7 @@ struct AgentSessionList: View {
 
         func indent(_ level: Int) -> CGFloat {
             guard level > 0 else { return 0 }
-            return 34 + (level > 1 ? 24 : 0) + CGFloat(min(max(level - 2, 0), 2)) * 10
+            return 31 + (level > 1 ? 23 : 0) + CGFloat(min(max(level - 2, 0), 2)) * 10
         }
 
         var body: some View {
@@ -3370,16 +3370,16 @@ struct AgentSessionList: View {
                 for level in guides {
                     let x = indent(level) - 11
                     var rail = Path()
-                    rail.move(to: CGPoint(x: x, y: level == depth ? 22 : 0))
+                    rail.move(to: CGPoint(x: x, y: level == depth ? 18 : 0))
                     rail.addLine(to: CGPoint(x: x, y: size.height))
                     context.stroke(rail, with: .color(Theme.nexAgentMuted.opacity(0.40)), lineWidth: 1.5)
                 }
                 let x = indent(depth) - 11
                 var joint = Path()
                 joint.move(to: CGPoint(x: x, y: 0))
-                joint.addLine(to: CGPoint(x: x, y: 15))
-                joint.addQuadCurve(to: CGPoint(x: x + 7, y: 22), control: CGPoint(x: x, y: 22))
-                joint.addLine(to: CGPoint(x: x + 11, y: 22))
+                joint.addLine(to: CGPoint(x: x, y: 12))
+                joint.addQuadCurve(to: CGPoint(x: x + 6, y: 18), control: CGPoint(x: x, y: 18))
+                joint.addLine(to: CGPoint(x: x + 11, y: 18))
                 context.stroke(joint, with: .color(highlight ? Theme.nexAgentWarn : Theme.nexAgentMuted.opacity(0.48)), lineWidth: 1.5)
             }
             .allowsHitTesting(false)
@@ -3469,21 +3469,21 @@ struct AgentSessionList: View {
         let lines = MacBranchLines(depth: depth, guides: guides, highlight: false)
         let indent = lines.indent(depth)
         let isGroupEnd = !hasFollowing && guides.isEmpty
-        return HStack(spacing: 7) {
+        return HStack(spacing: 6) {
             ProgressView().controlSize(.mini)
-                .frame(width: 28, height: 28)
+                .frame(width: 24, height: 24)
             Text(title)
-                .font(Theme.font(13.5))
+                .font(Theme.font(12.5))
                 .foregroundStyle(Theme.nexAgentMuted)
                 .lineLimit(1)
             Spacer()
         }
         .padding(.leading, indent)
         .padding(.trailing, 8)
-        .padding(.vertical, 6)
-        .frame(minHeight: 48)
+        .padding(.vertical, 4)
+        .frame(minHeight: 38)
         .background {
-            let botR: CGFloat = (!inFolderCard && isGroupEnd) ? 12 : 0
+            let botR: CGFloat = (!inFolderCard && isGroupEnd) ? 10 : 0
             UnevenRoundedRectangle(
                 topLeadingRadius: 0,
                 bottomLeadingRadius: botR,
@@ -3740,7 +3740,7 @@ struct AgentSessionList: View {
                     AgentResultDot()
                 } else {
                     Text(info.text)
-                        .font(Theme.font(12, weight: .semibold))
+                        .font(Theme.font(11.5, weight: .semibold))
                         .foregroundStyle(info.color)
                         .lineLimit(1)
                         .fixedSize()
@@ -3750,9 +3750,9 @@ struct AgentSessionList: View {
 
         @ViewBuilder
         private var iconButton: some View {
-            let iconSize: CGFloat = depth == 0 ? 30 : 24
-            let buttonSize: CGFloat = depth == 0 ? 36 : 28
-            let radius: CGFloat = depth == 0 ? 10 : 8
+            let iconSize: CGFloat = depth == 0 ? 24 : 20
+            let buttonSize: CGFloat = depth == 0 ? 30 : 24
+            let radius: CGFloat = depth == 0 ? 8 : 7
             let halo = isSelected ? Theme.nexAgentSelected : (inFolderCard && depth == 0 ? Theme.nexAgentSurface : Theme.nexAgentNav)
             if isLaunch {
                 AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: iconSize, failed: failedWorker, reported: reportedWorker, dotHalo: halo)
@@ -3788,18 +3788,18 @@ struct AgentSessionList: View {
                     HStack(spacing: 2) {
                         Text("\(childCount)").monospacedDigit()
                         Image(systemName: folded ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold))
                     }
-                    .font(Theme.font(12, weight: .semibold))
+                    .font(Theme.font(11.5, weight: .semibold))
                     .foregroundStyle(waiting ? Theme.nexAgentWarn : Theme.nexAgentInk)
-                    .padding(.horizontal, 7).padding(.vertical, 3.5)
+                    .padding(.horizontal, 6).padding(.vertical, 2.5)
                     .background(
                         waiting
                             ? Theme.nexAgentWarn.opacity(pillHovered ? 0.20 : 0.13)
                             : Theme.nexAgentInk.opacity(pillHovered ? 0.12 : 0.065),
                         in: Capsule()
                     )
-                    .frame(minWidth: 34, minHeight: 28)
+                    .frame(minWidth: 30, minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -3819,24 +3819,24 @@ struct AgentSessionList: View {
             childFallbackStatus: String
         ) -> some View {
             if isWorker {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(Theme.font(14, weight: isSelected ? .semibold : .medium))
+                        .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         if let status {
                             statusView(status)
                         } else if !childFallbackStatus.isEmpty {
                             Text(childFallbackStatus)
-                                .font(Theme.font(12, weight: .medium))
+                                .font(Theme.font(11.5, weight: .medium))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .lineLimit(1)
                                 .fixedSize()
                         }
                         Text("\(agentName(session.engine))\(role.isEmpty || role == "协作" ? "" : " · \(role)")")
-                            .font(Theme.font(12))
+                            .font(Theme.font(11.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(1)
                         if let accountName {
@@ -3850,7 +3850,7 @@ struct AgentSessionList: View {
                     }
                     if let detail, waiting || isError {
                         Text(detail)
-                            .font(Theme.font(12))
+                            .font(Theme.font(11.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(2)
                     }
@@ -3858,10 +3858,10 @@ struct AgentSessionList: View {
                 .multilineTextAlignment(.leading)
             } else {
                 let isRoot = depth == 0
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(title)
-                            .font(Theme.font(isRoot ? 15 : 14, weight: isSelected ? .semibold : .medium))
+                            .font(Theme.font(isRoot ? 14 : 13, weight: isSelected ? .semibold : .medium))
                             .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
                             .lineLimit(isRoot ? 1 : 2)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -3875,7 +3875,7 @@ struct AgentSessionList: View {
                         }
                         if isRoot && !timeText.isEmpty {
                             Text(timeText)
-                                .font(Theme.font(11.5)).monospacedDigit()
+                                .font(Theme.font(11)).monospacedDigit()
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .lineLimit(1)
                                 .fixedSize()
@@ -3887,7 +3887,7 @@ struct AgentSessionList: View {
                     if let subline {
                         HStack(spacing: 6) {
                             Text(subline)
-                                .font(Theme.font(isRoot ? 12.5 : 12))
+                                .font(Theme.font(isRoot ? 12 : 11.5))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -3940,9 +3940,9 @@ struct AgentSessionList: View {
             let isGroupEnd = guides.isEmpty && (!hasChildren || folded)
 
             MacHoverScope { isHovered in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: depth > 0 ? .top : .center, spacing: 7) {
-                        iconButton.padding(.top, depth > 0 ? 1 : 0)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: depth > 0 ? .top : .center, spacing: 6) {
+                        iconButton.padding(.top, depth > 0 ? 2 : 0)
 
                         Button(action: onSelectRow) {
                             rowCopy(
@@ -3970,20 +3970,20 @@ struct AgentSessionList: View {
                     }
                     if let snippet, !snippet.isEmpty {
                         Text(snippet)
-                            .font(Theme.font(12))
+                            .font(Theme.font(11.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(2)
-                            .padding(.leading, depth == 0 ? 43 : 35)
+                            .padding(.leading, depth == 0 ? 36 : 30)
                     }
                 }
                 .padding(.leading, depth > 0 ? indent : 5)
                 .padding(.trailing, 6)
-                .padding(.vertical, 6)
-                .frame(minHeight: depth == 0 ? 56 : 48)
+                .padding(.vertical, 4)
+                .frame(minHeight: depth == 0 ? 44 : 38)
                 .background {
                     if hasChildren || depth > 0 {
-                        let topR: CGFloat = (!inFolderCard && depth == 0) ? 12 : 0
-                        let botR: CGFloat = (!inFolderCard && isGroupEnd) ? 12 : 0
+                        let topR: CGFloat = (!inFolderCard && depth == 0) ? 10 : 0
+                        let botR: CGFloat = (!inFolderCard && isGroupEnd) ? 10 : 0
                         let fillOpacity: Double = (inFolderCard && depth == 0) ? 0 : (depth > 0 ? 0.025 : 0.042)
                         if fillOpacity > 0 {
                             UnevenRoundedRectangle(
@@ -3996,8 +3996,8 @@ struct AgentSessionList: View {
                         }
                     }
                     if isSelected {
-                        let topR: CGFloat = inFolderCard ? 0 : (depth == 0 ? 12 : 0)
-                        let botR: CGFloat = inFolderCard ? 0 : (isGroupEnd ? 12 : 0)
+                        let topR: CGFloat = inFolderCard ? 0 : (depth == 0 ? 10 : 0)
+                        let botR: CGFloat = inFolderCard ? 0 : (isGroupEnd ? 10 : 0)
                         UnevenRoundedRectangle(
                             topLeadingRadius: topR,
                             bottomLeadingRadius: botR,
@@ -4006,7 +4006,7 @@ struct AgentSessionList: View {
                         )
                         .fill(Theme.nexAgentSelected)
                     } else if highlight {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Theme.nexAgentWarn.opacity(0.10))
                             .padding(.leading, max(0, indent - 2))
                             .padding(.trailing, 4)
@@ -4016,10 +4016,10 @@ struct AgentSessionList: View {
                     }
                 }
                 .overlay { if depth > 0 { lines } }
-                .contentShape(RoundedRectangle(cornerRadius: inFolderCard ? 0 : 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: inFolderCard ? 0 : 10, style: .continuous))
                 .toneGlideItem(id: rowAnchor, suppressed: isSelected || highlight || inFolderCard)
             }
-            .padding(.top, (!inFolderCard && depth == 0) ? (hasChildren ? 5 : 2) : 0)
+            .padding(.top, (!inFolderCard && depth == 0) ? (hasChildren ? 4 : 2) : 0)
             .opacity(isArchived ? 0.65 : historyStyle ? 0.78 : 1)
             .help("\(agentName(session.engine)) · \(CliSessions.statusLabel(session))")
         }

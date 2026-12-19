@@ -129,7 +129,7 @@ const EMPTY_SESSIONS: CliSessionView[] = [];
 const RECENT_ROOT_PAGE_SIZE = 60;
 const treeIndent = (depth: number, narrow: boolean) => narrow
   ? 35 + (depth > 1 ? 35 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11
-  : 34 + (depth > 1 ? 24 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 10;
+  : 31 + (depth > 1 ? 23 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 10;
 
 type OutlineEntry = { session: CliSessionView; depth: number; childCount: number; guides: number[] };
 

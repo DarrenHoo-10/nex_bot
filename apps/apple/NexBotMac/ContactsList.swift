@@ -188,7 +188,7 @@ struct ContactsList: View {
                 .disabled(ui.agentsVisible && agents.devices.isEmpty)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .workspaceHeaderRow(leading: 0, trailing: 0)
+            .frame(height: 56)
         }
     }
 
@@ -487,7 +487,7 @@ private struct SidebarModeSwitch: View {
                 return .handled
             }
         }
-        .frame(width: compact ? 40 : nil, height: compact ? 76 : 36)
+        .frame(width: compact ? 40 : nil, height: compact ? 76 : 48)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("切换 Bot 或 Agent")
     }
@@ -518,19 +518,19 @@ private struct SidebarModeSwitch: View {
         return Button {
             onSelect(mode)
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 SidebarModeIcon(position: position, agent: mode == .agent, compact: compact,
                                 reversed: reversed, reduceMotion: reduceMotion)
                 if !compact {
                     Text(mode.rawValue)
-                        .font(Theme.font(13, weight: .medium))
+                        .font(Theme.font(15, weight: selected ? .semibold : .medium))
                         .foregroundStyle(selected ? Theme.foreground : Theme.muted)
                         .lineLimit(1)
                         .minimumScaleFactor(0.86)
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity)
-            .frame(height: compact ? 34 : 30)
+            .frame(height: compact ? 34 : 42)
             .contentShape(Capsule())
             .overlay(alignment: .topTrailing) {
                 if count > 0 {
@@ -554,14 +554,14 @@ private struct SidebarModeSwitch: View {
                 .offset(x: -4, y: 4)
         } else {
             Text(count > 99 ? "99+" : "\(count)")
-                .font(Theme.font(9, weight: .semibold).monospacedDigit())
+                .font(Theme.font(10, weight: .semibold).monospacedDigit())
                 .foregroundStyle(Theme.onInk)
-                .padding(.horizontal, 3)
-                .frame(minWidth: 13, minHeight: 13)
+                .padding(.horizontal, 4)
+                .frame(minWidth: 15, minHeight: 15)
                 .fixedSize()
                 .background(Theme.brand, in: Capsule())
                 .overlay(Capsule().stroke(Theme.sidebar, lineWidth: 1))
-                .offset(y: -6)
+                .offset(y: -4)
         }
     }
 }
@@ -585,7 +585,7 @@ private struct SidebarModeThumb: View, Animatable {
         let offset = (progress - 0.5) * step * (reversed ? -1 : 1)
         Capsule()
             .fill(.clear)
-            .frame(width: compact ? 34 : step - 2, height: compact ? step - 2 : 30)
+            .frame(width: compact ? 34 : step - 2, height: compact ? step - 2 : 42)
             .raisedSurface(Capsule())
             .scaleEffect(x: compact ? 1 - stretch * 0.38 : 1 + stretch,
                          y: compact ? 1 + stretch : 1 - stretch * 0.38)
@@ -612,7 +612,7 @@ private struct SidebarModeIcon: View, Animatable {
         let wave = reduceMotion ? 0 : sin(.pi * progress)
         let lean = wave * (agent ? -1 : 1) * (reversed ? -1 : 1)
         let gaze = CGSize(width: compact ? 0 : lean * 0.74, height: compact ? lean * 0.74 : 0)
-        PlushTabIcon(agent: agent, size: 16, activation: strength, gaze: gaze)
+        PlushTabIcon(agent: agent, size: compact ? 20 : 26, activation: strength, gaze: gaze)
             .rotationEffect(.degrees(3 * lean), anchor: .bottom)
             .offset(y: -1.1 * wave * strength)
     }
