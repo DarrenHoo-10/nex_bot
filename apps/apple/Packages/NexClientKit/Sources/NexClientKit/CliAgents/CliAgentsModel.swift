@@ -103,8 +103,34 @@ public final class CliAgentsModel {
     public struct QueueAnchor: Sendable, Equatable {
         public var entry: CliQueuedEntry
         public let priorEchoIDs: Set<String>
+        public let hasPriorBoundary: Bool
+        public let boundaryEpoch: Int?
+        public let boundaryTailID: String?
+        public var observedDeliveredAt: Int?
+
+        public init(
+            entry: CliQueuedEntry,
+            priorEchoIDs: Set<String>,
+            hasPriorBoundary: Bool = false,
+            boundaryEpoch: Int? = nil,
+            boundaryTailID: String? = nil,
+            observedDeliveredAt: Int? = nil
+        ) {
+            self.entry = entry
+            self.priorEchoIDs = priorEchoIDs
+            self.hasPriorBoundary = hasPriorBoundary
+            self.boundaryEpoch = boundaryEpoch
+            self.boundaryTailID = boundaryTailID
+            self.observedDeliveredAt = observedDeliveredAt
+        }
     }
+    public private(set) var workspaceGeneration: Int = 0
+    public private(set) var rekeyVersion: Int = 0
+    @ObservationIgnored private var rekeyTargets: [CliSessionKey: CliSessionKey] = [:]
     public private(set) var queueAnchors: [CliSessionKey: [String: QueueAnchor]] = [:]
+    /// Monotonic counter incremented each time a server queue snapshot is received for a session.
+    public private(set) var queueRevision: [CliSessionKey: Int] = [:]
+    @ObservationIgnored private var pendingQueuePriorEchoIDs: [CliSessionKey: [String: (echoText: String, ids: Set<String>, epoch: Int, tailID: String?)]] = [:]
     public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:]
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
@@ -139,6 +165,10 @@ public final class CliAgentsModel {
     public var onUnauthorized: (@MainActor () -> Void)?
     /// Called when a session continues or promotes to a new key so pinned tabs can follow it before pruning.
     public var onSessionRekey: (@MainActor (_ oldKey: CliSessionKey, _ newKey: CliSessionKey) -> Void)?
+    /// Called when the workspace is reset (logout / account switch / stop) so app-level send/draft state clears.
+    public var onWorkspaceCleared: (@MainActor () -> Void)?
+    /// Called when a session is removed/deleted from the workspace so app-level send/draft state drops it.
+    public var onSessionDeleted: (@MainActor (_ key: CliSessionKey) -> Void)?
     /// True while the app is in front; notifications are only for when it is not.
     public var isForeground: @MainActor () -> Bool = { true }
 
@@ -321,13 +351,31 @@ public final class CliAgentsModel {
         var map: [CliSessionKey: CliWorkbenchMeta] = [:]
         for row in rows {
             guard let key = row.sessionKey, !key.isEmpty else { continue }
-            if row.deleted, workbenchMeta[key]?.deleted != true, !deletedKeys.contains(key) { discardTranscript(key) }
+            if row.deleted, workbenchMeta[key]?.deleted != true, !deletedKeys.contains(key) {
+                discardTranscript(key, permanentlyDeleted: true)
+            }
             let parentKey = row.parentId.flatMap { byId[$0]?.sessionKey }
             map[key] = CliWorkbenchMeta(id: row.id, version: row.version, title: row.title, parent: parentKey, kind: row.kind, archived: row.archived, deleted: row.deleted, activeAccountId: row.activeAccountId, hasPendingHandoff: row.hasPendingHandoff == true)
         }
+        // Migrate send/draft state by stable workbench ID before updating selection or processing removed keys.
+        for (oldKey, prev) in prevMeta where map[oldKey] == nil {
+            if let moved = byId[prev.id], !moved.deleted, let movedKey = moved.sessionKey, !movedKey.isEmpty, movedKey != oldKey {
+                let currentLive = resolvedRekeyTarget(for: oldKey)
+                if currentLive != movedKey {
+                    notifySessionRekey(from: currentLive, to: movedKey)
+                }
+            }
+        }
         workbenchMeta = map
-        if let current = selectedKey, map[current] == nil, let prevId = prevMeta[current]?.id, let movedKey = byId[prevId]?.sessionKey, !movedKey.isEmpty, movedKey != current {
-            select(movedKey)
+        if let current = selectedKey, map[current] == nil {
+            if let prevId = prevMeta[current]?.id, let movedKey = byId[prevId]?.sessionKey, !movedKey.isEmpty, movedKey != current {
+                select(movedKey)
+            } else {
+                let resolved = resolvedRekeyTarget(for: current)
+                if resolved != current, map[resolved] != nil {
+                    select(resolved)
+                }
+            }
         }
     }
 
@@ -343,6 +391,44 @@ public final class CliAgentsModel {
     }
     public func isDeleted(_ session: CliSession) -> Bool {
         deletedKeys.contains(session.key) || workbenchMeta[session.key]?.deleted == true
+    }
+    public func isSessionKeyDeleted(_ key: CliSessionKey) -> Bool {
+        deletedKeys.contains(key) || workbenchMeta[key]?.deleted == true
+    }
+    public var currentWorkspaceScope: String? { cacheScope() }
+    private func isWorkspaceCurrent(generation: Int, scope: String?) -> Bool {
+        authorized && workspaceGeneration == generation && cacheScope() == scope
+    }
+    public func activeClient(generation: Int, scope: String?) -> CoreClient? {
+        guard isWorkspaceCurrent(generation: generation, scope: scope) else { return nil }
+        return clientProvider()
+    }
+    public func resolvedRekeyTarget(for key: CliSessionKey) -> CliSessionKey {
+        var current = key
+        var visited = Set<CliSessionKey>()
+        while let next = rekeyTargets[current], visited.insert(current).inserted {
+            current = next
+        }
+        return current
+    }
+    private func notifySessionRekey(from oldKey: CliSessionKey, to newKey: CliSessionKey) {
+        guard oldKey != newKey else { return }
+        if rekeyTargets[oldKey] != nil {
+            // `oldKey` was already superseded by a newer rekey; ignore stale rekey notifications from `oldKey`.
+            return
+        }
+        if resolvedRekeyTarget(for: newKey) == oldKey {
+            // Genuine reverse rekey from current canonical `oldKey` back to previously aliased `newKey` (e.g. A->B then B->A).
+            rekeyTargets.removeValue(forKey: newKey)
+        }
+        let resolvedNew = resolvedRekeyTarget(for: newKey)
+        guard oldKey != resolvedNew else { return }
+        for (k, v) in rekeyTargets where v == oldKey && k != resolvedNew {
+            rekeyTargets[k] = resolvedNew
+        }
+        rekeyTargets[oldKey] = resolvedNew
+        rekeyVersion &+= 1
+        onSessionRekey?(oldKey, resolvedNew)
     }
     public func isArchived(_ session: CliSession) -> Bool {
         if session.archived || session.hidden { return true }
@@ -487,6 +573,9 @@ public final class CliAgentsModel {
     }
 
     private func clearWorkspace() {
+        workspaceGeneration &+= 1
+        rekeyTargets.removeAll()
+        rekeyVersion = 0
         sentPreviews.removeAllObjects()
         disconnect()
         closedTranscripts.removeAll()
@@ -497,7 +586,7 @@ public final class CliAgentsModel {
         hasServerList = false
         translationVersion = 0
         devices = []; sessions = []; loaded = false; loadError = nil
-        requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
+        requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll()
         previousRequestIds = nil; previousStates = nil
         deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
@@ -510,6 +599,7 @@ public final class CliAgentsModel {
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         catalogs.removeAll(); supervision = nil
         automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
+        onWorkspaceCleared?()
     }
 
     /// The token changed or the app came back: connect again now.
@@ -548,7 +638,7 @@ public final class CliAgentsModel {
                 automationPaused = paused
             }
             let deleted = Set(snapshot.deletedKeys)
-            for key in deleted.subtracting(deletedKeys) { discardTranscript(key) }
+            for key in deleted.subtracting(deletedKeys) { discardTranscript(key, permanentlyDeleted: true) }
             deletedKeys = deleted
             if wbMine == workbenchGeneration { setWorkbench(snapshot.workbench) }
             if teamMine == teamGeneration {
@@ -825,7 +915,7 @@ public final class CliAgentsModel {
         }
     }
 
-    private func discardTranscript(_ key: CliSessionKey) {
+    private func discardTranscript(_ key: CliSessionKey, permanentlyDeleted: Bool) {
         if subscribed.removeValue(forKey: key) != nil, let stream { Task { await stream.unsubscribeSession(key) } }
         openGeneration[key] = nil
         pendingSnapshots.remove(key)
@@ -838,10 +928,14 @@ public final class CliAgentsModel {
         fragments[key] = nil
         queues[key] = nil
         queueAnchors[key] = nil
+        pendingQueuePriorEchoIDs[key] = nil
         telemetries[key] = nil
         clearDetails(key)
         if let scope = authorizedScope {
             Task { await contentCache.removeAgentSession(scope: scope, sessionKey: key) }
+        }
+        if permanentlyDeleted {
+            onSessionDeleted?(key)
         }
     }
 
@@ -921,6 +1015,7 @@ public final class CliAgentsModel {
             }
             if queues[key] != nil { queues[key] = nil }
             if queueAnchors[key] != nil { queueAnchors[key] = nil }
+            pendingQueuePriorEchoIDs[key] = nil
             fragments[key] = nil
             if telemetries[key] != nil { telemetries[key] = nil }
             if let stream { Task { await stream.unsubscribeSession(key) } }
@@ -1331,32 +1426,105 @@ public final class CliAgentsModel {
         // Core omits withdrawn entries. A missing uncertain row has no delivery receipt.
         let live = Set(queue.entries.map(\.id))
         var anchors = (queueAnchors[key] ?? [:]).filter { $0.value.entry.status != "uncertain" || live.contains($0.key) }
+        var priorByEntry = (pendingQueuePriorEchoIDs[key] ?? [:]).filter { live.contains($0.key) }
+        let currentTranscript = transcript(key)
+        func currentPriorEchoIDs(for echoText: String) -> Set<String> {
+            Set(currentTranscript.items.filter {
+                $0.kind == .user && CliQueuedEntry.echoText($0.text) == echoText
+            }.map(\.id))
+        }
         for entry in queue.entries where !entry.isHiddenInQueue {
             switch entry.status {
+            case "pending":
+                // A rejected steer can return the entry to pending. Record the pre-claim echo boundary only when loaded.
+                anchors[entry.id] = nil
+                if currentTranscript.loaded {
+                    let text = CliQueuedEntry.echoText(entry.text)
+                    if priorByEntry[entry.id]?.echoText != text || priorByEntry[entry.id]?.epoch != currentTranscript.epoch {
+                        priorByEntry[entry.id] = (
+                            text,
+                            currentPriorEchoIDs(for: text),
+                            currentTranscript.epoch,
+                            currentTranscript.items.last?.id
+                        )
+                    }
+                } else {
+                    priorByEntry[entry.id] = nil
+                }
             case "claimed", "sent", "confirmed", "uncertain":
                 guard entry.delivery != "send", entry.delivery != "steer" else { continue }
+                let observedAt = entry.status == "uncertain" ? nil : Self.currentMs()
                 if var anchor = anchors[entry.id] {
                     anchor.entry = entry
+                    if anchor.observedDeliveredAt == nil, let observedAt {
+                        anchor.observedDeliveredAt = observedAt
+                    }
                     anchors[entry.id] = anchor
+                    priorByEntry[entry.id] = nil
                 } else if waiting.contains(entry.id) || entry.status == "claimed" || entry.status == "uncertain" {
-                    // A new claim follows the pending snapshot before the harness accepts the text.
+                    // Prefer the same-epoch pre-claim boundary captured while pending so pending -> sent jumps stay immune to clock skew.
                     let text = CliQueuedEntry.echoText(entry.text)
-                    let prior = entry.status == "claimed" && waiting.contains(entry.id) ? transcript(key).items.filter {
-                        $0.kind == .user && CliQueuedEntry.echoText($0.text) == text
-                    }.map(\.id) : []
-                    anchors[entry.id] = QueueAnchor(entry: entry, priorEchoIDs: Set(prior))
+                    if let captured = priorByEntry.removeValue(forKey: entry.id),
+                       captured.echoText == text,
+                       !currentTranscript.loaded || captured.epoch == currentTranscript.epoch {
+                        anchors[entry.id] = QueueAnchor(
+                            entry: entry,
+                            priorEchoIDs: captured.ids,
+                            hasPriorBoundary: true,
+                            boundaryEpoch: captured.epoch,
+                            boundaryTailID: captured.tailID,
+                            observedDeliveredAt: observedAt
+                        )
+                    } else {
+                        anchors[entry.id] = QueueAnchor(
+                            entry: entry,
+                            priorEchoIDs: [],
+                            hasPriorBoundary: false,
+                            observedDeliveredAt: observedAt
+                        )
+                    }
+                } else {
+                    priorByEntry[entry.id] = nil
                 }
             default:
-                // A rejected steer can return the entry to pending. A subsequent withdrawal is final.
                 anchors[entry.id] = nil
+                priorByEntry[entry.id] = nil
             }
         }
+        pendingQueuePriorEchoIDs[key] = priorByEntry.isEmpty ? nil : priorByEntry
         queueAnchors[key] = anchors
         queues[key] = queue
+        queueRevision[key, default: 0] &+= 1
     }
 
     public func editQueued(_ entry: CliQueuedEntry, text: String) async throws {
         try await clientProvider().cliEditQueued(entry, text: text)
+    }
+
+    public func refreshQueueIfOpen(_ key: CliSessionKey) {
+        guard openGeneration[key] != nil else { return }
+        refreshQueue(key)
+    }
+
+    /// Fetches a fresh queue snapshot directly from Core and applies it unconditionally when the session and workspace
+    /// remain unchanged, returning `true` only when the authoritative post-receipt snapshot succeeded.
+    public func refreshQueueAuthoritative(_ key: CliSessionKey) async -> Bool {
+        let gen = workspaceGeneration
+        let scope = cacheScope()
+        let revBefore = queueRevision[key] ?? 0
+        guard let openGen = openGeneration[key],
+              let client = activeClient(generation: gen, scope: scope) else { return false }
+        do {
+            let queue = try await client.cliQueue(key: key)
+            guard isWorkspaceCurrent(generation: gen, scope: scope),
+                  openGeneration[key] == openGen,
+                  queue.sessionKey == key,
+                  (queueRevision[key] ?? 0) == revBefore else { return false }
+            receiveQueue(queue)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func refreshQueue(_ key: CliSessionKey) {
@@ -1375,6 +1543,7 @@ public final class CliAgentsModel {
         try await clientProvider().cliWithdrawQueued(entry)
         guard openGeneration[key] == generation else { return }
         queueAnchors[key]?[entry.id] = nil
+        pendingQueuePriorEchoIDs[key]?[entry.id] = nil
         if let queue = queues[key], queue.entries.contains(where: { $0.id == entry.id }) {
             receiveQueue(CliSessionQueue(sessionKey: key, entries: queue.entries.filter { $0.id != entry.id },
                                          paused: queue.paused, pauseReason: queue.pauseReason))
@@ -1413,11 +1582,18 @@ public final class CliAgentsModel {
         }
         let caption = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !images.isEmpty else { return caption }
-        let client = clientProvider()
+        let gen = workspaceGeneration
         let scope = cacheScope()
+        guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
         let uploads = try await withThrowingTaskGroup(of: (Int, String, String).self) { group in
             for (index, image) in images.enumerated() {
-                group.addTask {
+                group.addTask { [weak self] in
+                    let client: CoreClient = try await MainActor.run {
+                        guard let self, let liveClient = self.activeClient(generation: gen, scope: scope) else {
+                            throw CancellationError()
+                        }
+                        return liveClient
+                    }
                     let upload = try await client.cliUploadMedia(key: key, image: image)
                     return (index, upload.path, upload.reference)
                 }
@@ -1427,7 +1603,7 @@ public final class CliAgentsModel {
             return ordered
         }
         try Task.checkCancellation()
-        guard authorized, scope == cacheScope() else { throw CancellationError() }
+        guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
         for (image, upload) in zip(images, uploads) where !image.isVideo {
             sentPreviews.setObject(image.data as NSData, forKey: upload.path as NSString, cost: image.data.count)
         }
@@ -1539,18 +1715,37 @@ public final class CliAgentsModel {
     }
 
     public func continueSessionDetailed(_ key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliContinueResult {
-        let res = try await clientProvider().cliContinueDetailed(key: key, effort: effort, model: model, permissions: permissions)
-        if res.key != key { onSessionRekey?(key, res.key) }
+        let gen = workspaceGeneration
+        let scope = cacheScope()
+        guard let client = activeClient(generation: gen, scope: scope) else { throw CancellationError() }
+        let res = try await client.cliContinueDetailed(key: key, effort: effort, model: model, permissions: permissions)
+        guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
+        if res.key != key && resolvedRekeyTarget(for: key) == key {
+            notifySessionRekey(from: key, to: res.key)
+        }
         await refresh()
-        if selectedKey == key { select(res.key) }
-        return res
+        guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
+        let resolvedFromRequest = resolvedRekeyTarget(for: key)
+        let finalKey = resolvedFromRequest != key ? resolvedFromRequest : resolvedRekeyTarget(for: res.key)
+        if selectedKey == key || selectedKey == res.key { select(finalKey) }
+        return CliContinueResult(key: finalKey, pendingHandoff: res.pendingHandoff)
     }
 
     public func materializeHandoff(_ key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliMaterializeResult {
-        let res = try await clientProvider().cliMaterializeHandoff(key: key, effort: effort, model: model, permissions: permissions)
+        let gen = workspaceGeneration
+        let scope = cacheScope()
+        guard let client = activeClient(generation: gen, scope: scope) else { throw CancellationError() }
+        let res = try await client.cliMaterializeHandoff(key: key, effort: effort, model: model, permissions: permissions)
+        guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
+        if res.key != key && resolvedRekeyTarget(for: key) == key {
+            notifySessionRekey(from: key, to: res.key)
+        }
         await refresh()
-        if selectedKey == key { select(res.key) }
-        return res
+        guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
+        let resolvedFromRequest = resolvedRekeyTarget(for: key)
+        let finalKey = resolvedFromRequest != key ? resolvedFromRequest : resolvedRekeyTarget(for: res.key)
+        if selectedKey == key || selectedKey == res.key { select(finalKey) }
+        return CliMaterializeResult(key: finalKey, permissions: res.permissions)
     }
 
     // MARK: New sessions
@@ -1698,7 +1893,7 @@ public final class CliAgentsModel {
             echoes[entry.key] = nil
             if let target = entry.target {
                 launchedFrom[target] = entry.key
-                onSessionRekey?(entry.key, target)
+                notifySessionRekey(from: entry.key, to: target)
             }
         }
         if let moved = done.first(where: { $0.key == selectedKey }) { select(moved.target) }
@@ -1875,7 +2070,7 @@ public final class CliAgentsModel {
         guard authorized, pendingRemovals[key] == ticket else { throw CancellationError() }
         if deleting {
             deletedKeys.insert(key)
-            discardTranscript(key)
+            discardTranscript(key, permanentlyDeleted: true)
             sessions.removeAll { $0.key == key }
         } else if let index = sessions.firstIndex(where: { $0.key == key }) {
             sessions[index].archived = true
@@ -1887,30 +2082,40 @@ public final class CliAgentsModel {
     @discardableResult
     /// `forkAt` ends a `.fork` at that reply (computers listing `forkAt` only); without it the branch carries the whole session.
     public func forkWorkbenchSession(_ parent: CliSession, title: String = "", kind: CliWorkbenchKind = .fork, requestId: String = UUID().uuidString, model: String? = nil, effort: String? = nil, permissions: CliPermissionMode? = nil, forkAt: CliForkPoint? = nil) async throws -> CliSessionKey {
-        let client = clientProvider()
-        let created = try await client.cliBranchSession(parentKey: parent.key, title: title, requestId: requestId, kind: kind)
+        let gen = workspaceGeneration
+        let scope = cacheScope()
+        guard let branchClient = activeClient(generation: gen, scope: scope) else { throw CancellationError() }
+        let created = try await branchClient.cliBranchSession(parentKey: parent.key, title: title, requestId: requestId, kind: kind)
+        guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
         // If a previous attempt already bound this logical row, return its key without starting a duplicate CLI.
         if let already = workbench.first(where: { $0.id == created.id }), let boundKey = already.sessionKey, !boundKey.isEmpty {
             return boundKey
         }
         do {
+            guard let startClient = activeClient(generation: gen, scope: scope) else { throw CancellationError() }
             // Only `.fork` copies parent transcript via `forkFrom`; `.side` starts a clean side-chat bound to `parentId`.
-            let key = try await client.cliStart(deviceId: parent.deviceId, engine: parent.engine, cwd: parent.cwd, model: model, effort: effort, permissions: permissions, parentId: created.id, forkFrom: kind == .fork ? parent.key : nil,
-                                                forkAt: kind == .fork ? forkAt : nil)
+            let key = try await startClient.cliStart(deviceId: parent.deviceId, engine: parent.engine, cwd: parent.cwd, model: model, effort: effort, permissions: permissions, parentId: created.id, forkFrom: kind == .fork ? parent.key : nil,
+                                                     forkAt: kind == .fork ? forkAt : nil)
+            guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
             await refresh()
+            guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
             return key
         } catch {
+            guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
             await refresh()
+            guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
             if let existing = workbench.first(where: { $0.id == created.id }), let boundKey = existing.sessionKey, !boundKey.isEmpty {
                 return boundKey
             }
             // Leave the unbound logical row in place if error might be transient/timeout; only delete on explicit HTTP 4xx rejection.
-            if let status = CoreError.wrap(error).status, (400..<500).contains(status) {
+            if let status = CoreError.wrap(error).status, (400..<500).contains(status),
+               let cleanupClient = activeClient(generation: gen, scope: scope) {
                 if let orphan = workbench.first(where: { $0.id == created.id }) {
-                    try? await client.cliDeleteWorkbenchSession(id: orphan.id, expectedVersion: orphan.version)
+                    try? await cleanupClient.cliDeleteWorkbenchSession(id: orphan.id, expectedVersion: orphan.version)
                 } else {
-                    try? await client.cliDeleteWorkbenchSession(id: created.id, expectedVersion: created.version)
+                    try? await cleanupClient.cliDeleteWorkbenchSession(id: created.id, expectedVersion: created.version)
                 }
+                guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
                 await refresh()
             }
             throw error
@@ -2075,7 +2280,7 @@ public final class CliAgentsModel {
     /// Permanently deletes a native session on its computer via Core.
     public func deleteSession(_ key: CliSessionKey) async throws {
         try await clientProvider().cliDeleteSession(key: key)
-        discardTranscript(key)
+        discardTranscript(key, permanentlyDeleted: true)
         sessions.removeAll { $0.key == key }
         if selectedKey == key { select(nil) }
         await refresh()
@@ -2258,7 +2463,12 @@ public final class CliAgentsModel {
     private func apply(_ message: CliServerMessage) {
         switch message {
         case .queue(let queue):
-            if subscribed[queue.sessionKey] != nil, queues[queue.sessionKey] != queue { receiveQueue(queue) }
+            guard subscribed[queue.sessionKey] != nil else { return }
+            if queues[queue.sessionKey] != queue {
+                receiveQueue(queue)
+            } else {
+                queueRevision[queue.sessionKey, default: 0] &+= 1
+            }
         case .telemetry(let key, let telemetry):
             guard subscribed[key] != nil else { return }
             if telemetries[key] != telemetry { telemetries[key] = telemetry }
@@ -2311,7 +2521,7 @@ public final class CliAgentsModel {
             }
             if !removes.isEmpty {
                 let gone = Set(removes)
-                for key in gone { discardTranscript(key) }
+                for key in gone { discardTranscript(key, permanentlyDeleted: false) }
                 next.removeAll { gone.contains($0.key) }
             }
             if sessions != next { sessions = next }

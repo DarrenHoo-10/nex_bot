@@ -288,6 +288,12 @@ struct AgentSessionsView: View {
                         page(child) { change(from: child, to: $0) }
                     }
                 }
+                .onChange(of: model.rekeyVersion) { _, _ in
+                    if let current = child {
+                        let resolved = model.resolvedRekeyTarget(for: current)
+                        if resolved != current { child = resolved }
+                    }
+                }
         }
     }
 
@@ -392,6 +398,19 @@ struct AgentSessionsView: View {
             if pushed == previous {
                 if autoFocusKey == previous { autoFocusKey = next }
                 pushed = next
+            }
+        }
+        .onChange(of: model.rekeyVersion) { _, _ in
+            if let current = boardSession {
+                let resolved = model.resolvedRekeyTarget(for: current)
+                if resolved != current { boardSession = resolved }
+            }
+            if let current = pushed {
+                let resolved = model.resolvedRekeyTarget(for: current)
+                if resolved != current {
+                    if autoFocusKey == current { autoFocusKey = resolved }
+                    pushed = resolved
+                }
             }
         }
         .agentMultiSessionActions(AgentSessionMultiActions(

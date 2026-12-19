@@ -162,6 +162,14 @@ private struct ConnectedWorkspace: View {
         agents.onSessionRekey = { oldKey, newKey in
             AgentDrafts.adopt(from: oldKey, to: newKey)
         }
+        agents.onWorkspaceCleared = {
+            AgentSendStore.shared.resetWorkspace()
+            AgentDrafts.clearTransientWorkspace()
+        }
+        agents.onSessionDeleted = { key in
+            AgentSendStore.shared.removeSession(key)
+            AgentDrafts.removeSession(key)
+        }
         agents.onUnauthorized = { [weak agents, weak workspace] in
             Task {
                 guard let workspace else { return }
