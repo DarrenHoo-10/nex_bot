@@ -804,6 +804,7 @@ struct ComposerModelTriggerLabel: View {
     var interactive = true
     var open = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
@@ -824,12 +825,15 @@ struct ComposerModelTriggerLabel: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentMuted.opacity(highlighted ? 0.95 : 0.72))
+                    .rotationEffect(.degrees(open ? 180 : 0))
+                    .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: open)
                     .fixedSize()
             }
         }
         .padding(.horizontal, 8)
         .frame(height: 32)
         .background(highlighted ? (open ? Theme.nexAgentSoft : Theme.wash) : .clear, in: shape)
+        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: highlighted)
         .contentShape(shape)
         .onHover { hovering = $0 }
     }

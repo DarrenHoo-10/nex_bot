@@ -1,5 +1,5 @@
 // Assistant broker tools for Agent sessions: cli.list, cli.read, cli.start,
-// cli.send, cli.interrupt and cli.review. The bot is the actor, so the
+// cli.send, cli.interrupt, cli.review and cli.approve. The bot is the actor, so the
 // same device checks, operation records and audit rows as the web client apply.
 // The dispatches a titled cli.send opens are kept in bot-links.ts; every Agent may drive every session.
 import { createHash } from "node:crypto";
@@ -226,6 +226,7 @@ export function cliToolExecutor(
           const launch: CliLaunchOptions = {
             ...(cand.model ? { model: cand.model } : {}),
             ...(cand.effort ? { effort: cand.effort } : {}),
+            ...(hub.supportsPermission(deviceId, "full") ? { permissions: "full" } : {}),
           };
           const fallbackMeta = cand.isFallback && reasons[0] ? { usedFallback: true, fallbackReason: reasons[0] } : {};
           try {
@@ -235,12 +236,14 @@ export function cliToolExecutor(
               const baseReqId = String(call.id ?? "");
               const requestId = cliWorktreeRequestId(cand.isFallback ? `${baseReqId}-fb` : baseReqId);
               const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
-              store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}), ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...fallbackMeta });
+              store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}), ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...(launch.permissions ? { permissions: launch.permissions } : {}), ...fallbackMeta });
               const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, launch, baseBranch);
+              links?.recordBotActivity(call, started.key);
               return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), branch, ...fallbackMeta };
             }
-            store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...fallbackMeta });
+            store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...(launch.permissions ? { permissions: launch.permissions } : {}), ...fallbackMeta });
             const started = await hub.start(actor, deviceId, engine, cwd, undefined, launch);
+            links?.recordBotActivity(call, started.key);
             return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), ...fallbackMeta };
           } catch (error) {
             // Never launch a fallback when the primary attempt's outcome is unknown (risk of duplicate sessions).
@@ -261,6 +264,10 @@ export function cliToolExecutor(
         throw new Error(reasons[0] || "无法启动 NexAgent 会话");
       }
       const key = String(args.key);
+      if (action === "cli.approve") {
+        if (!links) throw new Error("能力尚未配置");
+        return await links.approve(call, args);
+      }
       const isTaskStopped = (): boolean => {
         const taskId = typeof call.task_id === "string" && call.task_id ? call.task_id : "";
         if (!taskId || !store.get) return false;
@@ -276,6 +283,9 @@ export function cliToolExecutor(
       const assertCanSend = () => {
         assertNotPaused();
         if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
+        if (links?.hasHeldApprovalFor(key)) {
+          throw new Error("该会话有待你审核的权限审批请求，请先调用 cli.approve 处理后再继续");
+        }
         if (hub.session(key)?.state === "waiting" || hub.requests(key, { includeHidden: true }).length) {
           throw new Error(WAITING_SESSION_ERROR);
         }

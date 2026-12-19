@@ -55,6 +55,10 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", attachmentIds: [] })).not.toThrow();
     expect(() => validateCliToolArgs("cli.review", { key: KEY, verdict: "rework", text: "再改一下", attachmentIds: ["att-1"] })).not.toThrow();
     expect(() => validateCliToolArgs("cli.interrupt", { key: KEY })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "allow" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "allow", always: true, dispatchId: "d1" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "deny", text: "不安全" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "escalate", text: "高危操作，请用户确认" })).not.toThrow();
   });
 
   it("refuses bad keys, engines, directories and text", () => {
@@ -82,6 +86,12 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, branch: "foo.lock" })).toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, baseBranch: "bad branch" })).toThrow();
     expect(() => validateCliToolArgs("cli.list", { deviceId: "" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "", verdict: "allow" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "maybe" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "escalate" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "escalate", text: "   " })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "deny", always: true })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "allow", always: "yes" })).toThrow();
   });
 
   it("derives deterministic valid worktree requestIds for any tool call id", () => {
@@ -594,5 +604,27 @@ describe("the main chat", () => {
     );
     const sentDedup = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
     expect(sentDedup).not.toContain("来源通道：");
+  }, 60_000);
+
+  it("defaults Bot cli.start (direct and worktree, including agy) to full permissions when supported", async () => {
+    const f = await ready([], {}, { engines: ["claude", "codex", "agy"], features: ["permissions", "gitBranch"] });
+    const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks);
+
+    const startedAgy = await exec(
+      { id: "call-full-agy", bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: f.deviceId, engine: "agy", cwd: "/work/repo" },
+    );
+    expect(startedAgy).toMatchObject({ started: true, engine: "agy" });
+
+    const startedWt = await exec(
+      { id: "call-full-wt", bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true, branch: "bot/full-test" },
+    );
+    expect(startedWt).toMatchObject({ started: true, engine: "claude", branch: "bot/full-test" });
+
+    const startOps = f.ops().filter((op) => op.op === "start");
+    expect(startOps).toHaveLength(2);
+    expect(startOps[0]?.args).toMatchObject({ engine: "agy", cwd: "/work/repo", permissions: "full" });
+    expect(startOps[1]?.args).toMatchObject({ engine: "claude", cwd: "/work/repo", permissions: "full" });
   }, 60_000);
 });

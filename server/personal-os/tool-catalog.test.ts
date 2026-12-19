@@ -147,6 +147,8 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   expect(cliSend.parameters!.properties).not.toHaveProperty("shareDir");
   expect(searchTools(schemaStore, schemaBot, { query: "cli.review" }).items[0].parameters!.properties)
     .toMatchObject({ dispatchId: { type: "string" } });
+  expect(searchTools(schemaStore, schemaBot, { query: "cli.approve" }).items[0].parameters!.properties)
+    .toMatchObject({ key: { type: "string" }, requestId: { type: "string" }, verdict: { type: "string" }, text: { type: "string" }, always: { type: "boolean" }, dispatchId: { type: "string" } });
   expect(brokerParameters.properties).toMatchObject({
     title: { type: "string" }, sources: { type: "array", items: { type: "string" } }, note: { type: "string" },
     date: { anyOf: [{ type: "string" }, { type: "null" }] },

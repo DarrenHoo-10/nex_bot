@@ -91,45 +91,57 @@ private struct DispatchTargetEditor: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("默认设备").font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted)
-                Picker("默认设备", selection: Binding<String>(
-                    get: { target.deviceId ?? "" },
-                    set: { onChange(CliDispatchTarget(deviceId: $0.isEmpty ? nil : $0, engine: target.engine, model: target.model, effort: target.effort)) }
-                )) {
-                    Text(deviceAutoLabel).tag("")
-                    ForEach(devices) { device in
+                let deviceOptions: [ToneSelectOption] = {
+                    var list = [ToneSelectOption(value: "", title: deviceAutoLabel)]
+                    for device in devices {
                         let engines = device.cliAgents?.engines ?? []
                         let suffix = device.online ? (engines.isEmpty ? "在线" : engines.map(\.rawValue).joined(separator: "/")) : "离线"
-                        Text("\(device.name)（\(suffix)）").tag(device.id)
+                        list.append(ToneSelectOption(value: device.id, title: "\(device.name)（\(suffix)）"))
                     }
                     if let id = target.deviceId, !devices.contains(where: { $0.id == id }) {
-                        Text(id).tag(id)
+                        list.append(ToneSelectOption(value: id, title: id))
                     }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .disabled(disabled)
+                    return list
+                }()
+                ToneSelectField(
+                    label: "默认设备",
+                    selection: Binding<String>(
+                        get: { target.deviceId ?? "" },
+                        set: { onChange(CliDispatchTarget(deviceId: $0.isEmpty ? nil : $0, engine: target.engine, model: target.model, effort: target.effort)) }
+                    ),
+                    options: deviceOptions,
+                    showsLabel: false,
+                    disabled: disabled,
+                    compact: true
+                )
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("Harness").font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted)
-                Picker("Harness", selection: Binding<String>(
-                    get: { target.engine?.rawValue ?? "" },
-                    set: { raw in
-                        let nextEngine = CliEngine(rawValue: raw)
-                        if nextEngine != target.engine {
-                            onChange(CliDispatchTarget(deviceId: target.deviceId, engine: nextEngine, model: "", effort: ""))
-                        }
-                    }
-                )) {
-                    if allowAutoEngine { Text("自动").tag("") }
-                    ForEach(CliEngine.allCases, id: \.self) { engine in
+                let engineOptions: [ToneSelectOption] = {
+                    var list: [ToneSelectOption] = allowAutoEngine ? [ToneSelectOption(value: "", title: "自动")] : []
+                    for engine in CliEngine.allCases {
                         let missing = chosenDevice?.cliAgents.map { !$0.engines.contains(engine) } ?? false
-                        Text(missing ? "\(dispatchEngineLabel(engine))（未装）" : dispatchEngineLabel(engine)).tag(engine.rawValue)
+                        list.append(ToneSelectOption(value: engine.rawValue, title: missing ? "\(dispatchEngineLabel(engine))（未装）" : dispatchEngineLabel(engine)))
                     }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .disabled(disabled)
+                    return list
+                }()
+                ToneSelectField(
+                    label: "Harness",
+                    selection: Binding<String>(
+                        get: { target.engine?.rawValue ?? "" },
+                        set: { raw in
+                            let nextEngine = CliEngine(rawValue: raw)
+                            if nextEngine != target.engine {
+                                onChange(CliDispatchTarget(deviceId: target.deviceId, engine: nextEngine, model: "", effort: ""))
+                            }
+                        }
+                    ),
+                    options: engineOptions,
+                    showsLabel: false,
+                    disabled: disabled,
+                    compact: true
+                )
             }
 
             if let engine = target.engine {
@@ -172,18 +184,21 @@ private struct DispatchTargetEditor: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("思考强度").font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted)
-                    Picker("思考强度", selection: Binding<String>(
-                        get: { selectedEffort },
-                        set: { onChange(CliDispatchTarget(deviceId: target.deviceId, engine: engine, model: target.model, effort: $0)) }
-                    )) {
-                        Text("默认").tag("")
-                        ForEach(efforts, id: \.self) { level in
-                            Text(CliLaunches.effortLabel(level)).tag(level)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .disabled(disabled || efforts.isEmpty)
+                    let effortOptions = ToneSelectOption.deduplicated(
+                        [ToneSelectOption(value: "", title: "默认")]
+                        + efforts.filter { !$0.isEmpty }.map { ToneSelectOption(value: $0, title: CliLaunches.effortLabel($0)) }
+                    )
+                    ToneSelectField(
+                        label: "思考强度",
+                        selection: Binding<String>(
+                            get: { selectedEffort },
+                            set: { onChange(CliDispatchTarget(deviceId: target.deviceId, engine: engine, model: target.model, effort: $0)) }
+                        ),
+                        options: effortOptions,
+                        showsLabel: false,
+                        disabled: disabled || efforts.isEmpty,
+                        compact: true
+                    )
                 }
             }
         }

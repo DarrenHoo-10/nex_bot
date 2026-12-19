@@ -114,23 +114,17 @@ struct MBInput: View {
     }
 }
 
-/// A labelled pop-up menu styled like ``MBInput``.
+/// A labelled pop-up select styled like ``MBInput`` (web `Select.tsx`).
 struct MBSelect: View {
     let label: String
     @Binding var selection: String
     let options: [(value: String, title: String)]
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(Theme.font(12, weight: .medium))
-            Picker(label, selection: $selection) {
-                ForEach(options, id: \.value) { Text($0.title).tag($0.value) }
-            }
-            .labelsHidden().pickerStyle(.menu)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 6).frame(height: 38)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous).strokeBorder(Theme.border))
-        }
+        ToneSelectField(
+            label: label,
+            selection: $selection,
+            options: options.map { ToneSelectOption(value: $0.value, title: $0.title) }
+        )
     }
 }
 

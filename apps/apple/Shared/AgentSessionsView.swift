@@ -1811,6 +1811,7 @@ struct AgentSessionList: View {
             .padding(.horizontal, WorkspaceDirectory.inset)
             #endif
             .padding(.bottom, 10)
+            .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
         }
         .scrollIndicators(.never)
         #if os(iOS)
@@ -3335,7 +3336,7 @@ struct AgentSessionList: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TonePressStyle(.row))
                     .focusable(!CliLaunches.isLaunchKey(session.key))
                     .focusEffectDisabled()
                     .focused($focusedListTarget, equals: .row(rowAnchor))
@@ -3355,6 +3356,7 @@ struct AgentSessionList: View {
                         .menuIndicator(.hidden)
                         .fixedSize()
                         .opacity(showMenu ? 1 : 0)
+                        .animation(.easeOut(duration: 0.14), value: showMenu)
                         .allowsHitTesting(showMenu)
                         .accessibilityLabel("\(title) 的操作")
                     }
@@ -3374,8 +3376,6 @@ struct AgentSessionList: View {
                 let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
                 if isSelected {
                     shape.fill(Color.clear).raisedSurface(shape, fill: Theme.nexAgentSurface)
-                } else if isHovered {
-                    shape.fill(Theme.hoverLens)
                 }
             }
             .overlay(alignment: .leading) {
@@ -3394,6 +3394,8 @@ struct AgentSessionList: View {
                     .allowsHitTesting(false)
                 }
             }
+            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            .toneGlideItem(id: rowAnchor, suppressed: isSelected)
         }
         .opacity(model.isArchived(session) ? 0.65 : historyStyle ? 0.78 : 1)
         .help("\(agentName(session.engine)) · \(CliSessions.statusLabel(session))")

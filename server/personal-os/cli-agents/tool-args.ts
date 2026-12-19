@@ -3,7 +3,7 @@
 import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isCliEffort, isCliModel, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX } from "../../../shared/cli-dispatch.ts";
 
-export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review"] as const;
+export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
 export const isCliToolAction = (action: string): action is CliToolAction => (CLI_TOOL_ACTIONS as readonly string[]).includes(action);
 
@@ -14,6 +14,8 @@ export const MAX_CLI_ATTACHMENTS = 5;
 export const REVIEW_QUESTION_MAX = 1000;
 export const REVIEW_VERDICTS = ["accepted", "rework", "needs_user", "cancelled"] as const;
 export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+export const APPROVE_VERDICTS = ["allow", "deny", "escalate"] as const;
+export type ApproveVerdict = (typeof APPROVE_VERDICTS)[number];
 
 const chars = (value: string) => Array.from(value).length;
 const ATTACHMENT_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
@@ -56,7 +58,7 @@ export function cliToolDevice(args: Record<string, unknown>): string {
 export function validateCliToolArgs(action: CliToolAction, args: Record<string, unknown>) {
   const key = () => { if (!parseCliKey(args.key)) throw new Error("会话 key 无效，请用 cli.list 返回的 key"); };
   const device = () => { if (typeof args.deviceId !== "string" || !args.deviceId.trim() || args.deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效"); };
-  if ((action === "cli.send" || action === "cli.review") && args.dispatchId !== undefined) {
+  if ((action === "cli.send" || action === "cli.review" || action === "cli.approve") && args.dispatchId !== undefined) {
     if (typeof args.dispatchId !== "string" || !args.dispatchId.trim() || args.dispatchId.length > 128) throw new Error("dispatchId 无效");
     if (action === "cli.send" && args.title !== undefined) throw new Error("新派活不能指定 dispatchId");
   }
@@ -94,6 +96,16 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
       if (args.verdict !== "rework") throw new Error("attachmentIds 仅在 verdict=rework 时可用");
       normalizeCliAttachmentIds(args.attachmentIds);
     }
+  } else if (action === "cli.approve") {
+    key();
+    if (typeof args.requestId !== "string" || !args.requestId.trim() || args.requestId.length > 128) throw new Error("requestId 无效");
+    if (!APPROVE_VERDICTS.includes(args.verdict as ApproveVerdict)) throw new Error("verdict 须为 allow、deny 或 escalate");
+    if (args.verdict === "escalate") {
+      if (typeof args.text !== "string" || !args.text.trim()) throw new Error("escalate 须在 text 写明高危风险与需要用户确认的原因");
+      if (args.text.length > REVIEW_QUESTION_MAX) throw new Error("text 太长");
+    } else if (args.text !== undefined && (typeof args.text !== "string" || args.text.length > REVIEW_QUESTION_MAX)) throw new Error("text 无效");
+    if (args.always !== undefined && typeof args.always !== "boolean") throw new Error("always 须为布尔值");
+    if (args.always === true && args.verdict !== "allow") throw new Error("always 仅在 verdict=allow 时可用");
   } else {
     key();
     if (action === "cli.send") {
