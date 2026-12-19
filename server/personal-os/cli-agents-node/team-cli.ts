@@ -6,6 +6,7 @@
 // data directory and is injected per launched session via PATH/env/argv.
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { mountedMcpServerName } from "../../drivers/codex-mcp-names.ts";
 import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
 import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
@@ -131,6 +132,12 @@ export function sessionInstruction(mode: CliTeamDispatchMode): string {
   return lead ? `${lead}\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
 }
 
+/** Default Codex `[mcp_servers.<name>]` key for the single-launch NexBot CLI MCP bridge.
+ * Must stay distinct from generic user-configured servers like `[mcp_servers.nex]` (e.g.
+ * the Nex MCP gateway), because Codex merges `-c mcp_servers.<name>.*` onto any same-named
+ * table in `config.toml` — laying stdio `command` over an HTTP `url` entry aborts startup. */
+export const CODEX_NEX_MCP_SERVER = "nexbot_cli";
+
 /** Single-launch Codex `-c` overrides to mount the out-of-sandbox MCP bridge
  * without modifying `~/.codex/config.toml` (Phase 0 verified). */
 export function codexMcpArgs(input: {
@@ -140,7 +147,13 @@ export function codexMcpArgs(input: {
   httpUrl?: string | null;
   sessionToken: string;
   allowInAsk: boolean;
+  /** Existing `[mcp_servers.<name>]` names in the target `CODEX_HOME/config.toml`;
+   * if `CODEX_NEX_MCP_SERVER` is already taken, mounts under a non-colliding suffix. */
+  takenServerNames?: ReadonlySet<string>;
 }): string[] {
+  const serverName = input.takenServerNames
+    ? mountedMcpServerName(CODEX_NEX_MCP_SERVER, input.takenServerNames)
+    : CODEX_NEX_MCP_SERVER;
   const envEntries = [
     `ELECTRON_RUN_AS_NODE="1"`,
     `NEX_PIPE=${JSON.stringify(input.pipe)}`,
@@ -148,13 +161,13 @@ export function codexMcpArgs(input: {
     ...(input.httpUrl ? [`NEX_HTTP=${JSON.stringify(input.httpUrl)}`] : []),
   ];
   const args = [
-    "-c", `mcp_servers.nex.command=${JSON.stringify(input.node)}`,
-    "-c", `mcp_servers.nex.args=[${JSON.stringify(input.mcpScript)}]`,
-    "-c", `mcp_servers.nex.env={${envEntries.join(",")}}`,
+    "-c", `mcp_servers.${serverName}.command=${JSON.stringify(input.node)}`,
+    "-c", `mcp_servers.${serverName}.args=[${JSON.stringify(input.mcpScript)}]`,
+    "-c", `mcp_servers.${serverName}.env={${envEntries.join(",")}}`,
   ];
   if (input.allowInAsk) {
     for (const tool of NEX_MCP_TOOL_NAMES) {
-      args.push("-c", `mcp_servers.nex.tools.${tool}.approval_mode="approve"`);
+      args.push("-c", `mcp_servers.${serverName}.tools.${tool}.approval_mode="approve"`);
     }
   }
   return args;

@@ -93,6 +93,7 @@ import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from ".
 import { stopHerdrCoreIfIdle, sweepIdleHerdrCores, type IdleStopOutcome } from "./hc-sweep.ts";
 import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
+import { codexConfigMcpServerNames } from "../../drivers/codex-mcp-names.ts";
 import { codexMcpArgs, ensureTeamBin, prependPath, sessionInstruction, type TeamBinPaths } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
@@ -2918,6 +2919,18 @@ export class CliAgentBridge {
     return { ...env, ...harnessConfigEnv(engine, configDir, homedir, this.platform) };
   }
 
+  /** Reads `[mcp_servers.<name>]` names already declared in the target Codex home's `config.toml`
+   * so single-launch `-c mcp_servers.<name>.*` overrides never collide with user-configured servers. */
+  private codexTakenMcpNames(planEnv: Record<string, string>, fallbackConfigDir?: string): Set<string> {
+    const baseEnv = this.options.env ?? process.env;
+    const codexHome =
+      planEnv.CODEX_HOME ||
+      fallbackConfigDir ||
+      this.launchEnvironment("codex", undefined).CODEX_HOME ||
+      path.join(this.options.homedir ?? os.homedir(), ".codex");
+    return codexConfigMcpServerNames({ ...baseEnv, ...planEnv, CODEX_HOME: codexHome });
+  }
+
   private async launchOptions(engine: CliEngine, args: CliLaunchOptions, configDir?: string, sessionModel?: string, fallback?: CliPermissionMode) {
     let effort = args.effort;
     if (harnessFor(engine)?.features.modelPicker) {
@@ -3354,6 +3367,7 @@ export class CliAgentBridge {
             httpUrl: teamEnv.NEX_HTTP,
             sessionToken: teamEnv.NEX_SESSION,
             allowInAsk: this.teamConfig.allowNexInAsk,
+            takenServerNames: this.codexTakenMcpNames(plan.env, codexHome ?? (fork && !resolvedAccount ? fork.row.configDir : undefined)),
           }));
         }
       }
@@ -3505,6 +3519,7 @@ export class CliAgentBridge {
         httpUrl: teamEnv.NEX_HTTP,
         sessionToken: teamEnv.NEX_SESSION,
         allowInAsk: this.teamConfig.allowNexInAsk,
+        takenServerNames: this.codexTakenMcpNames(plan.env, effectiveConfigDir),
       }));
     }
     const terminal = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows));
