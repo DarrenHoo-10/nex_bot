@@ -536,7 +536,7 @@ export class TaskRuntime {
     const cacheReceipt = receipt ? { at: Number(receipt.finished_at), tokens: Number(receipt.cache_read ?? 0) + Number(receipt.cache_write ?? 0) } : undefined;
     const taskInputIds = this.store.all("SELECT id FROM conversation_inputs WHERE task_id=?", taskId).map(input => String(input.id));
     const extensionPaths = discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
-    const config: WorkerConfig = { taskId, taskInputIds, cacheReceipt, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).batchWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true } : {}), ...this.promptParts(taskId) };
+    const config: WorkerConfig = { taskId, taskInputIds, cacheReceipt, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).batchWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true, ...(this.store.allowedPrivateModelHosts.length ? { allowedPrivateModelHosts: this.store.allowedPrivateModelHosts } : {}) } : {}), ...this.promptParts(taskId) };
     child.send({ type: "start", config });
     // The recall of the user's input runs while the worker starts; the first model request waits for it (at most a
     // few seconds) and every later request of the task carries the same block.
@@ -785,7 +785,7 @@ export class TaskRuntime {
     child.once("close", () => this.maintenanceClosed(run));
     // The key stays in Core: summaries are requested through Core, the worker never calls a model.
     const { systemPrompt, volatilePrompt } = plan;
-    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).batchWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true } : {}), systemPrompt, volatilePrompt };
+    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).batchWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true, ...(this.store.allowedPrivateModelHosts.length ? { allowedPrivateModelHosts: this.store.allowedPrivateModelHosts } : {}) } : {}), systemPrompt, volatilePrompt };
     child.send({ type: "start", config });
     this.changed();
   }
@@ -1160,7 +1160,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       const task = this.assert(worker);
       if(this.store.get('SELECT task_id FROM task_model_selections WHERE task_id=?',task.id))this.store.taskModelConfig(String(task.id));
       if (this.store.restrictPrivateNetwork) {
-        await assertPublicUrl(worker.model.endpoint, { allowHttp: false });
+        await assertPublicUrl(worker.model.endpoint, {
+          allowHttp: false,
+          ...(this.store.allowedPrivateModelHosts.length ? { allowPrivateHosts: this.store.allowedPrivateModelHosts } : {}),
+        });
       }
       const ownerChat = this.taskOrigin(worker.taskId) === "owner";
       if (this.store.get(`SELECT id FROM tool_calls WHERE task_id=? AND (status='awaiting_approval' OR

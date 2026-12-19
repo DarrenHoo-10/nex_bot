@@ -688,7 +688,10 @@ async function main(value: WorkerConfig) {
       sending = true;
       const requestInit: RequestInit = { ...init, body, redirect: "error", signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000) };
       const response = config.restrictPrivateNetwork
-        ? await publicFetch(input, requestInit, { allowHttp: false })
+        ? await publicFetch(input, requestInit, {
+            allowHttp: false,
+            ...(config.allowedPrivateModelHosts?.length ? { allowPrivateHosts: config.allowedPrivateModelHosts } : {}),
+          })
         : await originalFetch(input, requestInit);
       if (!response.ok) httpFailure = { status: response.status, address: url.origin + url.pathname };
       return response;

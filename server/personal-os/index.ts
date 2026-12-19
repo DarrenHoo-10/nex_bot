@@ -51,7 +51,7 @@ import { CliNextStepService } from "./cli-agents/next-step.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
 import { ComputerPreviewHub } from "./computer-preview.ts";
 import { DictationStream, type DictationConcurrencyLimit } from "./dictation/stream.ts";
-import { assertPublicUrl, canonicalIp, createPublicFetch, rateLimitIpKey } from "./net-guard.ts";
+import { assertPublicUrl, canonicalIp, createPublicFetch, parseAllowedPrivateHosts, rateLimitIpKey } from "./net-guard.ts";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
 import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
@@ -106,7 +106,7 @@ export interface AppOptions {
   dictationGlobalLimit?: DictationConcurrencyLimit;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -115,10 +115,13 @@ export async function createPersonalApp(options: AppOptions) {
   const isFixture = options.identity === false || Boolean(options.identity && typeof options.identity === "object" && options.identity.fixtureOrigin);
   const allowPrivateWebFetch = !hostedMultiTenant || isFixture;
   const restrictPrivateNetwork = options.isAdmin === false && !isFixture;
+  const allowedPrivateModelHosts = parseAllowedPrivateHosts(options.allowedPrivateModelHosts ?? process.env.NEX_ALLOWED_PRIVATE_MODEL_HOSTS);
+  const modelNetOptions = allowedPrivateModelHosts.length ? { allowHttp: false, allowPrivateHosts: allowedPrivateModelHosts } : { allowHttp: false };
   const store = new CoreStore(options.dir, options.key, options.token, options.modelCatalog);
   store.attachmentObjects = options.attachmentObjects;
   store.isAdmin = options.isAdmin !== false;
   store.restrictPrivateNetwork = restrictPrivateNetwork;
+  store.allowedPrivateModelHosts = allowedPrivateModelHosts;
   const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
   const rawStock = options.stock ?? stockConnectionFromEnv();
   const stockConfig = rawStock && options.isAdmin === false ? { ...rawStock, managedAppId: undefined } : rawStock;
@@ -1887,7 +1890,7 @@ export async function createPersonalApp(options: AppOptions) {
         if (url.pathname === "/api/connections/save") {
           if (restrictPrivateNetwork) {
             const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
-            await assertPublicUrl(ep, { allowHttp: false });
+            await assertPublicUrl(ep, modelNetOptions);
             if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
             if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
           }
@@ -1904,7 +1907,7 @@ export async function createPersonalApp(options: AppOptions) {
         if (data.connectionId !== undefined && !saved && !(typeof data.apiKey === "string" && data.apiKey.trim())) throw new Error("请先填写这个供应商的 API Key");
         const connection = data.connectionId === undefined ? undefined : store.connection(text(data.connectionId, 100));
         const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved, { allowPrivate: !restrictPrivateNetwork });
-        const catalogFetch = restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+        const catalogFetch = restrictPrivateNetwork ? createPublicFetch(modelNetOptions) : fetch;
         const result = await fetchModelCatalog(settings, catalogFetch, { allowPrivate: !restrictPrivateNetwork });
         store.saveModelNames(settings.provider, settings.endpoint, result.models, result.names ?? {}, !result.hasMore);
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
@@ -1914,7 +1917,7 @@ export async function createPersonalApp(options: AppOptions) {
         if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型");
         if (restrictPrivateNetwork) {
           const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
-          await assertPublicUrl(ep, { allowHttp: false });
+          await assertPublicUrl(ep, modelNetOptions);
           if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
           if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型");
         }

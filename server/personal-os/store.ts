@@ -102,6 +102,8 @@ export class CoreStore {
   isAdmin = true;
   /** True only for non-admin production hosted tenant workspaces (blocks outbound private/loopback endpoints). */
   restrictPrivateNetwork = false;
+  /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */
+  allowedPrivateModelHosts: string[] = [];
   readonly attachmentJobs = new Map<string, Promise<void>>();
   private transactionDepth = 0;
   readonly db: DatabaseSync;

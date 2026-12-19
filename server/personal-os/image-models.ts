@@ -47,7 +47,12 @@ export class ImageModels {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     headers.Authorization = `Bearer ${connection.apiKey}`;
     const timeout = AbortSignal.timeout(180000), combined = AbortSignal.any([signal, timeout]);
-    const requestFetch = this.store.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const requestFetch = this.store.restrictPrivateNetwork
+      ? createPublicFetch({
+          allowHttp: false,
+          ...(this.store.allowedPrivateModelHosts.length ? { allowPrivateHosts: this.store.allowedPrivateModelHosts } : {}),
+        })
+      : fetch;
     let response: Response;
     try {
       response = await requestFetch(endpoint + '/images/generations', { method: 'POST', headers, redirect: 'error', signal: combined,

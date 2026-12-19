@@ -341,7 +341,12 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     let useCompletionTokens = prefersMaxCompletionTokens(store, model);
     let droppedLowEffort = false;
     let changedCompletionTokens: boolean | undefined;
-    const requestFetch = store.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const requestFetch = store.restrictPrivateNetwork
+      ? createPublicFetch({
+          allowHttp: false,
+          ...(store.allowedPrivateModelHosts.length ? { allowPrivateHosts: store.allowedPrivateModelHosts } : {}),
+        })
+      : fetch;
     let payload = buildPayload(withLowEffort, useCompletionTokens);
     let response = await requestFetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal });
     const tried = new Set<string>([`${withLowEffort ? 1 : 0}:${useCompletionTokens ? 1 : 0}`]);

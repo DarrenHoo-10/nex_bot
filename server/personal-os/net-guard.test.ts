@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { assertPublicUrl, canonicalIp, createPublicLookup, isPrivateHostname, isPrivateOrReservedIp, publicFetch, rateLimitIpKey } from "./net-guard.ts";
+import { assertPublicUrl, canonicalIp, createPublicLookup, isPrivateHostname, isPrivateOrReservedIp, parseAllowedPrivateHosts, publicFetch, rateLimitIpKey } from "./net-guard.ts";
 
 it("canonicalizes IPv4, IPv4-mapped IPv6 and RFC 5952 IPv6 addresses while rejecting ports and garbage", () => {
   expect(canonicalIp("127.0.0.1")).toBe("127.0.0.1");
@@ -106,6 +106,51 @@ it("createPublicLookup vets all DNS answers at connect time and publicFetch reje
   await expect(
     publicFetch("https://rebind.example/x", undefined, {
       lookup: async () => [{ address: "10.0.0.2", family: 4 }],
+    }),
+  ).rejects.toThrow(/不允许访问本机或私有网络地址/);
+});
+
+it("parseAllowedPrivateHosts exempts only exact valid public hostnames from private-IP DNS rejection", async () => {
+  expect(
+    parseAllowedPrivateHosts(" API.Example.COM., localhost, 10.0.0.1, *.example.com, internal, bad:443, relay.example.net "),
+  ).toEqual(["api.example.com", "relay.example.net"]);
+
+  const parsed = await assertPublicUrl("https://api.example.com/cpa", {
+    allowPrivateHosts: ["api.example.com"],
+    lookup: async () => [{ address: "10.73.236.243", family: 4 }],
+  });
+  expect(parsed.href).toBe("https://api.example.com/cpa");
+
+  // Still rejects other hosts, raw private IPs, HTTP, and redirects.
+  await expect(
+    assertPublicUrl("https://other.example.com/cpa", {
+      allowPrivateHosts: ["api.example.com"],
+      lookup: async () => [{ address: "10.73.236.243", family: 4 }],
+    }),
+  ).rejects.toThrow(/不允许访问本机或私有网络地址/);
+  await expect(
+    assertPublicUrl("https://10.73.236.243/cpa", {
+      allowPrivateHosts: ["10.73.236.243"],
+    }),
+  ).rejects.toThrow(/不允许访问本机或私有网络地址/);
+  await expect(
+    assertPublicUrl("http://api.example.com/cpa", {
+      allowPrivateHosts: ["api.example.com"],
+      lookup: async () => [{ address: "10.73.236.243", family: 4 }],
+    }),
+  ).rejects.toThrow(/HTTPS/);
+
+  const allowLookup = createPublicLookup({
+    allowPrivateHosts: ["api.example.com"],
+    lookup: async () => [{ address: "10.73.236.243", family: 4 }],
+  });
+  const allowed = await new Promise<unknown>((resolve, reject) => {
+    allowLookup("API.Example.COM.", { all: true }, (err, addresses) => (err ? reject(err) : resolve(addresses)));
+  });
+  expect(allowed).toEqual([{ address: "10.73.236.243", family: 4 }]);
+  await expect(
+    new Promise<unknown>((resolve, reject) => {
+      allowLookup("other.example.com", { all: true }, (err, addresses) => (err ? reject(err) : resolve(addresses)));
     }),
   ).rejects.toThrow(/不允许访问本机或私有网络地址/);
 });
