@@ -92,7 +92,7 @@ import { looksLikePatch, parsePatch } from "./ui/text-diff";
 import { MessageReferences, type ReferenceActions } from "./components/MessageReferences";
 import type { TaskReferences } from "../../shared/task-references";
 import { companionState, companionLabels, type CompanionState } from "./avatars/appearance";
-import { BrandMark } from "./components/BrandMark";
+import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { SecretCard } from "./components/SecretCards";
 import type { SecretCardView } from "../../shared/secrets";
 import { DictationButton } from "./dictation/DictationButton";
@@ -2473,7 +2473,8 @@ export function AgentDesktop() {
     setMessages((shown) => withPendingOptimistic(merged, shown));
   };
   const agentCreateRef = useRef<(() => void) | null>(null);
-  if (!state) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error || "正在连接你的 Agent…"}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
+  if (!state && !error) return <div className="boot"><LaunchMascot/></div>;
+  if (!state) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
   const botUsage = state.usage?.find((u) => u.bot_id === botId);
   const exportTranscript = async () => {
     const text = messages.map((m) => `[${formatTime(m.created_at)}] ${senderLabel(m, bot, state.bots)}: ${str(m.content)}`).join("\n\n");
@@ -2982,7 +2983,7 @@ function WorkspaceBody({ scope, showingAgent, renderAgent, main, tabs }: {
   return <>
     {tabs && <WorkspaceTabs {...tabs} hidden={tabs.hidden || (showingAgent && view === "pane")}/>}
     <div className="nex-app-body">
-      <Suspense fallback={showingAgent ? <div className="boot" role="status">正在加载 NexAgent…</div> : null}>{renderAgent([view, select])}</Suspense>
+      <Suspense fallback={showingAgent ? <div className="boot"><LaunchMascot/></div> : null}>{renderAgent([view, select])}</Suspense>
       <Suspense fallback={null}>{main}</Suspense>
     </div>
   </>;

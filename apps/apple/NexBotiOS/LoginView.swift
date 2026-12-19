@@ -31,7 +31,7 @@ struct LoginView: View {
     var body: some View {
         ZStack {
             Theme.canvas.ignoresSafeArea()
-            if model.phase == .resuming { resuming } else { form }
+            form
         }
         .foregroundStyle(Theme.foreground)
         .task(id: model.origin) {
@@ -63,17 +63,6 @@ struct LoginView: View {
         } message: {
             Text("填写自托管 Core 根地址（HTTPS 或私有网络 / Tailscale HTTP）")
         }
-    }
-
-    private var resuming: some View {
-        VStack(spacing: 20) {
-            BrandMark(size: 44)
-            ProgressView().controlSize(.large)
-            Text("正在恢复登录…").font(.headline)
-            Button("改用其他账号登录") { Task { await model.switchAccount() } }
-                .buttonStyle(PillButtonStyle())
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var form: some View {

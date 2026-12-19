@@ -1,6 +1,11 @@
 package com.nexorai.nexbot.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.remember
@@ -18,6 +23,8 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nexorai.nexbot.core.BotRow
@@ -93,6 +100,53 @@ fun NexMark(size: Dp, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun companionLayers(appearance: CompanionLook): List<androidx.compose.ui.graphics.ImageBitmap> {
+    val assets = LocalContext.current.assets
+    return remember(appearance, assets) {
+        val eyes = if (appearance == CompanionLook.Green) "green-eyes" else "blue-eyes"
+        listOf(appearance.file, eyes).map { file ->
+            assets.open("workspace/companions/plush/$file.webp").use { stream ->
+                requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
+            }
+        }
+    }
+}
+
+@Composable
+fun LaunchMascot() {
+    val look = CompanionLook.Blue
+    val layers = companionLayers(look)
+    val phase = rememberInfiniteTransition(label = "launch").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing)),
+        label = "glance",
+    )
+    fun ease(start: Float, end: Float): Float {
+        val t = ((phase.value - start) / (end - start)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+    Box(Modifier.size(64.dp).semantics { contentDescription = "NexBot 正在启动" }.graphicsLayer {
+        val tilt = ease(0f, .21f) - ease(.27f, .53f)
+        val turn = ease(.31f, .54f) - ease(.59f, .84f)
+        rotationZ = 10f * tilt - 8f * turn
+        translationY = -size.height * (.035f * tilt + .015f * turn)
+    }) {
+        Image(layers[0], null, Modifier.fillMaxSize())
+        Image(layers[1], null, Modifier.fillMaxSize().graphicsLayer {
+            val right = ease(0f, .13f) - ease(.26f, .42f)
+            val left = ease(.31f, .45f) - ease(.58f, .74f)
+            val blink = ease(.29f, .32f) - ease(.32f, .36f)
+            translationX = size.width * (look.x - .5f + look.width * (.24f * right - .13f * left))
+            translationY = size.height * (look.y - .5f - look.width * .61f * (.24f * right + .05f * left))
+            rotationZ = look.tilt
+            scaleX = look.width
+            scaleY = look.width * (1f - .9f * blink)
+        })
+    }
+}
+
+@Composable
 fun CompanionAvatar(
     bot: BotRow?,
     allBots: List<BotRow>,
@@ -108,15 +162,7 @@ fun CompanionAvatar(
             .size(size)
             .rotate(if (state == CompanionState.Approval) -6f else 0f),
     ) {
-        val assets = LocalContext.current.assets
-        val layers = remember(appearance, assets) {
-            val eyes = if (appearance == CompanionLook.Green) "green-eyes" else "blue-eyes"
-            listOf(appearance.file, eyes).map { file ->
-                assets.open("workspace/companions/plush/$file.webp").use { stream ->
-                    requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
-                }
-            }
-        }
+        val layers = companionLayers(appearance)
         Image(layers[0], null, Modifier.fillMaxSize())
         Image(layers[1], null, Modifier.fillMaxSize().graphicsLayer {
             translationX = (appearance.x - .5f) * badgePx
