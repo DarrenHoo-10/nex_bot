@@ -19,7 +19,6 @@
 .plan-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 14px 16px 8px; }
 .plan-head > svg, .plan-head > .plan-mark { flex: none; color: var(--muted-foreground); }
 .plan-head > .plan-mark { display: grid; place-items: center; width: 20px; height: 20px; }
-.plan-head > .plan-mark > .na-working-dots { scale: 0.82; }
 .plan-head > .plan-mark > .harness-mark, .plan-head > .plan-mark > svg { width: 18px; height: 18px; }
 .plan-head > strong {
   flex: 1;

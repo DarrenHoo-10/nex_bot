@@ -632,7 +632,7 @@ export function HarnessWorking({ engine, label }: { engine?: CliEngine; label: s
           </span>
         ) : (
           <span className="na-working-dots" data-kind="nexagent-companion" role="status" aria-label={label}>
-            <ThinkingAvatar appearance={{ kind: "plush", id: "green" }} size={23}/>
+            <ThinkingAvatar appearance={{ kind: "plush", id: "green" }} size={17}/>
           </span>
         )}
     </>

@@ -50,9 +50,9 @@ struct AgentByline: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            AgentEngineIcon(engine: engine, tone: .idle, size: 17, showStatusDot: false)
-            Text(agentName(engine)).font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+        HStack(spacing: 7) {
+            AgentEngineIcon(engine: engine, tone: .idle, size: 22, showStatusDot: false)
+            Text(agentName(engine)).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
             if let timeText {
                 Text(timeText).font(Theme.font(11)).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
             }
@@ -417,38 +417,39 @@ struct AgentWorkingRow: View {
 
     private var indicator: some View {
         let paused = reduceMotion || !isEnabled || scenePhase != .active
-        return HStack(spacing: 9) {
+        return HStack(spacing: 7) {
             if engine == .claude {
                 if paused {
-                    ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
+                    ClaudeEmberStarburst(size: 15, staticMode: true, time: 0)
                 } else {
                     TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                        ClaudeEmberStarburst(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
             } else if engine == .codex {
                 if paused {
-                    CodexStepBlossom(size: 21, staticMode: true, time: 0)
+                    CodexStepBlossom(size: 15, staticMode: true, time: 0)
                 } else {
                     TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                        CodexStepBlossom(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
             } else if engine == .agy {
                 if paused {
-                    GeminiStepSparkle(size: 22, staticMode: true, time: 0)
+                    GeminiStepSparkle(size: 15, staticMode: true, time: 0)
                 } else {
                     TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                        GeminiStepSparkle(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
             } else {
-                ThinkingAvatar(appearance: .plush(.green), size: 23)
+                ThinkingAvatar(appearance: .plush(.green), size: 17)
             }
             LiveWorkingCommandText(text: label)
         }
         .padding(.vertical, 5)
-        .padding(.horizontal, 2)
+        .padding(.leading, 3.5)
+        .padding(.trailing, 2)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
