@@ -1559,7 +1559,7 @@ it("keeps one mobile tab bar in sync with the directory on header and Android ba
     await press(".cli-side .na-tasks-entry");
     await press(".tb-run-card .tb-row-main");
     await press(".tb-run-lead");
-    expect(container.querySelector('.cli-pane [aria-label="返回任务"]')).not.toBeNull();
+    expect(container.querySelector('.cli-pane [aria-label="返回动态"]')).not.toBeNull();
     await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
     expect(container.querySelector(".task-board:not([hidden]) .tb-run-card")?.getAttribute("data-expanded")).toBe("1");
     expect(directory.hasAttribute("inert")).toBe(true);

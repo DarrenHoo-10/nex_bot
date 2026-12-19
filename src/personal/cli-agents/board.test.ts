@@ -417,10 +417,25 @@ describe("fetchBoard", () => {
     const board = await fetchBoard(controller.signal);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0]![0]).toBe("/api/cli-agents/board");
-    expect(fetchMock.mock.calls[0]![1]).toEqual({ signal: controller.signal });
+    const init = fetchMock.mock.calls[0]![1]!;
+    expect(init.method ?? "GET").toBe("GET");
+    expect(init.body).toBeUndefined();
+    expect(init.signal?.aborted).toBe(false);
     expect(board.at).toBe(12_345);
     expect(board.dispatches.map((d) => d.id)).toEqual(["d-good"]);
     expect(board.runs.map((r) => r.id)).toEqual(["r-good"]);
+  });
+
+  it("forwards cancellation of an in-flight activity request to fetch", async () => {
+    const fetchMock = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    const pending = fetchBoard(controller.signal);
+    const requestSignal = fetchMock.mock.calls[0]![1]!.signal!;
+    expect(requestSignal.aborted).toBe(false);
+    controller.abort();
+    expect(requestSignal.aborted).toBe(true);
+    await expect(pending).rejects.toBe(controller.signal.reason);
   });
 });
 
