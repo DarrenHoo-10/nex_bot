@@ -3489,6 +3489,40 @@ private struct MacHoverScope<Content: View>: View {
 }
 #endif
 
+/// GPU-composited expanding pulse ring (uses scale + opacity instead of animating `lineWidth`).
+private struct RunningPulseRing: View {
+    let maxScale: CGFloat
+    let startOpacity: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var expanded = false
+
+    private var animate: Bool { !reduceMotion && scenePhase == .active }
+
+    var body: some View {
+        Circle()
+            .stroke(Theme.success, lineWidth: 1.5)
+            .scaleEffect(animate && expanded ? maxScale : 1.0)
+            .opacity(animate ? (expanded ? 0 : startOpacity) : 0)
+            .animation(animate ? .easeInOut(duration: 1.8).repeatForever(autoreverses: false) : nil, value: expanded)
+            .onChange(of: animate, initial: true) { _, active in
+                if active {
+                    expanded = true
+                } else {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { expanded = false }
+                }
+            }
+            .onDisappear {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { expanded = false }
+            }
+            .allowsHitTesting(false)
+    }
+}
+
 /// Official brand Harness mark tile matching `HarnessMark.tsx` & `harnessBrand.ts`,
 /// with a calm live status indicator dot when running, waiting, or failed.
 struct AgentEngineIcon: View {
@@ -3497,7 +3531,6 @@ struct AgentEngineIcon: View {
     var size: CGFloat = 18
     var failed: Bool = false
     var showStatusDot: Bool = true
-    @State private var breathing = false
 
     private var assetName: String {
         switch engine {
@@ -3553,13 +3586,12 @@ struct AgentEngineIcon: View {
                     .fill(tone == .running ? Theme.success : Theme.approval)
                     .frame(width: 6.5, height: 6.5)
                     .overlay(Circle().stroke(Theme.nexAgentSurface, lineWidth: 1.2))
-                    .overlay(Circle().stroke(tone == .running ? Theme.success.opacity(breathing ? 0 : 0.45) : .clear, lineWidth: breathing ? 4 : 1))
-                    .offset(x: 2, y: 2)
-                    .onAppear {
+                    .overlay {
                         if tone == .running {
-                            withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) { breathing = true }
+                            RunningPulseRing(maxScale: 1.75, startOpacity: 0.45)
                         }
                     }
+                    .offset(x: 2, y: 2)
             }
         }
         .accessibilityHidden(true)
@@ -3569,13 +3601,15 @@ struct AgentEngineIcon: View {
 /// A session's state as a dot; idle and stopped show none (a clear dot keeps titles aligned).
 struct AgentStateDot: View {
     let tone: CliTone
-    @State private var breathing = false
     var body: some View {
         Circle()
             .fill(tone == .running ? Theme.success : tone == .waiting ? Theme.approval : .clear)
             .frame(width: 8, height: 8)
-            .overlay(Circle().stroke(tone == .running ? Theme.success.opacity(breathing ? 0 : 0.35) : .clear, lineWidth: breathing ? 6 : 1))
-            .onAppear { if tone == .running { withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) { breathing = true } } }
+            .overlay {
+                if tone == .running {
+                    RunningPulseRing(maxScale: 1.9, startOpacity: 0.35)
+                }
+            }
             .accessibilityHidden(true)
     }
 }

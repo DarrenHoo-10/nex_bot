@@ -60,35 +60,30 @@ struct AgentByline: View {
     }
 }
 
-/// Authentic hand-drawn Claude starburst with calm warm terracotta ember breathing (Option C).
+/// Authentic hand-drawn Claude starburst with calm warm terracotta ember breathing (GPU-composited).
 private struct ClaudeEmberStarburst: View {
     let size: CGFloat
-    let staticMode: Bool
-    let time: TimeInterval
+    let animated: Bool
     @Environment(\.colorScheme) private var scheme
+    @State private var pulse = false
 
     private var color: Color {
         scheme == .dark ? Color(hex: 0xE28666) : Color(hex: 0xD97757)
     }
 
     var body: some View {
-        let phase = (time / 2.2).truncatingRemainder(dividingBy: 1.0)
-        let innerPhase = ((time - 0.22) / 2.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let wave = staticMode ? 0.5 : (0.5 - 0.5 * cos(phase * 2.0 * .pi))
-        let innerWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(innerPhase * 2.0 * .pi))
-
         ZStack {
             Circle()
                 .fill(RadialGradient(colors: [color.opacity(scheme == .dark ? 0.26 : 0.22), .clear], center: .center, startRadius: 0, endRadius: size * 0.68))
                 .frame(width: size + 6, height: size + 6)
-                .scaleEffect(staticMode ? 1.0 : (0.72 + 0.52 * wave))
-                .opacity(staticMode ? 0.35 : (0.25 + 0.67 * wave))
+                .scaleEffect(animated ? (pulse ? 1.24 : 0.72) : 1.0)
+                .opacity(animated ? (pulse ? 0.92 : 0.25) : 0.35)
 
             Circle()
                 .fill(RadialGradient(colors: [color.opacity(0.14), .clear], center: .center, startRadius: 0, endRadius: size * 0.56))
                 .frame(width: size + 2, height: size + 2)
-                .scaleEffect(staticMode ? 1.0 : (0.72 + 0.52 * innerWave))
-                .opacity(staticMode ? 0.30 : (0.25 + 0.67 * innerWave))
+                .scaleEffect(animated ? (pulse ? 1.20 : 0.76) : 1.0)
+                .opacity(animated ? (pulse ? 0.85 : 0.28) : 0.30)
 
             Image("HarnessClaude")
                 .renderingMode(.template)
@@ -96,69 +91,56 @@ private struct ClaudeEmberStarburst: View {
                 .scaledToFit()
                 .foregroundStyle(color)
                 .frame(width: size, height: size)
-                .scaleEffect(staticMode ? 1.0 : (0.91 + 0.15 * wave))
-                .rotationEffect(.degrees(staticMode ? 0 : (-3.0 + 6.0 * wave)))
-                .opacity(staticMode ? 0.88 : (0.74 + 0.26 * wave))
+                .scaleEffect(animated ? (pulse ? 1.06 : 0.91) : 1.0)
+                .rotationEffect(.degrees(animated ? (pulse ? 3.0 : -3.0) : 0))
+                .opacity(animated ? (pulse ? 1.0 : 0.74) : 0.88)
         }
         .frame(width: size, height: size)
+        .animation(animated ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : nil, value: pulse)
+        .onChange(of: animated, initial: true) { _, active in
+            if active {
+                pulse = true
+            } else {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { pulse = false }
+            }
+        }
+        .onDisappear {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) { pulse = false }
+        }
     }
 }
 
-/// Classic ChatGPT 6-petal blossom with precision damped 60° aperture step (Option B).
+/// Classic ChatGPT 6-petal blossom with smooth GPU-composited rotation and halo pulse.
 private struct CodexStepBlossom: View {
     let size: CGFloat
-    let staticMode: Bool
-    let time: TimeInterval
+    let animated: Bool
     @Environment(\.colorScheme) private var scheme
+    @State private var spinning = false
+    @State private var pulse = false
 
     private var color: Color {
         scheme == .dark ? Color(hex: 0xECEBE6) : Color(hex: 0x171717)
     }
 
-    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
-        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
-        return t * t * (3 - 2 * t)
-    }
-
-    private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
-        if staticMode { return (0, 1, 0.9) }
-        if p < 0.55 {
-            let t = smoothstep(0, 0.55, p)
-            return (60.0 * t, 0.95 + 0.10 * t, 0.90 + 0.10 * t)
-        }
-        let t = smoothstep(0.55, 1.0, p)
-        return (60.0, 1.05 - 0.10 * t, 1.0 - 0.10 * t)
-    }
-
-    private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
-        if staticMode { return (1.0, 0.35) }
-        if p < 0.55 {
-            let t = smoothstep(0, 0.55, p)
-            return (0.78 + 0.40 * t, 0.26 + 0.56 * t)
-        }
-        let t = smoothstep(0.55, 1.0, p)
-        return (1.18 - 0.40 * t, 0.82 - 0.56 * t)
-    }
-
     var body: some View {
-        let p = (time / 2.2).truncatingRemainder(dividingBy: 1.0)
-        let pInner = ((time - 0.16) / 2.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let step = evalStep(p)
-        let halo = evalHalo(p)
-        let inner = evalHalo(pInner)
-
         ZStack {
             Circle()
                 .fill(RadialGradient(colors: [color.opacity(scheme == .dark ? 0.16 : 0.12), .clear], center: .center, startRadius: 0, endRadius: size * 0.66))
                 .frame(width: size + 6, height: size + 6)
-                .scaleEffect(halo.scale)
-                .opacity(halo.opacity)
+                .scaleEffect(animated ? (pulse ? 1.18 : 0.78) : 1.0)
+                .opacity(animated ? (pulse ? 0.82 : 0.26) : 0.35)
+                .animation(animated ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : nil, value: pulse)
 
             Circle()
                 .fill(RadialGradient(colors: [Color(hex: 0x10A37F).opacity(0.14), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
                 .frame(width: size + 4, height: size + 4)
-                .scaleEffect(inner.scale)
-                .opacity(inner.opacity)
+                .scaleEffect(animated ? (pulse ? 1.15 : 0.82) : 1.0)
+                .opacity(animated ? (pulse ? 0.78 : 0.28) : 0.35)
+                .animation(animated ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true).delay(0.16) : nil, value: pulse)
 
             Image("HarnessCodex")
                 .renderingMode(.template)
@@ -166,11 +148,34 @@ private struct CodexStepBlossom: View {
                 .scaledToFit()
                 .foregroundStyle(color)
                 .frame(width: size, height: size)
-                .rotationEffect(.degrees(step.angle))
-                .scaleEffect(step.scale)
-                .opacity(step.opacity)
+                .rotationEffect(.degrees(animated && spinning ? 360 : 0))
+                .scaleEffect(animated ? (pulse ? 1.05 : 0.95) : 1.0)
+                .opacity(animated ? (pulse ? 1.0 : 0.90) : 0.90)
+                .animation(animated ? .linear(duration: 6.6).repeatForever(autoreverses: false) : nil, value: spinning)
+                .animation(animated ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : nil, value: pulse)
         }
         .frame(width: size, height: size)
+        .onChange(of: animated, initial: true) { _, active in
+            if active {
+                spinning = true
+                pulse = true
+            } else {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    spinning = false
+                    pulse = false
+                }
+            }
+        }
+        .onDisappear {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                spinning = false
+                pulse = false
+            }
+        }
     }
 }
 
@@ -191,61 +196,29 @@ private struct GeminiSparkleShape: Shape {
     }
 }
 
-/// Google Gemini 4-point sparkle with precision damped 90° step (Option A).
+/// Google Gemini 4-point sparkle with smooth GPU-composited rotation and halo pulse.
 private struct GeminiStepSparkle: View {
     let size: CGFloat
-    let staticMode: Bool
-    let time: TimeInterval
+    let animated: Bool
     @Environment(\.colorScheme) private var scheme
-
-    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
-        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
-        return t * t * (3 - 2 * t)
-    }
-
-    private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
-        if staticMode { return (0, 1, 0.92) }
-        let quad = floor(p * 4.0)
-        let local = p * 4.0 - quad
-        let baseAngle = quad * 90.0
-        if local < 0.60 {
-            let t = smoothstep(0, 0.60, local)
-            return (baseAngle + 90.0 * t, 0.95 + 0.11 * t, 0.90 + 0.10 * t)
-        }
-        let t = smoothstep(0.60, 1.0, local)
-        return (baseAngle + 90.0, 1.06 - 0.11 * t, 1.0 - 0.10 * t)
-    }
-
-    private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
-        if staticMode { return (1.0, 0.35) }
-        if p < 0.55 {
-            let t = smoothstep(0, 0.55, p)
-            return (0.76 + 0.46 * t, 0.26 + 0.60 * t)
-        }
-        let t = smoothstep(0.55, 1.0, p)
-        return (1.22 - 0.46 * t, 0.86 - 0.60 * t)
-    }
+    @State private var spinning = false
+    @State private var pulse = false
 
     var body: some View {
-        let pStep = (time / 4.8).truncatingRemainder(dividingBy: 1.0)
-        let pHalo = (time / 1.2).truncatingRemainder(dividingBy: 1.0)
-        let pInner = ((time - 0.16) / 1.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let step = evalStep(pStep)
-        let halo = evalHalo(pHalo)
-        let inner = evalHalo(pInner)
-
         ZStack {
             Circle()
                 .fill(RadialGradient(colors: [Color(hex: scheme == .dark ? 0x6AA4FF : 0x4285F4).opacity(scheme == .dark ? 0.28 : 0.24), .clear], center: .center, startRadius: 0, endRadius: size * 0.70))
                 .frame(width: size + 8, height: size + 8)
-                .scaleEffect(halo.scale)
-                .opacity(halo.opacity)
+                .scaleEffect(animated ? (pulse ? 1.22 : 0.76) : 1.0)
+                .opacity(animated ? (pulse ? 0.86 : 0.26) : 0.35)
+                .animation(animated ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : nil, value: pulse)
 
             Circle()
                 .fill(RadialGradient(colors: [Color(hex: 0xFBBC04).opacity(0.16), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
                 .frame(width: size + 4, height: size + 4)
-                .scaleEffect(inner.scale)
-                .opacity(inner.opacity)
+                .scaleEffect(animated ? (pulse ? 1.18 : 0.80) : 1.0)
+                .opacity(animated ? (pulse ? 0.80 : 0.28) : 0.35)
+                .animation(animated ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true).delay(0.16) : nil, value: pulse)
 
             ZStack {
                 Color(hex: 0x4285F4)
@@ -255,11 +228,35 @@ private struct GeminiStepSparkle: View {
             }
             .frame(width: size, height: size)
             .clipShape(GeminiSparkleShape())
-            .rotationEffect(.degrees(step.angle))
-            .scaleEffect(step.scale)
-            .opacity(step.opacity)
+            .drawingGroup()
+            .rotationEffect(.degrees(animated && spinning ? 360 : 0))
+            .scaleEffect(animated ? (pulse ? 1.06 : 0.95) : 1.0)
+            .opacity(animated ? (pulse ? 1.0 : 0.90) : 0.92)
+            .animation(animated ? .linear(duration: 4.8).repeatForever(autoreverses: false) : nil, value: spinning)
+            .animation(animated ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : nil, value: pulse)
         }
         .frame(width: size, height: size)
+        .onChange(of: animated, initial: true) { _, active in
+            if active {
+                spinning = true
+                pulse = true
+            } else {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    spinning = false
+                    pulse = false
+                }
+            }
+        }
+        .onDisappear {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                spinning = false
+                pulse = false
+            }
+        }
     }
 }
 
@@ -290,7 +287,7 @@ private struct ThinkingAvatar: View {
     }
 }
 
-/// Style 1: soft luminance shimmer sweep with clean two-phase non-overlapping swap.
+/// Soft GPU-composited luminance pulse with clean two-phase non-overlapping text swap.
 private struct LiveWorkingCommandText: View {
     let text: String
     var mutedColor: Color = Theme.nexAgentMuted
@@ -299,6 +296,7 @@ private struct LiveWorkingCommandText: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.scenePhase) private var scenePhase
     @State private var displayedText: String
+    @State private var pulsing = false
     @State private var swapOpacity: Double = 1.0
     @State private var swapOffsetY: CGFloat = 0
     @State private var swapTask: Task<Void, Never>?
@@ -310,83 +308,74 @@ private struct LiveWorkingCommandText: View {
         _displayedText = State(initialValue: text)
     }
 
+    private var animate: Bool { !reduceMotion && isEnabled && scenePhase == .active }
+
     var body: some View {
-        Group {
-            if reduceMotion || !isEnabled || scenePhase != .active {
-                Text(displayedText)
-                    .font(Theme.font(13, weight: .regular))
-                    .foregroundStyle(mutedColor)
-                    .lineLimit(1)
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
-                    let p = (context.date.timeIntervalSinceReferenceDate / 2.4).truncatingRemainder(dividingBy: 1.0)
-                    let center = -0.35 + p * 1.70
-                    let base = mutedColor.opacity(0.88)
-                    let peak = inkColor
-                    Text(displayedText)
-                        .font(Theme.font(13, weight: .regular))
-                        .lineLimit(1)
-                        .foregroundStyle(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: base, location: max(0, center - 0.24)),
-                                    .init(color: peak, location: min(1, max(0, center))),
-                                    .init(color: base, location: min(1, center + 0.24)),
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                }
-            }
-        }
-        .opacity(swapOpacity)
-        .offset(y: swapOffsetY)
-        .padding(.trailing, 18)
-        .mask {
-            GeometryReader { geo in
-                let fadeFraction = geo.size.width > 0 ? min(0.18, 20.0 / geo.size.width) : 0.12
+        // Keep the text rasterized once and drive subtle breathing via CoreAnimation opacity.
+        Text(displayedText)
+            .font(Theme.font(13, weight: .regular))
+            .foregroundStyle(mutedColor)
+            .lineLimit(1)
+            .opacity(animate ? (pulsing ? 0.52 : 1.0) : 1.0)
+            .animation(animate ? .easeInOut(duration: 1.2).repeatForever(autoreverses: true) : nil, value: pulsing)
+            .opacity(swapOpacity)
+            .offset(y: swapOffsetY)
+            .padding(.trailing, 18)
+            .mask(
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: max(0, 1 - fadeFraction)),
+                        .init(color: .black, location: 0.88),
                         .init(color: .clear, location: 1),
                     ],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
-            }
-        }
-        .onChange(of: text) { _, next in
-            swapTask?.cancel()
-            if reduceMotion || next.hasPrefix(displayedText) {
-                displayedText = next
-                swapOpacity = 1.0
-                swapOffsetY = 0
-                return
-            }
-            swapTask = Task { @MainActor in
-                withAnimation(.easeIn(duration: 0.11)) {
-                    swapOpacity = 0
-                    swapOffsetY = -4
+            )
+            .onChange(of: animate, initial: true) { _, active in
+                if active {
+                    pulsing = true
+                } else {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { pulsing = false }
                 }
-                try? await Task.sleep(for: .milliseconds(115))
-                guard !Task.isCancelled else { return }
-                displayedText = next
-                swapOpacity = 0
-                swapOffsetY = 5
-                withAnimation(.easeOut(duration: 0.18)) {
-                    swapOpacity = 1
+            }
+            .onChange(of: text) { _, next in
+                swapTask?.cancel()
+                if reduceMotion || next.hasPrefix(displayedText) {
+                    displayedText = next
+                    swapOpacity = 1.0
                     swapOffsetY = 0
+                    return
+                }
+                swapTask = Task { @MainActor in
+                    withAnimation(.easeIn(duration: 0.11)) {
+                        swapOpacity = 0
+                        swapOffsetY = -4
+                    }
+                    try? await Task.sleep(for: .milliseconds(115))
+                    guard !Task.isCancelled else { return }
+                    displayedText = next
+                    swapOpacity = 0
+                    swapOffsetY = 5
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        swapOpacity = 1
+                        swapOffsetY = 0
+                    }
                 }
             }
-        }
-        .onDisappear { swapTask?.cancel() }
+            .onDisappear {
+                swapTask?.cancel()
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { pulsing = false }
+            }
     }
 }
 
 /// The agent is working on the turn: Claude uses authentic hand-drawn starburst with warm ember breathing;
-/// Codex uses classic ChatGPT blossom with damped 60° step; Antigravity uses Gemini sparkle with damped 90° step;
+/// Codex uses classic ChatGPT blossom with smooth rotation; Antigravity uses Gemini sparkle with smooth rotation;
 /// ZCode and default engines use the NexAgent companion with attentive blink and subtle thinking glance.
 struct AgentWorkingRow: View {
     let engine: CliEngine
@@ -416,32 +405,14 @@ struct AgentWorkingRow: View {
     }
 
     private var indicator: some View {
-        let paused = reduceMotion || !isEnabled || scenePhase != .active
+        let animated = !reduceMotion && isEnabled && scenePhase == .active
         return HStack(spacing: 9) {
             if engine == .claude {
-                if paused {
-                    ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                }
+                ClaudeEmberStarburst(size: 22, animated: animated)
             } else if engine == .codex {
-                if paused {
-                    CodexStepBlossom(size: 21, staticMode: true, time: 0)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                }
+                CodexStepBlossom(size: 21, animated: animated)
             } else if engine == .agy {
-                if paused {
-                    GeminiStepSparkle(size: 22, staticMode: true, time: 0)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                }
+                GeminiStepSparkle(size: 22, animated: animated)
             } else {
                 ThinkingAvatar(appearance: .plush(.green), size: 23)
             }
