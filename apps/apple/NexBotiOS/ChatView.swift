@@ -14,6 +14,7 @@ struct ChatView: View {
     @State private var modelForm = ModelForm(config: nil)
     @State private var composerMenu: ComposerMenu?
     @FocusState private var composerFocused: Bool
+    @State private var keyboardDismissGuard = IOSKeyboardDismissBridge()
     @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var showMemory = false
     @State private var switchingAssistant = false
@@ -263,6 +264,17 @@ struct ChatView: View {
             }
     }
 
+    private func dismissComposerKeyboard() {
+        guard composerMenu == nil, keyboardDismissGuard.canDismiss else { return }
+        composerFocused = false
+        resignActiveIOSKeyboardTextInput()
+    }
+
+    private func focusComposerFromWelcome() {
+        keyboardDismissGuard.suppressBriefly()
+        composerFocused = true
+    }
+
     private func chatShell(_ conv: ConversationStore) -> some View {
         Group {
             if let topicID = openTopicID {
@@ -287,9 +299,14 @@ struct ChatView: View {
                                     welcome
                                         .padding(.horizontal, 18)
                                         .frame(minHeight: area.size.height)
+                                        .contentShape(Rectangle())
                                 }
                                 .scrollBounceBehavior(.basedOnSize)
                                 .scrollDismissesKeyboard(.interactively)
+                                .iosDismissKeyboardOnTapAndSwipeDown(
+                                    enabled: composerMenu == nil && messageSelection == nil,
+                                    onDismiss: dismissComposerKeyboard
+                                )
                                 .overlay {
                                     if composerMenu != nil {
                                         Color.black.opacity(0.001).onTapGesture { composerMenu = nil }
@@ -599,51 +616,59 @@ struct ChatView: View {
     }
 
     private func transcriptScroll(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                transcriptHeader(conv, proxy: proxy)
-                transcriptRows(conv)
-                optimisticRows(conv)
-                ChatStreamingRows(conversation: conv) { part in
-                    StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
-                }
-                ForEach(livePlans) { plan in
-                    if isPhone && plan.status == .waiting {
-                        IOSWaitingPlanSummary(plan: plan) {
-                            sheetError = nil
-                            dismissedPromptIDs.remove(PendingPrompt.plan(plan.id).id)
-                        }
-                        .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
-                    } else {
-                        NexBotPlanCard(
-                            plan: plan,
-                            onDecide: { allow in
-                                guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
-                                try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
-                            },
-                            onStop: {
-                                try await workspace.cancelTask(plan.taskID)
-                            },
-                            onError: { errorText = $0 }
-                        )
-                        .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+        GeometryReader { area in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    transcriptHeader(conv, proxy: proxy)
+                    transcriptRows(conv)
+                    optimisticRows(conv)
+                    ChatStreamingRows(conversation: conv) { part in
+                        StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
                     }
+                    ForEach(livePlans) { plan in
+                        if isPhone && plan.status == .waiting {
+                            IOSWaitingPlanSummary(plan: plan) {
+                                sheetError = nil
+                                dismissedPromptIDs.remove(PendingPrompt.plan(plan.id).id)
+                            }
+                            .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                        } else {
+                            NexBotPlanCard(
+                                plan: plan,
+                                onDecide: { allow in
+                                    guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
+                                    try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
+                                },
+                                onStop: {
+                                    try await workspace.cancelTask(plan.taskID)
+                                },
+                                onError: { errorText = $0 }
+                            )
+                            .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                        }
+                    }
+                    if processing {
+                        let phrase = tasks.first?.phrase ?? "正在发送…"
+                        NexBotThinkingRow(bot: bot, bots: workspace.bots, phrase: phrase.isEmpty ? "正在处理…" : phrase)
+                            .padding(.top, 14)
+                    }
+                    Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
                 }
-                if processing {
-                    let phrase = tasks.first?.phrase ?? "正在发送…"
-                    NexBotThinkingRow(bot: bot, bots: workspace.bots, phrase: phrase.isEmpty ? "正在处理…" : phrase)
-                        .padding(.top, 14)
-                }
-                Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
+                .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 16)
+                .transcriptContent(follow, proxy: proxy)
+                .frame(minHeight: area.size.height, alignment: .bottom)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 16)
-            .transcriptContent(follow, proxy: proxy)
+            .scrollDismissesKeyboard(.interactively)
+            .transcriptScroll(
+                follow, proxy: proxy,
+                paused: focusedID != nil || messageSelection != nil
+            )
+            .iosDismissKeyboardOnTapAndSwipeDown(
+                enabled: composerMenu == nil && messageSelection == nil,
+                onDismiss: dismissComposerKeyboard
+            )
         }
-        .scrollDismissesKeyboard(.interactively)
-        .transcriptScroll(
-            follow, proxy: proxy,
-            paused: focusedID != nil || messageSelection != nil
-        )
         .overlay {
             if composerMenu != nil { Color.black.opacity(0.001).onTapGesture { composerMenu = nil } }
         }
@@ -1028,13 +1053,13 @@ struct ChatView: View {
                     if let peer = firstPeer {
                         Chip(title: "让 \(peer.name) 协作", icon: "person.2") {
                             conversation.draft = "@\(peer.name) " + conversation.draft
-                            composerFocused = true
+                            focusComposerFromWelcome()
                         }
                     }
                 }
                 .frame(maxWidth: .infinity).padding(.top, 12)
             } else {
-                OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }, write: { composerFocused = true })
+                OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }, write: focusComposerFromWelcome)
                     .padding(.top, 16)
             }
         }

@@ -431,6 +431,7 @@ struct AgentSessionDetail: View {
     @State private var teamSwitcher = AgentTeamSwitchState()
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
+    @State private var composerFocusBridge = IOSKeyboardDismissBridge()
     @State private var editingQueue: CliQueuedEntry?
     @State private var sending = false
     @State private var takingOver = false
@@ -804,7 +805,7 @@ struct AgentSessionDetail: View {
 
     private func openTerminalPane() {
         #if os(iOS)
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        composerFocusBridge.dismiss(force: true)
         #endif
         terminalMounted = true
         sidePaneMode = .terminal
@@ -946,6 +947,9 @@ struct AgentSessionDetail: View {
         }
         let inlineCards = visibleCards.filter { $0.view.id != activeModalCard?.view.id }
         let modalMinimized = activeModalCard.map { minimizedRequestID == $0.view.id } ?? false
+        let keyboardDismissBlocked = sessionInfoOpen || teamPanelOpen
+            || (activeModalCard != nil && !modalMinimized)
+            || (!usesSidePane && (executionTarget != nil || (attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal)))
 
         let conversationColumn = ZStack {
         VStack(spacing: 0) {
@@ -1044,7 +1048,9 @@ struct AgentSessionDetail: View {
                             branchError = CliErrorText.text(for: error, fallback: "分支会话启动失败")
                         }
                     }
-                } : nil
+                } : nil,
+                iosFocusBridge: composerFocusBridge,
+                iosKeyboardDismissBlocked: keyboardDismissBlocked
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(key)
@@ -1138,6 +1144,7 @@ struct AgentSessionDetail: View {
                     openInspector(.sideChats)
                 } : nil,
                 onWillSend: dismissLapsed,
+                focusBridge: composerFocusBridge,
                 onKeyChange: { next in onKeyChange(next) }
             )
             .disabled(revision != nil)
@@ -2876,6 +2883,8 @@ private struct AgentTranscript: View {
     var onSelectSession: ((CliSessionKey) -> Void)?
     var branching = false
     var branch: ((String) -> Void)?
+    let iosFocusBridge: IOSKeyboardDismissBridge
+    var iosKeyboardDismissBlocked = false
     @State private var follow = TranscriptFollow()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var followPaused: Bool { editing != nil || revision != nil || selectedMessageID != nil }
@@ -2909,6 +2918,17 @@ private struct AgentTranscript: View {
     private static let padV: CGFloat = 12
     private static let timelineTrailingInset: CGFloat = 2
     private static func trailingPad(hasTimeline: Bool) -> CGFloat { hasTimeline ? 26 : padH }
+    #endif
+
+    #if os(iOS)
+    private var canDismissKeyboard: Bool {
+        revision == nil && !iosKeyboardDismissBlocked
+    }
+
+    private func dismissComposerKeyboard() {
+        guard canDismissKeyboard else { return }
+        iosFocusBridge.dismiss()
+    }
     #endif
 
     var body: some View {
@@ -2995,10 +3015,22 @@ private struct AgentTranscript: View {
                     Button("重试") { model.reloadTranscript(key) }.buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(iOS)
+                .contentShape(Rectangle())
+                .iosDismissKeyboardOnTapAndSwipeDown(enabled: canDismissKeyboard, onDismiss: dismissComposerKeyboard)
+                #endif
             } else if !t.loaded && displayList.isEmpty && echo == nil && sent.isEmpty {
                 Text("正在读取…").font(.footnote).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(iOS)
+                .contentShape(Rectangle())
+                .iosDismissKeyboardOnTapAndSwipeDown(enabled: canDismissKeyboard, onDismiss: dismissComposerKeyboard)
+                #endif
             } else if displayList.isEmpty && echo == nil && sent.isEmpty && working == nil && !t.more {
                 Text("暂无记录").font(.footnote).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(iOS)
+                .contentShape(Rectangle())
+                .iosDismissKeyboardOnTapAndSwipeDown(enabled: canDismissKeyboard, onDismiss: dismissComposerKeyboard)
+                #endif
             } else {
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottomTrailing) {
@@ -3258,10 +3290,17 @@ private struct AgentTranscript: View {
             // offset and bottom alignment. Give it one viewport to align within.
             GeometryReader { viewport in
                 ScrollView {
-                    stack.frame(minHeight: viewport.size.height, alignment: .bottom)
+                    stack
+                        .frame(minHeight: viewport.size.height, alignment: .bottom)
+                        .contentShape(Rectangle())
                 }
                 .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
                 .scrollDismissesKeyboard(.interactively)
+                .iosDismissKeyboardOnTapAndSwipeDown(
+                    enabled: canDismissKeyboard,
+                    trailingExclusion: timelineTurns.count >= 2 ? 26 : 0,
+                    onDismiss: dismissComposerKeyboard
+                )
             }
             #else
             ScrollView { stack }
@@ -6109,6 +6148,7 @@ private struct AgentComposer: View {
     let editingRevision: Bool
     var onOpenInSide: ((String) -> Void)? = nil
     var onWillSend: (() -> Void)? = nil
+    let focusBridge: IOSKeyboardDismissBridge
     let onKeyChange: (CliSessionKey) -> Void
 
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
@@ -6152,6 +6192,7 @@ private struct AgentComposer: View {
     @State private var editingNoteBody = ""
     @State private var catalog = CliModelCatalog(models: [])
     @State private var catalogScope = ""
+    @State private var modelLoadGeneration = 0
     @State private var loadingModels = false
     @State private var modelError = ""
     @State private var permission: (mode: CliPermissionMode, pending: Bool)?
@@ -6191,6 +6232,8 @@ private struct AgentComposer: View {
     }
 
     private var features: [String] { model.device(session.deviceId)?.cliAgents?.features ?? [] }
+    private var deviceOnline: Bool { model.device(session.deviceId)?.online ?? session.online }
+    private var canListModels: Bool { features.contains("models") }
     private var canSetOnResume: Bool { features.contains("launchOptions") }
     private var canListSkills: Bool { features.contains("skills") && (session.engine != .agy || session.sendVia == "acp") }
     private var supportsCompact: Bool { model.supportsCompact(session) }
@@ -6237,14 +6280,29 @@ private struct AgentComposer: View {
         hydratedKey == session.key ? chosenModel : (AgentDrafts.savedModel(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? chosenModel)
     }
     private var canSetOnSend: Bool { session.engine == .claude && session.liveIn == .nexbot && session.terminal != nil }
-    private var offered: [String] {
-        let effectiveModel = effectiveChosenModel.isEmpty ? session.model ?? activeCatalog.current ?? "" : effectiveChosenModel
+    private var runningModel: String { session.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+    private var fallbackModel: String { runningModel.isEmpty ? (activeCatalog.current ?? "") : runningModel }
+    private func offeredEfforts(for modelId: String) -> [String] {
+        let effectiveModel = modelId.isEmpty ? fallbackModel : modelId
         let explicit = activeCatalog.models.first { $0.id == effectiveModel }?.efforts
         if session.engine == .agy || session.engine == .zcode {
             return explicit ?? []
         }
         if let explicit, !explicit.isEmpty { return explicit }
         return CliLaunches.efforts[session.engine] ?? []
+    }
+    private var offered: [String] { offeredEfforts(for: effectiveChosenModel) }
+    private func selectModel(_ nextModel: String) {
+        chosenModel = nextModel
+        let nextOffered = offeredEfforts(for: nextModel)
+        if nextOffered.isEmpty {
+            effort = nil
+            AgentDrafts.efforts[session.key] = nil
+        } else if let current = effort, !current.isEmpty, !nextOffered.contains(current) {
+            let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high")
+            effort = calibrated
+            AgentDrafts.efforts[session.key] = calibrated
+        }
     }
     private var effortLevels: [String] { session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
     private var selectedEffort: String {
@@ -6580,6 +6638,7 @@ private struct AgentComposer: View {
                         }
                     }
                     .onChange(of: contextOpen) { _, open in
+                        focusBridge.overlayOpen = open
                         if open, roomAbove != geometryCache.roomAbove {
                             roomAbove = geometryCache.roomAbove
                         }
@@ -6614,6 +6673,12 @@ private struct AgentComposer: View {
     private var composerWithDraftObservers: some View {
         composerMainStack
         .onAppear {
+            #if os(iOS)
+            focusBridge.register(owner: composerInput) {
+                composerInput.cancelPendingFocus()
+                composerFocused = false
+            }
+            #endif
             AgentDrafts.adopt(from: model.launchedFrom[session.key], to: session.key)
             let scope = currentCatalogScope
             if catalogScope != scope {
@@ -6752,13 +6817,16 @@ private struct AgentComposer: View {
                 composerFocused = true
             }
         }
-        .task(id: "\(session.deviceId)\n\(session.engine.rawValue)\n\(canSetOnResume || canSetOnSend)\n\(activeAccountID ?? "")") {
+        .task(id: "\(session.deviceId)\n\(session.engine.rawValue)\n\(canSetOnResume || canSetOnSend)\n\(activeAccountID ?? "")\n\(session.online)\n\(deviceOnline)\n\(canListModels)") {
             await reloadModels()
         }
         .onChange(of: draftPresence, initial: true) { _, state in
             syncDraftPresence(state)
         }
         .onDisappear {
+            #if os(iOS)
+            focusBridge.unregister(owner: composerInput)
+            #endif
             clearDraftPresence(sendFalse: model.attention != nil && model.connected)
         }
     }
@@ -6817,15 +6885,18 @@ private struct AgentComposer: View {
                 .padding(.top, 12)
             AgentComposerModelOptions(
                 catalog: activeCatalog,
-                model: $chosenModel,
+                model: Binding(get: { chosenModel }, set: { selectModel($0) }),
+                fallback: fallbackModel,
+                hasRunningModel: !runningModel.isEmpty,
+                dynamicCatalog: session.engine == .agy || session.engine == .zcode,
                 levels: effortLevels,
                 selection: selectedEffort,
                 chooseEffort: setEffort,
                 isPopover: regular,
                 loading: loadingModels,
                 error: modelError,
-                disabled: modelChipBlocked,
-                note: modelChipBlocked ? modelChipBlockedNote : "",
+                disabled: modelPickerDisabled,
+                note: modelPickerNote,
                 onRetry: { Task { await reloadModels() } }
             )
         }
@@ -7282,7 +7353,7 @@ private struct AgentComposer: View {
     }
 
     private var modelTitle: String {
-        let id = effectiveChosenModel.isEmpty ? (session.model ?? activeCatalog.current ?? "") : effectiveChosenModel
+        let id = effectiveChosenModel.isEmpty ? fallbackModel : effectiveChosenModel
         guard !id.isEmpty else { return "默认模型" }
         return CliLaunches.modelDisplayLabel(activeCatalog.models, id: id)
     }
@@ -7292,12 +7363,37 @@ private struct AgentComposer: View {
     }
 
     private var modelChipBlockedNote: String {
-        if !canSetOnResume { return "电脑端版本过旧，升级后可用" }
+        if !canSetOnResume {
+            if model.device(session.deviceId)?.cliAgents == nil {
+                return deviceOnline ? "正在同步电脑能力…" : "电脑当前离线"
+            }
+            return "电脑端版本过旧，升级后可用"
+        }
         return (session.managedProtocol || session.canTakeOverProtocol) ? "会话空闲时可更改模型" : "当前无法更改模型"
     }
 
+    private var modelPickerDisabled: Bool {
+        (!canSetOnResume && !canSetOnSend) || modelChipBlocked
+    }
+
+    private var modelPickerNote: String {
+        if modelChipBlocked { return modelChipBlockedNote }
+        if !canSetOnResume && !canSetOnSend {
+            if model.device(session.deviceId)?.cliAgents == nil {
+                return deviceOnline ? "正在同步电脑能力…" : "电脑当前离线"
+            }
+            return "电脑端版本过旧，升级后可用"
+        }
+        return ""
+    }
+
     private func reloadModels() async {
-        guard canSetOnResume || canSetOnSend else { return }
+        modelLoadGeneration &+= 1
+        let generation = modelLoadGeneration
+        guard canSetOnResume || canSetOnSend || canListModels else {
+            loadingModels = false
+            return
+        }
         let targetDevice = session.deviceId
         let targetEngine = session.engine
         let targetAccount = activeAccountID
@@ -7309,21 +7405,28 @@ private struct AgentComposer: View {
         loadingModels = true
         modelError = ""
         defer {
-            if session.deviceId == targetDevice && session.engine == targetEngine && activeAccountID == targetAccount {
+            if modelLoadGeneration == generation && session.deviceId == targetDevice && session.engine == targetEngine && activeAccountID == targetAccount {
                 loadingModels = false
             }
         }
         do {
             let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine, activeAccountID == targetAccount else { return }
-            catalog = options
-            catalogScope = scope
-        } catch is CancellationError {
-            return
+            guard !Task.isCancelled, modelLoadGeneration == generation,
+                  session.deviceId == targetDevice, session.engine == targetEngine, activeAccountID == targetAccount else { return }
+            if !options.models.isEmpty || catalogScope != scope || catalog.models.isEmpty {
+                catalog = options
+                catalogScope = scope
+            }
         } catch {
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine, activeAccountID == targetAccount else { return }
-            catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
-            catalogScope = scope
+            if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
+                return
+            }
+            guard modelLoadGeneration == generation,
+                  session.deviceId == targetDevice, session.engine == targetEngine, activeAccountID == targetAccount else { return }
+            if catalogScope != scope || catalog.models.isEmpty {
+                catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
+                catalogScope = scope
+            }
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
     }
@@ -7339,21 +7442,22 @@ private struct AgentComposer: View {
     }
 
     @ViewBuilder private var modelChip: some View {
-        if modelChipBlocked {
+        if modelPickerDisabled {
             #if os(iOS)
             Button {
                 showingModels.toggle()
+                if showingModels { retryModelsIfNeeded() }
             } label: { modelChipLabel(interactive: false) }
                 .chatPress()
-                .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
+                .accessibilityLabel("模型设置").accessibilityValue(modelPickerNote)
             #else
             MaxWidthCap(maxWidth: 260) {
                 ComposerModelTriggerLabel(title: modelTitle, interactive: false)
             }
-            .help(modelChipBlockedNote)
-            .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
+            .help(modelPickerNote)
+            .accessibilityLabel("模型设置").accessibilityValue(modelPickerNote)
             #endif
-        } else if canSetOnResume || canSetOnSend {
+        } else {
             #if os(iOS)
             Button {
                 showingModels.toggle()
@@ -7374,8 +7478,8 @@ private struct AgentComposer: View {
                 .popover(isPresented: $showingModels, arrowEdge: .bottom) {
                     AgentMacModelPopover(
                         catalog: activeCatalog,
-                        selection: $chosenModel,
-                        fallback: session.model ?? activeCatalog.current ?? "",
+                        selection: Binding(get: { chosenModel }, set: { selectModel($0) }),
+                        fallback: fallbackModel,
                         levels: canChangeEffort ? effortLevels : [],
                         selectedEffort: selectedEffort,
                         chooseEffort: setEffort,
@@ -7415,8 +7519,9 @@ private struct AgentComposer: View {
     #endif
 
     private func setEffort(_ level: String) {
-        effort = level
-        AgentDrafts.efforts[session.key] = level
+        let value = level.isEmpty ? nil : level
+        effort = value
+        AgentDrafts.efforts[session.key] = value
     }
 
     private func uploadFiles(_ list: [CliFileUpload], to targetKey: CliSessionKey) async throws -> [String] {

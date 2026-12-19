@@ -336,6 +336,8 @@ struct AgentNewSessionPage: View {
     #endif
     @State private var catalog = CliModelCatalog()
     @State private var catalogScope = ""
+    @State private var lastModelScope = ""
+    @State private var modelLoadGeneration = 0
     @State private var loadingModels = false
     @State private var modelError = ""
     /// the user chose the CLI: a computer that can look for its CLIs again keeps it even when missing
@@ -467,6 +469,15 @@ struct AgentNewSessionPage: View {
         textCards.isEmpty ? message.trimmingCharacters(in: .whitespacesAndNewlines) : PastedTextCard.combine(draft: message, cards: textCards)
     }
     private var canChoose: Bool { device?.cliAgents?.features.contains("launchOptions") == true }
+    private var deviceOnline: Bool { device?.online == true }
+    private var canListModels: Bool { device?.cliAgents?.features.contains("models") == true }
+    private var modelPickerNote: String {
+        if canChoose { return "" }
+        if device == nil { return "等待电脑连接" }
+        if !deviceOnline { return "电脑当前离线" }
+        if device?.cliAgents == nil { return "正在同步电脑能力…" }
+        return "电脑端版本过旧，升级后可用"
+    }
     private var canChoosePermissions: Bool { !permissionModes.isEmpty }
     private var currentCatalogScope: String { "\(deviceId)\n\(engine.rawValue)\n\(activeAccount?.id ?? "")" }
     private var activeCatalog: CliModelCatalog {
@@ -474,14 +485,24 @@ struct AgentNewSessionPage: View {
         return deviceId.isEmpty ? CliModelCatalog() : (model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id) ?? CliModelCatalog())
     }
     private var fallbackModel: String { activeCatalog.current ?? "" }
-    private var offered: [String] {
-        let m = chosenModel.isEmpty ? fallbackModel : chosenModel
+    private func offeredEfforts(for modelId: String) -> [String] {
+        let m = modelId.isEmpty ? fallbackModel : modelId
         let explicit = activeCatalog.models.first { $0.id == m }?.efforts
         if engine == .agy || engine == .zcode {
             return explicit ?? []
         }
         if let explicit, !explicit.isEmpty { return explicit }
         return CliLaunches.efforts[engine] ?? []
+    }
+    private var offered: [String] { offeredEfforts(for: chosenModel) }
+    private func selectModel(_ nextModel: String) {
+        chosenModel = nextModel
+        let nextOffered = offeredEfforts(for: nextModel)
+        if nextOffered.isEmpty {
+            effort = ""
+        } else if !effort.isEmpty && !nextOffered.contains(effort) {
+            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high") ?? ""
+        }
     }
     private var effortLevels: [String] {
         engine == .agy || engine == .zcode ? offered : CliLaunches.reasoningLevels
@@ -530,6 +551,14 @@ struct AgentNewSessionPage: View {
         textCards.removeAll { $0.id == card.id }
         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
     }
+
+    #if os(iOS)
+    private func dismissComposerKeyboard() {
+        composerInput.cancelPendingFocus()
+        focused = false
+        resignActiveIOSKeyboardTextInput()
+    }
+    #endif
 
     var body: some View {
         #if os(macOS)
@@ -595,26 +624,33 @@ struct AgentNewSessionPage: View {
         }
         #else
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 12) {
-                    brandHeader
-                    if !calendarDays.isEmpty {
-                        AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true) { date in
-                            if let onOpenStatsDate {
-                                onOpenStatsDate(date)
-                            } else {
-                                pushedStatsDate = date
+            GeometryReader { area in
+                ScrollView {
+                    VStack(spacing: 12) {
+                        brandHeader
+                        if !calendarDays.isEmpty {
+                            AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true) { date in
+                                if let onOpenStatsDate {
+                                    onOpenStatsDate(date)
+                                } else {
+                                    pushedStatsDate = date
+                                }
                             }
+                            .frame(maxWidth: 780)
+                            .padding(.horizontal, 12)
                         }
-                        .frame(maxWidth: 780)
-                        .padding(.horizontal, 12)
                     }
+                    .padding(.top, 16)
+                    .padding(.bottom, 14)
+                    .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: .top)
+                    .contentShape(Rectangle())
                 }
-                .padding(.top, 16)
-                .padding(.bottom, 14)
-                .frame(maxWidth: .infinity)
+                .scrollDismissesKeyboard(.interactively)
+                .iosDismissKeyboardOnTapAndSwipeDown(
+                    enabled: picker == nil && !managingAccounts && previewingPastedCard == nil,
+                    onDismiss: dismissComposerKeyboard
+                )
             }
-            .scrollDismissesKeyboard(.interactively)
 
             composerStage
                 .padding(.top, 8)
@@ -744,6 +780,8 @@ struct AgentNewSessionPage: View {
             deviceId: deviceId,
             engine: engine,
             accountId: activeAccount?.id ?? "",
+            deviceOnline: deviceOnline,
+            canListModels: canListModels,
             dir: dir,
             launchCwd: launchCwd,
             canPickBranch: canPickBranch,
@@ -766,10 +804,15 @@ struct AgentNewSessionPage: View {
             onDeviceChange: { prev in if !prev.isEmpty { dir = nil } },
             onEnginesChange: { available in if !available.contains(engine), let first = available.first, !(pickedEngine && missingPickable) { engine = first } },
             onLoadModels: {
-                chosenModel = ""; effort = ""; probeError = ""
-                let scope = currentCatalogScope
-                catalog = deviceId.isEmpty ? CliModelCatalog() : (model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id) ?? CliModelCatalog())
-                catalogScope = deviceId.isEmpty ? "" : scope
+                let scope = deviceId.isEmpty ? "" : currentCatalogScope
+                let scopeChanged = scope != lastModelScope
+                lastModelScope = scope
+                if scopeChanged {
+                    chosenModel = ""; effort = ""; probeError = ""
+                    catalog = deviceId.isEmpty ? CliModelCatalog() : (model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id) ?? CliModelCatalog())
+                    catalogScope = scope
+                    modelError = ""
+                }
                 await reloadModels()
             },
             onCheckGit: { await checkGit() },
@@ -779,7 +822,13 @@ struct AgentNewSessionPage: View {
     }
 
     private func reloadModels() async {
-        guard !deviceId.isEmpty else { return }
+        modelLoadGeneration &+= 1
+        let generation = modelLoadGeneration
+        guard !deviceId.isEmpty else {
+            loadingModels = false
+            modelError = ""
+            return
+        }
         let targetDevice = deviceId
         let targetEngine = engine
         let targetAccount = activeAccount?.id
@@ -790,19 +839,36 @@ struct AgentNewSessionPage: View {
         }
         loadingModels = true
         modelError = ""
-        defer { if deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount { loadingModels = false } }
+        defer {
+            if modelLoadGeneration == generation && deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount {
+                loadingModels = false
+            }
+        }
         do {
             let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
-            catalog = options
-            catalogScope = scope
-        } catch is CancellationError {
-            return
+            guard !Task.isCancelled, modelLoadGeneration == generation,
+                  deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
+            if !options.models.isEmpty || catalogScope != scope || catalog.models.isEmpty {
+                catalog = options
+                catalogScope = scope
+            }
         } catch {
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
-            catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
-            catalogScope = scope
+            if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
+                return
+            }
+            guard modelLoadGeneration == generation,
+                  deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
+            if catalogScope != scope || catalog.models.isEmpty {
+                catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
+                catalogScope = scope
+            }
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
+        }
+    }
+
+    private func retryModelsIfNeeded() {
+        if !loadingModels && !deviceId.isEmpty && (!modelError.isEmpty || activeCatalog.models.isEmpty) {
+            Task { await reloadModels() }
         }
     }
 
@@ -1668,12 +1734,16 @@ struct AgentNewSessionPage: View {
                     if canChoose {
                         let effortText = (effortLevels.isEmpty || selectedEffort.isEmpty) ? nil : CliLaunches.effortLabel(selectedEffort)
                         MaxWidthCap(maxWidth: 320) {
-                            Button { picker = picker == .model ? nil : .model } label: {
+                            Button {
+                                let next: NewSessionPicker? = picker == .model ? nil : .model
+                                picker = next
+                                if next == .model { retryModelsIfNeeded() }
+                            } label: {
                                 ComposerModelTriggerLabel(title: currentModelLabel, effort: effortText, open: picker == .model)
                             }
                             .buttonStyle(.plain)
                             .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
-                                AgentMacModelPopover(catalog: activeCatalog, selection: $chosenModel, fallback: fallbackModel,
+                                AgentMacModelPopover(catalog: activeCatalog, selection: Binding(get: { chosenModel }, set: { selectModel($0) }), fallback: fallbackModel,
                                                      levels: effortLevels, selectedEffort: selectedEffort,
                                                      chooseEffort: { effort = $0 }, onDismiss: { picker = nil },
                                                      loading: loadingModels, error: modelError,
@@ -1683,42 +1753,58 @@ struct AgentNewSessionPage: View {
                         .help(effortText.map { "\(currentModelLabel) · \($0)" } ?? currentModelLabel)
                         .accessibilityLabel("模型设置")
                         .accessibilityValue(effortText.map { "\(currentModelLabel) \($0)" } ?? currentModelLabel)
+                    } else if !deviceId.isEmpty {
+                        MaxWidthCap(maxWidth: 260) {
+                            ComposerModelTriggerLabel(title: currentModelLabel, interactive: false)
+                        }
+                        .help(modelPickerNote)
+                        .accessibilityLabel("模型设置")
+                        .accessibilityValue(modelPickerNote)
                     }
                     #else
                     // model beside the add button, as on Web, Windows and Android; phones show the name only
-                    if canChoose {
-                        let regular = horizontalSizeClass == .regular
-                        Button { picker = .model } label: {
-                            HStack(spacing: 4) {
-                                Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
-                                if regular && !effortLevels.isEmpty && !selectedEffort.isEmpty {
-                                    Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
-                                }
+                    let regular = horizontalSizeClass == .regular
+                    Button {
+                        picker = .model
+                        retryModelsIfNeeded()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
+                                .foregroundStyle(canChoose ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.45))
+                            if canChoose && regular && !effortLevels.isEmpty && !selectedEffort.isEmpty {
+                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            }
+                            if canChoose {
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
                             }
-                            .font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
-                            .padding(.horizontal, 8).frame(height: 30)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: regular ? 260 : 170, alignment: .leading)
-                        // anchored to the chip like Web's menu: a popover on iPad, a sheet on iPhone
-                        .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
-                            AgentComposerModelOptions(
-                                catalog: activeCatalog,
-                                model: $chosenModel,
-                                levels: effortLevels,
-                                selection: selectedEffort,
-                                chooseEffort: { effort = $0 },
-                                isPopover: regular,
-                                loading: loadingModels,
-                                error: modelError,
-                                onRetry: { Task { await reloadModels() } }
-                            )
-                        }
-                        .accessibilityLabel("模型设置")
-                        .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
+                        .font(Theme.font(13))
+                        .padding(.horizontal, 8).frame(height: 30)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: regular ? 260 : 170, alignment: .leading)
+                    // anchored to the chip like Web's menu: a popover on iPad, a sheet on iPhone
+                    .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
+                        AgentComposerModelOptions(
+                            catalog: activeCatalog,
+                            model: Binding(get: { chosenModel }, set: { selectModel($0) }),
+                            fallback: fallbackModel,
+                            hasRunningModel: false,
+                            dynamicCatalog: engine == .agy || engine == .zcode,
+                            levels: effortLevels,
+                            selection: selectedEffort,
+                            chooseEffort: { effort = $0 },
+                            isPopover: regular,
+                            loading: loadingModels,
+                            error: modelError,
+                            disabled: !canChoose,
+                            note: modelPickerNote,
+                            onRetry: { Task { await reloadModels() } }
+                        )
+                    }
+                    .accessibilityLabel("模型设置")
+                    .accessibilityValue(!canChoose ? modelPickerNote : (effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))"))
                     #endif
                     Spacer(minLength: 0)
                     if let client {
@@ -1797,6 +1883,8 @@ private struct NewSessionLifecycleModifier: ViewModifier {
     let deviceId: String
     let engine: CliEngine
     let accountId: String
+    let deviceOnline: Bool
+    let canListModels: Bool
     let dir: AgentDirChoice?
     let launchCwd: String
     let canPickBranch: Bool
@@ -1824,8 +1912,8 @@ private struct NewSessionLifecycleModifier: ViewModifier {
             .onChange(of: model.devices.map(\.id)) { _, _ in onDevicesChange() }
             .onChange(of: deviceId) { previous, _ in onDeviceChange(previous) }
             .onChange(of: engines) { _, available in onEnginesChange(available) }
-            // a CLI found by 重新检测 or a switched account gets its own model list
-            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(accountId)\n\(engines.contains(engine))") { await onLoadModels() }
+            // a CLI found by 重新检测, a switched account, or newly synced device capabilities gets its own model list
+            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(accountId)\n\(engines.contains(engine))\n\(deviceOnline)\n\(canListModels)") { await onLoadModels() }
             .task(id: "\(deviceId)\n\(dir?.path ?? "")\n\(dir?.create ?? false)\n\(canPickBranch)") { await onCheckGit() }
             .task(id: selectedWorktreeKey) { await onCheckWorktreeGit() }
     }
@@ -2088,6 +2176,9 @@ struct AgentMacModelPopover: View {
 struct AgentComposerModelOptions: View {
     let catalog: CliModelCatalog
     @Binding var model: String
+    var fallback: String = ""
+    var hasRunningModel: Bool = false
+    var dynamicCatalog: Bool = false
     let levels: [String]
     let selection: String?
     let chooseEffort: (String) -> Void
@@ -2103,28 +2194,67 @@ struct AgentComposerModelOptions: View {
     @State private var pickingProvider = false
     @State private var query = ""
     private var groups: [CliModelProviderGroup] { CliLaunches.providerGroups(catalog.models) }
+    private var resolvedFallback: String {
+        let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? (catalog.current ?? "") : trimmed
+    }
+    private var activeModelId: String {
+        model.isEmpty ? resolvedFallback : model
+    }
+    private var hideDefaultRowForRunningDynamic: Bool {
+        dynamicCatalog && hasRunningModel && !resolvedFallback.isEmpty
+    }
     private var defaultProviderId: String {
-        catalog.models.first { $0.id == catalog.current }?.provider ?? groups.first?.id ?? ""
+        let target = resolvedFallback
+        if !target.isEmpty,
+           let found = catalog.models.first(where: { $0.id == target })?.provider?.trimmingCharacters(in: .whitespaces),
+           !found.isEmpty {
+            return found
+        }
+        return groups.first?.id ?? ""
     }
     private var activeProviderId: String {
         if !pickedProvider.isEmpty && groups.contains(where: { $0.id == pickedProvider }) { return pickedProvider }
-        if let found = catalog.models.first(where: { $0.id == model })?.provider, groups.contains(where: { $0.id == found }) { return found }
+        if !activeModelId.isEmpty,
+           let found = catalog.models.first(where: { $0.id == activeModelId })?.provider?.trimmingCharacters(in: .whitespaces),
+           groups.contains(where: { $0.id == found }) {
+            return found
+        }
         return defaultProviderId
     }
     private var activeGroup: CliModelProviderGroup? { groups.first { $0.id == activeProviderId } ?? groups.first }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var showDefaultRow: Bool {
-        trimmedQuery.isEmpty && (activeGroup == nil || activeGroup?.id == defaultProviderId)
+        trimmedQuery.isEmpty && !hideDefaultRowForRunningDynamic && (activeGroup == nil || activeGroup?.id == defaultProviderId)
+    }
+    private var customRow: CliModelOption? {
+        let target: String
+        if !model.isEmpty {
+            target = model
+        } else if hideDefaultRowForRunningDynamic && !resolvedFallback.isEmpty {
+            target = resolvedFallback
+        } else {
+            return nil
+        }
+        guard !catalog.models.contains(where: { $0.id == target }) else { return nil }
+        return CliModelOption(id: target, label: CliLaunches.modelDisplayLabel(catalog.models, id: target))
     }
     private var visibleModels: [CliModelOption] {
         if !trimmedQuery.isEmpty {
+            let listed = customRow.map { catalog.models + [$0] } ?? catalog.models
             let terms = trimmedQuery.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-            return catalog.models.filter { option in
+            return listed.filter { option in
                 let hay = "\(option.id) \(option.label) \(option.description ?? "") \(option.providerLabel ?? "") \(option.providerBadge ?? "")".lowercased()
                 return terms.allSatisfy { hay.contains($0) }
             }
         }
-        return activeGroup?.models ?? catalog.models
+        if let activeGroup {
+            if let customRow, activeGroup.id == defaultProviderId {
+                return activeGroup.models + [customRow]
+            }
+            return activeGroup.models
+        }
+        return customRow.map { catalog.models + [$0] } ?? catalog.models
     }
 
     private func modelSubtitle(_ option: CliModelOption) -> String? {
@@ -2342,7 +2472,7 @@ struct AgentComposerModelOptions: View {
 
     @ViewBuilder private var modelRows: some View {
         if showDefaultRow {
-            row("", title: "默认模型", subtitle: catalog.current.map { CliLaunches.modelDisplayLabel(catalog.models, id: $0) })
+            row("", title: "默认模型", subtitle: resolvedFallback.isEmpty ? nil : CliLaunches.modelDisplayLabel(catalog.models, id: resolvedFallback))
             if !visibleModels.isEmpty {
                 Divider().overlay(Theme.hairline).padding(.horizontal, 10).padding(.vertical, 3)
             }
@@ -2381,10 +2511,10 @@ struct AgentComposerModelOptions: View {
     }
 
     private func row(_ id: String, title: String, subtitle: String? = nil) -> some View {
-        let selected = model == id
+        let selected = hideDefaultRowForRunningDynamic ? (activeModelId == id) : (model == id)
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         return Button {
-            if let provider = catalog.models.first(where: { $0.id == id })?.provider, !provider.isEmpty {
+            if let provider = catalog.models.first(where: { $0.id == id })?.provider?.trimmingCharacters(in: .whitespaces), !provider.isEmpty {
                 pickedProvider = provider
             } else if id.isEmpty {
                 pickedProvider = ""

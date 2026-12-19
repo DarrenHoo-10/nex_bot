@@ -234,8 +234,13 @@ public final class CliAgentsModel {
     @ObservationIgnored private var olderPageCursors: [CliSessionKey: Set<String>] = [:]
     @ObservationIgnored private var terminal: CliTerminalController?
     @ObservationIgnored private let streamFactory: (@MainActor (CliAgentsModel) -> CliAgentStream)?
+    private struct InflightCatalog {
+        let token: UUID
+        let task: Task<CliModelCatalog, Error>
+    }
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogs: [String: (at: Int, catalog: CliModelCatalog)] = [:]
+    @ObservationIgnored private var catalogInflight: [String: InflightCatalog] = [:]
     /// How long a send waits between tries while a just-started session is not listed yet.
     @ObservationIgnored var launchRetryNanos: UInt64 = 500_000_000
 
@@ -508,7 +513,8 @@ public final class CliAgentsModel {
         visibleSessionKeys = []
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
-        catalogs.removeAll(); supervision = nil
+        for entry in catalogInflight.values { entry.task.cancel() }
+        catalogInflight.removeAll(); catalogs.removeAll(); supervision = nil
         automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
     }
 
@@ -1718,8 +1724,17 @@ public final class CliAgentsModel {
     /// model lists are read afresh, so a CLI installed since it connected can start a session without a reconnect.
     public func probe(deviceId: String) async throws {
         let device = try await clientProvider().cliProbe(deviceId: deviceId)
-        catalogs = catalogs.filter { !$0.key.hasPrefix("\(deviceId)\n") }
+        invalidateCatalogs(forDevice: deviceId)
         if let device, let index = devices.firstIndex(where: { $0.id == device.id }) { devices[index] = device }
+    }
+
+    private func invalidateCatalogs(forDevice deviceId: String) {
+        let prefix = "\(deviceId)\n"
+        for (key, entry) in catalogInflight where key.hasPrefix(prefix) {
+            entry.task.cancel()
+            catalogInflight.removeValue(forKey: key)
+        }
+        catalogs = catalogs.filter { !$0.key.hasPrefix(prefix) }
     }
 
     public func branches(deviceId: String, cwd: String) async -> CliGitBranches? {
@@ -1770,12 +1785,32 @@ public final class CliAgentsModel {
         guard device(deviceId)?.cliAgents?.features.contains("models") == true else { return fallback }
         let id = "\(deviceId)\n\(engine.rawValue)\n\(accountId ?? "")"
         if let cached = catalogs[id], Self.currentMs() - cached.at < 60_000 { return cached.catalog }
-        let catalog = try await clientProvider().cliModels(deviceId: deviceId, engine: engine, accountId: accountId)
-        if !catalog.models.isEmpty {
-            catalogs[id] = (Self.currentMs(), catalog)
+        let entry: InflightCatalog
+        if let existing = catalogInflight[id] {
+            entry = existing
         } else {
-            catalogs.removeValue(forKey: id)
+            let token = UUID()
+            let client = clientProvider()
+            let task = Task<CliModelCatalog, Error> { @MainActor [weak self] in
+                defer {
+                    if self?.catalogInflight[id]?.token == token {
+                        self?.catalogInflight.removeValue(forKey: id)
+                    }
+                }
+                let catalog = try await client.cliModels(deviceId: deviceId, engine: engine, accountId: accountId)
+                guard !Task.isCancelled, let self, self.catalogInflight[id]?.token == token else { return catalog }
+                if !catalog.models.isEmpty {
+                    self.catalogs[id] = (Self.currentMs(), catalog)
+                } else {
+                    self.catalogs.removeValue(forKey: id)
+                }
+                return catalog
+            }
+            entry = InflightCatalog(token: token, task: task)
+            catalogInflight[id] = entry
         }
+        let catalog = try await entry.task.value
+        try Task.checkCancellation()
         return catalog
     }
 
@@ -2275,7 +2310,7 @@ public final class CliAgentsModel {
                 copy[idx].accounts = accounts
                 devices = copy
             }
-            for k in catalogs.keys where k.hasPrefix("\(deviceId)\n") { catalogs.removeValue(forKey: k) }
+            invalidateCatalogs(forDevice: deviceId)
         case .auth(let flow):
             activeAuthFlows[flow.flowId] = flow
         case .listFragment(let devices, let sessions):

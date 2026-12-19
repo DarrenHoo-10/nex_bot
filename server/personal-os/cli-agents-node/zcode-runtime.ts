@@ -312,7 +312,7 @@ function parseAvailableModels(
       if (disabledSet.size < 5) disabledSet.add(disabled);
       continue;
     }
-    const ref = formatModelRef(asZcodeRecord(rec.ref));
+    const ref = formatModelRef(asZcodeRecord(rec.ref)) ?? formatModelRef(rec);
     if (!ref || !isCliModel(ref.id) || meta.has(ref.id)) continue;
     const label = clipUnits(asZcodeString(rec.label).trim() || ref.modelId, CLI_MODEL_LIMITS.label);
     const rawProviderLabel = asZcodeString(rec.providerLabel).trim();
@@ -322,7 +322,7 @@ function parseAvailableModels(
     const providerBadge = clipUnits(providerInfo.badge, CLI_MODEL_LIMITS.providerBadge);
     const reasoning = asZcodeRecord(rec.reasoning);
     const rawLevels = asZcodeArray(reasoning.levels)
-      .map((item) => asZcodeString(asZcodeRecord(item).value).trim())
+      .map((item) => (typeof item === "string" ? item.trim() : asZcodeString(asZcodeRecord(item).value).trim()))
       .filter(Boolean);
     const efforts = CLI_EFFORTS.zcode.filter((level) => rawLevels.includes(level));
     const defaultLevel = asZcodeString(reasoning.defaultLevel).trim() || efforts[0];
@@ -795,19 +795,31 @@ export class ZcodeRuntime {
   private async readModels(): Promise<CliModelCatalog> {
     const server = await this.ensureServer();
     const workspacePath = await canonicalCwd(this.options.homedir ?? os.homedir());
-    const response = await server.request(
-      "session/create",
-      {
-        workspace: { workspacePath, workspaceKey: workspacePath },
-        persistence: "deferred",
-      },
-      12_000,
-    );
+    let response: ZcodeRecord;
+    try {
+      response = await server.request(
+        "session/create",
+        {
+          workspace: { workspacePath, workspaceKey: workspacePath },
+          persistence: "deferred",
+        },
+        12_000,
+      );
+    } catch (error) {
+      if (this.sessions.size === 0 && this.server === server) {
+        this.server = null;
+        void server.close().catch(() => {});
+      }
+      throw operationError(error);
+    } finally {
+      if (this.server === server && !server.isClosed) {
+        this.armServerIdle();
+      }
+    }
     const probeId = asZcodeString(asZcodeRecord(response.session).sessionId);
     if (probeId) {
       void server.request("session/close", { sessionId: probeId }, 5000).catch(() => {});
     }
-    this.armServerIdle();
     const parsed = parseAvailableModels(asZcodeRecord(response.settings), this.providerMeta());
     this.modelMeta = parsed.meta;
     if (!parsed.catalog.models.length && parsed.disabledReasons.length) {

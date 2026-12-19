@@ -340,7 +340,7 @@ extension CoreClient {
     public func cliModels(deviceId: String, engine: CliEngine, accountId: String? = nil) async throws -> CliModelCatalog {
         var query = [("deviceId", deviceId), ("engine", engine.rawValue)]
         if let accountId, !accountId.isEmpty { query.append(("accountId", accountId)) }
-        return try await get(Self.cliBase + "/models", query: query)
+        return try await get(Self.cliBase + "/models", query: query, timeout: 25)
     }
 
     public func cliAccounts(deviceId: String) async throws -> [CliAccountView] {
