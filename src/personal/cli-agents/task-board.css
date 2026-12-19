@@ -988,7 +988,25 @@
   }
 }
 
+/* With one computer, project management adds a fifth 44px toolbar button. */
+@media (max-width: 424px) {
+  .na-stage .cli-app .cli-list .na-nav-tools:has(.na-nav-icons > :nth-child(5)) .na-tasks-entry {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+  .na-stage .cli-app .cli-list .na-nav-tools:has(.na-nav-icons > :nth-child(5)) .na-tasks-entry > svg { display: none; }
+}
 @media (max-width: 375px) {
   .na-stage .cli-app .cli-list .na-tasks-entry { padding-inline: 8px; gap: 4px; }
   .na-stage .cli-app .cli-list .na-tasks-entry > svg { display: none; }
+}
+@media (max-width: 359px) {
+  .na-stage .cli-app .cli-list .na-nav-icons { gap: 0; }
+  .na-stage .cli-app .cli-list .na-nav-tools:has(.na-nav-icons > :nth-child(5)) .na-tasks-count > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }

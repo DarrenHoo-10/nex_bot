@@ -11,6 +11,7 @@ const cliAgentsCss = readFileSync(fileURLToPath(new URL("./cli-agents.css", impo
 const planCss = readFileSync(fileURLToPath(new URL("../plan.css", import.meta.url)), "utf8");
 const requestModalCss = readFileSync(fileURLToPath(new URL("./request-modal.css", import.meta.url)), "utf8");
 const homeCss = readFileSync(fileURLToPath(new URL("../home.css", import.meta.url)), "utf8");
+const phoneSessionsCss = readFileSync(fileURLToPath(new URL("./phone-sessions.css", import.meta.url)), "utf8");
 /** The declarations of the first rule written exactly as `selector{…}`. */
 function rule(selector: string, source = css): string {
   const start = source.indexOf(selector + "{");
@@ -91,5 +92,14 @@ describe("workbench tree styles", () => {
     expect(requestModalCss).toMatch(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\.na-request-modal-overlay\s*\{[^}]*top:\s*var\(--na-request-overlay-top,\s*var\(--workspace-title-height,\s*56px\)\)/);
     expect(requestModalCss).toMatch(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\.na-request-detail-overlay\s*\{[^}]*top:\s*var\(--na-request-overlay-top,\s*var\(--workspace-title-height,\s*56px\)\)/);
     expect(homeCss).toContain(".home-auth:focus, .home-auth :is(a, button):focus:not(:focus-visible) { outline: none; }");
+  });
+
+  it("avoids layer !important inversion on .na-sr, keeps filter counts readable, and docks mobile nav tools with search", () => {
+    const sr = rule(".na-sr");
+    expect(sr).toContain("position:absolute");
+    expect(sr).not.toContain("!important");
+    expect(rule(".na-stage .cli-app .na-attention-filters button small")).toContain("color:inherit");
+    expect(phoneSessionsCss).toMatch(/\.na-sr\.cli-chip\s*\{[^}]*position:\s*static;[^}]*margin:\s*0;[^}]*flex:\s*none;/);
+    expect(phoneSessionsCss).toMatch(/@media\s*\(max-width:\s*720px\)\s*and\s*\(min-height:\s*540px\)\s*\{[\s\S]*?\.na-nav-sticky\s*\{[^}]*position:\s*sticky;/);
   });
 });
