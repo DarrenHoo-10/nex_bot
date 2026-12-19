@@ -3,15 +3,19 @@
 // same device checks, operation records and audit rows as the web client apply.
 // The dispatches a titled cli.send opens are kept in bot-links.ts; every Agent may drive every session.
 import { createHash } from "node:crypto";
-import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, parseCliKey, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
 import { emptyDispatchDefaults, isDispatchConfigEmpty, resolveDispatchCandidates } from "../../../shared/cli-dispatch.ts";
+import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageReference, cliMediaMime, mapCliImageLinks } from "../../../shared/cli-images.ts";
+import { formatNativeChannelHint, resolveNativeChannelContext } from "../channel-tasks.ts";
+import type { ChatFiles } from "../chat-files.ts";
 import type { Row } from "../store.ts";
 import { hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR, type BotLinks } from "./bot-links.ts";
 import type { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts";
 import { AUTOMATION_PAUSED_ERROR, CliOpError, type CliAgentHub } from "./hub.ts";
+import type { CliImages } from "./images.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
-import { isCliToolAction, validateCliToolArgs } from "./tool-args.ts";
+import { MAX_CLI_ATTACHMENTS, isCliToolAction, normalizeCliAttachmentIds, validateCliToolArgs } from "./tool-args.ts";
 
 export { CLI_TOOL_ACTIONS, cliToolDevice, isCliToolAction, validateCliToolArgs, type CliToolAction } from "./tool-args.ts";
 
@@ -60,6 +64,28 @@ export function readView(page: { items: CliItem[]; more: boolean }) {
 export interface CliToolStore {
   audit(action: string, targetType: string, targetId: string, detail: Record<string, unknown>): unknown;
   get?(sql: string, ...params: unknown[]): Row | undefined;
+  all?(sql: string, ...params: unknown[]): Row[];
+}
+
+export interface CliToolMedia {
+  images: CliImages;
+  files: ChatFiles;
+  imageOrigin: (deviceId: string) => string;
+}
+
+const CHAT_ATTACHMENT_LINK_RE = /!?\[([^\]\n]*)\]\(\s*(?:https?:\/\/[^\s/()]+)?\/api\/attachments\/([A-Za-z0-9_-]{1,100})(?:\?[^)\s]*)?\s*\)/g;
+const CHAT_ATTACHMENT_URL_RE = /\/api\/attachments\/([A-Za-z0-9_-]{1,100})/g;
+
+interface BridgedCliMedia {
+  attachmentId: string;
+  name: string;
+  path: string;
+}
+
+interface PreparedCliMedia {
+  privateBody: string;
+  attached: BridgedCliMedia[];
+  hasCliMedia: boolean;
 }
 
 const WORKTREE_REQUEST_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
@@ -106,7 +132,14 @@ function failure(error: unknown, mutating: boolean) {
 }
 
 /** The executor the runtime calls for an approved (or never dangerous) cli.* call. */
-export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: BotLinks, guard?: CliInputGuard, defaults?: CliDispatchDefaultsStore) {
+export function cliToolExecutor(
+  hub: CliAgentHub,
+  store: CliToolStore,
+  links?: BotLinks,
+  guard?: CliInputGuard,
+  defaults?: CliDispatchDefaultsStore,
+  media?: CliToolMedia,
+) {
   return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
@@ -247,19 +280,186 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
           throw new Error(WAITING_SESSION_ERROR);
         }
       };
+      const deviceId = parseCliKey(key)!.deviceId;
+      const prepareCliMedia = async (
+        rawText: string,
+        rawAttachmentIds: unknown,
+        inheritContext: boolean,
+      ): Promise<PreparedCliMedia> => {
+        const existingCliIds = new Set<string>();
+        mapCliImageLinks(rawText, (fileId) => {
+          existingCliIds.add(fileId);
+          return "";
+        });
+        const explicitIds = rawAttachmentIds !== undefined ? normalizeCliAttachmentIds(rawAttachmentIds) : undefined;
+        if (!media) {
+          if (explicitIds?.length) throw new Error("当前环境不支持向 NexAgent 传递媒体附件");
+          return { privateBody: rawText, attached: [], hasCliMedia: existingCliIds.size > 0 };
+        }
+        const origin = media.imageOrigin(deviceId);
+        const bridged = new Map<string, BridgedCliMedia>();
+        const totalMedia = () => existingCliIds.size + bridged.size;
+        const bridgeOne = async (fileId: string, strict: boolean): Promise<BridgedCliMedia | null> => {
+          const cached = bridged.get(fileId);
+          if (cached) return cached;
+          if (totalMedia() >= MAX_CLI_ATTACHMENTS) {
+            if (strict) throw new Error(`最多向 NexAgent 传递 ${MAX_CLI_ATTACHMENTS} 个图片或视频`);
+            return null;
+          }
+          let loaded: { row: Row; bytes: Buffer };
+          try {
+            loaded = await media.files.file(fileId, botId);
+          } catch (error) {
+            if (strict) throw error;
+            return null;
+          }
+          const mime = cliMediaMime(loaded.bytes);
+          if (!mime) {
+            if (strict) {
+              const name = String(loaded.row.name || fileId);
+              throw new Error(`附件「${name}」不是 NexAgent 支持的图片或视频格式（仅支持 PNG、JPEG、WebP 图片或 MP4、WebM、MOV 视频）`);
+            }
+            return null;
+          }
+          const maxBytes = mime.startsWith("video/") ? CLI_VIDEO_MAX_BYTES : CLI_IMAGE_MAX_BYTES;
+          if (loaded.bytes.length > maxBytes) {
+            if (strict) throw new Error(mime.startsWith("video/") ? "视频不能超过 25 MB" : "图片不能超过 5 MB");
+            return null;
+          }
+          const uploaded = await media.images.upload(deviceId, origin, loaded.bytes);
+          const entry: BridgedCliMedia = {
+            attachmentId: fileId,
+            name: String(loaded.row.name || (mime.startsWith("video/") ? "video.mp4" : "image.png")),
+            path: uploaded.path,
+          };
+          bridged.set(fileId, entry);
+          return entry;
+        };
+
+        const explicitSet = new Set(explicitIds ?? []);
+        const inlineIds: string[] = [];
+        for (const match of rawText.matchAll(CHAT_ATTACHMENT_LINK_RE)) {
+          const fileId = match[2];
+          if (fileId && !inlineIds.includes(fileId)) inlineIds.push(fileId);
+        }
+        for (const fileId of inlineIds) {
+          await bridgeOne(fileId, explicitSet.has(fileId));
+        }
+        const replacedInlineIds = new Set<string>();
+        const rewrittenText = inlineIds.length
+          ? rawText.replace(CHAT_ATTACHMENT_LINK_RE, (full, alt: string, fileId: string) => {
+              const entry = bridged.get(fileId);
+              if (!entry) return full;
+              replacedInlineIds.add(fileId);
+              return cliImageReference(alt.trim() || entry.name, entry.path);
+            })
+          : rawText;
+
+        const appendedRefs: string[] = [];
+        if (explicitIds) {
+          for (const fileId of explicitIds) {
+            const entry = await bridgeOne(fileId, true);
+            if (entry && !replacedInlineIds.has(fileId)) {
+              appendedRefs.push(cliImageReference(entry.name, entry.path));
+            }
+          }
+        } else if (inheritContext && bridged.size === 0) {
+          const contextIds: string[] = [];
+          const pushContextId = (fileId: string) => {
+            if (fileId && !contextIds.includes(fileId)) contextIds.push(fileId);
+          };
+          const conversationId = typeof call.conversation_id === "string" ? call.conversation_id : "";
+          if (conversationId && store.get && store.all) {
+            const job = store.get(
+              "SELECT todo_id FROM agent_jobs WHERE conversation_id=? AND todo_id IS NOT NULL LIMIT 1",
+              conversationId,
+            );
+            if (job?.todo_id) {
+              const rows = store.all(
+                `SELECT ta.attachment_id FROM todo_attachments ta
+                 JOIN todos td ON td.id = ta.todo_id
+                 WHERE ta.todo_id = ? AND td.deleted_at IS NULL
+                 ORDER BY ta.sort_order ASC, ta.created_at ASC`,
+                job.todo_id,
+              );
+              for (const row of rows) pushContextId(String(row.attachment_id ?? ""));
+            }
+          }
+          const taskId = typeof call.task_id === "string" ? call.task_id : "";
+          if (!contextIds.length && taskId && store.all) {
+            const userMessages = store.all(
+              "SELECT content FROM visible_agent_messages WHERE task_id=? AND role='user' ORDER BY seq ASC",
+              taskId,
+            );
+            for (const msg of userMessages) {
+              for (const match of String(msg.content ?? "").matchAll(CHAT_ATTACHMENT_URL_RE)) {
+                if (match[1]) pushContextId(match[1]);
+              }
+            }
+            if (!contextIds.length) {
+              const transcriptRows = store.all(
+                "SELECT content FROM transcript WHERE task_id=? AND role='user' ORDER BY created_at ASC, rowid ASC",
+                taskId,
+              );
+              for (const row of transcriptRows) {
+                for (const match of String(row.content ?? "").matchAll(CHAT_ATTACHMENT_URL_RE)) {
+                  if (match[1]) pushContextId(match[1]);
+                }
+              }
+            }
+          }
+          for (const fileId of contextIds) {
+            if (totalMedia() >= MAX_CLI_ATTACHMENTS) break;
+            const entry = await bridgeOne(fileId, false);
+            if (entry) appendedRefs.push(cliImageReference(entry.name, entry.path));
+          }
+        }
+
+        const privateBody = appendedRefs.length
+          ? `${rewrittenText.trimEnd()}\n\n${appendedRefs.join("\n")}`
+          : rewrittenText;
+        return {
+          privateBody,
+          attached: [...bridged.values()],
+          hasCliMedia: existingCliIds.size > 0 || bridged.size > 0,
+        };
+      };
+      const deliverBody = (privateBody: string, hasCliMedia: boolean) => {
+        const labeled = labelBotBody(privateBody);
+        if (!hasCliMedia || !media) return hub.send(actor, key, labeled);
+        media.images.publish(labeled, deviceId);
+        const wireText = media.images.delivery(labeled, deviceId);
+        if (utf8ByteLength(wireText) > MAX_SEND_TEXT) throw new CliOpError("too_large");
+        return hub.send(actor, key, wireText);
+      };
       // Wait out the user's typing before a dispatch is opened or moved: its base turn is read when it is written,
       // so a turn the user finishes during the wait is never taken for the Bot's result.
       if (action === "cli.review") {
         if (!links) throw new Error("能力尚未配置");
         const verdict = String(args.verdict);
+        let preparedMedia: PreparedCliMedia | undefined;
         if (verdict === "rework") {
           assertCanSend();
           await guard?.wait(key, { shouldAbort: isTaskStopped });
           assertCanSend();
+          preparedMedia = await prepareCliMedia(String(args.text), args.attachmentIds, false);
+          labelBotBody(preparedMedia.privateBody);
         }
-        const reviewed = await links.review(call, args, (body) => hub.send(actor, key, labelBotBody(body)));
-        store.audit("cli.review", "cli_session", key, { ...detail, verdict, ...(typeof args.text === "string" ? { length: args.text.length } : {}) });
-        return reviewed;
+        const reviewArgs = preparedMedia && preparedMedia.privateBody !== args.text
+          ? { ...args, text: preparedMedia.privateBody }
+          : args;
+        const reviewed = await links.review(call, reviewArgs, (body) =>
+          deliverBody(body, preparedMedia?.hasCliMedia ?? false),
+        );
+        store.audit("cli.review", "cli_session", key, {
+          ...detail,
+          verdict,
+          ...(typeof args.text === "string" ? { length: args.text.length } : {}),
+          ...(preparedMedia?.attached.length ? { imageCount: preparedMedia.attached.length } : {}),
+        });
+        return preparedMedia?.attached.length
+          ? { ...reviewed, attachedImages: preparedMedia.attached.length }
+          : reviewed;
       }
       if (action === "cli.send") {
         assertCanSend();
@@ -274,15 +474,59 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
           await guard?.wait(key, { shouldAbort: isTaskStopped });
           assertCanSend();
         }
-        const delivered = labelBotBody(body);
+        const isDispatch = typeof args.title === "string" && Boolean(args.title.trim());
+        const preparedMedia = await prepareCliMedia(body, args.attachmentIds, isDispatch);
+        let privateBody = preparedMedia.privateBody;
+        if (isDispatch && store.get) {
+          const channelCtx = resolveNativeChannelContext(
+            { get: (sql, ...params) => store.get!(sql, ...params) },
+            {
+              taskId: typeof call.task_id === "string" ? call.task_id : null,
+              conversationId: typeof call.conversation_id === "string" ? call.conversation_id : null,
+            },
+          );
+          if (channelCtx && !privateBody.includes(channelCtx.chatId) && !privateBody.includes("来源通道：")) {
+            const candidate = `${privateBody.trimEnd()}\n\n${formatNativeChannelHint(channelCtx)}`;
+            const ticketHeadroom = preparedMedia.hasCliMedia ? MAX_CLI_ATTACHMENTS * 200 : 0;
+            // Keep the optional channel pointer only when it fits inside MAX_SEND_TEXT (leaving headroom for signed media tickets).
+            try {
+              if (utf8ByteLength(labelBotBody(candidate)) + ticketHeadroom <= MAX_SEND_TEXT) {
+                privateBody = candidate;
+              }
+            } catch {
+              // Skip the optional hint if the prompt is already near MAX_SEND_TEXT.
+            }
+          }
+        }
+        labelBotBody(privateBody);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log
-          store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
+          store.audit("cli.send", "cli_session", key, {
+            ...detail,
+            length: body.length,
+            ...(typeof args.title === "string" ? { dispatch: true } : {}),
+            ...(preparedMedia.attached.length ? { imageCount: preparedMedia.attached.length } : {}),
+          });
         };
-        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, delivered); }, gitBase);
+        const sendArgs = privateBody === body ? args : { ...args, text: privateBody };
+        if (links) {
+          const sent = await links.send(
+            call,
+            key,
+            sendArgs,
+            () => {
+              auditSend();
+              return deliverBody(privateBody, preparedMedia.hasCliMedia);
+            },
+            gitBase,
+          );
+          return preparedMedia.attached.length ? { ...sent, attachedImages: preparedMedia.attached.length } : sent;
+        }
         auditSend();
-        await hub.send(actor, key, delivered);
-        return { sent: true, key };
+        await deliverBody(privateBody, preparedMedia.hasCliMedia);
+        return preparedMedia.attached.length
+          ? { sent: true, key, attachedImages: preparedMedia.attached.length }
+          : { sent: true, key };
       }
       store.audit("cli.interrupt", "cli_session", key, detail);
       await hub.interrupt(actor, key);

@@ -946,4 +946,144 @@ describe("feishu connector in disposable Core", () => {
       appPreset: { avatar: `https://nexbot.example.test/feishu-avatars/plush-${newerColor}.png` },
     });
   }, 30_000);
+
+  it("downloads message images via feishu_read as authorized attachments that can be saved onto todos", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    const [feishuApp] = (await f.state()).apps;
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
+    f.fake.setResource("om_hist_1", "img_hist_1", png, "image/png");
+
+    f.model.scripts.push(
+      {
+        kind: "openai-tool",
+        calls: [{
+          id: "feishu-img-read",
+          name: "broker",
+          args: JSON.stringify({
+            action: "connector.call",
+            connectorId: feishuApp.id,
+            connectorVersion: feishuApp.version,
+            tool: "feishu_read",
+            parameters: {
+              path: "/open-apis/im/v1/messages/om_hist_1/resources/img_hist_1",
+              params: { type: "image" },
+            },
+          }),
+        }],
+      },
+      {
+        kind: "openai-tool",
+        calls: [{
+          id: "save-todo-from-feishu-img",
+          name: "broker",
+          args: JSON.stringify({
+            action: "todo.save",
+            title: "修复飞书群反馈的界面问题",
+            description: "来自飞书历史截图反馈",
+          }),
+        }],
+      },
+      { kind: "openai-text", text: "已下载截图并记入待办" },
+    );
+
+    const taskId = f.app.agents.send(String(f.bot.id), "把飞书消息 om_hist_1 的截图下载并记为待办", "feishu-read-img-todo").taskId;
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
+
+    const readCall = f.app.store.get("SELECT result_json FROM tool_calls WHERE provider_tool_call_id='feishu-img-read'")!;
+    const readResult = JSON.parse(String(readCall.result_json)) as { text: string; images: Array<{ type: string; mimeType: string; data: string }> };
+    const meta = JSON.parse(readResult.text) as { attachmentId: string; url: string; name: string; mime: string };
+    expect(meta).toMatchObject({ attachmentId: expect.any(String), url: `/api/attachments/${meta.attachmentId}`, mime: "image/png" });
+    expect(readResult.images).toEqual([{ type: "image", mimeType: "image/png", data: png.toString("base64") }]);
+
+    const todos = f.app.todos.list();
+    expect(todos).toHaveLength(1);
+    expect(todos[0].attachments).toEqual([expect.objectContaining({ id: meta.attachmentId, mime: "image/png" })]);
+  }, 60_000);
+
+  it("propagates compact Feishu group channel context into todo.list, todo start prompt, and background job brief", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    await until(() => f.app.store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
+    f.fake.setChats([{ chatId: "oc_ctx_group", name: "产品反馈" }]);
+    f.app.store.run(
+      "INSERT OR REPLACE INTO feishu_group_settings(app_id,chat_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_fake", "oc_ctx_group", "产品反馈", Date.now(),
+    );
+    f.app.store.run(
+      "INSERT OR REPLACE INTO feishu_users(app_id,open_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_fake", "ou_owner", "李四", Date.now(),
+    );
+
+    f.model.scripts.push(
+      {
+        kind: "openai-tool",
+        calls: [{
+          id: "feishu-save-todo",
+          name: "broker",
+          args: JSON.stringify({
+            action: "todo.save",
+            title: "修复产品反馈页错位",
+            description: "来自群里反馈",
+            owner: String(f.bot.id),
+          }),
+        }],
+      },
+      { kind: "openai-text", text: "已记入待办" },
+    );
+
+    f.fake.deliver("cli_fake", messageEvent({
+      messageId: "om_ctx_1",
+      chatId: "oc_ctx_group",
+      chatType: "group",
+      senderOpenId: "ou_owner",
+      content: JSON.stringify({ text: "@_user_1 把这个问题记成待办" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_fake_bot" }, name: "秘书" }],
+    }));
+    await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_ctx_1'")?.task_id);
+    const originTaskId = String(f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_ctx_1'")!.task_id);
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", originTaskId)?.status === "succeeded");
+
+    // 1. todo.list broker tool exposes structured sourceChannel for the todo
+    const listOut = f.app.todos.tool({ id: "list-ctx", bot_id: f.bot.id, tool_name: "todo.list" }, {}) as {
+      items: Array<{ id: string; version: number; sourceChannel?: Record<string, unknown> }>;
+    };
+    expect(listOut.items).toHaveLength(1);
+    expect(listOut.items[0].sourceChannel).toMatchObject({
+      channel: "feishu",
+      chatType: "group",
+      chatId: "oc_ctx_group",
+      chatName: "产品反馈",
+      senderName: "李四",
+      senderId: "ou_owner",
+      messageId: "om_ctx_1",
+    });
+
+    // 2. Starting the todo includes compact native channel pointer in the todo job prompt
+    f.model.scripts.push({ kind: "openai-text", text: "待办已开始" });
+    f.app.todos.action(
+      { id: listOut.items[0].id, version: listOut.items[0].version, action: "start", clientId: "start-ctx-todo" },
+      f.app.store.session,
+    );
+    const todoJob = f.app.store.get("SELECT conversation_id FROM agent_jobs WHERE todo_id=?", listOut.items[0].id)!;
+    const todoPrompt = String(f.app.store.get("SELECT content FROM transcript WHERE conversation_id=? AND role='user' ORDER BY created_at ASC, rowid ASC LIMIT 1", todoJob.conversation_id)?.content ?? "");
+    expect(todoPrompt).toContain("来源通道：飞书群「产品反馈」");
+    expect(todoPrompt).toContain("chat_id: oc_ctx_group");
+    expect(todoPrompt).toContain("发送人: 李四 (ou_owner)");
+    expect(todoPrompt).toContain("message_id: om_ctx_1");
+
+    // 3. Direct background job started from the Feishu turn also includes the native channel hint in its brief
+    f.model.scripts.push({ kind: "openai-text", text: "后台处理完成" });
+    const bg = f.app.jobs.start({
+      botId: String(f.bot.id),
+      title: "排查飞书反馈",
+      originTaskId,
+      sourceKey: "feishu-bg-ctx-1",
+    });
+    const bgJob = f.app.store.get("SELECT conversation_id FROM agent_jobs WHERE id=?", bg.jobId)!;
+    const bgBrief = String(f.app.store.get("SELECT content FROM transcript WHERE conversation_id=? AND role='user' ORDER BY created_at ASC, rowid ASC LIMIT 1", bgJob.conversation_id)?.content ?? "");
+    expect(bgBrief).toContain("来源通道：飞书群「产品反馈」");
+    expect(bgBrief).toContain("chat_id: oc_ctx_group");
+    expect(bgBrief).toContain("message_id: om_ctx_1");
+  }, 60_000);
 });

@@ -19,6 +19,7 @@ import {
   type ServerMessage,
 } from "../../../shared/cli-agents.ts";
 import { dispatchCheckLine, isDispatchCheckItem, parseDispatchChecks, type DispatchCheck } from "../../../shared/cli-dispatch.ts";
+import { privateCliImageLinks, stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { formatGitChanges } from "../../../shared/cli-team.ts";
 import { isTeamPromptText, LEADING_MEMORY_CONTEXT } from "../../../shared/cli-turn-text.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
@@ -128,9 +129,9 @@ function cut(value: string, max: number): string {
   return value.slice(0, end);
 }
 
-/** Stable hash of the prompt sent to a CLI session, ignoring leading injected memory context, Bot sender header and line endings. */
+/** Stable hash of the prompt sent to a CLI session, ignoring leading injected memory context, Bot sender header, localized media hints, tickets and line endings. */
 export function dispatchPromptHash(raw: string): string {
-  let cleaned = (raw ?? "").replace(/\r\n?/g, "\n");
+  let cleaned = privateCliImageLinks(stripLocalCliMediaHints((raw ?? "").replace(/\r\n?/g, "\n")));
   for (;;) {
     const stripped = cleaned.replace(LEADING_MEMORY_CONTEXT, "").replace(LEADING_BOT_SENDER_HEADER, "");
     if (stripped === cleaned) break;

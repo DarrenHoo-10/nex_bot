@@ -189,6 +189,8 @@ export class DeviceGateway {
   private readonly computerPreviewCaps = new Set<string>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
   private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
+  /** HTTP Host header observed on each device's active DCP WebSocket upgrade. */
+  private readonly connectionHosts = new Map<string, string>();
   /** In-memory host load metrics reported periodically by connected dev machines. */
   private readonly telemetry = new Map<string, DeviceTelemetry>();
   private readonly cpuHistories = new Map<string, number[]>();
@@ -399,8 +401,13 @@ export class DeviceGateway {
       // A phone exchanges its login for a single-use socket ticket, never a persistent node token.
       this.store.run("UPDATE device_credentials SET status='rotated' WHERE id=?", credential.id);
     }
-    this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws));
+    const host = typeof request.headers.host === "string" && request.headers.host.trim() ? request.headers.host.trim() : undefined;
+    this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws, host));
   };
+  /** The HTTP Host header used by the device's active DCP connection, if known. */
+  deviceHost(deviceId: string): string | undefined {
+    return this.connectionHosts.get(deviceId);
+  }
   /** A one-time code a Linux machine exchanges for its own device credential (`claimPairingCode`). */
   createPairingCode(name = "") {
     const at = now();
@@ -518,7 +525,7 @@ export class DeviceGateway {
     });
     return { deviceId, token, coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id };
   }
-  connect(deviceId: string, ws: WebSocket) {
+  connect(deviceId: string, ws: WebSocket, host?: string) {
     const phone = this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform === "android";
     const old = this.sockets.get(deviceId);
     if (old) {
@@ -540,6 +547,8 @@ export class DeviceGateway {
     this.cli?.deviceOffline(deviceId);
     this.computerPreview?.deviceOffline(deviceId);
     this.sockets.set(deviceId, ws);
+    if (host) this.connectionHosts.set(deviceId, host);
+    else this.connectionHosts.delete(deviceId);
     this.alive.add(ws);
     ws.on("pong", () => this.alive.add(ws));
     ws.on("error", () => ws.terminate());
@@ -788,6 +797,7 @@ export class DeviceGateway {
       this.connectionSupported.delete(ws);
       if (this.sockets.get(deviceId) === ws) {
         this.sockets.delete(deviceId);
+        this.connectionHosts.delete(deviceId);
         this.cliCaps.delete(deviceId);
         this.computerPreviewCaps.delete(deviceId);
         this.cli?.deviceOffline(deviceId);
@@ -989,6 +999,7 @@ export class DeviceGateway {
       this.store.run("UPDATE device_local_grants SET status='revoked' WHERE device_id=?", deviceId);
     });
     this.computerPreviewCaps.delete(deviceId);
+    this.connectionHosts.delete(deviceId);
     this.sockets.get(deviceId)?.close();
     this.telemetry.delete(deviceId);
     this.cpuHistories.delete(deviceId);

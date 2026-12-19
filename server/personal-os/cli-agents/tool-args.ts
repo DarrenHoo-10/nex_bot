@@ -10,11 +10,41 @@ export const isCliToolAction = (action: string): action is CliToolAction => (CLI
 /** Limits of a dispatch: the title of a cli.send that hands work to a session, and its completion criteria. */
 export const DISPATCH_TITLE_MAX = 40;
 export { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX };
+export const MAX_CLI_ATTACHMENTS = 5;
 export const REVIEW_QUESTION_MAX = 1000;
 export const REVIEW_VERDICTS = ["accepted", "rework", "needs_user", "cancelled"] as const;
 export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
 
 const chars = (value: string) => Array.from(value).length;
+const ATTACHMENT_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
+const ATTACHMENT_URL_TAIL_RE = /\/api\/attachments\/([A-Za-z0-9_-]{1,100})(?:[?#].*)?$/;
+
+/** Normalizes a raw attachment id or `/api/attachments/<id>` URL to a plain attachment id. */
+export function normalizeCliAttachmentId(value: unknown): string {
+  if (typeof value !== "string") throw new Error("attachmentIds 须为附件 ID 数组");
+  const raw = value.trim();
+  if (!raw || raw.length > 300) throw new Error("附件 ID 无效");
+  const match = ATTACHMENT_URL_TAIL_RE.exec(raw);
+  const fileId = match ? match[1]! : raw;
+  if (!ATTACHMENT_ID_RE.test(fileId)) throw new Error("附件 ID 无效");
+  return fileId;
+}
+
+/** Validates and deduplicates `attachmentIds` passed to `cli.send` / `cli.review(rework)`. */
+export function normalizeCliAttachmentIds(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error("attachmentIds 须为附件 ID 数组");
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const fileId = normalizeCliAttachmentId(item);
+    if (!seen.has(fileId)) {
+      seen.add(fileId);
+      unique.push(fileId);
+    }
+  }
+  if (unique.length > MAX_CLI_ATTACHMENTS) throw new Error(`attachmentIds 最多 ${MAX_CLI_ATTACHMENTS} 个`);
+  return unique;
+}
 
 /** The device a cli.* call acts on, for the tool-call record and a remembered approval. */
 export function cliToolDevice(args: Record<string, unknown>): string {
@@ -60,6 +90,10 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
       if (typeof args.text !== "string" || !args.text.trim()) throw new Error(args.verdict === "rework" ? "rework 须在 text 写明差距" : "needs_user 须在 text 写一个需要用户决定的问题");
       if (args.text.length > (args.verdict === "rework" ? MAX_SEND_TEXT : REVIEW_QUESTION_MAX)) throw new Error("text 太长");
     } else if (args.text !== undefined && (typeof args.text !== "string" || args.text.length > REVIEW_QUESTION_MAX)) throw new Error("text 无效");
+    if (args.attachmentIds !== undefined) {
+      if (args.verdict !== "rework") throw new Error("attachmentIds 仅在 verdict=rework 时可用");
+      normalizeCliAttachmentIds(args.attachmentIds);
+    }
   } else {
     key();
     if (action === "cli.send") {
@@ -73,6 +107,7 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
           throw new Error(`doneWhen 最多 ${DISPATCH_DONE_WHEN_MAX} 条，每条是不超过 ${DISPATCH_DONE_WHEN_ITEM_MAX} 字的非空文字`);
         }
       }
+      if (args.attachmentIds !== undefined) normalizeCliAttachmentIds(args.attachmentIds);
     }
   }
 }
