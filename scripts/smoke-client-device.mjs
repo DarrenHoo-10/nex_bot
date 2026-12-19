@@ -24,7 +24,14 @@ async function request(origin, route, data, token) {
   const result = await response.json(); if (!response.ok) throw new Error(result.error); return result;
 }
 async function wait(check, label) { const end = Date.now() + 30000; while (!await check()) { if (Date.now() > end) throw new Error("Timeout: " + label); await new Promise(resolve => setTimeout(resolve, 60)); } }
-const device = new ClientDevice({ directory: path.join(root, "client"), safeStorage, request, createNode: createClientNode, interval: 150 });
+const fixtureHome = path.join(root, "home");
+mkdirSync(fixtureHome);
+const device = new ClientDevice({
+  directory: path.join(root, "client"), safeStorage, request, interval: 150,
+  createNode: (dir, key, changed, origin, options) => createClientNode(dir, key, changed, origin, {
+    ...options, cliAgents: { ...options.cliAgents, homedir: fixtureHome },
+  }),
+});
 const operator = core.store.get("SELECT * FROM user_sessions WHERE id=?", core.store.session);
 const txn = core.identity.start({ account: "owner@example.test", name: "Fixture computer" }, operator);
 const owner = { ...await core.identity.respond({ ...txn, password: " synthetic password " }, operator), origin: core.origin, name: "Fixture computer" };

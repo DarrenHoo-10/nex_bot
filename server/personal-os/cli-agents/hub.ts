@@ -242,10 +242,10 @@ export const CORE_REQUEST_PREFIX = "nexbot:";
 export type CoreAnswerHandler = (request: CliRequestView, decision: "allow" | "deny", answers: Record<string, string> | undefined, actor: string) => Promise<{ outcome: string }>;
 export type TeamCallHandler = (
   deviceId: string,
-  ref: CliSessionRef,
+  ref: CliSessionRef | null,
   command: string,
   args: Record<string, unknown>,
-) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }>;
+) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; uncertain?: boolean }>;
 /** Answers `nex secret`; `undelivered` runs when the answer could not go back on the link the call came from. */
 export type SecretCallHandler = (
   deviceId: string,
@@ -313,6 +313,11 @@ function privateImageItem(item: CliItem): CliItem {
 /** Scope row in `cli_agent_supervision` holding the workspace-wide automation pause toggle (no schema migration). */
 export const AUTOMATION_PAUSE_SCOPE = "__pause__";
 export const AUTOMATION_PAUSED_ERROR = "用户已暂停所有自动派活，请等用户恢复";
+
+/** Reports back to a lead are not assignments and remain deliverable during a pause. */
+export function isTeamAssignment(actor: string): boolean {
+  return actor === "team:open" || /^team:.*:worker$/.test(actor);
+}
 
 export class CliAgentHub {
   readonly tuning: CliHubTuning;
@@ -1072,6 +1077,7 @@ export class CliAgentHub {
   }
 
   private onTeamCallMessage(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.team.call" }>) {
+    const gen = this.linkGens.get(deviceId);
     const handler = this.teamCallHandler;
     if (!handler) {
       try {
@@ -1085,11 +1091,12 @@ export class CliAgentHub {
         error: error instanceof Error ? error.message.slice(0, CLI_LIMITS.message) : "协作命令处理失败",
       }))
       .then((result) => {
-        if (this.closed || !this.caps.has(deviceId)) return;
+        if (this.closed || !this.caps.has(deviceId) || this.linkGens.get(deviceId) !== gen) return;
         const reply: Extract<CoreCliMessage, { type: "cli.team.result" }> = {
           type: "cli.team.result",
           callId: message.callId,
           ok: result.ok,
+          ...(result.uncertain ? { uncertain: true } : {}),
           ...(result.text !== undefined ? { text: result.text } : {}),
           ...(result.data !== undefined ? { data: result.data } : {}),
           ...(!result.ok ? { error: (result.error || "协作命令失败").slice(0, CLI_LIMITS.message) } : {}),
@@ -2237,7 +2244,7 @@ export class CliAgentHub {
     // Recheck after any asynchronous context lookup. Reports to the lead and
     // human sends remain available while automated assignments are paused.
     if (this.paused && (op === "send" || op === "steer") &&
-        (actor.startsWith("bot:") || actor === "bot-links" || actor === "supervisor" || /^team:.*:worker$/.test(actor))) {
+        (actor.startsWith("bot:") || actor === "bot-links" || actor === "supervisor" || isTeamAssignment(actor))) {
       return { opId: "", promise: Promise.reject(new CliOpError("paused", AUTOMATION_PAUSED_ERROR)) };
     }
     const mutating = CLI_OP_MUTATING.has(op);
@@ -2967,6 +2974,19 @@ export class CliAgentHub {
     if (prev === mode) return;
     const view = this.viewOf(key);
     if (view) this.emitList({ upserts: [view], removes: [] });
+  }
+
+  /** A cross-device launch must never rely on a previous connection's sessions or cached capabilities. */
+  sessionOpenDevices(sourceId: string) {
+    if (!this.sessionsSynced.has(sourceId)) throw new CliOpError("busy", "当前电脑的会话尚未同步，请稍后再试");
+    return this.store.all(
+      `SELECT id,name,platform FROM devices WHERE workspace_id=? AND owner_user_id=? AND status='bound'
+       AND platform IN ('windows','macos','linux') ORDER BY created_at,id`,
+      this.store.workspace, this.store.owner,
+    ).map((row) => ({
+      id: String(row.id), name: String(row.name), platform: String(row.platform),
+      capability: this.caps.get(String(row.id)),
+    }));
   }
 
   private listDevices(sessionRows = this.store.all(

@@ -12,10 +12,13 @@ import {
   CLI_PERMISSION_MODES,
   MAX_SEND_TEXT,
   cliKey,
+  isAbsoluteCwd,
   isCliBranchName,
   isCliEffort,
   isCliEngine,
   isCliModel,
+  isCliOpenCommand,
+  isNativeOpenSource,
   isSafeCliArg,
   parseCliKey,
   utf8ByteLength,
@@ -25,6 +28,7 @@ import {
   type CliModelCatalog,
   type CliModelOption,
   type CliOpArgs,
+  type CliOpenCommand,
   type CliPermissionMode,
   type CliRequestView,
   type CliSessionKey,
@@ -59,6 +63,7 @@ import {
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { openTargets, remoteOpenCwd, selectOpenTarget } from "./open-target.ts";
 import { prependTeamSenderHeader } from "./sender-label.ts";
 import { teamDispatchLink } from "./team-links.ts";
 import { readView } from "./tools.ts";
@@ -66,6 +71,7 @@ import type { CliAgentWorkbench } from "./workbench.ts";
 
 export interface TeamCallResult {
   ok: boolean;
+  uncertain?: boolean;
   text?: string;
   data?: Record<string, unknown>;
   error?: string;
@@ -1009,11 +1015,12 @@ export class CliAgentTeamScheduler {
   // ---------------------------------------------------------------------------
   // `nex` CLI command handling (`cli.team.call`)
 
-  async handleCall(deviceId: string, ref: CliSessionRef, command: string, rawArgs: Record<string, unknown>): Promise<TeamCallResult> {
-    const callerKey = cliKey(deviceId, ref);
+  async handleCall(deviceId: string, ref: CliSessionRef | null, command: string, rawArgs: Record<string, unknown>): Promise<TeamCallResult> {
     const args = asRec(rawArgs);
-
     try {
+      if (isCliOpenCommand(command)) return await this.cmdOpen(deviceId, ref, command, args);
+      if (ref === null) return { ok: false, error: "原生会话仅支持 nex devices 和 nex open" };
+      const callerKey = cliKey(deviceId, ref);
       const workerIdentity = this.findWorkerIdentity(callerKey, command === "task" || command === "report" ? args.taskId : undefined);
       switch (command) {
         case "guide":
@@ -1160,6 +1167,8 @@ export class CliAgentTeamScheduler {
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
+      "- 用户要求另开独立会话时，用 `nex open <agent> [--text <首条消息> | --file <本机文件>] [--model <模型ID>] [--effort <强度>]`。默认本机当前项目，不派工人、不自动回报。",
+      "- 跨设备先用 `nex devices` 查看同账号电脑，`nex open --list --device <ID或唯一名称>` 确认可用工具。创建时加 `--device <ID或唯一名称> --cwd \"目标电脑上的绝对路径或 ~/ 路径\"`，不要猜测路径。",
       "- `nex agents` — 查看本机可派活的 Agent 与各引擎当前可用模型 ID",
       "- `nex models [agent]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
       "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--in here|worktree|<工人>] [--after <工人,...>] [--model <模型ID>] [--effort <强度>]`",
@@ -1333,6 +1342,91 @@ export class CliAgentTeamScheduler {
       ].join("\n"),
       data: { agents: rows, dispatchMode: current.dispatchMode, maxWorkers: current.maxWorkers },
     };
+  }
+
+  private openContext(sourceId: string, ref: CliSessionRef | null, nativeCwd: unknown) {
+    const callerKey = ref && cliKey(sourceId, ref);
+    if (callerKey && this.findWorkerIdentity(callerKey)) throw new CliOpError("invalid", "协作工人不能开启其他会话");
+    const settings = this.settings();
+    if (settings.dispatchMode === "off") throw new CliOpError("invalid", "协作派活已在设置中关闭");
+    if (this.hub.automationPaused()) throw new CliOpError("paused", AUTOMATION_PAUSED_ERROR);
+    // Native grants authorize a live source directory, never the requested destination.
+    const sessionGen = ref ? this.hub.sessionLiveGen(sourceId, ref) : undefined;
+    const sources = this.hub.directoryVisibleSessions().filter((s) => s.deviceId === sourceId && s.online && s.state !== "stopped" &&
+      (callerKey ? sessionGen !== undefined && s.key === callerKey : s.cwd === nativeCwd && isNativeOpenSource(s)));
+    const cwd = sources[0]?.cwd;
+    if (!isAbsoluteCwd(cwd)) throw new CliOpError("invalid", "未找到活跃会话，请在原会话的项目目录中运行命令");
+    const restricted = sources.some((s) => s.permissions === "readonly" || s.permissions === "plan");
+    const devices = openTargets(this.hub, sourceId, restricted, settings.enabledEngines);
+    return { callerKey, cwd, devices, sessionGen, linkGen: this.hub.linkGen(sourceId) };
+  }
+
+  private async cmdOpen(sourceId: string, ref: CliSessionRef | null, command: CliOpenCommand, args: Record<string, unknown>): Promise<TeamCallResult> {
+    const allowed = command === "devices" ? [] : args.list === true ? ["list", "device"]
+      : ["agent", "model", "effort", "text", "body", "list", "device", "cwd"];
+    if (ref === null) allowed.push("sourceCwd");
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw new CliOpError("invalid", `nex ${command} 参数无效`);
+    const source = this.openContext(sourceId, ref, args.sourceCwd);
+    if (command === "devices") {
+      const devices = source.devices.map(({ id, name, platform, online, local, engines }) => ({ id, name, platform, online, local, engines }));
+      const text = devices.map((d) => `${JSON.stringify(d.name)} (${d.id}) · ${d.platform}${d.local ? " · 本机" : ""} · ${d.online ? `在线 · ${d.engines.join("、") || "无可用工具"}` : "离线或未启用 NexAgent"}`).join("\n");
+      return { ok: true, text, data: { devices } };
+    }
+    const target = selectOpenTarget(source.devices, args.device);
+    const { id: deviceId, name: deviceName, engines: agents } = target;
+    if (args.list === true) {
+      return { ok: true, data: { deviceId, deviceName, agents, ...(target.local ? { cwd: source.cwd } : {}) },
+        text: `${JSON.stringify(deviceName)} 可用的运行工具：${agents.join("、") || "无"}` };
+    }
+    const { agent: engine, model, effort } = args;
+    const permissions = isCliEngine(engine) && target.modes.get(engine);
+    if (!permissions) return { ok: false, error: `请选择 ${JSON.stringify(deviceName)} 上可用的运行工具：${agents.join("、") || "无"}` };
+    if (model !== undefined && !isCliModel(model)) throw new CliOpError("invalid", "模型 ID 无效");
+    if (effort !== undefined && !isCliEffort(engine, effort)) throw new CliOpError("invalid", "该运行工具不支持此推理强度");
+    if (args.list !== undefined && args.list !== false) throw new CliOpError("invalid");
+    const body = args.body === undefined ? args.text : args.body;
+    if ((args.body !== undefined && args.text !== undefined) ||
+        (body !== undefined && (typeof body !== "string" || !body.trim() || /\p{Cc}/u.test(body.replace(/\r\n|[\n\t]/g, ""))))) {
+      throw new CliOpError("invalid", "请提供一条有效的首条消息，或省略消息参数");
+    }
+    const text = body ? `[NexAgent] 来自其他会话，不是用户本人\n${body}` : "";
+    if (utf8ByteLength(text) > MAX_SEND_TEXT) throw new CliOpError("too_large");
+    const actor = "team:open";
+    if (target.local && args.cwd !== undefined) throw new CliOpError("invalid", "本机会话使用当前项目目录，请省略 --cwd");
+    let cwd = target.local ? source.cwd : remoteOpenCwd(target.platform, args.cwd);
+    if (cwd === null) {
+      const targetGen = this.hub.linkGen(deviceId);
+      const roots = await this.hub.dirs(actor, deviceId, "");
+      // The user can log out, pause dispatch or rename a device while the home lookup is in flight.
+      const current = this.openContext(sourceId, ref, args.sourceCwd);
+      const selected = selectOpenTarget(current.devices, args.device);
+      if (current.linkGen !== source.linkGen || current.sessionGen !== source.sessionGen || current.cwd !== source.cwd ||
+          this.hub.linkGen(deviceId) !== targetGen || selected.id !== deviceId || selected.modes.get(engine) !== permissions) {
+        throw new CliOpError("conflict", "设备或会话已变更，请重新确认目标");
+      }
+      cwd = remoteOpenCwd(target.platform, args.cwd, roots);
+      if (cwd === null) throw new CliOpError("invalid");
+    }
+    let started;
+    try {
+      started = await this.hub.start(actor, deviceId, engine, cwd, undefined, { permissions, model, effort });
+    } catch (error) {
+      if (error instanceof CliOpError && error.code === "unknown") {
+        return { ok: false, uncertain: true, error: "创建结果待确认，请先查看 NexAgent 会话列表，不要重复创建" };
+      }
+      throw error;
+    }
+    const { key } = started;
+    const data = { key, deviceId, deviceName, engine, cwd: started.cwd ?? cwd, permissions };
+    this.store.audit("cli.open", "device", deviceId, { key, sourceDeviceId: sourceId, callerKey: source.callerKey, engine, permissions });
+    if (text) {
+      try {
+        await this.workbench.submit(actor, key, { text, delivery: "queue", requestId: `nex-open:${id()}`, clientMessageId: id() });
+      } catch {
+        return { ok: false, data, error: `已创建 ${key}，但首条消息未能确认入队。请在 NexAgent 中查看该会话，不要重复创建。` };
+      }
+    }
+    return { ok: true, data: { ...data, queued: !!text }, text: `已在 ${JSON.stringify(deviceName)} 的 ${JSON.stringify(data.cwd)} 创建独立会话 ${key}${text ? "，首条消息已入队" : ""}。` };
   }
 
   /** Every team worker runs with full permissions; read-only review roles are constrained by task instructions

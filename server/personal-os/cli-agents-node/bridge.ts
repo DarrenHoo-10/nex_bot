@@ -35,8 +35,12 @@ import {
   clampTermSize,
   cliModelEfforts,
   cliRef,
+  isAbsoluteCwd,
   isCliAccountEngine,
   isCliEngine,
+  isCliOpenCommand,
+  isNativeOpenSource,
+  type CliOpenCommand,
   parseCliOpResult,
   parseCliRef,
   parseCoreCliMessage,
@@ -99,6 +103,7 @@ import { stopHerdrCoreIfIdle, sweepIdleHerdrCores, type IdleStopOutcome } from "
 import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexConfigMcpServerNames } from "../../drivers/codex-mcp-names.ts";
+import { publishNativeOpen } from "./native-open.ts";
 import { codexMcpArgs, ensureTeamBin, prependPath, sessionInstruction, type TeamBinPaths } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
@@ -219,6 +224,8 @@ export interface CliAgentBridgeOptions {
   coalesceMs?: number;
   /** nex_bot's Claude plugin (permission prompts, questions, turn ends). Default: locateHookPlugin(); null turns hooks off. */
   pluginDir?: string | null;
+  /** Only login-backed executors publish a launcher to the local user's harnesses. */
+  nativeOpen?: boolean;
   /** The Node runtime the hooks run with. Default: this process (the Electron executor runs it as Node). */
   hookNode?: string;
   /** How long a Claude session must stay idle before the status fallback reports a turn end. Default 3 s. */
@@ -473,6 +480,7 @@ export class CliAgentBridge {
   private sweepingIdle = false;
   private herdrCoresSwept = false;
   private teamBin: TeamBinPaths | null = null;
+  private revokeNativeOpen?: () => void;
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingTodoCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
@@ -600,6 +608,7 @@ export class CliAgentBridge {
       host: options.zcodeHost,
       resolveCli: (engine) => this.findCli(engine),
       resolveLaunch: options.zcodeLaunch,
+      nexBin: options.nativeOpen ? () => this.ensureTeamBinPaths().binDir : undefined,
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
@@ -943,7 +952,25 @@ export class CliAgentBridge {
     for (const driver of this.drivers.values()) driver.relink?.();
     // The hook listener comes up with the link, so terminals that survived a client restart keep forwarding;
     // prompts that came while the link was down are announced now.
-    void this.ensureHooks().then((hooks) => hooks?.relink());
+    void this.ensureHooks().then((hooks) => {
+      if (!hooks || this.detached || this.link_ !== link) return;
+      hooks.relink();
+      if (!this.options.nativeOpen) return;
+      try {
+        this.revokeNativeOpen?.();
+        this.revokeNativeOpen = publishNativeOpen({
+          home: this.options.homedir ?? os.homedir(),
+          binDir: this.ensureTeamBinPaths().binDir,
+          node: this.options.hookNode ?? process.execPath,
+          platform: this.platform,
+          pipe: hooks.pipe,
+          httpUrl: hooks.httpUrl,
+          token: hooks.issueOpenToken(),
+        });
+      } catch (error) {
+        this.log("warn", `native nex open unavailable: ${String(error)}`);
+      }
+    });
     this.screens.relink();
     this.codexQuestions.relink();
     this.armScreens();
@@ -956,6 +983,8 @@ export class CliAgentBridge {
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = null;
+    this.revokeNativeOpen?.();
+    this.revokeNativeOpen = undefined;
     this.cancelTerminalGuards();
     this.streams.closeAll("link_lost");
     this.closeWatches();
@@ -985,6 +1014,8 @@ export class CliAgentBridge {
     if (this.detached) return;
     this.detached = true;
     this.link_ = null;
+    this.revokeNativeOpen?.();
+    this.revokeNativeOpen = undefined;
     this.cancelTerminalGuards();
     this.streams.closeAll("detached");
     this.closeWatches();
@@ -1188,6 +1219,7 @@ export class CliAgentBridge {
     clearTimeout(entry.timer);
     entry.resolve({
       ok: message.ok,
+      ...(message.uncertain ? { uncertain: true } : {}),
       ...(message.text !== undefined ? { text: message.text } : {}),
       ...(message.data !== undefined ? { data: message.data } : {}),
       ...(message.error !== undefined ? { error: message.error } : {}),
@@ -1208,7 +1240,28 @@ export class CliAgentBridge {
     return false;
   }
 
-  private callCoreTeam(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+  private async nativeOpen(command: CliOpenCommand, args: Record<string, unknown>): Promise<HookTeamResult> {
+    const link = this.link_;
+    if (!link || !this.options.nativeOpen || !isAbsoluteCwd(args.sourceCwd)) return { ok: false, error: "本机 NexAgent 不可用" };
+    const normalize = (cwd: string) => this.platform === "win32" ? normalizeFsKey(cwd, this.platform) : path.resolve(cwd);
+    const key = normalize(args.sourceCwd);
+    await this.discovery.refresh({ flush: true });
+    const sources = this.discovery.snapshot().filter(isNativeOpenSource);
+    let row = sources.find((s) => normalize(s.cwd) === key);
+    // A shell reports its physical cwd even when the harness recorded a symlink (e.g. /tmp on macOS).
+    if (!row && this.platform !== "win32") {
+      for (const source of sources) {
+        if (await realpath(source.cwd).catch(() => null) === key) { row = source; break; }
+      }
+    }
+    if (link !== this.link_ || this.detached) return { ok: false, error: "设备连接已变更" };
+    if (!row) return { ok: false, error: "未发现当前目录的活跃原生会话，请在原会话项目目录中运行命令" };
+    return this.callCoreTeam(null, command, { ...args, sourceCwd: row.cwd });
+  }
+
+  private callCoreTeam(ref: CliSessionRef | null, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    const caller = ref !== null ? { ref, command } : isCliOpenCommand(command) ? { ref, command } : null;
+    if (!caller) return Promise.resolve({ ok: false, error: "原生会话仅支持 nex devices 和 nex open" });
     if (this.detached || !this.link_) {
       return Promise.resolve({ ok: false, error: "当前电脑未连接到 Core" });
     }
@@ -1220,7 +1273,7 @@ export class CliAgentBridge {
       }, 60_000);
       timer.unref?.();
       this.pendingTeamCalls.set(callId, { resolve, timer });
-      const sent = this.sendJson({ type: "cli.team.call", callId, ref, command, args });
+      const sent = this.sendJson({ type: "cli.team.call", callId, ...caller, args });
       if (!sent) {
         this.pendingTeamCalls.delete(callId);
         clearTimeout(timer);
@@ -1639,6 +1692,7 @@ export class CliAgentBridge {
           },
           allowNexInAsk: () => this.teamConfig.allowNexInAsk,
           teamCall: (ref, command, args) => this.callCoreTeam(ref, command, args),
+          nativeOpen: (command, args) => this.nativeOpen(command, args),
           secretCall: (ref, command, args) => this.callCoreSecret(ref, command, args),
           todoCall: (ref, command, args) => this.callCoreTodo(ref, command, args),
           memoryCall: (ref, command, args) => this.callCoreMemory(ref, command, args),

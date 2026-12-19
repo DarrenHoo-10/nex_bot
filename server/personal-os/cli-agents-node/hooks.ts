@@ -20,7 +20,9 @@ import { fileURLToPath } from "node:url";
 import {
   CLI_LIMITS,
   cliRef,
+  isCliOpenCommand,
   parseCliRef,
+  type CliOpenCommand,
   type CliOpArgs,
   type CliRequestQuestion,
   type CliRequestResolvedBy,
@@ -204,6 +206,8 @@ export interface HookServerOptions {
   allowNexInAsk?: () => boolean;
   /** Forwarded `nex` collaboration command from a managed session to Core. */
   teamCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
+  /** A separate, login-scoped capability, never a session token. */
+  nativeOpen?: (command: CliOpenCommand, args: Record<string, unknown>) => Promise<HookTeamResult>;
   /** Forwarded `nex secret` command from a managed session to Core (never logged). */
   secretCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
   /** Forwarded read-only `nex todo` command from a managed session to Core. */
@@ -320,6 +324,30 @@ export class HookServer {
   private starting: Promise<void> | null = null;
   private closed = false;
   private refused = 0;
+  private openToken: string | null = null;
+
+  issueOpenToken(): string {
+    this.openToken = randomBytes(32).toString("hex");
+    return this.openToken;
+  }
+
+  private acceptsOpenToken(token: unknown): boolean {
+    if (!this.openToken || typeof token !== "string" || token.length !== this.openToken.length || !this.linked() || !this.options.active() || this.closed) return false;
+    const given = Buffer.from(token);
+    return given.length === this.openToken.length && timingSafeEqual(given, Buffer.from(this.openToken));
+  }
+
+  private async invokeNativeOpen(token: unknown, command: unknown, args: unknown): Promise<HookTeamResult> {
+    if (!this.acceptsOpenToken(token) || !isCliOpenCommand(command) || !isRec(args) || !this.options.nativeOpen) {
+      this.refused++;
+      return { ok: false, error: "原生会话仅支持在线使用 nex devices 和 nex open，请检查本机 NexBot 登录状态" };
+    }
+    try {
+      return await this.options.nativeOpen(command, args);
+    } catch {
+      return { ok: false, error: "无法开启 NexAgent 会话" };
+    }
+  }
 
   constructor(private readonly options: HookServerOptions) {
     this.platform = options.platform ?? process.platform;
@@ -502,9 +530,10 @@ export class HookServer {
     const auth = req.headers.authorization;
     const token = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     const ref = this.refForSession(token);
-    if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+    const native = route === "/team" && this.acceptsOpenToken(token);
+    if (!native && (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref))) {
       this.refused += 1;
-      send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+      send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用此命令，原生会话请使用 nex devices 或 nex open" });
       return;
     }
     const chunks: Buffer[] = [];
@@ -527,6 +556,10 @@ export class HookServer {
     }
     if (!isRec(parsed) || typeof parsed.command !== "string" || !isRec(parsed.args)) {
       send(400, { ok: false, error: "缺少 command 或 args" });
+      return;
+    }
+    if (!ref) {
+      send(200, { v: 1, ...await this.invokeNativeOpen(token, parsed.command, parsed.args) });
       return;
     }
     const result = route === "/secret"
@@ -581,7 +614,7 @@ export class HookServer {
   /** The link to Core dropped. Core closes its copies itself; ours stay open (the terminal shows the
    * prompt meanwhile) until `relink()` announces them again. */
   linkLost(): void {
-    // nothing to do: an answer can only come back over a new link
+    this.openToken = null;
   }
 
   /** Core is reachable again: announce every open request. */
@@ -721,6 +754,10 @@ export class HookServer {
       if (socket.destroyed || !socket.writable) return;
       socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
     };
+    if (this.acceptsOpenToken(message.token)) {
+      void this.invokeNativeOpen(message.token, message.command, message.args).then(replyTeam);
+      return;
+    }
     const ref = this.refForSession(message.token);
     if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
       this.refused += 1;

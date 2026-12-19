@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { CLI_FEATURES, parseCliOpArgs, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_FEATURES, MAX_SEND_TEXT, parseCliOpArgs, parseDeviceCliMessage, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { buildTeamReportBrief, formatWorkerStats, isPureNexCommand, parseTeamWorker, summarizeFindingCounts } from "../../../shared/cli-team.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
@@ -37,7 +37,7 @@ afterEach(async () => {
 const OWNER = "synthetic-team-owner";
 const CAP = {
   version: 1,
-  engines: ["claude", "codex", "agy"],
+  engines: [...CLI_ENGINES],
   features: [...CLI_FEATURES],
   terminal: { name: "herdr-core", version: "0.1.21", ready: true },
 };
@@ -126,7 +126,7 @@ interface FakeDevice {
   send(message: unknown): void;
   sessions(upserts: unknown[], extra?: { full?: boolean; removes?: string[]; seq?: number }): void;
   turn(ref: string, turn: number): void;
-  teamCall(ref: CliSessionRef, command: string, args?: Record<string, unknown>): Promise<Record<string, any>>;
+  teamCall(ref: CliSessionRef | null, command: string, args?: Record<string, unknown>): Promise<Record<string, any>>;
   disconnect(): Promise<void>;
   reconnect(): Promise<void>;
 }
@@ -371,6 +371,40 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(parsedClaude!.deny?.number).toBe("1");
   });
 
+  it("scopes native launcher credentials to devices and open, and revokes them on link loss", async () => {
+    const dir = tempDir();
+    const server = new HookServer({
+      dir, emit: () => true, turns: new TurnTracker(() => true), active: () => true, isLive: () => true,
+      enableHttpFallback: true, socketDir: dir,
+      nativeOpen: async (command, args) => ({ ok: true, data: { command, ...args } }),
+      teamCall: async () => ({ ok: true, text: "managed" }),
+      secretCall: async () => ({ ok: true, text: "private" }),
+    });
+    cleanups.push(() => server.close());
+    await server.start();
+    const { binDir, mcpScript } = ensureTeamBin(dir, process.execPath);
+    const token = server.issueOpenToken();
+    const env = { ...process.env, NEX_SESSION: token, NEX_HTTP: server.httpUrl!, NEX_PIPE: undefined };
+    const script = path.join(binDir, "nex.mjs");
+    const spec = path.join(dir, "prompt.md");
+    writeFileSync(spec, "检查入口\n仅审查");
+    const devices = await runNode(script, ["devices", "--json"], env);
+    expect(JSON.parse(devices.stdout)).toMatchObject({ ok: true, data: { command: "devices" } });
+    const listed = await runNode(script, ["open", "--list", "--device=Mac Air", "--json"], env);
+    expect(JSON.parse(listed.stdout)).toMatchObject({ ok: true, data: { command: "open", list: true, device: "Mac Air" } });
+    const opened = await runNode(script, ["open", "agy", "--device", "Mac Air", "--cwd", "~/Projects/app", "--file", spec, "--json"], env);
+    expect(JSON.parse(opened.stdout)).toMatchObject({ ok: true, data: { agent: "agy", device: "Mac Air", cwd: "~/Projects/app", body: "检查入口\n仅审查" } });
+    for (const args of [["start", "agy"], ["secret", "list"], ["todo", "list"], ["status"]]) {
+      expect((await runNode(script, args, env)).code).toBe(1);
+    }
+    const mcp = await runNode(mcpScript, [], { ...env, NEX_SESSION: server.sessionTokenFor("codex:managed") },
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "nex_open", arguments: { agent: "zcode" } } }) + "\n");
+    expect(JSON.parse(mcp.stdout).result.content[0].text).toBe("managed");
+    server.linkLost();
+    expect((await runNode(script, ["open", "agy"], { ...env, NEX_PIPE: server.pipe })).code).toBe(1);
+    expect(isPureNexCommand("nex open agy")).toBe(false);
+  });
+
   it("builds single-launch Codex MCP flags and lead instructions", () => {
     expect(leadInstruction("off")).toBe("");
     expect(leadInstruction("prompt")).toContain("nex guide");
@@ -386,6 +420,7 @@ describe("pure nex command validator & worktree trust fixes", () => {
     });
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_models.approval_mode="approve"`);
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_start.approval_mode="approve"`);
+    expect(args).not.toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_open.approval_mode="approve"`);
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_report.approval_mode="approve"`);
     expect(args.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
 
@@ -568,6 +603,140 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
     return { f, dev, leadRef, leadKey } as const;
   }
+
+  it("opens standalone sessions from managed and native projects without creating a team", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const listed = await dev.teamCall(leadRef, "open", { list: true });
+    expect(listed.data.agents).toEqual(expect.arrayContaining([...CLI_ENGINES]));
+    expect(dev.started).toHaveLength(0);
+    const managed = await dev.teamCall(leadRef, "open", { agent: "codex", model: "gpt-5.4", effort: "high", body: "检查入口" });
+    expect(managed).toMatchObject({ ok: true, data: { key: `${dev.id}:codex:w-1`, queued: true } });
+    expect(dev.started[0]).toMatchObject({ cwd: "C:/repo", permissions: "ask", model: "gpt-5.4", effort: "high" });
+    await until(() => dev.sentTexts.some((s) => s.ref === "codex:w-1" && s.text.includes("检查入口")));
+    expect(dev.sentTexts[0].text).toContain("不是用户本人");
+    expect(f.app.cliWorkbench.find(managed.data.key)).toMatchObject({ kind: "main", parent_id: null });
+    const cwd = "C:/native";
+    for (const engine of CLI_ENGINES) {
+      const row = { engine, nativeId: `native-${engine}`, configDir: "C:/cfg", cwd, title: "native", state: "running",
+        liveIn: engine === "zcode" ? "background" : "terminal", lastActivityAt: Date.now() };
+      const key = `${dev.id}:${engine}:${row.nativeId}`;
+      dev.sessions([row]);
+      await until(() => f.app.cliHub.session(key)?.state === "running");
+      const result = await dev.teamCall(null, "open", { agent: engine, sourceCwd: cwd });
+      expect(result).toMatchObject({ ok: true, data: { deviceId: dev.id, cwd, engine, permissions: "ask", queued: false } });
+      dev.sessions([{ ...row, state: "stopped" }]);
+      await until(() => f.app.cliHub.session(key)?.state === "stopped");
+    }
+    expect(dev.started.every((s) => !s.team)).toBe(true);
+    expect(dev.sentTexts).toHaveLength(1);
+  });
+
+  it("routes a managed launch by name and a native launch by ID, resolving ~ on the target", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const mac = await connectDevice(f, "Mac Air", CAP.features, "macos");
+    const macCwd = "/Users/other/Projects/My App";
+    mac.sessions([{ engine: "claude", nativeId: "outside", configDir: "/Users/other/.claude", cwd: macCwd,
+      title: "private project", state: "running", liveIn: "terminal", lastActivityAt: Date.now() }], { full: true });
+    await until(() => f.app.cliHub.session(`${mac.id}:claude:outside`)?.online);
+    const onOp = mac.onOp;
+    mac.onOp = (m) => m.op === "dirs" ? { ok: true, result: { path: "", exists: true, entries: [
+      { name: "home", path: "/Users/other" }, { name: "/", path: "/" },
+    ] } } : onOp(m);
+    const directory = await dev.teamCall(leadRef, "devices");
+    expect(directory.data.devices).toContainEqual({ id: mac.id, name: "Mac Air", platform: "macos", online: true, local: false, engines: expect.arrayContaining(["codex"]) });
+    expect(JSON.stringify(directory)).not.toContain("/Users/other");
+    expect(JSON.stringify(directory)).not.toContain(mac.token);
+    expect((await dev.teamCall(leadRef, "open", { list: true, device: "Mac Air" })).data.deviceId).toBe(mac.id);
+    expect(mac.started).toHaveLength(0);
+    const result = await dev.teamCall(leadRef, "open", { device: "Mac Air", cwd: "~/Projects/My App", agent: "codex", text: "检查 macOS" });
+    expect(result).toMatchObject({ ok: true, data: { key: `${mac.id}:codex:w-1`, deviceId: mac.id, cwd: macCwd, queued: true } });
+    expect(mac.started).toMatchObject([{ cwd: macCwd, engine: "codex", permissions: "ask" }]);
+    await until(() => mac.sentTexts.some((s) => s.ref === "codex:w-1" && s.text.includes("检查 macOS")));
+    expect(dev.started).toHaveLength(0);
+    expect(dev.sentTexts).toHaveLength(0);
+    const native = { sourceCwd: macCwd, device: dev.id, cwd: "D:\\Projects\\app", agent: "agy" };
+    expect((await mac.teamCall(null, "devices", { sourceCwd: macCwd })).data.devices).toContainEqual(expect.objectContaining({ id: dev.id, local: false }));
+    expect((await mac.teamCall(null, "open", { ...native, sourceCwd: "/no/live/session" })).ok).toBe(false);
+    expect((await mac.teamCall(null, "open", native)).data).toMatchObject({ deviceId: dev.id, cwd: native.cwd, queued: false });
+    expect(dev.started).toMatchObject([{ cwd: native.cwd, engine: "agy", permissions: "ask" }]);
+  });
+
+  it("never guesses a device, remote directory or engine and never falls back to the source", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const remote = await connectDevice(f, "Build", CAP.features, "linux");
+    const duplicate = await connectDevice(f, "Build", CAP.features, "linux");
+    const open = (device: string, cwd?: string) => dev.teamCall(leadRef, "open", { device, agent: "codex", cwd });
+    expect((await open("Build", "/repo")).error).toContain("同名");
+    expect((await open("missing", "/repo")).ok).toBe(false);
+    for (const cwd of [undefined, "relative", "C:/repo", "~/../other", "/repo/../other", "//host/share"]) {
+      expect((await open(remote.id, cwd)).ok).toBe(false);
+    }
+    expect((await open(remote.id, "/repo")).data.deviceId).toBe(remote.id);
+    await remote.disconnect();
+    await until(() => f.app.cliHub.linkGen(remote.id) === undefined);
+    expect((await open(remote.id, "/repo")).error).toContain("离线");
+    expect((await open("Build", "/repo")).error).toContain("同名");
+    expect(remote.started).toHaveLength(1);
+    expect(duplicate.started).toHaveLength(0);
+    expect(dev.started).toHaveLength(0);
+  });
+
+  it("rechecks dispatch authorization after resolving a remote home", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const remote = await connectDevice(f, "remote", CAP.features, "linux");
+    const onOp = remote.onOp;
+    remote.onOp = (m) => {
+      if (m.op !== "dirs") return onOp(m);
+      f.app.cliHub.setAutomationPaused("user", true);
+      return { ok: true, result: { path: "", exists: true, entries: [{ name: "home", path: "/home/test" }] } };
+    };
+    const result = await dev.teamCall(leadRef, "open", { agent: "claude", device: remote.id, cwd: "~/repo" });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("暂停");
+    expect(remote.started).toHaveLength(0);
+  });
+
+  it("rejects forged scope, worker recursion, paused automation and invalid prompts before launching", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const request = { type: "cli.team.call", callId: "open-1", ref: null, command: "start", args: { sourceCwd: "C:/repo" } };
+    expect(parseDeviceCliMessage(request)).toBeNull();
+    expect(parseDeviceCliMessage({ ...request, command: "open", args: { sourceCwd: "relative", cwd: "C:/repo" } })).toBeNull();
+    expect(parseDeviceCliMessage({ ...request, command: "devices", args: { cwd: "C:/repo" } })).toBeNull();
+    expect((await dev.teamCall(null, "open", { sourceCwd: "C:/repo", agent: "agy" })).ok).toBe(false);
+    for (const args of [{ cwd: "C:/other" }, { deviceId: "another" }, { permissions: "full" }, { text: "x".repeat(MAX_SEND_TEXT) }, { effort: "never" }]) {
+      expect((await dev.teamCall(leadRef, "open", { agent: "codex", ...args })).ok).toBe(false);
+    }
+    f.app.cliTeams.saveSettings({ dispatchMode: "off" });
+    expect((await dev.teamCall(leadRef, "open", { agent: "claude" })).ok).toBe(false);
+    f.app.cliTeams.saveSettings({ dispatchMode: "prompt", enabledEngines: ["agy"] });
+    expect((await dev.teamCall(leadRef, "open", { agent: "claude" })).ok).toBe(false);
+    await f.call("cli-agents/pause", { paused: true }, "PUT");
+    expect((await dev.teamCall(leadRef, "open", { agent: "agy" })).ok).toBe(false);
+    await f.call("cli-agents/pause", { paused: false }, "PUT");
+    expect(dev.started).toHaveLength(0);
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "检查", body: "检查" })).ok).toBe(true);
+    expect((await dev.teamCall(dev.started[0].ref as CliSessionRef, "open", { agent: "agy" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(1);
+  });
+
+  it("keeps plan and read-only callers restricted and never falls back to full permissions", async () => {
+    const { f, dev } = await launchFixture();
+    await f.app.cliHub.start("user", dev.id, "codex", "C:/repo", undefined, { permissions: "readonly" });
+    const ref = dev.started[0].ref as CliSessionRef;
+    expect((await dev.teamCall(ref, "open", { agent: "agy" })).ok).toBe(false);
+    expect((await dev.teamCall(ref, "open", { agent: "codex" })).data.permissions).toBe("readonly");
+    expect((await dev.teamCall(ref, "open", { agent: "claude" })).data.permissions).toBe("plan");
+    expect(dev.started.map((s) => s.permissions)).toEqual(["readonly", "readonly", "plan"]);
+  });
+
+  it("does not retry an unconfirmed launch or claim that a first message was sent", async () => {
+    const { dev, leadRef } = await launchFixture();
+    dev.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const result = await dev.teamCall(leadRef, "open", { agent: "agy", text: "检查" });
+    expect(result).toMatchObject({ ok: false, uncertain: true });
+    expect(dev.msgs.filter((m) => m.op === "start")).toHaveLength(1);
+    expect(dev.msgs.filter((m) => m.op === "send")).toHaveLength(0);
+  });
 
   it("deletes only this lead's historical and current workers, keeping forks, side chats and another team in the same folder", async () => {
     const { f, dev, leadRef, leadKey } = await launchFixture();

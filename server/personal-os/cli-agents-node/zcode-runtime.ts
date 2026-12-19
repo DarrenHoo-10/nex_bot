@@ -53,6 +53,7 @@ import {
 import type { ReaderPage } from "./reader.ts";
 import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
+import { prependPath } from "./team-cli.ts";
 import {
   ZcodeAppServer,
   ZcodeProtocolError,
@@ -102,6 +103,8 @@ export interface ZcodeRuntimeOptions {
   host?: ZcodeHostChannel | null;
   resolveCli?: (engine: CliEngine) => Promise<string | null>;
   resolveLaunch?: () => Promise<ZcodeLaunchSpec | null>;
+  /** One shared app-server: only expose the launcher, never a per-session credential. */
+  nexBin?: () => string;
   origin: () => string;
   changed: () => void;
   emit: (message: DeviceCliMessage) => void;
@@ -672,6 +675,11 @@ export class ZcodeRuntime {
       const homedir = this.options.homedir ?? os.homedir();
       const spawnCwd = await canonicalCwd(homedir);
       const env: NodeJS.ProcessEnv = { ...this.options.env, ...spec.env };
+      if (this.options.nexBin) {
+        const key = this.options.platform === "win32" ? Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH" : "PATH";
+        env[key] = prependPath(this.options.nexBin(), env[key], this.options.platform);
+        for (const name of ["NEX_SESSION", "NEX_PIPE", "NEX_HTTP"]) delete env[name];
+      }
       if (this.explicitDbPath) {
         env.ZCODE_SESSION_DB_PATH = this.explicitDbPath;
       } else if (this.options.homes?.length && !env.ZCODE_SESSION_DB_PATH) {

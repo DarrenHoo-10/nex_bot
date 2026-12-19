@@ -35,7 +35,7 @@ import { isCodexInputHint } from "../codex-delivery.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { summarizeForTopic } from "./fork.ts";
-import { CliOpError, TrackedOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { CliOpError, TrackedOpError, isTeamAssignment, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 
 const CLAUDE_COMPACT_HINTS = new Set([
@@ -293,7 +293,14 @@ export class CliAgentWorkbench {
       if (parseCliKey(message.key)?.engine === "codex") {
         // A skip/discuss answer can synchronously start its own follow-up after this notification.
         setImmediate(() => { if (!this.closed && this.headEntry(id)) this.pump(id); });
-      } else if (this.compactEntry(id)?.status === "pending") this.pump(id);
+      } else if (this.compactEntry(id)?.status === "pending" || this.hasOpenPrompt(id)) this.pump(id);
+    }));
+    this.detach.add(hub.onAutomationPauseChange((paused) => {
+      if (paused) return;
+      for (const row of this.store.all("SELECT DISTINCT workbench_id FROM cli_agent_outbox WHERE status='pending' AND request_id LIKE 'nex-open:%'")) {
+        const id = String(row.workbench_id);
+        if (this.hasOpenPrompt(id)) this.pump(id);
+      }
     }));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
@@ -2622,6 +2629,11 @@ export class CliAgentWorkbench {
     return this.store.get("SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND status='pending' ORDER BY seq LIMIT 1", workbenchId);
   }
 
+  private hasOpenPrompt(workbenchId: string): boolean {
+    const head = this.headEntry(workbenchId);
+    return !!head && this.entryActor(head) === "team:open";
+  }
+
   private entryBody(row: Row): Record<string, unknown> {
     try { return JSON.parse(this.store.decrypt(String(row.body))) ?? {}; }
     catch { return {}; }
@@ -2744,10 +2756,11 @@ export class CliAgentWorkbench {
       return;
     }
     // A team submission may already be queued when the owner pauses automation.
-    if (this.hub.automationPaused() && /^team:.*:worker$/.test(this.entryActor(head))) return;
+    const actor = this.entryActor(head);
+    if (this.hub.automationPaused() && isTeamAssignment(actor)) return;
     // A Codex approval can be on screen while its terminal still reports idle. An automatic
     // follow-up must not answer a dialog or implicitly dismiss an outstanding question.
-    if ((session.engine === "codex" || isCompact(head) || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
+    if ((session.engine === "codex" || isCompact(head) || actor === "team:open" || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
     // Preserve `queue` and `send` (expected by workbench tests and client queue bubbles);
     // only convert a non-compact `steer` returned to the queue into `queue` so `claimed + steer`
     // strictly denotes an in-flight steer/answer operation.
@@ -2760,7 +2773,7 @@ export class CliAgentWorkbench {
     this.pushQueue(workbenchId);
     const outcome: DispatchOutcome = {};
     const before = this.hub.lastTurn(key);
-    const failure = await this.dispatch(this.entryActor(head), key, session.deviceId, "send", String(head.id), outcome);
+    const failure = await this.dispatch(actor, key, session.deviceId, "send", String(head.id), outcome);
     if (!failure) {
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
