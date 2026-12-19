@@ -5,7 +5,7 @@ import {
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
-import { privacyPolicyUrl } from "./privacy-url";
+import { privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
 import { DownloadCompanions, HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
 import { NexBotWordmark } from "./components/NexBotWordmark";
 import assistantDemo from "./assets/home-assistant-demo.svg";
@@ -276,7 +276,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
     </main>
     <footer className="home-width home-footer">
       <span><BrandMark size={26}/>NexBot · NexorAI</span>
-      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer">隐私政策</a><a href={repo} {...external(repo)}>GitHub</a></nav>
+      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer">隐私政策</a><a href={termsOfServiceUrl()} target="_blank" rel="noopener noreferrer">服务条款</a><a href={repo} {...external(repo)}>GitHub</a></nav>
     </footer>
     {!signedIn && <dialog id="login" className="home-auth" ref={dialog} tabIndex={-1} aria-label="登录 NexBot"
       onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}
