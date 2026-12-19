@@ -39,6 +39,8 @@ export interface ScreenOption {
 export interface ScreenPrompt {
   mode: "permission" | "choice";
   trust?: boolean;
+  /** Claude's cache-loss confirmation after `/effort` or `/model` (never a tool permission). */
+  settingConfirm?: boolean;
   title: string;
   /** what the dialog shows between its title and the question */
   body: string[];
@@ -67,6 +69,9 @@ const STARTUP_WARNING_RE = /\b(?:bypass permissions|trust this folder|accessing 
 const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit|no,\s*quit|yes,\s*continue)\b|信任|退出/iu;
 const TRUST_DIALOG_RE = /\b(?:trust|信任)\b.*(?:directory|folder|workspace|contents|files|目录|文件夹)|(?:directory|folder|workspace|目录|文件夹).*\b(?:trust|信任)\b/iu;
 const TRUST_OPTION_RE = /trust this folder|without trusting|信任/iu;
+const SETTING_CONFIRM_QUESTION_RE = /^(?:change effort level|switch model)\?$/iu;
+const SETTING_CONFIRM_DETAIL_RE = /your next response will be slower and use more tokens|this conversation is cached for the current|full history gets re-read/iu;
+const TOOL_OR_COMMAND_LINE_RE = /^(?:[A-Za-z][\w.-]{0,60}\(.*\)|\$\s)/u;
 const CONFIRM_FOOTER_RE = /press enter to (?:continue|confirm)|enter to confirm|enter continue/iu;
 const CONFIRM_SKIP_RE = /^enter\s+confirm\s*·\s*esc\s+skip$/iu;
 const HOOKS_REVIEW_RE = /^hooks need review$/iu;
@@ -260,7 +265,12 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   const body = after.length ? after : before.slice(1);
   const allText = [title, ...body, question].join("\n");
   const trust = !reviewHooks && (TRUST_DIALOG_RE.test(allText) || options.some((option) => TRUST_OPTION_RE.test(option.label)));
-  const mode: ScreenPrompt["mode"] = !hasYesNo || trust ? "choice" : "permission";
+  const contextLines = [title, ...body].filter(Boolean);
+  const settingConfirm = !reviewHooks && !trust && !always && Boolean(allow)
+    && SETTING_CONFIRM_QUESTION_RE.test(question.trim())
+    && !contextLines.some((line) => TOOL_OR_COMMAND_LINE_RE.test(line) || STARTUP_WARNING_RE.test(line) || TRUST_DIALOG_RE.test(line))
+    && SETTING_CONFIRM_DETAIL_RE.test(contextLines.join(" ").replace(/\s+/g, " "));
+  const mode: ScreenPrompt["mode"] = !hasYesNo || trust || settingConfirm ? "choice" : "permission";
   const fingerprint = createHash("sha256")
     .update(JSON.stringify([mode, title, body, question, options.map((option) => option.label)]))
     .digest("hex")
@@ -268,6 +278,7 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   return {
     mode,
     ...(trust ? { trust: true } : {}),
+    ...(settingConfirm ? { settingConfirm: true } : {}),
     title,
     body,
     question,
@@ -364,6 +375,7 @@ export class ScreenPromptError extends Error {
 
 const SCREEN_TTL_MS = 30 * 60_000;
 const ANSWERED_COOLDOWN_MS = 2500;
+const SETTING_CONFIRM_WINDOW_MS = 15_000;
 
 export class ScreenPrompts {
   private readonly open = new Map<CliSessionRef, Open>();
@@ -373,6 +385,10 @@ export class ScreenPrompts {
   private readonly seen = new Map<CliSessionRef, { terminal: ScreenTerminal; fingerprint: string; at: number }>();
   /** cooldown after answering via hook/daemon so a stale terminal frame does not raise a duplicate card */
   private readonly cooldown = new Map<CliSessionRef, { until: number; fingerprint?: string }>();
+  /** short window after NexBot sent `/model` or `/effort` where Claude's cache-loss confirmation is auto-confirmed */
+  private readonly settingConfirmUntil = new Map<CliSessionRef, number>();
+  /** guards against concurrent scan + opSend key presses on the same session */
+  private readonly confirming = new Set<CliSessionRef>();
   private scanning = false;
 
   constructor(private readonly options: ScreenPromptsOptions) {}
@@ -387,6 +403,52 @@ export class ScreenPrompts {
     this.seen.delete(ref);
     const open = this.open.get(ref);
     if (open) this.close(open, "terminal");
+  }
+
+  /** Marks a short window after NexBot typed `/model` or `/effort` on `ref` so
+   * Claude's cache-loss confirmation is auto-confirmed instead of raising a card. */
+  expectSettingConfirm(ref: CliSessionRef, ms = SETTING_CONFIRM_WINDOW_MS): void {
+    this.settingConfirmUntil.set(ref, this.now() + ms);
+    const open = this.open.get(ref);
+    if (open?.prompt.settingConfirm) this.close(open, "terminal");
+  }
+
+  clearSettingConfirm(ref: CliSessionRef): void {
+    this.settingConfirmUntil.delete(ref);
+  }
+
+  hasExpectedSettingConfirm(ref: CliSessionRef): boolean {
+    const until = this.settingConfirmUntil.get(ref);
+    if (until === undefined) return false;
+    if (this.now() >= until) {
+      this.settingConfirmUntil.delete(ref);
+      return false;
+    }
+    return true;
+  }
+
+  /** Auto-confirms Claude's `/model` or `/effort` cache-loss dialog once, serialized per session. */
+  async confirmSettingPrompt(terminal: ScreenTerminal, prompt: ScreenPrompt): Promise<"confirmed" | "already_handled" | "failed"> {
+    if (terminal.engine !== "claude" || !prompt.settingConfirm || !prompt.allow) return "failed";
+    if (this.confirming.has(terminal.ref)) return "already_handled";
+    const now = this.now();
+    const cooldown = this.cooldown.get(terminal.ref);
+    if (cooldown && now < cooldown.until && (!cooldown.fingerprint || cooldown.fingerprint === prompt.fingerprint)) return "already_handled";
+    const open = this.open.get(terminal.ref);
+    if (open) this.close(open, "terminal");
+    this.seen.delete(terminal.ref);
+    this.confirming.add(terminal.ref);
+    this.cooldown.set(terminal.ref, { until: now + ANSWERED_COOLDOWN_MS, fingerprint: prompt.fingerprint });
+    try {
+      await this.options.press(terminal.address, prompt.allow.keys);
+      return "confirmed";
+    } catch (error) {
+      this.cooldown.delete(terminal.ref);
+      this.options.log?.(`auto-confirm setting prompt of ${terminal.ref}: ${String(error)}`);
+      return "failed";
+    } finally {
+      this.confirming.delete(terminal.ref);
+    }
   }
 
   hasPendingFor(ref: CliSessionRef): boolean {
@@ -412,6 +474,7 @@ export class ScreenPrompts {
       for (const [ref, open] of Array.from(this.open)) if (!live.has(ref)) this.close(open, "gone");
       for (const ref of Array.from(this.seen.keys())) if (!live.has(ref)) this.seen.delete(ref);
       for (const ref of this.cooldown.keys()) if (!live.has(ref)) this.cooldown.delete(ref);
+      for (const ref of this.settingConfirmUntil.keys()) if (!live.has(ref)) this.settingConfirmUntil.delete(ref);
       for (const terminal of terminals) {
         try {
           await this.look(terminal);
@@ -426,16 +489,17 @@ export class ScreenPrompts {
 
   private async look(terminal: ScreenTerminal): Promise<void> {
     const open = this.open.get(terminal.ref);
-    if (open?.answering) return;
+    if (open?.answering || this.confirming.has(terminal.ref)) return;
     if (this.options.reported(terminal.ref)) {
       // the hook or daemon has the prompt: its card is the one to answer
       if (open) this.close(open, "terminal");
       this.seen.delete(terminal.ref);
       return;
     }
-    const waiting = await this.options.maybeWaiting(terminal);
+    const expectConfirm = this.hasExpectedSettingConfirm(terminal.ref);
+    const waiting = expectConfirm || await this.options.maybeWaiting(terminal);
     const prompt = waiting || open ? parsePromptScreen(await this.options.read(terminal)) : null;
-    if (open !== this.open.get(terminal.ref) || open?.answering) return;
+    if (open !== this.open.get(terminal.ref) || open?.answering || this.confirming.has(terminal.ref)) return;
     const cooldown = this.cooldown.get(terminal.ref);
     if (cooldown && (this.now() >= cooldown.until || (cooldown.fingerprint && cooldown.fingerprint !== prompt?.fingerprint))) {
       this.cooldown.delete(terminal.ref);
@@ -443,6 +507,11 @@ export class ScreenPrompts {
     if (this.cooldown.has(terminal.ref) || (prompt && this.options.reported(terminal.ref, prompt))) {
       if (open) this.close(open, "terminal");
       this.seen.delete(terminal.ref);
+      return;
+    }
+    if (terminal.engine === "claude" && prompt?.settingConfirm && prompt.allow && expectConfirm) {
+      const outcome = await this.confirmSettingPrompt(terminal, prompt);
+      if (outcome !== "failed") this.settingConfirmUntil.delete(terminal.ref);
       return;
     }
     if (open && !sameTerminal(terminal, open.terminal)) this.close(open, "gone");
@@ -553,5 +622,6 @@ export class ScreenPrompts {
     this.open.clear();
     this.seen.clear();
     this.cooldown.clear();
+    this.settingConfirmUntil.clear();
   }
 }

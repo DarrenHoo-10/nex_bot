@@ -4475,6 +4475,11 @@ export class CliAgentBridge {
       return this.sendToEmptyCodex(terminalArgs, address, this.terminals.get(address)?.firstCodexInput, deadline, { steer, checkQuestion });
     }
     const hc = await this.requireHc();
+    const isClaudeSettingCmd = args.ref.startsWith("claude:") && isHiddenQueueCommand(terminalText);
+    if (args.ref.startsWith("claude:") && this.screens.hasExpectedSettingConfirm(args.ref)) {
+      await this.dismissPendingClaudeSettingPrompt(hc, args.ref, address, deadline, !isClaudeSettingCmd);
+    }
+    if (isClaudeSettingCmd) this.screens.expectSettingConfirm(args.ref);
     let writingResumed = false;
     try {
       const result = resumedAddress
@@ -4497,10 +4502,14 @@ export class CliAgentBridge {
             writingResumed = true;
           } })
         : await hc.sendGuarded({ terminal: address, text: terminalText });
+      if (isClaudeSettingCmd) {
+        await this.settleClaudeSettingPrompt(hc, args.ref, address, deadline);
+      }
       // Local `/model` and `/effort` switches echo in the PTY without opening an LLM turn.
       const started = !isHiddenQueueCommand(terminalText) && result.started === true;
       return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started };
     } catch (error) {
+      if (isClaudeSettingCmd) this.screens.clearSettingConfirm(args.ref);
       if (writingResumed) {
         if (refusedBeforeTyping(error) || (error instanceof HcError && error.kind === "blocked")) throw new OpFailure("read_only");
         throw new OpFailure("unknown");
@@ -4508,6 +4517,100 @@ export class CliAgentBridge {
       if ((error as { kind?: string }).kind === "hc_draft") throw new OpFailure("busy", "电脑上有人正在输入");
       if (hcErrorCode(error) === "stopped") this.scheduleRefresh();
       throw error;
+    }
+  }
+
+  private claudeScreenTerminal(ref: CliSessionRef, address: string): ScreenTerminal | null {
+    const info = this.terminals.get(address);
+    if (!info || info.engine !== "claude") return null;
+    return { ref, engine: "claude", address, instance: info.instance };
+  }
+
+  private async waitClaudeSettingPromptCleared(
+    hc: HcLike,
+    ref: CliSessionRef,
+    address: string,
+    instance: string | undefined,
+    deadline: number,
+  ): Promise<void> {
+    const clearUntil = Math.min(deadline, Date.now() + 1500);
+    while (!this.detached && Date.now() < clearUntil) {
+      try {
+        const [term, frame] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+        if (this.detached || this.hc !== hc || this.addressFor(ref) !== address || term.state !== "live" || terminalInstance(term) !== instance) return;
+        if (!parsePromptScreen(frame.text)?.settingConfirm && (!frame.text || emptyClaudePrompt(frame.text) || terminalStatus(term) !== "blocked")) return;
+      } catch (error) {
+        this.log("debug", `wait Claude setting confirm clear of ${ref}: ${String(error)}`);
+        return;
+      }
+      await delay(Math.min(100, Math.max(1, clearUntil - Date.now())));
+    }
+  }
+
+  private async dismissPendingClaudeSettingPrompt(
+    hc: HcLike,
+    ref: CliSessionRef,
+    address: string,
+    deadline: number,
+    clearAfter: boolean,
+  ): Promise<void> {
+    const terminal = this.claudeScreenTerminal(ref, address);
+    if (!hc.keys || !terminal) {
+      if (clearAfter) this.screens.clearSettingConfirm(ref);
+      return;
+    }
+    try {
+      const [term, frame] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+      if (this.detached || this.hc !== hc || this.addressFor(ref) !== address || term.state !== "live" || terminalInstance(term) !== terminal.instance) return;
+      const prompt = frame.text ? parsePromptScreen(frame.text) : null;
+      if (prompt?.settingConfirm && prompt.allow) {
+        if ((await this.screens.confirmSettingPrompt(terminal, prompt)) !== "failed") {
+          await this.waitClaudeSettingPromptCleared(hc, ref, address, terminal.instance, deadline);
+          if (clearAfter) this.screens.clearSettingConfirm(ref);
+        }
+        return;
+      }
+    } catch (error) {
+      this.log("debug", `check pending Claude setting confirm of ${ref}: ${String(error)}`);
+      return;
+    }
+    if (clearAfter) this.screens.clearSettingConfirm(ref);
+  }
+
+  /** Claude Code may show a cache-loss confirmation (`Change effort level?` / `Switch model?`)
+   * right after NexBot types `/effort` or `/model`. Confirm it before the next user message sends. */
+  private async settleClaudeSettingPrompt(hc: HcLike, ref: CliSessionRef, address: string, deadline: number): Promise<void> {
+    const terminal = this.claudeScreenTerminal(ref, address);
+    if (!hc.keys || !terminal) return;
+    const settleUntil = Math.min(deadline, Date.now() + 1500);
+    let stableIdle = 0;
+    for (let attempt = 0; !this.detached && Date.now() < settleUntil; attempt += 1) {
+      if (attempt > 0) await delay(Math.min(120, Math.max(1, settleUntil - Date.now())));
+      if (this.detached || this.hc !== hc || this.addressFor(ref) !== address) return;
+      let term: HcTerminal;
+      let frame: { text: string; complete: boolean };
+      try {
+        [term, frame] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+      } catch (error) {
+        this.log("debug", `settle Claude setting confirm of ${ref}: ${String(error)}`);
+        return;
+      }
+      if (term.state !== "live" || terminalInstance(term) !== terminal.instance || !frame.text) return;
+      const prompt = parsePromptScreen(frame.text);
+      if (prompt?.settingConfirm && prompt.allow) {
+        if ((await this.screens.confirmSettingPrompt(terminal, prompt)) !== "failed") {
+          await this.waitClaudeSettingPromptCleared(hc, ref, address, terminal.instance, deadline);
+          this.screens.clearSettingConfirm(ref);
+        }
+        return;
+      }
+      if (prompt) return;
+      if (attempt > 0 && terminalStatus(term) !== "blocked" && emptyClaudePrompt(frame.text)) {
+        stableIdle += 1;
+        if (stableIdle >= 2) return;
+      } else {
+        stableIdle = 0;
+      }
     }
   }
 

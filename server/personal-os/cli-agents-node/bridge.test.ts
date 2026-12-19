@@ -2385,4 +2385,44 @@ describe("media localization and startup prompts", () => {
     expect(await t.call("answer", { id: card.id, decision: "allow", answers: { [question]: "Yes, I trust this folder" } })).toMatchObject({ ok: true, result: { outcome: "ok" } });
     expect(fake.pressed).toEqual(["enter"]);
   });
+
+  it("auto-confirms Claude's /effort cache-loss confirmation before delivering the next user message", async () => {
+    const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, rowWaitMs: 60 });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    const fake = hc.terminals.get(terminal)!;
+    fake.screen = "❯ ";
+    let sentWhileConfirmOpen = false;
+    hc.onSend = (term, params) => {
+      if (params.text === "/effort max") {
+        term.status = { state: "blocked", app: "claude" };
+        term.screen = [
+          " Change effort level?",
+          " Your next response will be slower and use more tokens",
+          " ❯ 1. Yes",
+          "   2. No",
+          " Enter to confirm · Esc to cancel",
+        ].join("\n");
+      } else if (term.screen?.includes("Change effort level?")) {
+        sentWhileConfirmOpen = true;
+      }
+    };
+    hc.onKeys = (term) => {
+      term.status = { state: "idle", app: "claude" };
+      term.screen = "❯ ";
+    };
+
+    const [effortRes, msgRes] = await Promise.all([
+      t.call("send", { ref, text: "/effort max" }),
+      t.call("send", { ref, text: "继续排查" }),
+    ]);
+    expect(effortRes).toMatchObject({ ok: true, result: { started: false } });
+    expect(msgRes).toMatchObject({ ok: true });
+    expect(fake.pressed).toEqual(["enter"]);
+    expect(sentWhileConfirmOpen).toBe(false);
+    expect(fake.sent.map((item) => item.text)).toEqual(["/effort max", "继续排查"]);
+    expect(t.messages.filter((m) => m.type === "cli.request" && m.ref === ref)).toHaveLength(0);
+  });
 });
