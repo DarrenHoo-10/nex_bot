@@ -1254,8 +1254,11 @@ export class ZcodeRuntime {
           const observedCurrentModel = resultSettings
             ? formatModelRef(asZcodeRecord(asZcodeRecord(resultSettings.model).current))
             : undefined;
-          const observedThoughtLevel = resultSettings ? readExplicitCurrentThoughtLevel(resultSettings.thoughtLevel) : undefined;
           const appliedModelId = resolved.fullId ?? settings.model;
+          if (observedCurrentModel && observedCurrentModel.id !== appliedModelId) {
+            throw new ZcodeError("invalid", "ZCode 未确认切换目标模型，请检查模型配置后重试");
+          }
+          const observedThoughtLevel = resultSettings ? readExplicitCurrentThoughtLevel(resultSettings.thoughtLevel) : undefined;
           const postMeta = this.modelMeta.get(appliedModelId);
           const postSupportsReasoning = postMeta
             ? (postMeta.requiresReasoning && postMeta.efforts.length > 0)
@@ -1295,11 +1298,24 @@ export class ZcodeRuntime {
                 { sessionId: session.id, thoughtLevel: resolved.thoughtLevel },
                 10_000,
               );
-              if (thoughtResult.settings) this.absorbSettings(session, asZcodeRecord(thoughtResult.settings));
+              const thoughtSettings = thoughtResult.settings ? asZcodeRecord(thoughtResult.settings) : undefined;
+              if (thoughtSettings) this.absorbSettings(session, thoughtSettings);
+              const postThoughtModel = thoughtSettings
+                ? formatModelRef(asZcodeRecord(asZcodeRecord(thoughtSettings.model).current))
+                : undefined;
+              if (postThoughtModel && postThoughtModel.id !== appliedModelId) {
+                throw new ZcodeError("invalid", "ZCode 未确认目标模型与思考强度，请检查模型配置后重试");
+              }
+              const postThoughtLevel = thoughtSettings ? readExplicitCurrentThoughtLevel(thoughtSettings.thoughtLevel) : undefined;
+              if (postThoughtLevel && postThoughtLevel !== resolved.thoughtLevel) {
+                throw new ZcodeError("invalid", "ZCode 未确认切换思考强度，请重试");
+              }
+              session.model = appliedModelId;
               session.modelSelection = this.normalizeModelSelection({
                 ...targetBaseSelection,
                 reasoningLevel: resolved.thoughtLevel,
               });
+              session.settings.model = settings.model;
               session.settings.effort = resolved.thoughtLevel;
             }
           } else {

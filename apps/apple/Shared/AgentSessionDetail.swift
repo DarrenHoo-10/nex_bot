@@ -7502,13 +7502,6 @@ private struct AgentComposer: View {
             if isDynamicCatalogEngine && !chosenModel.isEmpty
                 && (options.models.isEmpty || !options.models.contains(where: { $0.id == chosenModel })) {
                 chosenModelFromUser = false
-                if let currentEffort = effort, !currentEffort.isEmpty {
-                    let fallbackEfforts = offeredEfforts(for: "")
-                    if fallbackEfforts.isEmpty || !fallbackEfforts.contains(currentEffort) {
-                        effort = nil
-                        AgentDrafts.efforts[session.key] = nil
-                    }
-                }
             }
         } catch {
             if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
@@ -7827,7 +7820,8 @@ private struct AgentComposer: View {
                     && modelSelectionVersion == submittedSelectionVersion
                     && chosenModel == submittedChosenModel
                     && effort == submittedEffort
-                if confirmedUnavailableDynamicModel && selectionUnchanged {
+                let stillConfirmedUnavailable = confirmedUnavailableDynamicModel && isDynamicChosenModelConfirmedUnavailable
+                if stillConfirmedUnavailable && selectionUnchanged {
                     chosenModel = ""
                     chosenModelFromUser = false
                     userExplicitlySelectedDefaultModel = false
@@ -7844,14 +7838,14 @@ private struct AgentComposer: View {
                     if let level {
                         AgentDrafts.appliedEfforts[targetKey] = level
                         if selectionUnchanged { AgentDrafts.efforts[targetKey] = level }
-                    } else if confirmedUnavailableDynamicModel && selectionUnchanged {
+                    } else if stillConfirmedUnavailable && selectionUnchanged {
                         AgentDrafts.appliedEfforts[submittedKey] = nil
                         AgentDrafts.appliedEfforts[targetKey] = nil
                     }
                     if let requestedModel {
                         AgentDrafts.appliedModels[targetKey] = requestedModel
                         if selectionUnchanged { AgentDrafts.models[targetKey] = requestedModel }
-                    } else if confirmedUnavailableDynamicModel && selectionUnchanged {
+                    } else if stillConfirmedUnavailable && selectionUnchanged {
                         AgentDrafts.appliedModels[submittedKey] = nil
                         AgentDrafts.appliedModels[targetKey] = nil
                     }
@@ -7894,7 +7888,8 @@ private struct AgentComposer: View {
                         && modelSelectionVersion == submittedSelectionVersion
                         && chosenModel == submittedChosenModel
                         && effort == submittedEffort
-                    if confirmedUnavailableDynamicModel && selectionUnchanged {
+                    let stillConfirmedUnavailable = confirmedUnavailableDynamicModel && isDynamicChosenModelConfirmedUnavailable
+                    if stillConfirmedUnavailable && selectionUnchanged {
                         chosenModel = ""
                         chosenModelFromUser = false
                         userExplicitlySelectedDefaultModel = false
@@ -7909,13 +7904,13 @@ private struct AgentComposer: View {
                     if continued.pendingHandoff != true {
                         if let requestedModel {
                             AgentDrafts.appliedModels[targetKey] = requestedModel
-                        } else if confirmedUnavailableDynamicModel && selectionUnchanged {
+                        } else if stillConfirmedUnavailable && selectionUnchanged {
                             AgentDrafts.appliedModels[submittedKey] = nil
                             AgentDrafts.appliedModels[targetKey] = nil
                         }
                         if let level {
                             AgentDrafts.appliedEfforts[targetKey] = level
-                        } else if confirmedUnavailableDynamicModel && selectionUnchanged {
+                        } else if stillConfirmedUnavailable && selectionUnchanged {
                             AgentDrafts.appliedEfforts[submittedKey] = nil
                             AgentDrafts.appliedEfforts[targetKey] = nil
                         }
@@ -8016,7 +8011,7 @@ private struct AgentComposer: View {
                     && modelSelectionVersion == cleanup.version
                     && chosenModel == cleanup.chosenModel
                     && effort == cleanup.effort
-                if selectionUnchanged {
+                if selectionUnchanged && isDynamicChosenModelConfirmedUnavailable {
                     chosenModel = ""
                     chosenModelFromUser = false
                     userExplicitlySelectedDefaultModel = false
