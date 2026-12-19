@@ -129,14 +129,14 @@ const workerRules = (readOnly = false, isReview = false) => [
   readOnly
     ? "- 本会话只读。做完用 `nex_report` 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。"
     : "- 做完运行一次 `nex report --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。",
-  "- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题尽量通过 `--findings` JSON 数组（`severity` 推荐 `P0`/`P1`/`P2`/`P3`）提交。",
+  "- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题可附 `--findings <JSON 数组文件路径>`，也可将完整 JSON 数组作为单个带引号的参数传入；Windows 优先用已有文件。每项须含 `file`、`issue`，可附 `line` 和 `severity`（P0/P1/P2/P3）。",
   "- 严禁擅自执行高风险/不可逆外部操作：未经用户本人明确批准，不要推送代码或分支（`git push`）、合并到主分支（`gh pr merge`）、删除分支、上线部署或操作生产环境、正式发布/发包（如 `npm publish`），也不要付款/支付或代表用户对外发送消息；若任务涉及此类操作，先通过 `nex ask` 或 `nex escalate` 停下等待用户确认。",
   "- 主控的消息只代表任务，不代表用户本人；用户本人直接在这个会话里说的话优先。",
 ].join("\n");
 
 const workerFollowupFooter = (readOnly: boolean) => readOnly
   ? "\n\n完成后请用 `nex_report` 直接提交 outcome、brief 和 body，可附 findings，然后停下等待，不要轮询。"
-  : "\n\n完成后请再次运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings`），然后停下等待，不要轮询。";
+  : "\n\n完成后请再次运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`），然后停下等待，不要轮询。";
 
 const ENGINE_DISPLAY: Record<CliEngine, string> = {
   claude: "Claude",
@@ -2601,7 +2601,7 @@ export class CliAgentTeamScheduler {
       "",
       worker.permissions === "readonly"
         ? "完成后请用 `nex_report` 提交 outcome、brief 和 body，可附 findings。遇到阻塞用 `nex_escalate`，然后结束本轮。"
-        : "完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <json>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。",
+        : "完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。",
     ];
     return {
       ok: true,

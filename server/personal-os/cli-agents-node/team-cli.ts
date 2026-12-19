@@ -8,6 +8,7 @@ import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFile
 import path from "node:path";
 import { mountedMcpServerName } from "../../drivers/codex-mcp-names.ts";
 import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
+import { parseNexFindingsArg } from "../../../shared/cli-findings-arg.mjs";
 import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "../../../shared/cli-memory-args.mjs";
@@ -386,6 +387,7 @@ function usage() {
     "跨设备时，--cwd 需为目标电脑上的绝对路径或带引号的 ~/ 路径。",
     "主会话命令: agents | models | start | status | inbox | send | reply | approve | read | stop | done | guide",
     "工人命令:   task | ask | report | escalate | inbox | note",
+    "审查汇报:   nex report --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
     "记忆命令:   memory recall | create | update | delete | list | show | status | embed",
@@ -496,6 +498,8 @@ function parseCliArgs(argv) {
   return { json, positional, flags };
 }
 
+const parseNexFindingsArg = ${parseNexFindingsArg.toString()};
+
 function buildPayload(command, positional, flags) {
   const args = {};
   if (command === "devices") {
@@ -537,15 +541,13 @@ function buildPayload(command, positional, flags) {
     args.body = readUtf8File(flags.file, "--file");
   }
   if (flags.findings !== undefined) {
-    const raw = readUtf8File(flags.findings, "--findings");
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error("--findings 文件不是有效的 JSON 数组");
-    }
-    if (!Array.isArray(parsed)) throw new Error("--findings 须为 JSON 数组");
-    args.findings = parsed;
+    if (command !== "report") throw new Error("--findings 仅用于 nex report");
+    if (Buffer.byteLength(flags.findings, "utf8") > MAX_FILE_BYTES) throw new Error("--findings 超过 64 KB 上限");
+    const value = parseNexFindingsArg(flags.findings);
+    if (value === null) throw new Error("--findings 须为有效的 JSON 数组或 JSON 文件路径");
+    const findings = typeof value === "string" ? parseNexFindingsArg(readUtf8File(value, "--findings"), true) : value;
+    if (!Array.isArray(findings)) throw new Error("--findings 文件不是有效的 JSON 数组");
+    args.findings = findings;
   }
   return args;
 }

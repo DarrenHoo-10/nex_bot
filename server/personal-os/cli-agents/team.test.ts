@@ -23,6 +23,7 @@ import {
   CODEX_NEX_MCP_SERVER,
   codexMcpArgs,
   ensureTeamBin,
+  isSafeAutoApproveNexCommand,
   leadInstruction,
 } from "../cli-agents-node/team-cli.ts";
 
@@ -343,6 +344,30 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(isPureNexCommand("nex start agy --title \"unclosed")).toBe(false);
   });
 
+  it("checks file paths separately from quoted inline report findings", () => {
+    const dir = tempDir();
+    const report = path.join(dir, "review.md");
+    const findings = path.join(dir, "findings.json");
+    const outside = path.join(tempDir(), "outside.json");
+    const data = JSON.stringify([{ severity: "P1", file: "src/a.ts", issue: "请检查 退出状态" }]);
+    writeFileSync(report, "报告");
+    writeFileSync(findings, data);
+    writeFileSync(outside, data);
+    const approve = (args: string) => isSafeAutoApproveNexCommand(`nex report --outcome succeeded ${args}`, dir);
+    for (const sep of [" ", "="]) {
+      expect(approve(`--file "${report}" --findings${sep}'${data}'`)).toBe(true);
+      expect(approve(`--findings${sep}"${findings}"`)).toBe(true);
+      expect(approve(`--findings${sep}"${outside}"`)).toBe(false);
+      expect(approve(`--findings${sep}'${data}' --file "${outside}"`)).toBe(false);
+      expect(approve(`--findings${sep}'[broken'`)).toBe(false);
+      expect(approve(`--findings${sep}'{}'`)).toBe(false);
+      expect(approve(`--findings${sep}'${data}' && echo extra`)).toBe(false);
+    }
+    expect(approve("--findings [1]")).toBe(false);
+    expect(approve("--findings '[\"$HOME\"]'")).toBe(false);
+    expect(approve("--file '[]'")).toBe(false);
+  });
+
   it("rejects Codex Folder access dialog in codexEmptyComposer and parses trust dialogs in screen-prompts", () => {
     const codexTrustScreen = [
       "Folder access",
@@ -481,6 +506,25 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     );
     expect(pipeRun.code).toBe(0);
     expect(pipeRun.stdout).toContain("OK:agy:real-agy-1:start:中文任务说明 100% \"quoted\"");
+
+    const findings = [{ severity: "P1", file: "src/app.ts", line: 42, issue: "检查退出状态" }];
+    const findingsFile = path.join(dir, "findings.json");
+    writeFileSync(findingsFile, JSON.stringify(findings), "utf8");
+    const report = (args: string[]) => runNode(path.join(binDir, "nex.mjs"),
+      ["report", "--outcome", "succeeded", "--file", specFile, ...args],
+      { ...process.env, NEX_PIPE: server.pipe, NEX_SESSION: agyToken });
+    for (const args of [["--findings", JSON.stringify(findings)], [`--findings=${JSON.stringify(findings)}`], ["--findings", findingsFile]]) {
+      expect((await report(args)).code).toBe(0);
+      expect(seen.at(-1)).toMatchObject({ command: "report", args: { findings } });
+    }
+    const beforeInvalid = seen.length;
+    for (const invalid of ["[broken", "{}", specFile]) {
+      const failure = await report(["--findings", invalid]);
+      expect(failure.code).toBe(1);
+      expect(failure.stderr).toContain("JSON 数组");
+      expect(failure.stderr).not.toContain("无法读取");
+    }
+    expect(seen).toHaveLength(beforeInvalid);
 
     // 2. nex.mjs via HTTP fallback (simulating Windows restricted sandbox where pipe fails)
     const codexToken = server.sessionTokenFor("codex:x1");

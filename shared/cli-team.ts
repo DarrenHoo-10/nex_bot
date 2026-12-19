@@ -3,6 +3,7 @@
 // the same types, strict wire parsers, and pure-`nex` command validator.
 import type { CliContextUsage, CliGitCounts, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { formatCompactTokens } from "./token-count.ts";
+import { parseNexFindingsArg } from "./cli-findings-arg.mjs";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
@@ -845,7 +846,9 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (SHELL_META_RE.test(trimmed) || ESCAPED_QUOTE_RE.test(trimmed)) return null;
 
   const tokens: string[] = [];
+  const rawTokens: string[] = [];
   const unquotedBackslash: boolean[] = [];
+  let tokenStart = 0;
   let current = "";
   let currentHasUnquotedBackslash = false;
   let quote: "'" | '"' | null = null;
@@ -863,10 +866,12 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
     if (/\s/.test(ch)) {
       if (current) {
         tokens.push(current);
+        rawTokens.push(trimmed.slice(tokenStart, i));
         unquotedBackslash.push(currentHasUnquotedBackslash);
         current = "";
         currentHasUnquotedBackslash = false;
       }
+      tokenStart = i + 1;
       continue;
     }
     if (ch === "\\") currentHasUnquotedBackslash = true;
@@ -875,6 +880,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (quote !== null) return null;
   if (current) {
     tokens.push(current);
+    rawTokens.push(trimmed.slice(tokenStart));
     unquotedBackslash.push(currentHasUnquotedBackslash);
   }
   if (tokens.length === 0) return null;
@@ -945,18 +951,24 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   const fileArgs: string[] = [];
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (tok === "--file" || tok === "--findings") {
-      const value = tokens[++i];
+    if (tok === "--file" || tok.startsWith("--file=")) {
+      const value = tok === "--file" ? tokens[++i] : tok.slice("--file=".length);
       if (!value) return null;
       fileArgs.push(value);
-    } else if (tok.startsWith("--file=")) {
-      const value = tok.slice("--file=".length);
+    } else if (tok === "--findings" || tok.startsWith("--findings=")) {
+      if (sub !== "report") return null;
+      const prefix = tok === "--findings" ? "" : "--findings=";
+      const value = prefix ? tok.slice(prefix.length) : tokens[++i];
       if (!value) return null;
-      fileArgs.push(value);
-    } else if (tok.startsWith("--findings=")) {
-      const value = tok.slice("--findings=".length);
-      if (!value) return null;
-      fileArgs.push(value);
+      const parsed = parseNexFindingsArg(value);
+      if (parsed === null) return null;
+      if (typeof parsed === "string") {
+        fileArgs.push(parsed);
+      } else {
+        // Bare brackets can expand as a shell glob instead of reaching the CLI as an array.
+        const raw = rawTokens[i];
+        if (raw !== `${prefix}'${value}'` && raw !== `${prefix}"${value}"`) return null;
+      }
     }
   }
   return { bin, subcommand: sub, tokens, fileArgs };
