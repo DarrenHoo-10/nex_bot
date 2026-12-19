@@ -9,6 +9,7 @@
 // its terminals; it just stops watching them. While linked, a terminal whose
 // session sat idle for long (or whose collaboration ended) is hibernated: its
 // CLI exits and the next message resumes the session (see sweepIdleSessions).
+import { downloadCliFile, downloadCliMedia } from "./attachment-download.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
@@ -31,7 +32,6 @@ import {
   MAX_SESSIONS,
   MAX_SEND_TEXT,
   PAGE_SIZE,
-  base64DecodedLength,
   clampTermSize,
   cliModelEfforts,
   cliRef,
@@ -63,13 +63,11 @@ import {
 import { DEFAULT_TEAM_DEVICE_CONFIG } from "../../../shared/cli-team.ts";
 import { boundedSessionActivity } from "../../../shared/cli-session-activity.ts";
 import {
-  CLI_IMAGE_MAX_BYTES,
   CLI_IMAGE_PREFIX,
   CLI_VIDEO_MAX_BYTES,
   cliVideoMime,
   imageExtensionForMime,
   isVideoFileName,
-  isVideoMime,
   localizeCliImageReferences,
   mapCliImageLinks,
   videoExtensionForMime,
@@ -253,7 +251,7 @@ export interface CliAgentBridgeOptions {
   housekeeping?: boolean;
   /** Test seam: ends a terminal's process tree (default: taskkill /T on Windows, SIGTERM elsewhere). */
   endProcess?: (pid: number) => Promise<boolean>;
-  /** Test seam: HTTP fetch used when downloading signed Core media to local temp files for Claude/Codex. */
+  /** HTTP transport for signed Core media and private device attachment downloads. */
   fetch?: typeof fetch;
 }
 
@@ -2326,7 +2324,7 @@ export class CliAgentBridge {
       case "search":
         return this.opSearch(args as CliOpArgs["search"], budget);
       case "attach":
-        return this.opAttach(args as CliOpArgs["attach"]);
+        return this.opAttach(args as CliOpArgs["attach"], budget);
       case "skills": {
         const query = args as CliOpArgs["skills"];
         const session = query.ref ? this.session(query.ref) : undefined;
@@ -4248,42 +4246,13 @@ export class CliAgentBridge {
     const dir = path.join(this.options.attachDir ?? path.join(os.tmpdir(), "nexbot-attachments"), `${parsed.engine}-${parsed.nativeId}`);
     const downloaded = new Map<string, { kind: "image" | "video"; path: string }>();
     for (const [id, url] of media.entries()) {
-      let response: Response;
-      try {
-        response = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
-      } catch {
+      const { bytes, mimeType, isVideo } = await downloadCliMedia(url, fetchImpl).catch(() => {
         throw new OpFailure("invalid", "无法下载媒体文件到电脑，请重新上传");
-      }
-      const mimeType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-      const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
-      const isVideo = isVideoMime(mimeType);
-      if (!response.ok || (!isImage && !isVideo)) {
-        await response.body?.cancel();
-        throw new OpFailure("invalid", "无法下载媒体文件到电脑，请重新上传");
-      }
-      const maxBytes = isVideo ? CLI_VIDEO_MAX_BYTES : CLI_IMAGE_MAX_BYTES;
-      const reader = response.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      try {
-        while (reader) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.byteLength;
-          if (size > maxBytes) {
-            await reader.cancel();
-            throw new Error("media_too_large");
-          }
-          chunks.push(value);
-        }
-        if (!size) throw new Error("empty_media");
-      } catch {
-        throw new OpFailure("invalid", isVideo ? "无法下载视频到电脑，请重新上传" : "无法下载图片到电脑，请重新上传");
-      }
+      });
       await mkdir(dir, { recursive: true });
       const ext = isVideo ? videoExtensionForMime(mimeType) : imageExtensionForMime(mimeType);
       const target = path.join(dir, `${id}.${ext}`);
-      await writeFile(target, Buffer.concat(chunks), { mode: 0o600 });
+      await writeFile(target, bytes, { mode: 0o600 });
       downloaded.set(id, { kind: isVideo ? "video" : "image", path: path.resolve(target) });
     }
     return localizeCliImageReferences(text, (id) => downloaded.get(id));
@@ -4600,17 +4569,25 @@ export class CliAgentBridge {
 
   /** Writes one file the user attached to a session where the CLI can read it:
    * `<tmp>/nexbot-attachments/<engine>-<nativeId>/<8 hex>-<safe name>`. */
-  private async opAttach(args: CliOpArgs["attach"]): Promise<{ path: string }> {
+  private async opAttach(args: CliOpArgs["attach"], budget: number): Promise<{ path: string }> {
     const parsed = parseCliRef(args.ref);
     if (!parsed) throw new OpFailure("invalid");
     this.session(args.ref);
-    const size = base64DecodedLength(args.data);
-    if (size < 0) throw new OpFailure("invalid");
-    if (size > CLI_ATTACH_MAX_BYTES) throw new OpFailure("too_large", "附件不能超过 8 MB");
+    const link = this.link_;
+    const bytes = args.download
+      ? await downloadCliFile(args.download, CLI_ATTACH_MAX_BYTES, AbortSignal.timeout(Math.max(1, budget - 1000)), this.options.fetch).catch(() => {
+        throw new OpFailure("invalid", "无法下载或校验附件，请重新上传");
+      })
+      : Buffer.from(args.data, "base64");
+    if (bytes.length > CLI_ATTACH_MAX_BYTES) throw new OpFailure("too_large", "附件不能超过 8 MB");
+    if (args.download) {
+      if (link !== this.link_ || this.detached) throw new OpFailure("paused");
+      this.session(args.ref);
+    }
     const dir = path.join(this.options.attachDir ?? path.join(os.tmpdir(), "nexbot-attachments"), `${parsed.engine}-${parsed.nativeId}`);
     await mkdir(dir, { recursive: true });
     const file = path.join(dir, `${randomBytes(4).toString("hex")}-${safeFileName(args.name)}`);
-    await writeFile(file, Buffer.from(args.data, "base64"), { flag: "wx", mode: 0o600 });
+    await writeFile(file, bytes, { flag: "wx", mode: 0o600 });
     return { path: path.resolve(file) };
   }
 

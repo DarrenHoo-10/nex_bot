@@ -396,6 +396,8 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
   otherChannelGroup?: (taskId: string) => boolean;
   jevDecider?: JevDeciderFn;
   files?: ChatFiles;
+  isAdmin?: boolean;
+  sharedAppId?: string;
 }
 
 /**
@@ -687,6 +689,7 @@ export class FeishuModule {
         signal: job.controller.signal,
       });
       if (job.controller.signal.aborted || this.closed) return;
+      if (this.options.isAdmin === false && this.options.sharedAppId && result.client_id === this.options.sharedAppId) throw new Error("共享飞书应用由主工作区统一管理，不能在此工作区单独添加");
       if (this.store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", result.client_id)) throw new Error("该应用已添加");
       const currentProfile = this.assistantProfile(job.botId);
       if (!currentProfile) throw new Error("助手不存在");
@@ -710,6 +713,7 @@ export class FeishuModule {
     const appId = text(data.appId, 100), appSecret = text(data.appSecret, 300), botId = text(data.botId, 100);
     const brand: Brand = data.brand === "lark" ? "lark" : "feishu";
     if (!appId.startsWith("cli_")) throw new Error("App ID 无效");
+    if (this.options.isAdmin === false && this.options.sharedAppId && appId === this.options.sharedAppId) throw new Error("共享飞书应用由主工作区统一管理，不能在此工作区单独添加");
     if (this.store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", appId)) throw new Error("该应用已添加");
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", botId, this.store.workspace, this.store.owner)) throw new Error("Agent 不存在");
     const connectorId = this.persistApp({ appId, appSecret, brand, ownerOpenId: null, botId });
@@ -1683,9 +1687,13 @@ export class FeishuModule {
     const routedContent = quotedText ? formatQuotedInput(quotedText, userContent) : userContent;
     const clientId = `feishu:${hash(appId + ":" + chatId + ":" + messageId)}`;
     const chatName = typeof group?.name === "string" && group.name ? group.name : undefined;
+    let discardedAttachmentKeys = 0;
     this.store.transaction(() => {
       if (!this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId)) {
-        for (const fileId of uploadedIds) this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+        for (const fileId of uploadedIds) {
+          discardedAttachmentKeys += this.files.enqueueAttachmentDeletionInTx(fileId).length;
+          this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+        }
         return;
       }
       const directJob = activeJob && this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", activeJob.id, receiver);
@@ -1738,6 +1746,7 @@ export class FeishuModule {
       }
       this.store.run("UPDATE personal_feishu_messages SET state='routed',task_id=?,conversation_id=?,root_id=?,parent_id=?,thread_id=?,inline=?,trigger_reason=?,error=NULL WHERE app_id=? AND chat_id=? AND message_id=?", taskId, conversationId, rootId, parentId ?? null, threadId ?? null, inline ? 1 : 0, triggerReason, appId, chatId, messageId);
     });
+    if (discardedAttachmentKeys > 0) void this.files.drainPendingDeletions();
     this.changed();
   }
 

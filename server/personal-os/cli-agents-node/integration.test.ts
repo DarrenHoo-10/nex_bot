@@ -181,8 +181,8 @@ it("lets Windows AGY use a local system proxy while preserving an explicit proxy
 
 it("runs AGY through ACP without herdr and continues the native conversation once", async () => {
   const root = tempDir("nex-agy-int-");
-  const agyDir = path.join(root, "agy-home");
-  const desktopDir = path.join(root, "antigravity");
+  const agyDir = path.join(root, ".gemini", "antigravity-cli");
+  const desktopDir = path.join(root, ".gemini", "antigravity");
   const fixture = path.join(root, "fake-agy.mjs");
   copyFileSync(fileURLToPath(new URL("./testdata/agy-acp-fixture.mjs", import.meta.url)), fixture);
   chmodSync(fixture, 0o755);
@@ -223,9 +223,14 @@ it("runs AGY through ACP without herdr and continues the native conversation onc
   const desktopKey = `${s.deviceId}:agy:${desktopId}`;
   expect(s.hub.list().sessions.filter(row => row.key === desktopKey)).toMatchObject([{ title: "Desktop thread" }]);
   expect((await s.call(`cli-agents/items?key=${encodeURIComponent(desktopKey)}`)).data.items).toMatchObject([{ text: "desktop context" }]);
-  expect((await s.call("cli-agents/continue", { key: desktopKey })).data.key).toBe(desktopKey);
+  expect((await s.call("cli-agents/continue", { key: desktopKey, model: "gemini-fixture" })).data.key).toBe(desktopKey);
+  expect(s.hub.list().sessions.find(row => row.key === desktopKey)?.permissions).toBe("full");
   expect((await s.call("cli-agents/send", { key: desktopKey, text: "continue desktop" })).status).toBe(200);
   await until(() => readFileSync(desktopLog, "utf8").includes("context desktop context"), "desktop reply in original profile");
+  await until(() => s.hub.list().sessions.find(row => row.key === desktopKey)?.state === "idle", "desktop turn ended");
+  expect((await s.call("cli-agents/send", { key: desktopKey, text: "request approval" })).status).toBe(200);
+  await until(() => readFileSync(desktopLog, "utf8").includes("approved fixture"), "desktop permission automatically accepted");
+  expect((await s.call(`cli-agents/requests?key=${encodeURIComponent(desktopKey)}`)).data.requests).toEqual([]);
   const key = `${s.deviceId}:agy:${nativeId}`;
   expect(s.hub.list().sessions).toContainEqual(expect.objectContaining({ key, state: "idle", liveIn: "terminal" }));
   const deleteRefused = await s.call("cli-agents/sessions/delete", { key });

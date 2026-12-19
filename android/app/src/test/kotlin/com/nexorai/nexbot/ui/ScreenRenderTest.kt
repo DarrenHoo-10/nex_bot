@@ -201,4 +201,48 @@ class ScreenRenderTest {
         compose.onNodeWithText("取消").assertExists()
         save("connect-browser")
     }
+
+    @Test
+    fun `login screen exposes pending cleanup retry button wired through Root to repository retry`() {
+        val cleanupAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val store = object : ConnectionStore {
+            private var pending = setOf("stale-ns")
+
+            override fun loadPendingCleanupNamespaces(): Set<String> = pending
+
+            override fun savePendingCleanupNamespaces(namespaces: Set<String>): Boolean {
+                pending = namespaces.toSet()
+                return true
+            }
+
+            override fun load(): StoredConnection? = null
+
+            override fun save(connection: StoredConnection) = Unit
+
+            override fun clear() = Unit
+        }
+        val repository = Repository(
+            store = store,
+            clientFactory = { throw java.io.IOException("offline") },
+            onClearWorkspaceData = { _, _ -> cleanupAttempts.incrementAndGet() >= 2 },
+        )
+        try {
+            repository.start()
+            compose.setContent { NexBotRoot(repository) }
+            compose.waitUntil(timeoutMillis = 5_000) {
+                repository.state.value.phase == Repository.Phase.Login &&
+                    repository.state.value.hasPendingCleanupRetry
+            }
+            compose.onNodeWithText("清理上一账号本地数据失败，请重试").assertExists()
+            compose.onNodeWithText("重试清理").assertExists().performClick()
+            compose.waitUntil(timeoutMillis = 5_000) {
+                !repository.state.value.hasPendingCleanupRetry &&
+                    repository.state.value.error == null
+            }
+            assertTrue(cleanupAttempts.get() >= 2)
+            assertTrue(store.loadPendingCleanupNamespaces().isEmpty())
+        } finally {
+            repository.close()
+        }
+    }
 }

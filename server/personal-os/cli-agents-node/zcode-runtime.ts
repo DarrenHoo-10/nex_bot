@@ -35,7 +35,8 @@ import {
   type DeviceCliMessage,
   type SkillOption,
 } from "../../../shared/cli-agents.ts";
-import { CLI_IMAGE_PREFIX, CLI_VIDEO_MAX_BYTES, isVideoMime, mapCliImageLinks, videoExtensionForMime } from "../../../shared/cli-images.ts";
+import { downloadCliMedia } from "./attachment-download.ts";
+import { CLI_IMAGE_PREFIX, mapCliImageLinks, videoExtensionForMime } from "../../../shared/cli-images.ts";
 import { execCli } from "../../procs.ts";
 import {
   appendItemText,
@@ -80,7 +81,6 @@ const CANCEL_GRACE_MS = 6000;
 // Keep an unsaved turn intact for cursor paging; release it on native settlement.
 const MAX_RECENT_TURNS = 8;
 const MODEL_TTL = 60_000;
-const MAX_IMAGE = 5 * 1024 * 1024;
 const V4_ATTACHMENT_CHUNK_BYTES = 512 * 1024;
 
 export class ZcodeError extends Error {
@@ -390,43 +390,10 @@ async function promptAttachments(
   const attachments: ZcodeAttachment[] = [];
   const videoPaths: string[] = [];
   for (const [id, url] of media.entries()) {
-    let response: Response;
-    try {
-      response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
-    } catch {
+    const { bytes, mimeType, isVideo } = await downloadCliMedia(url).catch(() => {
       throw new ZcodeError("invalid", "ZCode 无法读取媒体文件，请重新上传");
-    }
-    const mimeType = response.headers.get("content-type")?.split(";", 1)[0]?.trim() ?? "";
-    const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
-    const isVideo = isVideoMime(mimeType);
-    if (!response.ok || (!isImage && !isVideo)) {
-      await response.body?.cancel();
-      throw new ZcodeError("invalid", "ZCode 无法读取图片，请重新上传");
-    }
-    if (isImage && !supportsImage) {
-      await response.body?.cancel();
-      throw new ZcodeError("invalid", "当前 ZCode 模型不支持图片");
-    }
-    const maxBytes = isVideo ? CLI_VIDEO_MAX_BYTES : MAX_IMAGE;
-    const reader = response.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      while (reader) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > maxBytes) {
-          await reader.cancel();
-          throw new Error();
-        }
-        chunks.push(value);
-      }
-      if (!size) throw new Error();
-    } catch {
-      throw new ZcodeError("invalid", isVideo ? "ZCode 无法读取视频，请重新上传" : "ZCode 无法读取图片，请重新上传");
-    }
-    const bytes = Buffer.concat(chunks);
+    });
+    if (!isVideo && !supportsImage) throw new ZcodeError("invalid", "当前 ZCode 模型不支持图片");
     if (isVideo) {
       const dir = path.join(os.tmpdir(), "nexbot-attachments", "zcode-videos");
       await mkdir(dir, { recursive: true });
@@ -441,7 +408,7 @@ async function promptAttachments(
         mimeType,
         bytes,
         dataBase64: bytes.toString("base64"),
-        sizeBytes: size,
+        sizeBytes: bytes.length,
       });
     }
   }

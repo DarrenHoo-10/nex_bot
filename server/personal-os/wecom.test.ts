@@ -392,10 +392,10 @@ describe('WeCom attachment download limits', () => {
     cipher.setAutoPadding(false);
     const bytes = Buffer.alloc(attachmentLimit, 42), padding = 32 - bytes.length % 32;
     const ciphertext = Buffer.concat([cipher.update(bytes), cipher.update(Buffer.alloc(padding, padding)), cipher.final()]);
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Uint8Array(ciphertext), { headers: {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(new Uint8Array(ciphertext), { headers: {
       'content-length': String(ciphertext.length), 'content-disposition': "attachment; filename*=UTF-8''%E7%AC%94%E8%AE%B0.txt",
     } }));
-    const result = await downloadAttachment({ ...attachment, aeskey: key.toString('base64') });
+    const result = await downloadAttachment({ ...attachment, aeskey: key.toString('base64') }, { fetcher });
     expect(result.filename).toBe('笔记.txt'); expect(result.buffer.equals(bytes)).toBe(true);
   });
   it.each([true, false])('aborts oversize ciphertext before decryption (declared size: %s)', async declared => {
@@ -403,12 +403,20 @@ describe('WeCom attachment download limits', () => {
     const body = new ReadableStream<Uint8Array>({ start(controller) {
       controller.enqueue(new Uint8Array(attachmentLimit)); controller.enqueue(new Uint8Array(65537));
     } });
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
       signal = init?.signal;
       return new Response(body, { headers: declared ? { 'content-length': String(attachmentLimit + 65537) } : {} });
     });
-    await expect(downloadAttachment(attachment)).rejects.toThrow('附件过大');
+    await expect(downloadAttachment(attachment, { fetcher })).rejects.toThrow('附件过大');
     expect(signal?.aborted).toBe(true); expect(body.locked).toBe(false);
+  });
+  it('rejects non-HTTPS, loopback/private targets and redirects to private addresses', async () => {
+    await expect(downloadAttachment({ ...attachment, url: 'http://example.com/file' })).rejects.toThrow();
+    await expect(downloadAttachment({ ...attachment, url: 'https://127.0.0.1/file' })).rejects.toThrow(/不允许访问本机或私有网络地址/);
+    const redirectFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(null, { status: 302, headers: { location: 'https://127.0.0.1/secret' } }),
+    );
+    await expect(downloadAttachment(attachment, { fetcher: redirectFetch })).rejects.toThrow(/不允许访问本机或私有网络地址/);
   });
 
   it('enforces two downloads per connector and four across workspaces; a failure releases its slot', async () => {

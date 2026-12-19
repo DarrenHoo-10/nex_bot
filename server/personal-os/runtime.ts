@@ -15,6 +15,7 @@ import { checkPlanUpdate, planCoverage } from "./task-plans.ts";
 import { CARD_GUIDANCE } from "../../shared/task-asks.ts";
 import { ASK_SHOWN } from "./task-asks.ts";
 import { webFetch } from "./web-fetch.ts";
+import { assertPublicUrl } from "./net-guard.ts";
 import { isApprovalRememberDisabled, rememberApproval } from "./approval-rules.ts";
 import { SECRET_FIELD_TYPES, StreamMasker, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry, type MaskOptions, type SecretItemSummary } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
@@ -307,6 +308,8 @@ export class TaskRuntime {
   piExtensionPaths?: string[];
   /** Personal secret vault service for secret.* tools and web.fetch injection. */
   vault?: Vault;
+  /** Whether web.fetch may access loopback/private network destinations (default false: fail-closed). */
+  allowPrivateWebFetch = false;
   /** Identifies tasks originating from external channels (e.g. Feishu) where secret cards are blocked. */
   externalChannel?: (taskId: string) => "feishu" | "wecom" | undefined;
   isExternalTask(taskId: string) { return !!this.externalChannel?.(taskId); }
@@ -533,7 +536,7 @@ export class TaskRuntime {
     const cacheReceipt = receipt ? { at: Number(receipt.finished_at), tokens: Number(receipt.cache_read ?? 0) + Number(receipt.cache_write ?? 0) } : undefined;
     const taskInputIds = this.store.all("SELECT id FROM conversation_inputs WHERE task_id=?", taskId).map(input => String(input.id));
     const extensionPaths = discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
-    const config: WorkerConfig = { taskId, taskInputIds, cacheReceipt, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).batchWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...this.promptParts(taskId) };
+    const config: WorkerConfig = { taskId, taskInputIds, cacheReceipt, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).batchWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true } : {}), ...this.promptParts(taskId) };
     child.send({ type: "start", config });
     // The recall of the user's input runs while the worker starts; the first model request waits for it (at most a
     // few seconds) and every later request of the task carries the same block.
@@ -782,7 +785,7 @@ export class TaskRuntime {
     child.once("close", () => this.maintenanceClosed(run));
     // The key stays in Core: summaries are requested through Core, the worker never calls a model.
     const { systemPrompt, volatilePrompt } = plan;
-    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).batchWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], systemPrompt, volatilePrompt };
+    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).batchWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true } : {}), systemPrompt, volatilePrompt };
     child.send({ type: "start", config });
     this.changed();
   }
@@ -1156,6 +1159,9 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       await this.requireIdentity(worker);
       const task = this.assert(worker);
       if(this.store.get('SELECT task_id FROM task_model_selections WHERE task_id=?',task.id))this.store.taskModelConfig(String(task.id));
+      if (this.store.restrictPrivateNetwork) {
+        await assertPublicUrl(worker.model.endpoint, { allowHttp: false });
+      }
       const ownerChat = this.taskOrigin(worker.taskId) === "owner";
       if (this.store.get(`SELECT id FROM tool_calls WHERE task_id=? AND (status='awaiting_approval' OR
         (status='unknown' AND NOT (? AND ${deviceCallSql})))`, task.id, Number(ownerChat))) throw new Error("等待审批或处理不确定结果");
@@ -1724,14 +1730,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         return;
       }
       else if (call.tool_name === "web.fetch") {
+        const fetchOptions = { allowPrivateNetwork: this.allowPrivateWebFetch };
         const refs = secretRefsIn(args);
         if (refs.length > 0) {
           const vault = this.vault ?? new Vault(this.store, this.changed);
           const channel = this.externalChannel?.(String(call.task_id)) ?? "app";
           const resolved = vault.resolve(refs, `bot:${String(call.bot_id)}`, "fetch", channel, String(call.id));
-          result = await webFetch(args, worker.controller.signal, { material: resolved.material, mask: resolved.mask });
+          result = await webFetch(args, worker.controller.signal, { material: resolved.material, mask: resolved.mask }, fetchOptions);
         } else {
-          result = await webFetch(args, worker.controller.signal);
+          result = await webFetch(args, worker.controller.signal, undefined, fetchOptions);
         }
       }
       else if (String(call.tool_name).startsWith("job.") && this.jobExecutor) result = this.jobExecutor(call, args);

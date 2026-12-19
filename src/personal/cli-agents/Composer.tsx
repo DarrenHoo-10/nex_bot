@@ -6,7 +6,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
-import { cliErrorText, fetchSkills, reportDraft, uploadAttachment, type SendResult } from "./api";
+import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendResult, type SendRetry } from "./api";
+import { localCacheScope } from "../local-content-cache";
 import { isLaunchKey } from "./launch-key";
 import type { CliStream } from "./stream";
 import { desktop } from "../api";
@@ -121,8 +122,9 @@ function useDraftPresence(stream: CliStream | undefined, key: CliSessionKey, non
 
 // A send can finish while the composer is collapsed, unmounted, or switched to another session.
 // Keep its outcome keyed by session draft id in this renderer until that session can consume it.
-type FloatFailure = { message: string; text: string; extra: ComposerExtras; skill: string; notes?: Note[] };
+type FloatFailure = { retry?: SendRetry; message: string; text: string; extra: ComposerExtras; skill: string; notes?: Note[] };
 const floatFailures = new Map<string, FloatFailure>();
+const restoredRetries = new Map<string, SendRetry>();
 const floatPending = new Set<string>();
 const floatListeners = new Map<string, Set<(reload?: boolean) => void>>();
 
@@ -150,11 +152,13 @@ function mergeById<T extends { id: string }>(older: readonly T[], newer: readonl
   return out;
 }
 
-export function discardComposerDraft(id:string){ drafts.delete(id);floatFailures.delete(id);floatPending.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
+export function discardComposerDraft(id:string){ drafts.delete(id);restoredRetries.delete(id);floatFailures.delete(id);floatPending.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
 
 /** What was typed while a session was being started follows it to the session it became. */
 export function transferComposerDraft(from:string,to:string, keepSettings = false){
   if(from===to)return;
+  const retry = restoredRetries.get(from);
+  if (retry && !drafts.has(to) && !restoredRetries.has(to)) restoredRetries.set(to, retry);
   const draft=drafts.get(from);
   if(draft && !drafts.has(to))drafts.set(to,draft);
   const extra=getExtras(from), current=getExtras(to);
@@ -221,7 +225,7 @@ export interface ComposerProps {
   notes?:Note[];
   onNotes?(notes:Note[]):void;
   session: CliSessionView;
-  onSend(text: string, delivery?: "send"|"queue"|"steer"): Promise<unknown>;
+  onSend(text: string, delivery?: "send"|"queue"|"steer", retry?: SendRetry): Promise<unknown>;
   /** Present only in the Windows floating conversation. */
   onFloatSent?(): void;
   /** Only an existing session with native compaction support supplies this action. */
@@ -462,6 +466,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (!mounted.current || keyRef.current !== targetKey || syncedKeyRef.current !== targetKey) return;
     if (floatFailures.get(targetKey) !== failure) return;
     floatFailures.delete(targetKey);
+    if (failure.retry) restoredRetries.set(targetKey, failure.retry);
     setFailedDraft(undefined);
     const current = getExtras(targetKey);
     const currentSkill = skillRef.current;
@@ -529,6 +534,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const change = useCallback((value: string) => {
     const activeKey = keyRef.current;
     editVersion.current++;
+    restoredRetries.delete(activeKey);
     setText(value);
     if (value) drafts.set(activeKey, { text: value, editedAt: Date.now() });
     else drafts.delete(activeKey);
@@ -678,6 +684,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     // only a failure puts it back.
     const sendKey = key;
     const targetSessionKey = session.key;
+    const retry = restoredRetries.get(sendKey);
     const version = editVersion.current;
     const kept={text,files:extra.files,restored:extra.restored,pastes:extra.pastes,goal:extra.goal,skill,notes};
     floatPending.add(sendKey);
@@ -698,10 +705,14 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       const references = [...kept.restored.map(entry => entry.reference), ...uploadedRefs];
       const value=[body,...references].filter(Boolean).join("\n\n");
       if(utf8ByteLength(value)>MAX_SEND_TEXT)throw Error("消息和附件内容超过可发送长度");
+      // Retrying an unchanged draft keeps the original delivery even if the session is now busy.
+      restoredRetries.delete(sendKey);
       result = active&&review ? await review.run("queue",targetSessionKey,{text:value})
+        : retry && retry.text === value && retry.scope === localCacheScope() ? await onSend(value, retry.options.delivery, retry)
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {
       floatFailures.set(sendKey, {
+        ...(cause instanceof UncertainSendError && cause.retry ? { retry: cause.retry } : {}),
         message: cliErrorText(cause),
         text: kept.text,
         skill: kept.skill,

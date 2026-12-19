@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { CliOp, CliOpArgs, CliSessionRef, DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./bridge.ts";
+import { sealCliFile } from "../cli-oss.ts";
 import { FakeHc } from "./fake-hc.ts";
 import { codexReceipt } from "./codex-first-input.ts";
 import type { CommandRunner } from "./liveness.ts";
@@ -1892,7 +1893,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
@@ -2018,6 +2019,31 @@ describe("launch options, search and attachments", () => {
     // a second file of the same name gets its own path
     const again = await t.call("attach", { ref: `claude:${CID(1)}`, name: "图 1.png", data });
     expect(path.basename((again.result as { path: string }).path)).toMatch(/^[0-9a-f]{8}-图_1.png$/);
+  });
+
+  it("authenticates the direct download before writing a device attachment", async () => {
+    claudeTranscript(CID(1), "attach here");
+    const secret = Buffer.alloc(32, 5);
+    const data = Buffer.alloc(1024 * 1024 + 1, 9);
+    const encrypted = sealCliFile(data, secret);
+    const url = `https://fixture.oss-cn-beijing.aliyuncs.com/nexbot/attachments/v1/${"1".repeat(64)}/${CID(1)}.enc?OSSAccessKeyId=fixture&Expires=1999999999&Signature=test`;
+    const download = { url, fileKey: secret.toString("base64"), size: data.length, etag: '"v1"' };
+    const attachDir = path.join(root, "attachments");
+    const transport: typeof fetch = async (input, init) => {
+      expect(input).toBe(url);
+      expect(new Headers(init?.headers).get("authorization")).toBeNull();
+      return new Response(new Uint8Array(encrypted), { headers: { etag: download.etag } });
+    };
+    const t = setup({ attachDir, fetch: transport });
+    await t.start();
+    const ref = `claude:${CID(1)}` as const;
+    const invalid = { ...download, fileKey: Buffer.alloc(32, 4).toString("base64") };
+    expect(await t.call("attach", { ref, name: "file.bin", download: invalid })).toMatchObject({ ok: false });
+    expect(existsSync(attachDir)).toBe(false);
+    const result = await t.call("attach", { ref, name: "file.bin", download });
+    expect(result.ok).toBe(true);
+    expect(readFileSync((result.result as { path: string }).path).equals(data)).toBe(true);
+    expect(JSON.stringify(t.messages)).not.toContain(download.fileKey);
   });
 
   it("refuses an attachment for an unknown session or over 8 MiB", async () => {

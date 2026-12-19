@@ -12,6 +12,8 @@ import { createPersonalApp, type AppOptions } from "../index.ts";
 import { createWorkspaceService } from "../workspaces.ts";
 import { startFakeIdentity } from "../testing/fake-identity.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
+import { packListDeltas } from "./stream.ts";
+import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -647,5 +649,141 @@ describe("accounts", () => {
 
     // A token that belongs to nobody is refused by the primary.
     expect(await refused(service.origin, { cookie: "nobody" })).toBe(401);
+  });
+});
+
+describe("fixed-interval list batching", () => {
+  it("packs incremental list.delta envelopes within UTF-8 bytes and item limits without continues", () => {
+    expect(packListDeltas([], [])).toEqual([]);
+    const makeView = (id: string, title = "t"): CliSessionView => ({
+      key: `d1:claude:${id}` as CliSessionKey,
+      deviceId: "d1",
+      hidden: false,
+      online: true,
+      engine: "claude",
+      nativeId: id,
+      configDir: "/cfg",
+      cwd: "/proj",
+      title,
+      state: "idle",
+      lastActivityAt: 1000,
+    });
+    // Handoff replacement pair fits in a single frame without `continues`.
+    const pair = packListDeltas([makeView("next")], ["d1:claude:old" as CliSessionKey]);
+    expect(pair).toHaveLength(1);
+    expect("continues" in pair[0]!).toBe(false);
+    expect(pair[0]!.upserts.map((s) => s.nativeId)).toEqual(["next"]);
+    expect(pair[0]!.removes).toEqual(["d1:claude:old"]);
+
+    // Oversized batch splits into valid independent frames, never setting `continues`.
+    const bigTitle = "x".repeat(350_000);
+    const split = packListDeltas(
+      [makeView("a", bigTitle), makeView("b", bigTitle), makeView("c", bigTitle)],
+      ["d1:claude:gone" as CliSessionKey],
+      undefined,
+      true,
+    );
+    expect(split.length).toBeGreaterThan(1);
+    for (const frame of split) {
+      expect("continues" in frame).toBe(false);
+      expect(Buffer.byteLength(JSON.stringify(frame), "utf8")).toBeLessThanOrEqual(900_000);
+    }
+    expect(split.flatMap((f) => f.upserts.map((s) => s.nativeId))).toEqual(["a", "b", "c"]);
+    expect(split.flatMap((f) => f.removes)).toEqual(["d1:claude:gone"]);
+    expect(split.some((f) => f.summarySettingsChanged === true)).toBe(true);
+  });
+
+  it("coalesces background activity/context bursts into one window frame and supports listBatchMs=0", async () => {
+    const batched = await fixture({ ...TUNING, listBatchMs: 250 });
+    const device = await connectDevice(batched.origin, batched.call, undefined, "mac");
+    device.sessions([wire("a", { state: "running", lastActivityAt: 1000 }), wire("b", { state: "running", lastActivityAt: 1000 })], { full: true });
+    await until(() => batched.app.cliHub.list().sessions.length === 2, "initial sessions");
+
+    const browser = await connectBrowser(batched.origin, { cookie: OWNER });
+    browser.send({ type: "sub.list" });
+    await browser.find("list");
+    const beforeCount = browser.count("list.delta");
+
+    // Multiple background activity & context ticks inside one window collapse into a single list.delta.
+    device.sessions([wire("a", { state: "running", lastActivityAt: 2000, context: { used: 100, window: 1000 } })]);
+    device.sessions([wire("b", { state: "running", lastActivityAt: 2100, context: { used: 200, window: 1000 } })]);
+    device.sessions([wire("a", { state: "running", lastActivityAt: 2200, context: { used: 300, window: 1000 } })]);
+    await wait(60);
+    expect(browser.count("list.delta")).toBe(beforeCount);
+
+    const frame = await browser.find("list.delta", (m) => m.upserts.some((s: any) => s.nativeId === "a" && s.lastActivityAt === 2200));
+    expect(frame.upserts).toHaveLength(2);
+    expect(frame.upserts.find((s: any) => s.nativeId === "b")?.lastActivityAt).toBe(2100);
+    expect(browser.count("list.delta")).toBe(beforeCount + 1);
+
+    // listBatchMs=0 disables batching via AppOptions.cliAgents.
+    const immediate = await fixture({ ...TUNING, listBatchMs: 0 });
+    const dev0 = await connectDevice(immediate.origin, immediate.call, undefined, "mac0");
+    dev0.sessions([wire("x", { state: "running", lastActivityAt: 1000 })], { full: true });
+    await until(() => immediate.app.cliHub.list().sessions.length === 1, "initial x");
+    const br0 = await connectBrowser(immediate.origin, { cookie: OWNER });
+    br0.send({ type: "sub.list" });
+    await br0.find("list");
+    dev0.sessions([wire("x", { state: "running", lastActivityAt: 3000 })]);
+    const fast = await br0.find("list.delta", (m) => m.upserts[0]?.lastActivityAt === 3000);
+    expect(fast.upserts[0]?.nativeId).toBe("x");
+  });
+
+  it("flushes urgent changes targeted without dragging unrelated buffered updates, resolves upsert/remove conflicts, and flushes on sub.session", async () => {
+    const f = await fixture({ ...TUNING, listBatchMs: 350, attentionDebounceMs: 30 });
+    const device = await connectDevice(f.origin, f.call, undefined, "mac");
+    device.sessions([
+      wire("a", { state: "running", lastActivityAt: 1000 }),
+      wire("b", { state: "running", lastActivityAt: 1000 }),
+      wire("c", { state: "running", lastActivityAt: 1000 }),
+    ], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 3, "three sessions");
+
+    const browser = await connectBrowser(f.origin, { cookie: OWNER });
+    browser.send({ type: "sub.list" });
+    await browser.find("list");
+
+    // Non-urgent activity update on `a` stays buffered; urgent rename on `b` flushes only `b`.
+    device.sessions([wire("a", { state: "running", lastActivityAt: 2000 })]);
+    device.sessions([wire("b", { state: "running", title: "b-renamed", lastActivityAt: 2000 })]);
+    const urgentB = await browser.find("list.delta", (m) => m.upserts.some((s: any) => s.nativeId === "b" && s.title === "b-renamed"));
+    expect(urgentB.upserts.map((s: any) => s.nativeId)).toEqual(["b"]);
+
+    // Buffered activity on `c` cancelled by subsequent remove(c): never emits `c` in both upserts and removes.
+    device.sessions([wire("c", { state: "running", lastActivityAt: 2500 })]);
+    device.sessions([], { removes: ["claude:c"] });
+    const removedC = await browser.find("list.delta", (m) => m.removes.includes(`${device.id}:claude:c`));
+    expect(removedC.upserts.some((s: any) => s.nativeId === "c")).toBe(false);
+
+    // Subscribing to `a` mid-window immediately flushes buffered state for `a`.
+    browser.send({ type: "sub.session", key: `${device.id}:claude:a` });
+    const flushedA = await browser.find("list.delta", (m) => m.upserts.some((s: any) => s.nativeId === "a" && s.lastActivityAt === 2000));
+    expect(flushedA.upserts.map((s: any) => s.nativeId)).toEqual(["a"]);
+
+    // Re-subscribing to list cleanly resets batcher and replays pending requests (flat top-level cli.request wire format).
+    device.send({
+      type: "cli.request",
+      id: "req-1",
+      ref: "claude:a",
+      kind: "permission",
+      tool: "Bash",
+      summary: "ls",
+      expiresAt: Date.now() + 60_000,
+    });
+    await until(() => f.app.cliHub.requests(`${device.id}:claude:a`).length === 1, "request stored");
+    await browser.find("requests", (m) => m.key === `${device.id}:claude:a` && m.requests.some((r: any) => r.id === "req-1"));
+
+    const beforeResub = browser.msgs.length;
+    browser.send({ type: "sub.list" });
+    await until(
+      () => {
+        const afterResub = browser.msgs.slice(beforeResub);
+        const listIdx = afterResub.findIndex((m) => m.type === "list");
+        return listIdx >= 0 && afterResub.slice(listIdx + 1).some(
+          (m) => m.type === "requests" && m.key === `${device.id}:claude:a` && m.requests.some((r: any) => r.id === "req-1"),
+        );
+      },
+      "requests replayed after second list",
+    );
   });
 });

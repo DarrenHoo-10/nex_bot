@@ -323,6 +323,22 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/auth/poll").count, 1)
     }
 
+    @MainActor func testAppModelBrowserLoginBacksOffOnTransient429AndEnforcesHTTPSPrivacyURL() async throws {
+        let core = methodsCore(poll: { n in
+            n == 1 ? .json(["error": "请求太频繁，请稍后再试"], status: 429) : .json(AuthTests.session)
+        })
+        let model = appModel(core)
+        await model.start()
+        await model.loginWithBrowser(provider: "google") { _ in true }
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(core.recorded("/api/auth/poll").count, 2)
+        await model.logout()
+
+        XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: "https://self.example.com").absoluteString, "https://self.example.com/privacy.html")
+        XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: "http://127.0.0.1:8799"), CoreOrigin.defaultPrivacyPolicyURL)
+        XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: ""), CoreOrigin.defaultPrivacyPolicyURL)
+    }
+
     @MainActor func testAppModelAppleLoginAndCancel() async throws {
         let core = methodsCore()
         let model = appModel(core)
@@ -371,6 +387,28 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(answers.last?.json["password"] as? String, " secret ")
         XCTAssertEqual(try store.load()?.name, "Test iPhone"); XCTAssertNil(model.accountChoice); XCTAssertEqual(model.phase, .connected)
         await model.logout()
+    }
+
+    @MainActor func testAccountChoiceExitsWithCoreMessageOn409410And401() async throws {
+        for (status, serverMessage) in [
+            (409, "此邮箱已被其他账号使用"),
+            (410, "验证已失效，请重新登录"),
+            (401, "登录事务无效或已过期，请重新登录"),
+        ] {
+            let core = methodsCore(respond: { call in
+                call == 1 ? AuthTests.choice("phone") : .json(["error": serverMessage], status: status)
+            })
+            let store = InMemoryCredentialStore()
+            let model = appModel(core, store: store)
+            await model.start()
+            await model.sendSMSCode(phone: "13800138000")
+            await model.verifySMSCode("123456")
+            XCTAssertNotNil(model.accountChoice)
+            try await model.completeAccountChoice(.link(email: "old@example.com", password: "secret"))
+            XCTAssertNil(model.accountChoice)
+            XCTAssertEqual(model.phase, .loggedOut(error: serverMessage))
+            XCTAssertNil(try store.load())
+        }
     }
 
     @MainActor func testBrowserChoiceCanCancelAndNativeAppleCanRegister() async throws {
@@ -432,6 +470,12 @@ final class AuthTests: XCTestCase {
         core.handle { _ in .json([:], status: 404) }
         let unsupported = try await client.accountMethods()
         XCTAssertNil(unsupported)
+
+        core.handle { _ in
+            .json(["email": "", "phone": "138****8000", "google": true, "apple": false, "canBind": false, "available": ["apple"]])
+        }
+        let readOnly = try await client.accountMethods()
+        XCTAssertEqual(readOnly?.providers, [.phone, .google])
     }
 
     @MainActor func testDeleteAccountClearsTheLoginOrShowsCoreRefusal() async throws {

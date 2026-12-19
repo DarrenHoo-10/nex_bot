@@ -827,7 +827,7 @@ public struct CliForkResult: Sendable, Hashable, Decodable {
     public var conversationId: String
 }
 
-public struct CliLaunchEcho: Sendable {
+public struct CliLaunchEcho: Sendable, Equatable {
     public let text: String
     public var localImages: [CliImageUpload] = []
     public var nativeQueued = false

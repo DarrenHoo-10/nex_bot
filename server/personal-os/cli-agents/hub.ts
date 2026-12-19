@@ -5,6 +5,7 @@ import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
 import { saveTurns } from "./timeline.ts";
+import type { CliOssDownload } from "../../../shared/cli-oss.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
 // Agent mode hub: what Core knows about terminal coding-agent sessions on the
 // user's devices. Devices push session rows and transcript items over the DCP
@@ -284,6 +285,7 @@ export interface WorkbenchSink {
   autoSendingKeys(keys: readonly string[]): Set<string>;
   list?(): CliWorkbenchSessionView[];
   foldedSessionKeys?(): Set<string>;
+  deletedKeys?(): CliSessionKey[];
   hasOlderSegments?(key: string): boolean;
   initialNextBefore?(key: string, page: { items: readonly CliItem[]; more?: boolean; view?: "conversation" | "detail" }): string | undefined;
   decorateInitialPage?(key: string, page: { items: CliItem[]; more?: boolean; view?: "conversation" | "detail" }): { items: CliItem[]; more: boolean; nextBefore?: string } | null;
@@ -1122,8 +1124,15 @@ export class CliAgentHub {
       const existing = new Map<string, Row>();
       for (const row of this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId)) existing.set(String(row.key), row);
       const seen = new Set<string>();
+      let deleted: Set<CliSessionKey> | undefined;
       for (const wire of message.upserts) {
         const key = cliKey(deviceId, cliRef(wire.engine, wire.nativeId));
+        // A scan that began before deletion can finish after the device reply.
+        // Only consult tombstones when a previously absent key is announced.
+        if (!existing.has(key)) {
+          deleted ??= new Set(this.workbench?.deletedKeys?.());
+          if (deleted.has(key)) continue;
+        }
         seen.add(key);
         const unknown = wire.writerUnknown === true;
         const unknownChanged = unknown !== this.writerUnknown.has(key);
@@ -2076,21 +2085,42 @@ export class CliAgentHub {
     return out;
   }
 
-  /** Injects once-per-new-session automatic memory context on the first plain user send (both hub.send and workbench.submit),
-   *  skipping slash commands and team envelopes, serializing per session, verifying connection/session generation across await,
-   *  and respecting the MAX_SEND_TEXT UTF-8 byte budget. */
-  private async prepareFirstTurnArgs<K extends CliOp>(
+  /** Desktop presence disappears when the App closes a conversation. Its profile still
+   * identifies stopped desktop history; the CLI and additional accounts have their own roots. */
+  private isAgyDesktopTakeover(actor: string, key: string, op: "continue" | "send"): boolean {
+    if (!isHumanSendActor(actor) || this.sendVia.has(key)) return false;
+    const row = this.sessionRow(key);
+    if (row?.engine !== "agy") return false;
+    if (row.live_in === "desktop") return true;
+    // Without a live writer, AGY's sendOutside can resume only when presence is unknown.
+    if (op === "send" && !this.writerUnknown.has(key)) return false;
+    return row.state === "stopped" && /(?:^|[\\/])\.gemini[\\/]antigravity[\\/]?$/i.test(String(row.config_dir));
+  }
+
+  /** Both direct sends and workbench dispatches pass here before committing the send. */
+  private async prepareSendArgs<K extends CliOp>(
+    actor: string,
     deviceId: string,
     sessionKey: string | null,
     op: K,
     args: unknown,
   ): Promise<{ args: unknown; consumedFreshKey?: string }> {
-    if (op !== "send" || !sessionKey || !this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) {
-      return { args };
-    }
+    if (op !== "send" || !sessionKey) return { args };
     if (!args || typeof args !== "object") return { args };
     const rec = args as Record<string, unknown>;
     if (rec.regenerateFrom !== undefined || typeof rec.text !== "string") return { args };
+    // Sending directly to an idle App session normally resumes it on the device
+    // with empty settings. Use the normal acknowledged continue so the very first
+    // tool call and the permission picker both see the takeover policy.
+    if (typeof rec.ref === "string" && rec.ref.startsWith("agy:") && this.isAgyDesktopTakeover(actor, sessionKey, "send")) {
+      const send = parseCliOpArgs("send", args);
+      if (!send || cliKey(deviceId, send.ref) !== sessionKey) throw new CliOpError("invalid");
+      const link = this.linkGens.get(deviceId);
+      const continued = await this.continueSession(actor, sessionKey);
+      if (continued.key !== sessionKey || this.linkGens.get(deviceId) !== link) throw new CliOpError("stopped");
+    }
+    // Inject automatic memory context only on the first plain user send of a new session.
+    if (!this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
     const origText = rec.text;
     const trimmedStart = origText.trimStart();
     // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
@@ -2160,7 +2190,7 @@ export class CliAgentHub {
    * operation is sent once: a timeout or a dropped link ends as `unknown` and
    * is never retried, so a retry can only be the user's decision. */
   async op<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<CliOpResult[K]> {
-    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const prepared = await this.prepareSendArgs(actor, deviceId, sessionKey, op, args);
     const result = await this.beginOp(actor, deviceId, sessionKey, op, prepared.args).promise;
     if (prepared.consumedFreshKey) this.freshAutoContextKeys.delete(prepared.consumedFreshKey);
     return result;
@@ -2170,7 +2200,7 @@ export class CliAgentHub {
    * that records dispatches (the outbox) can reconcile an uncertain outcome
    * against the op row. */
   async opTracked<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown, onOpId?: (opId: string) => void): Promise<{ opId: string; result: CliOpResult[K] }> {
-    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const prepared = await this.prepareSendArgs(actor, deviceId, sessionKey, op, args);
     const begun = this.beginOp(actor, deviceId, sessionKey, op, prepared.args, onOpId);
     try {
       const result = await begun.promise;
@@ -2215,7 +2245,11 @@ export class CliAgentHub {
         : send?.ref.startsWith("codex:") && !send.regenerateFrom ? this.codexInputKeys : this.busyKeys;
     }
     const opId = id();
-    const timeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
+    const configuredTimeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
+    // The first executors with harness management reject upgrades over 120 s before dispatch.
+    const timeout = op === "harness_upgrade" && !this.hasFeature(deviceId, "harnessUpgrade5m")
+      ? Math.min(configuredTimeout, CLI_LIMITS.deadlineMs)
+      : configuredTimeout;
     if (mutating) {
       // Message text stays out of the record: the transcript is the place for it.
       const recorded = op === "compact" ? { ref: (parsed as CliOpArgs["compact"]).ref }
@@ -2565,11 +2599,15 @@ export class CliAgentHub {
   }
 
   /** Puts a file on the session's computer for the CLI to read; the answer is its absolute path there. */
-  async attach(actor: string, key: string, name: string, bytes: Uint8Array): Promise<{ path: string }> {
+  async attach(actor: string, key: string, name: string, bytes: Uint8Array | CliOssDownload): Promise<{ path: string }> {
     const parsed = this.requireKey(key);
-    if (bytes.length > CLI_ATTACH_MAX_BYTES) throw new CliOpError("too_large", "附件不能超过 8 MB");
+    if ((bytes instanceof Uint8Array ? bytes.length : bytes.size) > CLI_ATTACH_MAX_BYTES) throw new CliOpError("too_large", "附件不能超过 8 MB");
     const caps = this.caps.get(parsed.deviceId);
     if (caps && !hasCliFeature(caps, "attach")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    if (!(bytes instanceof Uint8Array)) {
+      this.requireFeature(parsed.deviceId, "ossAttach");
+      return this.op(actor, parsed.deviceId, key, "attach", { ref: parsed.ref, name, download: bytes });
+    }
     return this.op(actor, parsed.deviceId, key, "attach", { ref: parsed.ref, name, data: Buffer.from(bytes).toString("base64") });
   }
 
@@ -2608,8 +2646,10 @@ export class CliAgentHub {
     }
     const parsed = this.requireKey(key);
     if (accountId !== undefined) this.requireFeature(parsed.deviceId, "accounts");
-    const remembered = launch.permissions ?? this.sessionPermissions.get(key);
-    const effectiveLaunch: CliLaunchOptions = remembered !== undefined ? { ...launch, permissions: remembered } : launch;
+    const takeover = parsed.engine === "agy" && this.isAgyDesktopTakeover(actor, key, "continue");
+    if (takeover && !this.supportsPermission(parsed.deviceId, "full")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    const permissions = takeover ? "full" : launch.permissions ?? this.sessionPermissions.get(key);
+    const effectiveLaunch: CliLaunchOptions = permissions !== undefined ? { ...launch, permissions } : launch;
     const options = this.launchOptions(parsed.deviceId, effectiveLaunch);
     const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...(accountId ? { accountId } : {}), ...options });
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };
@@ -3059,7 +3099,7 @@ export class CliAgentHub {
     this.refreshSummary();
   }
 
-  list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
+  private logicalDirectorySessions(): CliSessionView[] {
     const rows = this.store.all(
       `SELECT * FROM cli_agent_sessions
        WHERE key NOT IN (
@@ -3073,14 +3113,18 @@ export class CliAgentHub {
        ORDER BY last_activity_at DESC,key LIMIT ?`,
       CLI_LIMITS.listSessions,
     );
-    const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
     const heldBuffered = new Set<string>();
     for (const h of this.heldStarts.values()) {
       for (const k of h.buffered.keys()) heldBuffered.add(k);
     }
+    return rows.filter((row) => !heldBuffered.has(String(row.key))).map((row) => this.view(row));
+  }
+
+  list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
+    const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
     return {
       devices: this.listDevices(allDeviceRows),
-      sessions: rows.filter((row) => !heldBuffered.has(String(row.key))).map((row) => this.view(row)),
+      sessions: this.logicalDirectorySessions(),
     };
   }
 
@@ -3088,6 +3132,11 @@ export class CliAgentHub {
   visibleSessions(): CliSessionView[] {
     const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE hidden=0 ORDER BY last_activity_at DESC,key LIMIT ?", CLI_LIMITS.listSessions);
     return rows.map((row) => this.view(row)).filter((session) => !session.archived);
+  }
+
+  /** Non-hidden, non-archived sessions within the exact same truncated logical directory scope as `list()`. */
+  directoryVisibleSessions(): CliSessionView[] {
+    return this.logicalDirectorySessions().filter((session) => !session.hidden && !session.archived);
   }
 
   /** Whether any client is currently subscribed to live updates for `key`. */

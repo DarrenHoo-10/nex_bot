@@ -3,7 +3,7 @@ import { OssAttachmentObjects } from './attachment-objects.ts';
 import { gmailFromEnvironment } from './gmail-provider.ts';
 import { githubFromEnvironment } from './github-provider.ts';
 import { OssReleaseMirror } from './client-updates.ts';
-import { retrievalDefaultsFromEnvironment } from './retrieval-config.ts';
+import { retrievalDefaultsFromEnvironment } from './retrieval-env.ts';
 import { randomBytes } from "node:crypto";
 import { openSync, closeSync, readFileSync, writeFileSync, mkdirSync, existsSync, lstatSync, unlinkSync, realpathSync } from "node:fs";
 import path from "node:path";

@@ -1,11 +1,11 @@
 import { CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, normalizeCliTaskItem, parseCliDeviceView, parseCliItems, parseCliSessionView, type CliDeviceView, type CliItem, type CliSessionKey, type CliSessionView, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
-import { localCacheScope, queueLocalCache, readLocalCache, removeLocalCache, removeLocalCachePrefix, setProtectedSessions } from "../local-content-cache";
+import { flushLocalCache, localCacheScope, queueLocalCache, readLocalCache, removeLocalCache, removeLocalCachePrefix, setProtectedSessions } from "../local-content-cache";
 import { parseConversationItems } from "./api";
 import type { CliStream } from "./stream";
 import { sameCliItem, type TranscriptSyncState } from "./transcript";
 
 export const HOT_SESSION_LIMIT = 20;
-const DIRECTORY_CACHE_KEY = "cli-dir";
+export const DIRECTORY_CACHE_KEY = "cli-dir";
 const PREFETCH_TIMEOUT_MS = 4000;
 
 type Settings = { translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
@@ -81,8 +81,10 @@ export function forgetTranscript(stream: CliStream, key: CliSessionKey) {
 export function dropMissingTranscripts(stream: CliStream, sessions: readonly { key: CliSessionKey }[]) {
   const keys = new Set(recent.get(stream)?.keys());
   details.get(stream)?.forEach(page => keys.add(page.key));
+  if (!keys.size) return;
+  const present = new Set(sessions.map(session => session.key));
   for (const key of keys) {
-    if (!sessions.some(session => session.key === key)) forgetTranscript(stream, key);
+    if (!present.has(key)) forgetTranscript(stream, key);
   }
 }
 
@@ -150,6 +152,19 @@ export async function readDirectory(scope: string): Promise<StoredDirectory | un
 export function persistDirectory(scope: string | undefined, devices: readonly CliDeviceView[], sessions: readonly CliSessionView[]) {
   if (!scope || scope !== localCacheScope()) return;
   queueLocalCache(scope, DIRECTORY_CACHE_KEY, { devices: [...devices], sessions: [...sessions], savedAt: Date.now() });
+}
+
+/** Best-effort immediate handoff of the cached directory snapshot when hiding/leaving the page. */
+export function flushDirectoryCache(scope: string | undefined, devices: readonly CliDeviceView[], sessions: readonly CliSessionView[]) {
+  if (!scope || scope !== localCacheScope()) return;
+  queueLocalCache(scope, DIRECTORY_CACHE_KEY, { devices: [...devices], sessions: [...sessions], savedAt: Date.now() });
+  flushLocalCache(scope, DIRECTORY_CACHE_KEY);
+}
+
+/** Promotes any already-queued directory snapshot still waiting in the idle write queue for `scope`. */
+export function flushQueuedDirectoryCache(scope: string | undefined) {
+  if (!scope || scope !== localCacheScope()) return;
+  flushLocalCache(scope, DIRECTORY_CACHE_KEY);
 }
 
 function isPersistableItem(item: CliItem): boolean {

@@ -748,6 +748,23 @@ describe("queue delivery", () => {
 });
 
 describe("idempotency and races", () => {
+  it("reads a lost receipt by both IDs without exposing the message or dispatching again", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "read-receipt");
+    const key = await sessionOn(f, device, "receipt", "idle");
+    const input = { key, text: "private message", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() };
+    const sent = await f.call("cli-agents/send", input);
+    const receipt = (requestId: string, clientMessageId: string) => f.get("cli-agents/send-receipt?" + new URLSearchParams({ key, requestId, clientMessageId }));
+    const found = await receipt(input.requestId, input.clientMessageId);
+    expect(found.status).toBe(200);
+    expect(found.data.messageId).toBe(sent.data.messageId);
+    expect(JSON.stringify(found.data)).not.toContain(input.text);
+    expect((await receipt(ids.request(), input.clientMessageId)).status).toBe(404);
+    expect((await receipt(input.requestId, ids.client())).status).toBe(404);
+    expect((await f.call("cli-agents/send", input)).data.messageId).toBe(sent.data.messageId);
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
   it("reuses the queued entry if the device reports the turn ended during steering", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "late-guide");

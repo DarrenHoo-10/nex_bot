@@ -27,6 +27,8 @@ let store: Promise<IDBDatabase | undefined> | undefined;
 let active: string | undefined;
 let generation = 0;
 let scheduled: ScheduledHandle | undefined;
+let urgentFlushGen: number | undefined;
+let urgentPriorityFullKey: string | undefined;
 let evictTimer: ReturnType<typeof setTimeout> | undefined;
 let writing = false;
 let queue: Write[] = [];
@@ -224,6 +226,10 @@ function runScheduled(expectedGen: number) {
     cleanup = false;
     // Keep invalidation flushes urgent; defer regular queued writes to the next idle turn.
     const write = purge ? undefined : queue.shift();
+    if (write && urgentFlushGen === expectedGen && urgentPriorityFullKey === write.key) {
+      urgentFlushGen = undefined;
+      urgentPriorityFullKey = undefined;
+    }
     if (write && isAgentFullKey(write.key)) {
       if (!needsEvict) {
         needsEvict = true;
@@ -279,12 +285,22 @@ function runScheduled(expectedGen: number) {
 function schedule() {
   if (writing || (!cleanup && !queue.length && !pendingTouches.size && !evictRequested)) return;
   const expectedGen = generation;
-  if (cleanup) {
-    if (scheduled?.kind === "urgent") return;
-    cancelScheduled();
-    scheduled = { kind: "urgent" };
-    queueMicrotask(() => runScheduled(expectedGen));
-    return;
+  if (cleanup || urgentFlushGen === expectedGen) {
+    if (urgentFlushGen === expectedGen) {
+      if (urgentPriorityFullKey && !queue.some((item) => item.key === urgentPriorityFullKey)) {
+        urgentFlushGen = undefined;
+        urgentPriorityFullKey = undefined;
+      } else if (!urgentPriorityFullKey && !queue.length && !pendingTouches.size) {
+        urgentFlushGen = undefined;
+      }
+    }
+    if (cleanup || urgentFlushGen === expectedGen) {
+      if (scheduled?.kind === "urgent") return;
+      cancelScheduled();
+      scheduled = { kind: "urgent" };
+      queueMicrotask(() => runScheduled(expectedGen));
+      return;
+    }
   }
   if (scheduled !== undefined) return;
   // Normal writes run during browser idle time and never participate in the login or fetch promise.
@@ -303,6 +319,8 @@ function schedule() {
 
 function resetScope(nextScope: string | undefined, removeStoredScope: boolean) {
   generation++;
+  urgentFlushGen = undefined;
+  urgentPriorityFullKey = undefined;
   cancelScheduled();
   clearEvictTimer();
   active = nextScope;
@@ -394,6 +412,32 @@ export function queueLocalCache(scope: string | undefined, key: string, value: u
   const fullKey = JSON.stringify([scope, key]);
   queue = [...queue.filter((item) => item.key !== fullKey), { scope, key: fullKey, value }].slice(-maxQueued);
   schedule();
+}
+
+/** Best-effort prompt handoff to IndexedDB (e.g. on pagehide/visibilitychange).
+ * Promotes `priorityKey` to the front of `queue` and drains urgently within the captured scope generation. */
+export function flushLocalCache(scope: string | undefined, priorityKey?: string) {
+  if (!scope || scope !== active) return;
+  const expectedGen = generation;
+  let priorityFullKey: string | undefined;
+  if (priorityKey) {
+    priorityFullKey = JSON.stringify([scope, priorityKey]);
+    const idx = queue.findIndex((item) => item.key === priorityFullKey);
+    if (idx > 0) {
+      const [entry] = queue.splice(idx, 1);
+      if (entry) queue.unshift(entry);
+    }
+    if (idx < 0) return;
+  } else if (!queue.length && !pendingTouches.size) {
+    return;
+  }
+  urgentFlushGen = expectedGen;
+  urgentPriorityFullKey = priorityFullKey;
+  if (writing) return;
+  if (scheduled?.kind === "urgent") return;
+  cancelScheduled();
+  scheduled = { kind: "urgent" };
+  queueMicrotask(() => runScheduled(expectedGen));
 }
 
 export function removeLocalCache(scope: string | undefined, key: string) {

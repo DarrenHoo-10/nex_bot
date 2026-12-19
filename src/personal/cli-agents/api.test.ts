@@ -3,8 +3,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as previewEncoder from "./image-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, readLocalCache, sentPreview } from "../local-content-cache";
-import { CLI_ERROR_TEXT, CLI_TRANSLATION_POLICY_VERSION } from "../../../shared/cli-agents";
-import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchItems, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
+import { CLI_ERROR_TEXT, CLI_OP_TIMEOUT_MS, CLI_TRANSLATION_POLICY_VERSION } from "../../../shared/cli-agents";
+import { CliApiError, cliErrorText, cliRequestTimeoutMs, continueSession, fetchBranches, fetchItems, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, translateReply, uploadAttachment } from "./api";
 
 const reply = (status: number, body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
 
@@ -124,7 +124,7 @@ describe("search, launch options and attachments", () => {
     await fetchTurnDetails(key, "anchor:1", 7, "t/2", signal);
     const [path, init] = mock.mock.calls[0];
     expect(Object.fromEntries(new URL(path, "https://local").searchParams)).toEqual({ key, view: "detail", turnId: "anchor:1", epoch: "7", before: "t/2" });
-    expect(init?.signal).toBe(signal);
+    expect(init?.signal?.aborted).toBe(false);
     for (const other of [{}, { view: "detail", epoch: 6 }, { view: "detail", epoch: 7, turnId: "other" }]) {
       capture({ items: [], ...other });
       await expect(fetchTurnDetails(key, "anchor:1", 7, undefined, signal)).rejects.toBeInstanceOf(CliApiError);
@@ -137,7 +137,7 @@ describe("search, launch options and attachments", () => {
     expect(await searchSessions("部署 main", controller.signal)).toEqual([{ key, snippet: "…部署 main…" }]);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe(`/api/cli-agents/search?q=${encodeURIComponent("部署 main")}`);
-    expect(init?.signal).toBe(controller.signal);
+    expect(init?.signal?.aborted).toBe(false);
     capture({});
     await expect(searchSessions("x")).rejects.toBeInstanceOf(CliApiError);
   });
@@ -179,9 +179,60 @@ describe("search, launch options and attachments", () => {
     expect(await fetchBranches("dev", "/w/app", controller.signal)).toEqual({ git: true, current: "main", dirty: true, branches: ["main", "dev"] });
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe(`/api/cli-agents/branches?deviceId=dev&cwd=${encodeURIComponent("/w/app")}`);
-    expect(init?.signal).toBe(controller.signal);
+    expect(init?.signal?.aborted).toBe(false);
     capture({ git: "yes" });
     await expect(fetchBranches("dev", "/w/app")).rejects.toBeInstanceOf(CliApiError);
+  });
+
+  it("uploads a 1 MiB file inline and sends only metadata to Core for a larger file", async () => {
+    const limit = 1024 * 1024;
+    const objectKey = `nexbot/attachments/v1/${"a".repeat(64)}/12345678-0000-4000-8000-000000000001.enc`;
+    const bucket = "https://fixture.oss-cn-beijing.aliyuncs.com";
+    const objectUrl = bucket + "/" + objectKey;
+    const fileKey = btoa("a".repeat(32));
+    const mock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith("/uploads/prepare")) return Response.json({
+        mode: "oss", objectUrl, fileKey, ticket: "opaque", fields: { key: objectKey, policy: "signed" },
+      });
+      if (url === bucket + "/") return new Response(null, { status: 204 });
+      return Response.json({ path: "/tmp/report.bin" });
+    });
+    vi.stubGlobal("fetch", mock);
+    const small = new File([new Uint8Array(limit)], "small.bin");
+    await uploadAttachment(key, small);
+    expect(mock).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("/attach?"), expect.objectContaining({ body: small }));
+    mock.mockClear();
+    const bytes = new Uint8Array(limit + 1).fill(42);
+    const file = new File([bytes], "report.bin");
+    expect(await uploadAttachment(key, file)).toEqual({ path: "/tmp/report.bin" });
+    const calls = mock.mock.calls as unknown as [string, RequestInit][];
+    expect(calls.map(([url]) => url)).toEqual(["/api/cli-agents/uploads/prepare", bucket + "/", "/api/cli-agents/uploads/complete"]);
+    expect(JSON.parse(String(calls[0][1].body))).toEqual({ key, kind: "attach", name: file.name, size: file.size });
+    expect(JSON.parse(String(calls[2][1].body))).toEqual({ key, ticket: "opaque", objectUrl });
+    const upload = calls[1][1];
+    expect(upload.credentials).toBe("omit");
+    expect(upload.headers).toBeUndefined();
+    const form = upload.body as FormData;
+    expect([...form.keys()].at(-1)).toBe("file");
+    expect(form.has("ticket") || form.has("fileKey")).toBe(false);
+    const encrypted = new Uint8Array(await (form.get("file") as Blob).arrayBuffer());
+    expect(encrypted.length).toBe(bytes.length + 56);
+    const aes = await crypto.subtle.importKey("raw", new TextEncoder().encode("a".repeat(32)), "AES-GCM", false, ["decrypt"]);
+    for (const record of [encrypted.slice(0, 4124), encrypted.slice(4124)]) {
+      const decoded = await crypto.subtle.decrypt({ name: "AES-GCM", iv: record.slice(0, 12) }, aes, record.slice(12));
+      expect(new Uint8Array(decoded).every(value => value === 42)).toBe(true);
+    }
+  });
+
+  it("uses the original upload if Core has no OSS and never retries a failed direct upload through Core", async () => {
+    const file = new File([new Uint8Array(1024 * 1024 + 1)], "report.bin");
+    const mock = vi.fn().mockResolvedValueOnce(Response.json({ mode: "core" })).mockResolvedValueOnce(Response.json({ path: "/tmp/report.bin" }));
+    vi.stubGlobal("fetch", mock);
+    expect(await uploadAttachment(key, file)).toEqual({ path: "/tmp/report.bin" });
+    expect(mock.mock.calls[1][1].body).toBe(file);
+    mock.mockClear().mockResolvedValueOnce(Response.json({ mode: "oss", objectUrl: "https://other.invalid/file" }));
+    await expect(uploadAttachment(key, file)).rejects.toThrow("附件上传地址无效");
+    expect(mock).toHaveBeenCalledTimes(1);
   });
 
   it("uploads images to the Core media endpoint and receives a private path", async () => {
@@ -228,5 +279,129 @@ describe("search, launch options and attachments", () => {
     reply(400, { error: "电脑端版本过旧，升级后可用", code: "invalid" });
     const outdated = await uploadAttachment(key, new File(["x"], "a.txt")).catch((cause: unknown) => cause);
     expect(cliErrorText(outdated)).toBe("电脑端版本过旧，升级后可用");
+  });
+});
+
+describe("request timeouts", () => {
+  const key = "dev:claude:abc";
+
+  it("assigns route-appropriate timeout ceilings matching Core op budgets", () => {
+    expect(cliRequestTimeoutMs("/harnesses/upgrade")).toBe(330_000);
+    expect(cliRequestTimeoutMs("/harnesses/upgrade")).toBeGreaterThan(CLI_OP_TIMEOUT_MS.harness_upgrade + 1000);
+    expect(cliRequestTimeoutMs("/send")).toBeGreaterThan(CLI_OP_TIMEOUT_MS.start + CLI_OP_TIMEOUT_MS.send + CLI_OP_TIMEOUT_MS.stop_session + 3000);
+    expect(cliRequestTimeoutMs("/models?engine=agy")).toBeGreaterThan(CLI_OP_TIMEOUT_MS.models + 1000);
+    expect(cliRequestTimeoutMs("/accounts/probe")).toBeGreaterThan(CLI_OP_TIMEOUT_MS.account_probe + 1000);
+    expect(cliRequestTimeoutMs("/regenerate")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/steer-waiting")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/queue/steer")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/start")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/translate")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/continue")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/interrupt")).toBe(25_000);
+    expect(cliRequestTimeoutMs("/attach?key=a&name=b")).toBe(120_000);
+    expect(cliRequestTimeoutMs("/images?key=a&name=b")).toBe(120_000);
+    expect(cliRequestTimeoutMs("/queue?key=a")).toBe(15_000);
+    expect(cliRequestTimeoutMs("/notes")).toBe(30_000);
+  });
+
+  it("bounds a hung send and a hung receipt lookup without retrying the write", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      })));
+      const pending = sendMessage(key, "hi", { delivery: "queue", clientMessageId: "c1", requestId: "r1" });
+      const settled = pending.catch((cause: unknown) => cause);
+      await vi.advanceTimersByTimeAsync(cliRequestTimeoutMs("/send") + cliRequestTimeoutMs("/send-receipt"));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("/send-receipt?"), expect.not.objectContaining({ method: "POST" }));
+      const error = await settled;
+      expect(error).toBeInstanceOf(CliApiError);
+      expect(error).toMatchObject({ status: 408, code: "unknown", retry: { key, text: "hi", options: { clientMessageId: "c1", requestId: "r1", delivery: "queue" } } });
+      expect(cliErrorText(error)).toBe("发送结果待确认");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers an accepted message from the outbox after losing the POST response", async () => {
+    const mock = vi.fn().mockResolvedValueOnce(new Response(null, { status: 504 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ messageId: "m1", status: "confirmed", queued: false, version: 3 })));
+    vi.stubGlobal("fetch", mock);
+    const result = await sendMessage(key, "once", { delivery: "send", clientMessageId: "c1", requestId: "r1" });
+    expect(result).toMatchObject({ status: "confirmed", messageId: "m1" });
+    expect(mock).toHaveBeenCalledTimes(2);
+    const [url, init] = mock.mock.calls[1];
+    expect(init.body).toBeUndefined();
+    expect(Object.fromEntries(new URL(url, "https://local").searchParams)).toEqual({ key, requestId: "r1", clientMessageId: "c1" });
+  });
+
+  it("bounds signal-owned GETs and preserves manual cancellation even when fetch ignores abort", async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>(() => {}));
+      vi.stubGlobal("fetch", mock);
+      const owner = new AbortController();
+      const hung = searchSessions("text", owner.signal).catch(error => error);
+      await vi.advanceTimersByTimeAsync(cliRequestTimeoutMs("/search"));
+      expect(await hung).toMatchObject({ status: 408 });
+      expect(mock.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(owner.signal.aborted).toBe(false);
+      const stopped = searchSessions("text", owner.signal).catch(error => error);
+      owner.abort();
+      expect(await stopped).toBe(owner.signal.reason);
+      expect(mock.mock.calls[1][1]?.signal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("also aborts when headers arrive but the response body stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => ({
+        ok: true,
+        status: 200,
+        text: () => new Promise<string>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        }),
+      }) as unknown as Response));
+      const pending = startSession("dev", "claude", "/w");
+      const settled = pending.catch((cause: unknown) => cause);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const error = await settled;
+      expect(error).toBeInstanceOf(CliApiError);
+      expect(error).toMatchObject({ status: 408 });
+      expect(cliErrorText(error)).toBe("服务响应超时，请稍后重试");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves caller AbortError on POST requests while still bounding stalled translations", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new DOMException("aborted", "AbortError"));
+          return;
+        }
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      })));
+      const caller = new AbortController();
+      const cancelled = translateReply(key, "item-1", "Hello world", caller.signal, { manual: true }).catch((cause: unknown) => cause);
+      caller.abort();
+      const abortErr = await cancelled;
+      expect(abortErr).not.toBeInstanceOf(CliApiError);
+      expect((abortErr as Error).name).toBe("AbortError");
+
+      const slowCaller = new AbortController();
+      const timedOut = translateReply(key, "item-2", "Hello world", slowCaller.signal, { manual: true }).catch((cause: unknown) => cause);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const timeoutErr = await timedOut;
+      expect(timeoutErr).toBeInstanceOf(CliApiError);
+      expect(timeoutErr).toMatchObject({ status: 408 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

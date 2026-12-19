@@ -1,6 +1,6 @@
 import { Check, Mail, ShieldCheck, Smartphone, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { userErrorText } from "../lib/http-errors";
+import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api, desktop } from "./api";
 import { openAuthorization, PROVIDER_NAMES, ProviderMark, reserveAuthTab, type LinkProvider } from "./LoginMethods";
 
@@ -14,6 +14,11 @@ type Verification = Ticket & (
 );
 const providers: LinkProvider[] = ["phone", "google", "apple"];
 const expired = "验证已过期，请重新绑定";
+
+function serverErrorText(error: unknown, status: number | undefined, fallback: string): string {
+  const text = userErrorText(error, "");
+  return !text || (status !== undefined && text === httpErrorText(status)) ? fallback : text;
+}
 
 export function AccountMethods() {
   const [methods, setMethods] = useState<Methods>();
@@ -30,7 +35,7 @@ export function AccountMethods() {
     return () => { active = false; };
   }, [revision]);
   if (!methods) return null;
-  const visible = providers.filter(key => methods[key] || methods.available.includes(key));
+  const visible = providers.filter(key => Boolean(methods[key]) || (methods.canBind && methods.available.includes(key)));
   if (!methods.email && !visible.length) return null;
   const bound = <span className="method-bound"><Check size={16} aria-hidden="true"/>已绑定</span>;
   return <section className="preferences-section account-methods" aria-label="登录方式">
@@ -71,12 +76,14 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
   function restart(message = "") {
     closeTab(); setVerification(undefined); setConflict(false); setError(message);
   }
-  function fail(e: unknown, fallback: string) {
+  function fail(e: unknown, fallback: string): string {
     const status = (e as { status?: number }).status;
-    if (status === 409) { restart(); setConflict(true); }
-    else if (status === 410) restart(userErrorText(e, expired));
-    else if (status === 400) setError(fallback);
-    else setError(userErrorText(e, "绑定未完成，请重试"));
+    if (status === 409) { restart(); setConflict(true); return ""; }
+    if (status === 410) { const message = serverErrorText(e, status, expired); restart(message); return message; }
+    if (status === 400) { const message = serverErrorText(e, status, fallback); setError(message); return message; }
+    const message = userErrorText(e, "绑定未完成，请重试");
+    setError(message);
+    return message;
   }
 
   useEffect(() => {
@@ -99,7 +106,9 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
           const result = await api<{ status: "pending" } | { status: "ready"; label: string }>("account/link/poll", { ticket });
           if (stopped) return;
           if (result.status === "ready") {
-            closeTab(); setError(""); setVerification({ step: "ready", ticket, expiresAt, label: result.label }); return;
+            closeTab(); setError(""); setVerification({ step: "ready", ticket, expiresAt, label: result.label });
+            void desktop?.focusWindow?.().catch(() => {});
+            return;
           }
         } catch (e) {
           if (stopped) return;
@@ -121,15 +130,15 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
     const number = phone.replace(/[\s-]/g, "").replace(/^\+86/, "");
     if (sms && !/^1[3-9]\d{9}$/.test(number)) { setError("请输入正确的手机号"); return; }
     const password = event.currentTarget.elements.namedItem("password") as HTMLInputElement;
+    const secret = password.value;
     setBusy(true); setError("");
     if (!sms) tab.current = reserveAuthTab();
     try {
-      const request = api<Started>("account/link/start", {
-        provider, password: password.value,
+      const started = await api<Started>("account/link/start", {
+        provider, password: secret,
         ...(sms ? { phone: number } : desktop?.platform === "android" ? { appReturn: true } : {}),
       });
       password.value = "";
-      const started = await request;
       if (!modal.current) return;
       const { ticket, expiresAt } = started;
       if (!ticket || !(expiresAt > Date.now())) { restart(expired); return; }
@@ -142,7 +151,12 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
         const opened = await openAuthorization(tab.current, url);
         setVerification({ step: "waiting", ticket, expiresAt, url, opened });
       }
-    } catch (e) { closeTab(); fail(e, "当前账号密码不正确，请重新输入"); }
+    } catch (e) {
+      closeTab();
+      const shown = fail(e, "当前账号密码不正确，请重新输入");
+      const { status, code } = e as { status?: number; code?: string };
+      if (status === 409 || status === 410 || code === "wrong_password" || /密码/.test(shown)) password.value = "";
+    }
     finally { setBusy(false); }
   }
 

@@ -8,7 +8,8 @@ import {
   type CliErrorCode, type CliItem, type CliLaunchOptions, type CliModelCatalog,
   type CliOpArgs, type CliRequestResolvedBy, type CliRequestWire, type CliTeamDeviceConfig, type CliTeamStartMeta, type CliTurnReason, type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
-import { CLI_IMAGE_PREFIX, CLI_VIDEO_MAX_BYTES, isVideoMime, mapCliImageLinks, videoExtensionForMime } from "../../../shared/cli-images.ts";
+import { downloadCliMedia } from "./attachment-download.ts";
+import { CLI_IMAGE_PREFIX, mapCliImageLinks, videoExtensionForMime } from "../../../shared/cli-images.ts";
 import {
   isInsideDir,
   isSafeAutoApproveNexCommand,
@@ -43,7 +44,6 @@ const MODEL_TTL = 60_000;
 const MODEL_DISK_TTL = 7 * 24 * 60 * 60_000;
 const MODEL_CACHE_MAX_BYTES = 512 * 1024;
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
-const MAX_IMAGE = 5 * 1024 * 1024;
 
 export class AgyError extends Error {
   constructor(readonly code: CliErrorCode, message: string) { super(message); }
@@ -213,40 +213,10 @@ async function promptContent(text: string, origin: string, acceptsImages: boolea
   const videoPaths: string[] = [];
   const attachments: AgyRecord[] = [];
   for (const [id, url] of media.entries()) {
-    let response: Response;
-    try {
-      response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
-    } catch {
+    const { bytes, mimeType, isVideo } = await downloadCliMedia(url).catch(() => {
       throw new AgyError("invalid", "Antigravity CLI 无法读取媒体文件，请重新上传");
-    }
-    const mimeType = response.headers.get("content-type")?.split(";", 1)[0]?.trim() ?? "";
-    const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
-    const isVideo = isVideoMime(mimeType);
-    if (!response.ok || (!isImage && !isVideo)) {
-      await response.body?.cancel();
-      throw new AgyError("invalid", "Antigravity CLI 无法读取图片，请重新上传");
-    }
-    if (isImage && !acceptsImages) {
-      await response.body?.cancel();
-      throw new AgyError("invalid", "当前 Antigravity 模型不支持图片");
-    }
-    const maxBytes = isVideo ? CLI_VIDEO_MAX_BYTES : MAX_IMAGE;
-    const reader = response.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      while (reader) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > maxBytes) { await reader.cancel(); throw new Error(); }
-        chunks.push(value);
-      }
-      if (!size) throw new Error();
-    } catch {
-      throw new AgyError("invalid", isVideo ? "Antigravity CLI 无法读取视频，请重新上传" : "Antigravity CLI 无法读取图片，请重新上传");
-    }
-    const bytes = Buffer.concat(chunks);
+    });
+    if (!isVideo && !acceptsImages) throw new AgyError("invalid", "当前 Antigravity CLI 模型不支持图片");
     if (isVideo) {
       const dir = path.join(os.tmpdir(), "nexbot-attachments", "agy-videos");
       await mkdir(dir, { recursive: true });

@@ -1,4 +1,5 @@
 import XCTest
+import Observation
 @testable import NexClientKit
 
 // Models, frames, helpers and the HTTP client of Agent mode.
@@ -680,8 +681,8 @@ final class CliAgentsTests: XCTestCase {
         // Blocked non-stopped sessions (offline, external desktop/terminal without channel, empty terminal, launch placeholder)
         // must send directly without outbox contract even if compactBlocks/queued are set.
         let blockedCases: [CliSession] = [
-            cliSession(online: false, state: .idle),
-            cliSession(online: false, state: .running),
+            cliSession(state: .idle, online: false),
+            cliSession(state: .running, online: false),
             cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .claude),
             cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .codex),
             cliSession(state: .running, liveIn: .desktop, terminal: nil, engine: .zcode),
@@ -741,6 +742,24 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(thirdBody["delivery"] as? String, "send")
         XCTAssertEqual(thirdBody["clientMessageId"] as? String, "c1")
         XCTAssertEqual(thirdBody["requestId"] as? String, "r1")
+    }
+
+    func testLostSendAcknowledgementReadsReceiptWithoutRepeatingThePost() async throws {
+        let core = StubCore()
+        core.handle { req in
+            if req.method == "POST", req.path == "/api/cli-agents/send" {
+                return .json(["error": "timeout"], status: 408)
+            }
+            if req.method == "GET", req.path == "/api/cli-agents/send-receipt" {
+                return .json(["messageId": "m1", "status": "confirmed"])
+            }
+            return .json(["error": "unhandled"], status: 404)
+        }
+        let client = core.client(token: "tok")
+        let receipt = try await client.cliSend(key: "d1:claude:s1", text: "hello", clientMessageId: "c1", requestId: "r1")
+        XCTAssertEqual(receipt.messageId, "m1")
+        XCTAssertTrue(receipt.dispatched)
+        XCTAssertEqual(core.recorded("/api/cli-agents/send").count, 1)
     }
 
     func testDeviceBlockerAndRecentFolders() {
@@ -1207,6 +1226,34 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/cli-agents/sessions/delete").first?.json["key"] as? String, "d1:codex:act")
     }
 
+    @MainActor
+    func testDeletingLeadClearsConfirmedWorkerSelectionAndDraftsOnly() async throws {
+        let suite = "cli-cascade-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let lead = "d1:claude:lead", worker = "d1:claude:worker", other = "d1:claude:other"
+        let core = StubCore()
+        core.handle { request in
+            switch request.path {
+            case "/api/cli-agents/sessions/delete":
+                return .json(["deletedKeys": [worker, lead]])
+            case "/api/cli-agents":
+                return .json(["devices": [], "sessions": [cliSessionJSON(other)], "requests": [],
+                              "workbench": [], "teams": [], "deletedKeys": [lead, worker]])
+            default: return .json(["error": "unhandled"], status: 404)
+            }
+        }
+        let model = CliAgentsModel(client: { core.client() }, defaults: defaults)
+        var discarded: [String] = []
+        model.onSessionDeleted = { discarded.append($0) }
+        model.select(worker)
+        try await model.deleteWorkbenchSession(cliSession(lead))
+        XCTAssertNil(model.selectedKey)
+        XCTAssertEqual(discarded.sorted(), [lead, worker].sorted())
+        XCTAssertEqual(model.sessions.map(\.key), [other])
+        XCTAssertEqual(core.recorded("/api/cli-agents/sessions/delete").count, 1)
+    }
+
     func testParseSentAnnotations() {
         let plain = CliTranscript.parseSentAnnotations("普通消息")
         XCTAssertEqual(plain.text, "普通消息")
@@ -1281,5 +1328,103 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(stateSummary.paused, true)
 
         XCTAssertEqual(CliTeamBriefing.stripFraming("[来自协作 Team，不是用户本人]\n正文内容"), "正文内容")
+    }
+
+    func testCliLaunchEchoEquatableAndTeamStatsStripping() {
+        let img = CliImageUpload(name: "a.png", data: Data([1, 2, 3]))
+        let echoA = CliLaunchEcho(text: "hi", localImages: [img], nativeQueued: false)
+        let echoB = CliLaunchEcho(text: "hi", localImages: [img], nativeQueued: true)
+        XCTAssertEqual(echoA, CliLaunchEcho(text: "hi", localImages: [img], nativeQueued: false))
+        XCTAssertNotEqual(echoA, echoB)
+
+        let worker1 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: "d1:codex:w1",
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 100, window: 1000), createdAt: 100, updatedAt: 200,
+            stats: CliTeamWorkerStats(elapsedMs: 1000, tokens: 500, changes: nil, gitUnavailable: nil)
+        )
+        let worker2 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: "d1:codex:w1",
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 900, window: 1000), createdAt: 100, updatedAt: 5000,
+            stats: CliTeamWorkerStats(elapsedMs: 9900, tokens: 4500, changes: nil, gitUnavailable: nil)
+        )
+        let run1 = CliTeamRunView(id: "r1", leadKey: "d1:claude:lead", status: .active, limitHit: "已满", heldCount: 1, workers: [worker1], createdAt: 100, updatedAt: 200)
+        let run2 = CliTeamRunView(id: "r1", leadKey: "d1:claude:lead", status: .active, limitHit: "已满", heldCount: 1, workers: [worker2], createdAt: 100, updatedAt: 5000)
+        XCTAssertEqual(run1.strippingLiveStats(), run2.strippingLiveStats())
+        XCTAssertEqual(run1.strippingLiveStats().limitHit, "已满")
+        XCTAssertEqual(run1.strippingLiveStats().heldCount, 1)
+        XCTAssertEqual(run1.strippingLiveStats().workers.first?.permissions, .readonly)
+
+        let runAlertChanged = CliTeamRunView(id: "r1", leadKey: "d1:claude:lead", status: .active, limitHit: "已满", heldCount: 2, workers: [worker2], createdAt: 100, updatedAt: 5000)
+        XCTAssertNotEqual(run1.strippingLiveStats(), runAlertChanged.strippingLiveStats())
+    }
+
+    @MainActor
+    func testModelPerKeyObservationIsolatesUnrelatedSessionAndTeamStats() {
+        let core = StubCore()
+        let model = CliAgentsModel(client: { core.client(token: "tok") })
+        let dev = CliDevice(
+            id: "d1", name: "Mac", online: true,
+            cliAgents: CliCapability(engines: [.claude, .codex], terminal: CliTerminalCapability(ready: true), features: ["compact"])
+        )
+        let keyA = "d1:claude:a"
+        let keyB = "d1:claude:b"
+        let sA = cliSession(keyA, state: .idle, at: 1000, title: "A")
+        let sB = cliSession(keyB, state: .running, at: 1000, title: "B")
+        model.handle(.message(.list(devices: [dev], sessions: [sA, sB])))
+
+        let w1 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: keyB,
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 100, window: 1000), createdAt: 100, updatedAt: 200,
+            stats: CliTeamWorkerStats(elapsedMs: 1000, tokens: 500, changes: nil, gitUnavailable: nil)
+        )
+        let run1 = CliTeamRunView(id: "r1", leadKey: keyA, status: .active, workers: [w1], createdAt: 100, updatedAt: 200)
+        model.handle(.message(.team(runs: [run1], run: nil)))
+
+        nonisolated(unsafe) var invalidatedA = false
+        withObservationTracking {
+            _ = model.session(for: keyA)
+            _ = model.displaySession(for: keyA)
+            _ = model.teamPaneRuns(forLead: keyA)
+            _ = model.queueState(for: keyA)
+            _ = model.hasCompact(keyA)
+            _ = model.compactBlocksMessages(keyA)
+            XCTAssertNil(model.compactBlocker(sA, instructions: ""))
+            _ = model.transcript(keyA)
+        } onChange: {
+            invalidatedA = true
+        }
+
+        // Updating unrelated session B + live worker stats on A's run + B's queue revision must not invalidate A's isolated reads.
+        let sB2 = cliSession(keyB, state: .running, at: 3000, title: "B")
+        model.handle(.message(.listDelta(upserts: [sB2], removes: [], devices: nil, summarySettingsChanged: false)))
+        let w2 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: keyB,
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 900, window: 1000), createdAt: 100, updatedAt: 3000,
+            stats: CliTeamWorkerStats(elapsedMs: 9000, tokens: 4000, changes: nil, gitUnavailable: nil)
+        )
+        let run2 = CliTeamRunView(id: "r1", leadKey: keyA, status: .active, workers: [w2], createdAt: 100, updatedAt: 3000)
+        model.handle(.message(.team(runs: nil, run: run2)))
+        model.openSession(keyB)
+        let qB = CliSessionQueue(sessionKey: keyB, entries: [], paused: false, pauseReason: nil)
+        model.handle(.message(.queue(qB)))
+        model.handle(.message(.queue(qB)))
+
+        XCTAssertFalse(invalidatedA)
+        XCTAssertEqual(model.liveTeamRuns(forLead: keyA).first?.workers.first?.stats?.elapsedMs, 9000)
+
+        // Real status change on A's worker DOES invalidate A's isolated pane runs.
+        let wDone = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: keyB,
+            title: "审查", permissions: .readonly, status: .reported,
+            context: CliContextUsage(used: 900, window: 1000), createdAt: 100, updatedAt: 4000,
+            stats: CliTeamWorkerStats(elapsedMs: 9000, tokens: 4000, changes: nil, gitUnavailable: nil)
+        )
+        let run3 = CliTeamRunView(id: "r1", leadKey: keyA, status: .active, workers: [wDone], createdAt: 100, updatedAt: 4000)
+        model.handle(.message(.team(runs: nil, run: run3)))
+        XCTAssertTrue(invalidatedA)
     }
 }

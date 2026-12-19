@@ -1,3 +1,4 @@
+import { CLI_IMAGE_PREFIX } from "../../../shared/cli-images.ts";
 import { publicCliItem } from "../model-errors.ts";
 import { isSwitchSignal, publicFailureText } from "../../../shared/public-errors.ts";
 // HTTP surface of Agent mode. index.ts has already authenticated the caller
@@ -174,6 +175,14 @@ export class CliAgentRoutes {
           case "/api/cli-agents/items": return await this.items(request);
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
+          case "/api/cli-agents/send-receipt": {
+            const key = this.key(request.search.get("key"));
+            const requestId = request.search.get("requestId");
+            const clientMessageId = request.search.get("clientMessageId");
+            if (!key || !requestId || requestId.length > 128 || !clientMessageId || clientMessageId.length > 128) return cliErrorResult("invalid");
+            const receipt = this.extras.workbench?.sendReceipt(key, requestId, clientMessageId);
+            return receipt ? { status: 200, body: receipt } : cliErrorResult("not_found");
+          }
           case "/api/cli-agents/supervision": return this.supervision();
           case "/api/cli-agents/pause": return { status: 200, body: { paused: this.hub.automationPaused() } };
           case "/api/cli-agents/board": return {
@@ -274,6 +283,29 @@ export class CliAgentRoutes {
         case "/api/cli-agents/worktrees": return this.saveWorktree(request, data);
         case "/api/cli-agents/worktrees/rename": return this.renameWorktree(request, data);
         case "/api/cli-agents/worktrees/delete": return this.deleteWorktree(request, data);
+        case "/api/cli-agents/uploads/prepare":
+        case "/api/cli-agents/uploads/complete": {
+          const key = this.key(data.key);
+          if (!key) return cliErrorResult("invalid");
+          const session = this.hub.session(key);
+          if (!session) return cliErrorResult("not_found");
+          const direct = this.extras.images?.direct;
+          if (pathname.endsWith("/prepare")) {
+            if (data.kind === "attach") {
+              if (!session.online) throw new CliOpError("device_offline");
+              this.hub.requireFeature(session.deviceId, "attach");
+            }
+            return { status: 200, body: direct?.prepare(request.sessionId, key, data) ?? { mode: "core" } };
+          }
+          if (!direct || !request.imageOrigin) return cliErrorResult("invalid");
+          const result = await direct.complete(request.sessionId, key, session.deviceId, request.imageOrigin, data);
+          if (result.kind === "images") return { status: 200, body: { path: CLI_IMAGE_PREFIX + result.fileId } };
+          if (!this.hub.session(key)?.online) throw new CliOpError("device_offline");
+          this.hub.requireFeature(session.deviceId, "attach");
+          const payload = this.hub.hasFeature(session.deviceId, "ossAttach") ? direct.download(result.file) : await direct.read(result.file);
+          this.store.audit("cli.attach", "cli_session", key, { sessionId: request.sessionId, size: result.file.size });
+          return { status: 200, body: await this.hub.attach(request.sessionId, key, result.name, payload) };
+        }
         case "/api/cli-agents/attach": return await this.attach(request);
         case "/api/cli-agents/images": return await this.uploadImage(request);
         case "/api/cli-agents/seen": return this.seen(data);
@@ -406,49 +438,28 @@ export class CliAgentRoutes {
       if (!existing && !key) return cliErrorResult("not_found");
       if (existing && expected !== undefined && Number(existing.version) !== expected) return cliErrorResult("conflict");
       const sessionKey = existing?.session_key ? String(existing.session_key) : key;
+      if (!existing && sessionKey && !this.hub.session(sessionKey)) return cliErrorResult("not_found");
+      if (action === "delete") {
+        const leadKeys = existing ? workbench.allSessionKeysFor(String(existing.id)) : sessionKey ? [sessionKey] : [];
+        const teams = this.extras.teams;
+        const remove = () => workbench.deleteWithWorkers(request.sessionId, existing, leadKeys,
+          leadKeys.flatMap(lead => teams?.workerKeysForLead(lead) ?? []));
+        const body = teams ? await teams.withLeadDeletion(request.sessionId, leadKeys, remove) : await remove();
+        return { status: 200, body };
+      }
       if (sessionKey) {
-        if (!existing && !this.hub.session(sessionKey)) return cliErrorResult("not_found");
-        if (action === "delete") {
-          const devId = parseCliKey(sessionKey)?.deviceId;
-          if (!devId || !this.hub.isDeviceOnline(devId)) return cliErrorResult("device_offline");
-        }
         this.store.audit(`cli.${action}`, "cli_session", sessionKey, { sessionId: request.sessionId });
         // Process older folded segments FIRST so if one fails, the representative key remains intact for retries.
         if (existing) {
           for (const segKey of workbench.allSessionKeysFor(String(existing.id))) {
             if (segKey === sessionKey) continue;
-            const run = action === "archive"
-              ? this.hub.archive(request.sessionId, segKey, true)
-              : action === "restore"
-                ? this.hub.archive(request.sessionId, segKey, false)
-                : this.hub.deleteSession(request.sessionId, segKey);
-            await run.catch((err) => {
-              if (err instanceof CliOpError && err.code === "not_found") {
-                if (action === "delete") this.hub.purgeSessionCache(segKey);
-                return;
-              }
+            await this.hub.archive(request.sessionId, segKey, action === "archive").catch((err) => {
+              if (err instanceof CliOpError && err.code === "not_found") return;
               throw err;
             });
           }
         }
-        if (action === "archive") await this.hub.archive(request.sessionId, sessionKey, true);
-        else if (action === "restore") await this.hub.archive(request.sessionId, sessionKey, false);
-        else {
-          await this.hub.deleteSession(request.sessionId, sessionKey).catch((err) => {
-            if (existing && err instanceof CliOpError && err.code === "not_found") {
-              this.hub.purgeSessionCache(sessionKey);
-              return;
-            }
-            throw err;
-          });
-        }
-      }
-      if (action === "delete") {
-        if (!existing) return { status: 200, body: { session: null, deleted: true } };
-        const latest = workbench.find(String(existing.id));
-        if (!latest) return { status: 200, body: { session: null, deleted: true } };
-        const row = workbench.remove(String(latest.id), Number(latest.version));
-        return { status: 200, body: { session: workbench.viewOf(row) } };
+        await this.hub.archive(request.sessionId, sessionKey, action === "archive");
       }
       const wantArchived = action === "archive";
       const current = existing ? (workbench.find(String(existing.id)) ?? existing) : workbench.resolve(ref);
@@ -1685,6 +1696,8 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/worktrees",
   "/api/cli-agents/worktrees/rename",
   "/api/cli-agents/worktrees/delete",
+  "/api/cli-agents/uploads/prepare",
+  "/api/cli-agents/uploads/complete",
   "/api/cli-agents/attach",
   "/api/cli-agents/images",
   "/api/cli-agents/seen",
@@ -1700,6 +1713,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/items",
   "/api/cli-agents/requests",
   "/api/cli-agents/queue",
+  "/api/cli-agents/send-receipt",
   "/api/cli-agents/supervision",
   "/api/cli-agents/pause",
   "/api/cli-agents/board",

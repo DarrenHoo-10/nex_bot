@@ -2,7 +2,9 @@ import { isSwitchSignal } from "../../../shared/public-errors";
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
-import { api } from "../api";
+import { api, desktop } from "../api";
+import { cliRequestTimeoutMs } from "../../../shared/cli-request-timeouts.mjs";
+export { cliRequestTimeoutMs };
 import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ATTACH_NAME_MAX,
@@ -60,6 +62,7 @@ import {
 } from "../../../shared/cli-agents";
 import { compressPickedImage } from "./image-preview";
 import { localCacheScope, rememberSentPreview } from "../local-content-cache";
+import { CLI_OSS_UPLOAD_THRESHOLD, CLI_OSS_PREFIX_BYTES, isCliOssObject } from "../../../shared/cli-oss";
 import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
 import {
   parseTeamRun,
@@ -135,23 +138,48 @@ export function cliErrorText(error: unknown, fallback = "操作失败"): string 
   return userErrorText(error, fallback);
 }
 
-/** `body` is sent as JSON, except a Blob, which goes as it is (an attachment). */
+/** A caller can cancel any request. The deadline covers response headers and the entire body. */
 async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timeout = new CliApiError(httpErrorText(408), undefined, 408);
+  // The Android bridge executes prepare, OSS POST and completion as one native request.
+  const nativeUpload = desktop?.platform === "android" && body instanceof Blob && body.size > CLI_OSS_UPLOAD_THRESHOLD;
+  const timer = setTimeout(() => controller.abort(timeout), nativeUpload ? 360_000 : cliRequestTimeoutMs(path));
+  // Electron protocol.handle creates a new Request without the renderer signal.
+  // This token belongs to one HTTP attempt, independent of the durable send IDs.
+  const token = desktop?.cancelCliRequest ? crypto.randomUUID() : undefined;
+  const headers: Record<string, string> = {};
+  if (token) headers["X-Nex-Cli-Request"] = token;
+  const aborted = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => {
+      reject(controller.signal.reason);
+      if (token) {
+        try { desktop?.cancelCliRequest?.(token); } catch { /* window closed */ }
+      }
+    }, { once: true });
+  });
   let response: Response;
+  let data: unknown;
   try {
-    const init: RequestInit | undefined = body === undefined
-      ? undefined
-      : body instanceof Blob
-        ? { method, headers: { "Content-Type": body.type || "application/octet-stream" }, body }
-        : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-    response = await fetch(`/api/cli-agents${path}`, signal ? { ...init, signal } : init);
-  } catch (error) {
-    // an aborted search is the caller's own doing, not a connection failure
-    if (signal?.aborted) throw error;
+    const init: RequestInit = { signal: controller.signal, headers };
+    if (body !== undefined) {
+      init.method = method;
+      headers["Content-Type"] = body instanceof Blob ? body.type || "application/octet-stream" : "application/json";
+      init.body = body instanceof Blob ? body : JSON.stringify(body);
+    }
+    response = await Promise.race([fetch(`/api/cli-agents${path}`, init), aborted]);
+    data = await Promise.race([readJson(response), aborted]);
+    controller.signal.throwIfAborted();
+  } catch {
+    controller.signal.throwIfAborted();
     throw new CliApiError(httpErrorText(0));
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
   }
-  // empty, or a proxy's HTML page while Core restarts
-  const data: unknown = await readJson(response);
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
     if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
@@ -570,12 +598,56 @@ export async function searchSessions(query: string, signal?: AbortSignal): Promi
   return hits;
 }
 
+type UploadPlan = { mode: "core" } | {
+  mode: "oss"; objectUrl: string; fields: Record<string, string>; ticket: string; fileKey: string;
+};
+
+async function uploadPayload(key: CliSessionKey, kind: "images" | "attach", name: string, file: Blob): Promise<{ path?: unknown }> {
+  const route = `/${kind}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`;
+  const inline = () => call<{ path?: unknown }>(route, file);
+  // Android's isolated WebView can talk only to Core. Its native transport handles OSS.
+  if (file.size <= CLI_OSS_UPLOAD_THRESHOLD || desktop?.platform === "android" || !globalThis.crypto?.subtle) return inline();
+  const scope = localCacheScope();
+  const plan = await call<UploadPlan>("/uploads/prepare", { key, kind, name, size: file.size }).catch(error => {
+    if (error instanceof CliApiError && error.status === 404 && !error.code) return { mode: "core" as const };
+    throw error;
+  });
+  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  if (plan?.mode === "core") return inline();
+  if (plan?.mode !== "oss" || !isCliOssObject(plan.objectUrl)) {
+    throw new CliApiError("附件上传地址无效");
+  }
+  const object = new URL(plan.objectUrl);
+  if (object.pathname !== "/" + plan.fields.key) throw new CliApiError("附件地址不匹配");
+  const aes = await crypto.subtle.importKey("raw", Uint8Array.from(atob(plan.fileKey), c => c.charCodeAt(0)), "AES-GCM", false, ["encrypt"]);
+  const parts: BlobPart[] = [];
+  for (const part of [file.slice(0, CLI_OSS_PREFIX_BYTES), file.slice(CLI_OSS_PREFIX_BYTES)]) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    parts.push(iv, await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, await part.arrayBuffer()));
+  }
+  const form = new FormData();
+  for (const [field, value] of Object.entries(plan.fields)) form.append(field, value);
+  form.append("file", new Blob(parts, { type: "application/octet-stream" }), "upload.enc");
+  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  // A simple PostObject request works without granting the web origin read access
+  // to the bucket. Only Core's authenticated read can confirm the opaque response.
+  try {
+    const response = await fetch(object.origin + "/", {
+      method: "POST", body: form, credentials: "omit", mode: "no-cors",
+      referrerPolicy: "no-referrer", signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok && response.type !== "opaque") throw new Error();
+  } catch { throw new CliApiError("附件上传失败，请重试"); }
+  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  return call("/uploads/complete", { key, ticket: plan.ticket, objectUrl: plan.objectUrl });
+}
+
 /** Uploads any file (including screenshots) directly to the session's computer and returns its local path for pasting into the terminal. */
 export async function attachTerminalFile(key: CliSessionKey, file: File): Promise<{ path: string }> {
   if (file.size <= 0) throw new CliApiError("空文件无法上传", "invalid", 400);
   if (file.size > CLI_ATTACH_MAX_BYTES) throw new CliApiError("附件不能超过 8 MB", "too_large", 413);
   const name = (file.name || "file").slice(-CLI_ATTACH_NAME_MAX);
-  const data = await call<{ path?: unknown }>(`/attach?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, file);
+  const data = await uploadPayload(key, "attach", name, file);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
   return { path: data.path };
 }
@@ -591,7 +663,7 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
   const media = image || video;
   const scope = localCacheScope();
   const payload = image ? await compressPickedImage(file) : file;
-  const data = await call<{ path?: unknown }>(`/${media ? "images" : "attach"}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, payload);
+  const data = await uploadPayload(key, media ? "images" : "attach", name, payload);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
   if (media && !cliImageId(data.path)) throw new CliApiError(video ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片");
   if (image) rememberSentPreview(scope, data.path, payload);
@@ -613,15 +685,43 @@ export interface SendOptions {
   revisesMessageId?: string;
 }
 
+/** The original dispatch identity stays with the restored draft, not all messages with the same text. */
+export interface SendRetry {
+  key: CliSessionKey;
+  text: string;
+  options: SendOptions;
+  scope: ReturnType<typeof localCacheScope>;
+}
+
+export class UncertainSendError extends CliApiError {
+  constructor(status: number, readonly retry?: SendRetry) {
+    super("发送结果待确认", "unknown", status, "发送结果待确认");
+  }
+}
+
 export async function sendMessage(key: CliSessionKey, text: string, options: SendOptions = {}): Promise<SendOutcome> {
-  const withContract = options.clientMessageId !== undefined || options.requestId !== undefined || options.delivery !== undefined;
+  const scope = localCacheScope();
+  const { requestId, clientMessageId } = options;
+  const withContract = clientMessageId !== undefined || requestId !== undefined || options.delivery !== undefined;
   const waiting = options.delivery === "steer" && (options.questionId || options.interruptWaiting);
-  const data = await call<Record<string, unknown>>(
-    options.revisesMessageId ? "/regenerate" : waiting ? "/steer-waiting" : "/send",
-    withContract
-      ? { key, text, ...options, delivery: options.delivery ?? "send" }
-      : { key, text },
-  );
+  let data: Record<string, unknown>;
+  try {
+    data = await call<Record<string, unknown>>(
+      options.revisesMessageId ? "/regenerate" : waiting ? "/steer-waiting" : "/send",
+      withContract ? { key, text, ...options, delivery: options.delivery ?? "send" } : { key, text },
+    );
+    if (!data) throw new CliApiError(httpErrorText(0));
+  } catch (error) {
+    if (!(error instanceof CliApiError) || error.code || ![0, 408, 502, 504].includes(error.status)) throw error;
+    if (!clientMessageId || !requestId || scope !== localCacheScope()) throw new UncertainSendError(error.status);
+    // A lost response can follow a successful write. Only read the receipt here.
+    const query = new URLSearchParams({ key, requestId, clientMessageId });
+    const receipt = await call<Record<string, unknown>>(`/send-receipt?${query}`, undefined, "GET").catch(() => null);
+    if (!receipt || typeof receipt.messageId !== "string" || typeof receipt.status !== "string" || scope !== localCacheScope()) {
+      throw new UncertainSendError(error.status, { key, text, options, scope });
+    }
+    data = receipt;
+  }
   return {
     turn: typeof data.turn === "number" ? data.turn : 0,
     ...(typeof data.started === "boolean" ? { started: data.started } : {}),
@@ -861,7 +961,7 @@ export const renameWorkbenchSession = (ref: WorkbenchRef, title: string) =>
 export const archiveWorkbenchSession = (ref: WorkbenchRef, archived: boolean) =>
   call<{ session: unknown }>(archived ? "/sessions/archive" : "/sessions/restore", ref);
 export const deleteWorkbenchSession = (ref: WorkbenchRef) =>
-  call<{ session: unknown }>("/sessions/delete", ref);
+  call<{ session: unknown; deletedKeys?: CliSessionKey[] }>("/sessions/delete", ref);
 
 /** `triage` classifies finished turns with a model; `decide` and `wake` only act on its verdict. */
 export interface SupervisionSettings { transientRetry: boolean; usageLimit: boolean; wakeup: boolean; triage: boolean; decide: boolean; wake: boolean }

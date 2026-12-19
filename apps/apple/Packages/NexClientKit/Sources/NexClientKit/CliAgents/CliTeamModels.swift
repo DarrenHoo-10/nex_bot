@@ -651,6 +651,15 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var updatedAt: Int
     public var isVisible: Bool { status.isVisible && !unused }
 
+    /// Copy with volatile live telemetry/timing (`context`, `stats`, `updatedAt`) zeroed so pane/transcript caches ignore pure stats churn.
+    public func strippingLiveStats() -> CliTeamWorkerView {
+        var copy = self
+        copy.context = nil
+        copy.stats = nil
+        copy.updatedAt = 0
+        return copy
+    }
+
     public init(id: String, runId: String, name: String, engine: CliEngine, sessionKey: CliSessionKey? = nil, cwd: String = "",
                 role: String? = nil, title: String = "", permissions: CliPermissionMode = .full, model: String? = nil,
                 status: CliTeamWorkerStatus = .stopped, unused: Bool = false, summary: String? = nil, findingsCount: Int? = nil, unreadCount: Int? = nil,
@@ -712,6 +721,14 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Decodable {
     public var updatedAt: Int
     public var finishedAt: Int?
     public var visibleWorkers: [CliTeamWorkerView] { workers.filter(\.isVisible) }
+
+    /// Copy with volatile live worker stats and `updatedAt` stripped while preserving run header status, alerts (`limitHit`/`heldCount`), empty-worker runs, and worker permissions/dispatch fields.
+    public func strippingLiveStats() -> CliTeamRunView {
+        var copy = self
+        copy.updatedAt = 0
+        copy.workers = workers.map { $0.strippingLiveStats() }
+        return copy
+    }
 
     public init(id: String, leadKey: CliSessionKey, title: String = "协作", status: CliTeamRunStatus = .active, limit: Int = 5,
                 limitHit: String? = nil, heldCount: Int? = nil, summary: String? = nil, workers: [CliTeamWorkerView] = [],
@@ -878,6 +895,15 @@ public struct CliTeamWorkerBinding: Sendable, Hashable {
     public var worker: CliTeamWorkerView
     public var isActiveRun: Bool
     public var inPrimaryGroup: Bool
+
+    public func strippingLiveStats() -> CliTeamWorkerBinding {
+        CliTeamWorkerBinding(
+            run: run.strippingLiveStats(),
+            worker: worker.strippingLiveStats(),
+            isActiveRun: isActiveRun,
+            inPrimaryGroup: inPrimaryGroup
+        )
+    }
 }
 
 public struct CliTeamIndex: Sendable {

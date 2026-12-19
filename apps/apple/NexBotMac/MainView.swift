@@ -33,15 +33,19 @@ struct MainView: View {
     }
 
     private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+        max(workspace.state?.cliAgents?.waiting ?? 0, agents.publishedWaitingCount)
     }
 
     private var visibleAgentSessionKeys: Set<CliSessionKey> {
-        agents.visiblePinnableSessionKeys
+        Set(pinnedSessions.pinned.filter { key in
+            guard let session = agents.displaySession(for: key) else { return false }
+            return !agents.isArchived(session) && !agents.isSideSession(session)
+        })
     }
 
     private var authoritativeAgentSessionKeys: Set<CliSessionKey> {
-        agents.authoritativePinnableSessionKeys
+        guard pinnedSessions.hasPinsToReconcile else { return [] }
+        return agents.authoritativePinnableSessionKeys
     }
 
     private var pinnedScope: String? {
@@ -284,6 +288,8 @@ struct MainView: View {
             // A hidden title bar can still report a safe area. Only add the missing clearance.
             columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
         }
+        // A tab click should not animate the transcript, rail and inspector as they swap.
+        .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)

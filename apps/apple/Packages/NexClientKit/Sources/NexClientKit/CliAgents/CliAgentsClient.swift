@@ -350,7 +350,7 @@ extension CoreClient {
     public func cliModels(deviceId: String, engine: CliEngine, accountId: String? = nil) async throws -> CliModelCatalog {
         var query = [("deviceId", deviceId), ("engine", engine.rawValue)]
         if let accountId, !accountId.isEmpty { query.append(("accountId", accountId)) }
-        return try await get(Self.cliBase + "/models", query: query)
+        return try await get(Self.cliBase + "/models", query: query, timeout: 45)
     }
 
     public func cliAccounts(deviceId: String) async throws -> [CliAccountView] {
@@ -386,7 +386,7 @@ extension CoreClient {
     public func cliProbeAccounts(deviceId: String, id: String? = nil, includeQuota: Bool = true) async throws -> [CliAccountView] {
         struct Body: Encodable { let deviceId: String; let id: String?; let includeQuota: Bool }
         struct Response: Decodable, Sendable { let accounts: LossyList<CliAccountView>? }
-        let r: Response = try await post(Self.cliBase + "/accounts/probe", body: Body(deviceId: deviceId, id: id, includeQuota: includeQuota), timeout: 30)
+        let r: Response = try await post(Self.cliBase + "/accounts/probe", body: Body(deviceId: deviceId, id: id, includeQuota: includeQuota), timeout: 45)
         return r.accounts?.values ?? []
     }
 
@@ -399,7 +399,7 @@ extension CoreClient {
 
     public func cliUpgradeHarness(deviceId: String, engine: CliEngine) async throws -> CliHarnessUpgradeResult {
         struct Body: Encodable { let deviceId: String; let engine: String }
-        return try await post(Self.cliBase + "/harnesses/upgrade", body: Body(deviceId: deviceId, engine: engine.rawValue), timeout: 310)
+        return try await post(Self.cliBase + "/harnesses/upgrade", body: Body(deviceId: deviceId, engine: engine.rawValue), timeout: 330)
     }
 
     public func cliAuthStart(deviceId: String, flowId: String, accountId: String, method: CliAuthMethod, claudeType: String? = nil) async throws -> CliAuthFlowView {
@@ -424,7 +424,7 @@ extension CoreClient {
     }
 
     public func cliMaterializeHandoff(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliMaterializeResult {
-        try await post(Self.cliBase + "/sessions/materialize-handoff", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue), timeout: 60)
+        try await post(Self.cliBase + "/sessions/materialize-handoff", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue), timeout: 90)
     }
 
     public func cliAuthCancel(deviceId: String, flowId: String) async throws {
@@ -435,7 +435,7 @@ extension CoreClient {
 
     public func cliSwitchAccount(key: CliSessionKey, accountId: String, forceStop: Bool = false, expectedStartOpId: String? = nil) async throws -> CliSwitchAccountResult {
         struct Body: Encodable { let key: String; let accountId: String; let forceStop: Bool; let expectedStartOpId: String? }
-        return try await post(Self.cliBase + "/sessions/switch-account", body: Body(key: key, accountId: accountId, forceStop: forceStop, expectedStartOpId: expectedStartOpId), timeout: 30)
+        return try await post(Self.cliBase + "/sessions/switch-account", body: Body(key: key, accountId: accountId, forceStop: forceStop, expectedStartOpId: expectedStartOpId), timeout: 180)
     }
 
     /// `GET /api/cli-agents/search?q=`: sessions whose conversation matches all words of `query`, newest activity first.
@@ -451,7 +451,26 @@ extension CoreClient {
     }
 
     public func cliContinueDetailed(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) async throws -> CliContinueResult {
-        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 45)
+        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 60)
+    }
+
+    /// A handoff can start a new process before sending. Recover a lost acknowledgement
+    /// with a read only, leaving any retry to the caller with its original IDs.
+    private func postCliMessage(_ route: String, body: CliSendBody) async throws -> CliSendResult {
+        do {
+            return try await post(Self.cliBase + route, body: body, timeout: route == "/send" ? 150 : 90)
+        } catch let failure as CoreError {
+            guard !Task.isCancelled, failure.code == nil,
+                  failure.kind == .network || [408, 502, 504].contains(failure.status ?? 0) else { throw failure }
+            if let requestId = body.requestId, let clientId = body.clientMessageId {
+                let query = [("key", body.key), ("requestId", requestId), ("clientMessageId", clientId)]
+                if let receipt: CliSendResult = try? await get(Self.cliBase + "/send-receipt", query: query, timeout: 5),
+                   receipt.messageId != nil, receipt.status != nil { return receipt }
+            }
+            try Task.checkCancellation()
+            // A transport timeout (including HTTP 408) is not a definitive 4xx rejection.
+            throw CoreError(kind: .network, message: "发送结果待确认", code: "unknown", urlErrorCode: failure.urlErrorCode)
+        }
     }
 
     @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
@@ -462,7 +481,7 @@ extension CoreClient {
             clientMessageId: clientMessageId?.isEmpty == false ? clientMessageId : UUID().uuidString,
             requestId: requestId?.isEmpty == false ? requestId : UUID().uuidString
         )
-        return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+        return try await postCliMessage("/send", body: body)
     }
 
     @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: UUID, requestId: String? = nil) async throws -> CliSendResult {
@@ -516,7 +535,7 @@ extension CoreClient {
             // Never fall back to /send: an older Core would append a second prompt.
             let id = requestId ?? UUID().uuidString
             let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: id, requestId: id, revisesMessageId: revisesMessageId)
-            let result: CliSendResult = try await post(Self.cliBase + "/regenerate", body: body, timeout: 90)
+            let result: CliSendResult = try await postCliMessage("/regenerate", body: body)
             if result.status == "withdrawn" { throw CoreError(kind: .http, message: "本轮已结束", code: "turn_changed") }
             if result.status == "failed" { throw CoreError(kind: .http, message: "重新生成失败") }
             guard result.status == "sent" || result.status == "confirmed", result.held != true, result.delivery != "unconfirmed" else {
@@ -534,36 +553,105 @@ extension CoreClient {
                 clientMessageId: hasClientId ? clientMessageId : UUID().uuidString,
                 requestId: hasRequestId ? requestId : UUID().uuidString
             )
-            return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+            return try await postCliMessage("/send", body: body)
         }
-        return try await post(Self.cliBase + "/send", body: CliSendBody(key: key, text: text), timeout: 90)
+        return try await postCliMessage("/send", body: CliSendBody(key: key, text: text))
     }
 
     /// Idempotent workbench send using stable `clientMessageId` and `requestId` so retries never duplicate delivery.
     @discardableResult public func cliSendIdempotent(key: CliSessionKey, text: String, clientMessageId: String, requestId: String, queued: Bool = false) async throws -> CliSendResult {
         guard text.utf8.count <= Self.cliMaxSendBytes else { throw CoreError(kind: .http, message: "内容太长", status: 400, code: "too_large") }
         let body = CliSendBody(key: key, text: text, delivery: queued ? "queue" : "send", clientMessageId: clientMessageId, requestId: requestId)
-        return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+        return try await postCliMessage("/send", body: body)
     }
 
     /// The first message uses the same outbox request even if its HTTP acknowledgement was lost.
     func cliSendFirst(key: CliSessionKey, text: String, launchID: String) async throws -> CliSendResult {
         guard text.utf8.count <= Self.cliMaxSendBytes else { throw CoreError(kind: .http, message: "内容太长", status: 400, code: "too_large") }
         let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: launchID, requestId: launchID)
-        return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+        return try await postCliMessage("/send", body: body)
     }
 
     /// Returns the delivery notice when Core cannot confirm immediate steering.
     public func cliSteer(key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
         let body = CliSendBody(key: key, text: text, delivery: "steer", clientMessageId: UUID().uuidString, requestId: UUID().uuidString, questionId: questionId, interruptWaiting: interruptWaiting ? true : nil)
         let route = questionId != nil || interruptWaiting ? "/steer-waiting" : "/send"
-        let result: CliSendResult = try await post(Self.cliBase + route, body: body, timeout: 90)
+        let result: CliSendResult = try await postCliMessage(route, body: body)
         switch result.status {
         case "failed": return "引导失败，消息已保留"
         case "uncertain": return "引导结果待确认"
         case "pending": return "引导暂未送达，已排队"
         default: return result.delivery == "unconfirmed" ? "已发送，未确认" : nil
         }
+    }
+
+    /// A single-use OSS form has no Core bearer or read credentials. The ciphertext
+    /// has two records (4 KiB header, remainder), each with its own nonce and tag.
+    private func cliUploadPayload(key: String, kind: String, name: String, data: Data) async throws -> CliImageResult {
+        struct Prepare: Encodable { let key: String; let kind: String; let name: String; let size: Int }
+        struct Plan: Decodable, Sendable {
+            let mode: String
+            let objectUrl: String?
+            let fields: [String: String]?
+            let fileKey: String?
+            let ticket: String?
+        }
+        struct Complete: Encodable { let key: String; let ticket: String; let objectUrl: String }
+
+        func inline() async throws -> CliImageResult {
+            var upload = try request(Self.cliBase + "/" + kind, query: [("key", key), ("name", name)], body: data, timeout: 120)
+            upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            return try await send(upload, as: CliImageResult.self)
+        }
+
+        guard data.count > 1024 * 1024 else { return try await inline() }
+        let plan: Plan
+        do {
+            plan = try await post(Self.cliBase + "/uploads/prepare",
+                                  body: Prepare(key: key, kind: kind, name: name, size: data.count), timeout: 30)
+        } catch let failure as CoreError where failure.status == 404 && failure.code == nil {
+            return try await inline()
+        }
+        if plan.mode == "core" { return try await inline() }
+        guard plan.mode == "oss", let address = plan.objectUrl,
+              address.range(of: #"^https://[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com/nexbot/attachments/v1/[a-f0-9]{64}/[a-f0-9-]+\.enc$"#, options: .regularExpression) != nil,
+              let url = URL(string: address), let host = url.host, let endpoint = URL(string: "https://" + host + "/"),
+              let ticket = plan.ticket, let fields = plan.fields, fields["key"] == String(url.path.dropFirst()),
+              let secret = plan.fileKey, let material = Data(base64Encoded: secret), material.count == 32 else {
+            throw CoreError(kind: .http, message: "附件上传凭证无效")
+        }
+        let boundary = "NexBot-" + UUID().uuidString
+        var multipart = Data()
+        multipart.reserveCapacity(data.count + 4096)
+        for (field, value) in fields {
+            guard field.range(of: "^[a-z0-9_-]+$", options: .regularExpression) != nil,
+                  field != "file", !value.contains("\r"), !value.contains("\n") else {
+                throw CoreError(kind: .http, message: "附件上传凭证无效")
+            }
+            multipart.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"\r\n\r\n\(value)\r\n".utf8))
+        }
+        multipart.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.enc\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+        let fileKey = SymmetricKey(data: material)
+        for part in [data.prefix(4096), data.dropFirst(4096)] {
+            guard let sealed = try AES.GCM.seal(part, using: fileKey).combined else {
+                throw CoreError(kind: .http, message: "附件加密失败")
+            }
+            multipart.append(sealed)
+        }
+        multipart.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var upload = URLRequest(url: endpoint, timeoutInterval: 120)
+        upload.httpMethod = "POST"
+        upload.httpShouldHandleCookies = false
+        upload.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        upload.httpBody = multipart
+        try Task.checkCancellation()
+        let (_, response) = try await session.data(for: upload, delegate: Self.refuser)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw CoreError(kind: .http, message: "附件上传失败，请重试")
+        }
+        try Task.checkCancellation()
+        return try await post(Self.cliBase + "/uploads/complete",
+                              body: Complete(key: key, ticket: ticket, objectUrl: address), timeout: 210)
     }
 
     /// Uploads a file directly to the session's computer and returns its local path for pasting into the terminal.
@@ -573,9 +661,7 @@ extension CoreClient {
             throw CoreError(kind: .http, message: "附件不能超过 8 MB", status: 413, code: "too_large")
         }
         let safeName = String((name.isEmpty ? "file" : name).suffix(200))
-        var upload = try request(Self.cliBase + "/attach", query: [("key", key), ("name", safeName)], body: data, timeout: 120)
-        upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let result: CliImageResult = try await send(upload, as: CliImageResult.self)
+        let result = try await cliUploadPayload(key: key, kind: "attach", name: safeName, data: data)
         guard !result.path.isEmpty else { throw CoreError(kind: .http, message: "附件上传结果格式不对") }
         return result.path
     }
@@ -589,10 +675,8 @@ extension CoreClient {
         guard !image.data.isEmpty, image.data.count <= maxBytes else {
             throw CoreError(kind: .http, message: image.isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 5 MB", status: 413)
         }
-        var upload = try request(Self.cliBase + "/images", query: [("key", key), ("name", String(image.name.suffix(200)))],
-                                 body: image.data, timeout: 120)
-        upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let result: CliImageResult = try await send(upload, as: CliImageResult.self)
+        let nameForUpload = String((image.name.isEmpty ? "file" : image.name).suffix(200))
+        let result = try await cliUploadPayload(key: key, kind: "images", name: nameForUpload, data: image.data)
         guard Self.cliImageID(result.path) != nil else {
             throw CoreError(kind: .unsupported, message: image.isVideo ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片")
         }
@@ -776,7 +860,7 @@ extension CoreClient {
 
     /// Permanently deletes a native session on its computer via Core.
     public func cliDeleteSession(key: CliSessionKey) async throws {
-        try await post(Self.cliBase + "/sessions/delete", body: CliKeyBody(key: key))
+        try await cliDeleteWorkbenchSession(key: key)
     }
 
     // MARK: Workbench sessions, Git & Notes
@@ -796,9 +880,12 @@ extension CoreClient {
         try await post(Self.cliBase + (archived ? "/sessions/archive" : "/sessions/restore"), body: Body(id: id, expectedVersion: expectedVersion, key: id == nil ? key : nil))
     }
 
-    public func cliDeleteWorkbenchSession(id: String? = nil, expectedVersion: Int? = nil, key: CliSessionKey? = nil) async throws {
+    @discardableResult
+    public func cliDeleteWorkbenchSession(id: String? = nil, expectedVersion: Int? = nil, key: CliSessionKey? = nil) async throws -> [CliSessionKey] {
         struct Body: Encodable { let id: String?; let expectedVersion: Int?; let key: String? }
-        try await post(Self.cliBase + "/sessions/delete", body: Body(id: id, expectedVersion: expectedVersion, key: id == nil ? key : nil))
+        struct Reply: Decodable, Sendable { let deletedKeys: [CliSessionKey]? }
+        let result: Reply = try await post(Self.cliBase + "/sessions/delete", body: Body(id: id, expectedVersion: expectedVersion, key: id == nil ? key : nil), timeout: 120)
+        return result.deletedKeys ?? []
     }
 
     public func cliGit(key: CliSessionKey) async throws -> CliGitInfo {

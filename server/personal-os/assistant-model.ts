@@ -4,6 +4,7 @@ import { toAnthropic, fromAnthropic } from './anthropic-messages.ts';
 import { dayStart, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { tokens } from './token-estimate.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
+import { assertPublicUrlSync, createPublicFetch } from './net-guard.ts';
 export { tokens } from './token-estimate.ts';
 export function jsonObject(value: string): Record<string, unknown> {
   const result = JSON.parse(value.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
@@ -78,6 +79,9 @@ function sameModel(store: CoreStore, botId: string, a: { connectionId?: string; 
 async function completeWith(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }, use: { connectionId?: string; model?: string }): Promise<string | { text: string; truncated: boolean }> {
   // Memory and tidy-up name their provider and model; without them the assistant's chat model is used.
   const model = store.modelConfig(args.botId, use);
+  if (store.restrictPrivateNetwork) {
+    assertPublicUrlSync(model.endpoint, { allowHttp: false });
+  }
   const limits = store.modelLimitSettings(model);
   const maximum = Math.min(args.maxOutput ?? 4096, limits.maxOutputTokens, Math.floor(limits.contextWindow / 4));
   const reserved = tokens(args.instruction + args.content) + 128 + maximum;
@@ -101,7 +105,8 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
       payload = toAnthropic(payload); suffix = new URL(model.endpoint).pathname.replace(/\/$/, '').endsWith('/v1') ? '/messages' : '/v1/messages';
       headers = { 'Content-Type': 'application/json', 'x-api-key': model.apiKey, 'anthropic-version': '2023-06-01' };
     }
-    const response = await fetch((model.provider === 'anthropic' ? model.endpoint.replace(/\/$/, '') : openAiBase(model.endpoint)) + suffix, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(90000), ...(args.signal ? [args.signal] : [])]) });
+    const requestFetch = store.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const response = await requestFetch((model.provider === 'anthropic' ? model.endpoint.replace(/\/$/, '') : openAiBase(model.endpoint)) + suffix, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(90000), ...(args.signal ? [args.signal] : [])]) });
     if (!response.ok) { await response.body?.cancel(); throw new Error(`模型服务返回 ${response.status}`); }
     const body = await response.text(); if (body.length > 2_000_000) throw new Error('模型响应过大');
     const raw = JSON.parse(body);

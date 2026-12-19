@@ -25,6 +25,7 @@ files:
   - electron/nex-client-files.mjs
   - electron/single-instance.mjs
   - shared/model-catalog.mjs
+  - shared/cli-request-timeouts.mjs
   - electron/client/**
   - package.json
   - '!**/node_modules/**'

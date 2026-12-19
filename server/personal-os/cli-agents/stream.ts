@@ -11,18 +11,23 @@ import { WebSocket, WebSocketServer, type RawData } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import {
+  CLI_LIMITS,
   WS_PING_MS,
   WS_PONG_TIMEOUT_MS,
   MAX_ITEMS_PER_MESSAGE,
   parseClientMessage,
+  type CliDeviceView,
   type CliErrorCode,
   type CliItem,
   type CliSessionKey,
+  type CliSessionState,
+  type CliSessionView,
   type ServerMessage,
 } from "../../../shared/cli-agents.ts";
+import type { CliTeamRunView } from "../../../shared/cli-team.ts";
 import { TERM_INPUT, decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
-import { CliOpError, errorCodeOf, type CliAgentHub, type StreamSink } from "./hub.ts";
-import type { CliAttention } from "./attention.ts";
+import { CliOpError, errorCodeOf, type CliAgentHub, type ListDelta, type StreamSink } from "./hub.ts";
+import type { CliAttention, CliAttentionSnapshot } from "./attention.ts";
 
 export type { StreamAuth } from "../owner-socket.ts";
 
@@ -31,15 +36,341 @@ export interface StreamOptions extends OwnerSocketAccess {
   pongTimeoutMs?: number;
   /** How often live sockets are re-authorized. */
   reauthMs?: number;
+  /** Fixed batching window (ms) for background list/attention/team pushes; 0 disables batching. */
+  listBatchMs?: number;
   /** Agent area phase 2 attention snapshots and change stream. */
   attention?: CliAttention;
 }
 
+const DEFAULT_LIST_BATCH_MS = 2000;
 const MAX_SOCKETS_PER_SESSION = 8;
 const MAX_SUBSCRIPTIONS = 50;
 /** One JSON message stays well under the 1 MiB that proxies and browsers handle comfortably. */
 const MESSAGE_BYTES = 900_000;
 const SOCKET_BUFFER_MAX = 16 * 1024 * 1024;
+
+interface KnownSessionFingerprint {
+  state: CliSessionState;
+  interactiveKey: string;
+}
+
+interface KnownTeamBaseline {
+  runFp: string;
+  workerFps: Map<string, string>;
+}
+
+interface ConnectionListBatch {
+  windowTimer: NodeJS.Timeout | null;
+  urgentScheduled: boolean;
+  upserts: Map<CliSessionKey, CliSessionView>;
+  removes: Set<CliSessionKey>;
+  devices?: CliDeviceView[];
+  summarySettingsChanged: boolean;
+  urgentListKeys: Set<CliSessionKey>;
+  urgentListMeta: boolean;
+  attention?: CliAttentionSnapshot;
+  urgentAttention: boolean;
+  attentionStale: boolean;
+  attentionDroppedOnRemove: boolean;
+  removedKeysSinceAttention: Set<CliSessionKey>;
+  teamRuns?: CliTeamRunView[];
+  teamById: Map<string, CliTeamRunView>;
+  urgentTeamAll: boolean;
+  urgentTeamIds: Set<string>;
+  knownSessions: Map<CliSessionKey, KnownSessionFingerprint>;
+  knownAttention: Map<CliSessionKey, { urgent: boolean; fp: string; dispatchId: string }>;
+  lastAttentionCounts: { needsYou: number; unread: number } | null;
+  lastSentAttentionJson: string | null;
+  knownTeam: Map<string, KnownTeamBaseline>;
+}
+
+function sessionFingerprint(view: CliSessionView): KnownSessionFingerprint {
+  return {
+    state: view.state,
+    interactiveKey: JSON.stringify([
+      view.waitingFor ?? "",
+      view.online,
+      view.title,
+      view.archived === true,
+      view.hidden,
+      view.sortOrder ?? null,
+      view.cwd,
+      view.accountId ?? "",
+      view.repoRoot ?? "",
+      view.forkOf ?? "",
+      view.sideOf ?? "",
+      view.liveIn ?? "",
+      view.terminal ?? "",
+      view.sendVia ?? "",
+      view.writerUnknown === true,
+      view.permissions ?? "",
+      view.commands ?? null,
+    ]),
+  };
+}
+
+function isUrgentSessionChange(
+  prev: KnownSessionFingerprint | undefined,
+  next: KnownSessionFingerprint,
+  subscribed: boolean,
+): boolean {
+  if (!prev) return true;
+  if (prev.interactiveKey !== next.interactiveKey) return true;
+  if (prev.state !== next.state) {
+    if (prev.state === "waiting" || next.state === "waiting") return true;
+    if (prev.state === "stopped" || next.state === "stopped") return true;
+    if (subscribed) return true;
+  }
+  return false;
+}
+
+function attentionEntryFingerprint(entry: CliAttentionSnapshot["sessions"][number]): string {
+  return JSON.stringify([
+    entry.phase,
+    entry.counted,
+    entry.since,
+    entry.pendingResult === true,
+    entry.error ?? "",
+    entry.dispatch?.id ?? "",
+  ]);
+}
+
+function teamWorkerFingerprint(worker: CliTeamRunView["workers"][number]): string {
+  return JSON.stringify([
+    worker.id,
+    worker.status,
+    worker.sessionKey ?? "",
+    worker.name,
+    worker.role ?? "",
+    worker.title,
+    worker.permissions,
+    worker.unused === true,
+    worker.summary ?? "",
+    worker.findingsCount ?? 0,
+    worker.unreadCount ?? 0,
+    worker.pendingRequest?.id ?? "",
+    worker.pendingRequest?.kind ?? "",
+  ]);
+}
+
+function teamRunBaseline(run: CliTeamRunView): KnownTeamBaseline {
+  const workerFps = new Map<string, string>();
+  const orderedWorkers: string[] = [];
+  for (const worker of run.workers) {
+    const fp = teamWorkerFingerprint(worker);
+    workerFps.set(worker.id, fp);
+    orderedWorkers.push(fp);
+  }
+  const runFp = JSON.stringify([
+    run.status,
+    run.limitHit ?? "",
+    run.heldCount ?? 0,
+    run.title,
+    run.summary ?? "",
+    orderedWorkers,
+  ]);
+  return { runFp, workerFps };
+}
+
+function isUrgentAttentionEntry(entry: CliAttentionSnapshot["sessions"][number]): boolean {
+  return entry.counted
+    || entry.phase === "error"
+    || entry.phase === "needs_you"
+    || entry.phase === "decide"
+    || entry.phase === "asked"
+    || entry.phase === "done"
+    || entry.pendingResult === true
+    || Boolean(entry.error);
+}
+
+function isUrgentAttentionChange(batch: ConnectionListBatch, snapshot: CliAttentionSnapshot): boolean {
+  if (!batch.lastAttentionCounts) return true;
+  if (snapshot.needsYou !== batch.lastAttentionCounts.needsYou || snapshot.unread !== batch.lastAttentionCounts.unread) {
+    return true;
+  }
+  const seen = new Set<CliSessionKey>();
+  for (const entry of snapshot.sessions) {
+    seen.add(entry.key);
+    const nextFp = attentionEntryFingerprint(entry);
+    const nextUrgent = isUrgentAttentionEntry(entry);
+    const nextDispatchId = entry.dispatch?.id ?? "";
+    const prev = batch.knownAttention.get(entry.key);
+    if ((prev?.dispatchId ?? "") !== nextDispatchId) {
+      return true;
+    }
+    if (prev?.fp !== nextFp && (nextUrgent || prev?.urgent === true)) {
+      return true;
+    }
+  }
+  for (const [prevKey, prev] of batch.knownAttention) {
+    if ((prev.urgent || prev.dispatchId !== "") && !seen.has(prevKey)) return true;
+  }
+  return false;
+}
+
+function recordAttentionBaseline(batch: ConnectionListBatch, snapshot: CliAttentionSnapshot, json: string) {
+  batch.knownAttention.clear();
+  for (const entry of snapshot.sessions) {
+    batch.knownAttention.set(entry.key, {
+      urgent: isUrgentAttentionEntry(entry),
+      fp: attentionEntryFingerprint(entry),
+      dispatchId: entry.dispatch?.id ?? "",
+    });
+  }
+  batch.lastAttentionCounts = { needsYou: snapshot.needsYou, unread: snapshot.unread };
+  batch.lastSentAttentionJson = json;
+}
+
+function createListBatch(
+  initialSessions: readonly CliSessionView[],
+  initialAttention: CliAttentionSnapshot | null,
+  initialTeams: readonly CliTeamRunView[] | null,
+): ConnectionListBatch {
+  const batch: ConnectionListBatch = {
+    windowTimer: null,
+    urgentScheduled: false,
+    upserts: new Map(),
+    removes: new Set(),
+    summarySettingsChanged: false,
+    urgentListKeys: new Set(),
+    urgentListMeta: false,
+    urgentAttention: false,
+    attentionStale: false,
+    attentionDroppedOnRemove: false,
+    removedKeysSinceAttention: new Set(),
+    teamById: new Map(),
+    urgentTeamAll: false,
+    urgentTeamIds: new Set(),
+    knownSessions: new Map(),
+    knownAttention: new Map(),
+    lastAttentionCounts: null,
+    lastSentAttentionJson: null,
+    knownTeam: new Map(),
+  };
+  for (const view of initialSessions) {
+    batch.knownSessions.set(view.key, sessionFingerprint(view));
+  }
+  if (initialAttention) {
+    recordAttentionBaseline(batch, initialAttention, JSON.stringify(initialAttention));
+  }
+  if (initialTeams) {
+    for (const run of initialTeams) {
+      batch.knownTeam.set(run.id, teamRunBaseline(run));
+    }
+  }
+  return batch;
+}
+
+type ListDeltaFrame = Extract<ServerMessage, { type: "list.delta" }>;
+
+const EMPTY_LIST_DELTA_BYTES = Buffer.byteLength('{"type":"list.delta","upserts":[],"removes":[]}', "utf8");
+const SUMMARY_FIELD_BYTES = Buffer.byteLength(',"summarySettingsChanged":true', "utf8");
+const DEVICES_PREFIX_BYTES = Buffer.byteLength(',"devices":', "utf8");
+
+/** Packs incremental `list.delta` updates in O(N) into valid envelopes (<= MESSAGE_BYTES UTF-8 and <= CLI_LIMITS.listSessions per array),
+ * never setting `continues: true` (reserved for initial chunked `list` snapshots) and never emitting empty no-op frames. */
+export function packListDeltas(
+  upserts: readonly CliSessionView[],
+  removes: readonly CliSessionKey[],
+  devices?: readonly CliDeviceView[],
+  summarySettingsChanged?: boolean,
+): ListDeltaFrame[] {
+  const hasDevices = devices !== undefined;
+  const hasSummary = summarySettingsChanged === true;
+  if (!upserts.length && !removes.length && !hasDevices && !hasSummary) return [];
+
+  const maxArray = CLI_LIMITS.listSessions;
+  const upsertSizes = upserts.map((view) => Buffer.byteLength(JSON.stringify(view), "utf8"));
+  const removeSizes = removes.map((key) => Buffer.byteLength(JSON.stringify(key), "utf8"));
+  const devicesBytes = hasDevices ? DEVICES_PREFIX_BYTES + Buffer.byteLength(JSON.stringify(devices), "utf8") : 0;
+  const summaryBytes = hasSummary ? SUMMARY_FIELD_BYTES : 0;
+
+  if (upserts.length <= maxArray && removes.length <= maxArray) {
+    let totalBytes = EMPTY_LIST_DELTA_BYTES + devicesBytes + summaryBytes;
+    for (let i = 0; i < upsertSizes.length; i++) totalBytes += upsertSizes[i]! + (i > 0 ? 1 : 0);
+    for (let i = 0; i < removeSizes.length; i++) totalBytes += removeSizes[i]! + (i > 0 ? 1 : 0);
+    if (totalBytes <= MESSAGE_BYTES) {
+      return [{
+        type: "list.delta",
+        upserts: [...upserts],
+        removes: [...removes],
+        ...(hasDevices ? { devices: [...devices] } : {}),
+        ...(hasSummary ? { summarySettingsChanged: true } : {}),
+      }];
+    }
+  }
+
+  const frames: Array<{ frame: ListDeltaFrame; bytes: number }> = [];
+  if (upserts.length) {
+    let current: CliSessionView[] = [];
+    let currentBytes = EMPTY_LIST_DELTA_BYTES;
+    for (let i = 0; i < upserts.length; i++) {
+      const view = upserts[i]!;
+      const itemBytes = upsertSizes[i]!;
+      const addBytes = itemBytes + (current.length > 0 ? 1 : 0);
+      if (current.length && (current.length >= maxArray || currentBytes + addBytes > MESSAGE_BYTES)) {
+        frames.push({ frame: { type: "list.delta", upserts: current, removes: [] }, bytes: currentBytes });
+        current = [view];
+        currentBytes = EMPTY_LIST_DELTA_BYTES + itemBytes;
+      } else {
+        current.push(view);
+        currentBytes += addBytes;
+      }
+    }
+    if (current.length) {
+      frames.push({ frame: { type: "list.delta", upserts: current, removes: [] }, bytes: currentBytes });
+    }
+  }
+
+  if (removes.length) {
+    for (let i = 0; i < removes.length; i++) {
+      const key = removes[i]!;
+      const keyBytes = removeSizes[i]!;
+      const last = frames.at(-1);
+      if (last && last.frame.removes.length < maxArray) {
+        const addBytes = keyBytes + (last.frame.removes.length > 0 ? 1 : 0);
+        if (last.bytes + addBytes <= MESSAGE_BYTES) {
+          last.frame.removes.push(key);
+          last.bytes += addBytes;
+          continue;
+        }
+      }
+      frames.push({
+        frame: { type: "list.delta", upserts: [], removes: [key] },
+        bytes: EMPTY_LIST_DELTA_BYTES + keyBytes,
+      });
+    }
+  }
+
+  if (hasDevices) {
+    const devCopy = [...devices];
+    const last = frames.at(-1);
+    if (last && last.frame.devices === undefined && last.bytes + devicesBytes <= MESSAGE_BYTES) {
+      last.frame.devices = devCopy;
+      last.bytes += devicesBytes;
+    } else {
+      frames.push({
+        frame: { type: "list.delta", upserts: [], removes: [], devices: devCopy },
+        bytes: EMPTY_LIST_DELTA_BYTES + devicesBytes,
+      });
+    }
+  }
+
+  if (hasSummary) {
+    const last = frames.at(-1);
+    if (last && !last.frame.summarySettingsChanged && last.bytes + summaryBytes <= MESSAGE_BYTES) {
+      last.frame.summarySettingsChanged = true;
+      last.bytes += summaryBytes;
+    } else {
+      frames.push({
+        frame: { type: "list.delta", upserts: [], removes: [], summarySettingsChanged: true },
+        bytes: EMPTY_LIST_DELTA_BYTES + summaryBytes,
+      });
+    }
+  }
+
+  return frames.map((entry) => entry.frame);
+}
 
 interface ResetBatch {
   items: CliItem[];
@@ -72,6 +403,7 @@ interface Connection {
   offTeam: (() => void) | null;
   offAccounts: (() => void) | null;
   offAuth: (() => void) | null;
+  listBatch: ConnectionListBatch | null;
   sink: StreamSink;
 }
 
@@ -95,6 +427,7 @@ export class CliAgentStream {
   private readonly timer: NodeJS.Timeout;
   private readonly pongTimeoutMs: number;
   private readonly reauthMs: number;
+  private readonly listBatchMs: number;
   private lastReauth = Date.now();
   private reauthing = false;
   private closed = false;
@@ -106,6 +439,7 @@ export class CliAgentStream {
     const pingMs = options.pingMs ?? WS_PING_MS;
     this.pongTimeoutMs = options.pongTimeoutMs ?? WS_PONG_TIMEOUT_MS;
     this.reauthMs = options.reauthMs ?? 15_000;
+    this.listBatchMs = options.listBatchMs ?? DEFAULT_LIST_BATCH_MS;
     this.timer = setInterval(() => this.tick(), pingMs);
     this.timer.unref();
   }
@@ -136,6 +470,7 @@ export class CliAgentStream {
     const connection: Connection = {
       ws, sessionId, token, lastSeen: Date.now(), subscriptions: new Map(),
       offList: null, offSummary: null, offAttention: null, offRequests: null, offWorkbench: null, offTeam: null, offAccounts: null, offAuth: null,
+      listBatch: null,
       sink: undefined as unknown as StreamSink,
     };
     connection.sink = this.sinkFor(connection);
@@ -148,6 +483,7 @@ export class CliAgentStream {
 
   private detach(connection: Connection) {
     if (!this.connections.delete(connection)) return;
+    this.clearListBatch(connection);
     for (const subscription of connection.subscriptions.values()) subscription.off();
     connection.subscriptions.clear();
     connection.offList?.();
@@ -224,6 +560,313 @@ export class CliAgentStream {
     }
   }
 
+  private clearListBatch(connection: Connection) {
+    const batch = connection.listBatch;
+    if (!batch) return;
+    if (batch.windowTimer !== null) {
+      clearTimeout(batch.windowTimer);
+      batch.windowTimer = null;
+    }
+    batch.urgentScheduled = false;
+    connection.listBatch = null;
+  }
+
+  private hasPendingBatchData(batch: ConnectionListBatch): boolean {
+    return batch.upserts.size > 0
+      || batch.removes.size > 0
+      || batch.devices !== undefined
+      || batch.summarySettingsChanged
+      || batch.attention !== undefined
+      || batch.attentionStale
+      || batch.teamRuns !== undefined
+      || batch.teamById.size > 0;
+  }
+
+  private ensureWindowTimer(connection: Connection, batch: ConnectionListBatch) {
+    if (this.listBatchMs <= 0 || batch.windowTimer !== null) return;
+    batch.windowTimer = setTimeout(() => {
+      batch.windowTimer = null;
+      this.drainListBatch(connection, batch, true);
+    }, this.listBatchMs);
+    batch.windowTimer.unref?.();
+  }
+
+  private scheduleUrgentDrain(connection: Connection, batch: ConnectionListBatch) {
+    if (batch.urgentScheduled) return;
+    batch.urgentScheduled = true;
+    queueMicrotask(() => {
+      if (!this.connections.has(connection) || connection.listBatch !== batch) return;
+      this.drainListBatch(connection, batch, false);
+    });
+  }
+
+  private enqueueListDelta(connection: Connection, delta: ListDelta) {
+    if (this.listBatchMs <= 0) {
+      for (const frame of packListDeltas(delta.upserts, delta.removes, delta.devices, delta.summarySettingsChanged)) {
+        this.send(connection, frame);
+      }
+      return;
+    }
+    const batch = connection.listBatch;
+    if (!batch) return;
+
+    let urgent = false;
+    if (delta.removes.length) {
+      for (const key of delta.removes) {
+        batch.upserts.delete(key);
+        batch.urgentListKeys.delete(key);
+        batch.removes.add(key);
+        batch.removedKeysSinceAttention.add(key);
+      }
+      batch.urgentListMeta = true;
+      if (batch.attention !== undefined) {
+        batch.attention = undefined;
+        batch.attentionDroppedOnRemove = true;
+      }
+      batch.attentionStale = true;
+      urgent = true;
+    }
+    for (const view of delta.upserts) {
+      batch.removes.delete(view.key);
+      batch.removedKeysSinceAttention.delete(view.key);
+      batch.upserts.set(view.key, view);
+      const nextFp = sessionFingerprint(view);
+      if (isUrgentSessionChange(batch.knownSessions.get(view.key), nextFp, connection.subscriptions.has(view.key))) {
+        batch.urgentListKeys.add(view.key);
+        urgent = true;
+      }
+    }
+    if (delta.devices !== undefined) {
+      batch.devices = delta.devices;
+      batch.urgentListMeta = true;
+      urgent = true;
+    }
+    if (delta.summarySettingsChanged) {
+      batch.summarySettingsChanged = true;
+      batch.urgentListMeta = true;
+      urgent = true;
+    }
+    if (urgent) this.scheduleUrgentDrain(connection, batch);
+    if (this.hasPendingBatchData(batch)) this.ensureWindowTimer(connection, batch);
+  }
+
+  private enqueueAttention(connection: Connection, snapshot: CliAttentionSnapshot) {
+    if (this.listBatchMs <= 0) {
+      this.send(connection, { type: "attention", ...snapshot });
+      return;
+    }
+    const batch = connection.listBatch;
+    if (!batch) return;
+    batch.attention = snapshot;
+    batch.attentionStale = false;
+    if (isUrgentAttentionChange(batch, snapshot)) {
+      batch.urgentAttention = true;
+      this.scheduleUrgentDrain(connection, batch);
+    } else {
+      this.ensureWindowTimer(connection, batch);
+    }
+  }
+
+  private enqueueTeam(connection: Connection, message: ServerMessage) {
+    if (message.type !== "cli.team" || this.listBatchMs <= 0) {
+      this.send(connection, message);
+      return;
+    }
+    const batch = connection.listBatch;
+    if (!batch) return;
+    if ("runs" in message && message.runs) {
+      batch.teamRuns = [...message.runs];
+      batch.teamById.clear();
+      batch.urgentTeamAll = true;
+      this.scheduleUrgentDrain(connection, batch);
+      return;
+    }
+    if ("run" in message && message.run) {
+      const run = message.run;
+      if (batch.teamRuns) {
+        const idx = batch.teamRuns.findIndex((entry) => entry.id === run.id);
+        batch.teamRuns = idx >= 0
+          ? batch.teamRuns.map((entry, index) => (index === idx ? run : entry))
+          : [...batch.teamRuns, run];
+      } else {
+        batch.teamById.set(run.id, run);
+      }
+      if (batch.knownTeam.get(run.id)?.runFp !== teamRunBaseline(run).runFp) {
+        batch.urgentTeamIds.add(run.id);
+        this.scheduleUrgentDrain(connection, batch);
+      } else {
+        this.ensureWindowTimer(connection, batch);
+      }
+    }
+  }
+
+  private drainListBatch(connection: Connection, batch: ConnectionListBatch, fullWindow: boolean) {
+    if (!this.connections.has(connection) || connection.listBatch !== batch || connection.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    if (!fullWindow) {
+      batch.urgentScheduled = false;
+    }
+
+    // Step 1: Extract and emit `list.delta` first within this drain.
+    const upsertsToSend: CliSessionView[] = [];
+    let removesToSend: CliSessionKey[] = [];
+    let devicesToSend: CliDeviceView[] | undefined;
+    let summarySettingsChangedToSend = false;
+
+    if (fullWindow) {
+      for (const view of batch.upserts.values()) upsertsToSend.push(view);
+      batch.upserts.clear();
+      batch.urgentListKeys.clear();
+      removesToSend = [...batch.removes];
+      batch.removes.clear();
+      devicesToSend = batch.devices;
+      batch.devices = undefined;
+      summarySettingsChangedToSend = batch.summarySettingsChanged;
+      batch.summarySettingsChanged = false;
+      batch.urgentListMeta = false;
+    } else {
+      const keysToPull = new Set<CliSessionKey>(batch.urgentListKeys);
+      batch.urgentListKeys.clear();
+      // Pull only the lead and workers whose interactive fingerprint actually changed in urgent team runs,
+      // leaving unchanged siblings (e.g. stats-only ticks) inside the 2s window.
+      if (batch.urgentTeamIds.size) {
+        for (const runId of batch.urgentTeamIds) {
+          const run = batch.teamById.get(runId) ?? batch.teamRuns?.find((entry) => entry.id === runId);
+          if (!run) continue;
+          if (batch.upserts.has(run.leadKey)) keysToPull.add(run.leadKey);
+          const prevWorkers = batch.knownTeam.get(run.id)?.workerFps;
+          for (const worker of run.workers) {
+            if (!worker.sessionKey || !batch.upserts.has(worker.sessionKey)) continue;
+            if (!prevWorkers || prevWorkers.get(worker.id) !== teamWorkerFingerprint(worker)) {
+              keysToPull.add(worker.sessionKey);
+            }
+          }
+        }
+      }
+      for (const key of keysToPull) {
+        const view = batch.upserts.get(key);
+        if (view) {
+          batch.upserts.delete(key);
+          upsertsToSend.push(view);
+        }
+      }
+      if (batch.urgentListMeta) {
+        removesToSend = [...batch.removes];
+        batch.removes.clear();
+        devicesToSend = batch.devices;
+        batch.devices = undefined;
+        summarySettingsChangedToSend = batch.summarySettingsChanged;
+        batch.summarySettingsChanged = false;
+        batch.urgentListMeta = false;
+      }
+    }
+
+    for (const frame of packListDeltas(upsertsToSend, removesToSend, devicesToSend, summarySettingsChangedToSend)) {
+      this.send(connection, frame);
+    }
+    for (const key of removesToSend) batch.knownSessions.delete(key);
+    for (const view of upsertsToSend) batch.knownSessions.set(view.key, sessionFingerprint(view));
+
+    // Step 2: Emit `attention` after `list.delta`, refreshing fresh snapshot if removals invalidated cached attention.
+    if (removesToSend.length > 0 || (fullWindow && batch.attentionStale)) {
+      let touchedKnown = false;
+      for (const key of removesToSend) {
+        if (batch.knownAttention.has(key)) { touchedKnown = true; break; }
+      }
+      if (!touchedKnown) {
+        for (const key of batch.removedKeysSinceAttention) {
+          if (batch.knownAttention.has(key)) { touchedKnown = true; break; }
+        }
+      }
+      const droppedPending = batch.attentionDroppedOnRemove;
+      batch.attentionStale = false;
+      batch.attentionDroppedOnRemove = false;
+      batch.removedKeysSinceAttention.clear();
+      if ((touchedKnown || droppedPending) && this.options.attention) {
+        batch.attention = undefined;
+        batch.urgentAttention = false;
+        const fresh = this.options.attention.snapshot();
+        const freshJson = JSON.stringify(fresh);
+        if (freshJson !== batch.lastSentAttentionJson) {
+          this.send(connection, { type: "attention", ...fresh });
+          recordAttentionBaseline(batch, fresh, freshJson);
+        }
+      }
+    } else if (batch.attention && (fullWindow || batch.urgentAttention)) {
+      const snap = batch.attention;
+      batch.attention = undefined;
+      batch.urgentAttention = false;
+      batch.attentionStale = false;
+      const snapJson = JSON.stringify(snap);
+      if (snapJson !== batch.lastSentAttentionJson) {
+        this.send(connection, { type: "attention", ...snap });
+        recordAttentionBaseline(batch, snap, snapJson);
+      }
+    }
+
+    // Step 3: Emit `cli.team` last within this drain.
+    if (batch.teamRuns && (fullWindow || batch.urgentTeamAll)) {
+      const runs = batch.teamRuns;
+      batch.teamRuns = undefined;
+      batch.urgentTeamAll = false;
+      batch.urgentTeamIds.clear();
+      batch.teamById.clear();
+      this.send(connection, { type: "cli.team", runs });
+      batch.knownTeam.clear();
+      for (const run of runs) batch.knownTeam.set(run.id, teamRunBaseline(run));
+    } else {
+      const ids = fullWindow ? [...batch.teamById.keys()] : [...batch.urgentTeamIds];
+      batch.urgentTeamIds.clear();
+      for (const id of ids) {
+        const run = batch.teamById.get(id);
+        if (!run) continue;
+        batch.teamById.delete(id);
+        this.send(connection, { type: "cli.team", run });
+        batch.knownTeam.set(run.id, teamRunBaseline(run));
+      }
+    }
+
+    // Step 4: Clean up or re-arm window timer for any remaining non-urgent buffered entries.
+    if (!this.hasPendingBatchData(batch)) {
+      if (batch.windowTimer !== null) {
+        clearTimeout(batch.windowTimer);
+        batch.windowTimer = null;
+      }
+    } else if (batch.windowTimer === null) {
+      this.ensureWindowTimer(connection, batch);
+    }
+  }
+
+  /** Flushes any buffered list/team state for `key` immediately when a client opens that session mid-window. */
+  private flushKeyOnSubscribe(connection: Connection, key: CliSessionKey) {
+    const batch = connection.listBatch;
+    if (!batch || connection.ws.readyState !== WebSocket.OPEN) return;
+    const view = batch.upserts.get(key);
+    if (view) {
+      batch.upserts.delete(key);
+      batch.urgentListKeys.delete(key);
+      for (const frame of packListDeltas([view], [])) this.send(connection, frame);
+      batch.knownSessions.set(view.key, sessionFingerprint(view));
+    }
+    const matchingRuns: CliTeamRunView[] = [];
+    for (const [id, run] of batch.teamById) {
+      if (run.leadKey === key || run.workers.some((worker) => worker.sessionKey === key)) {
+        matchingRuns.push(run);
+        batch.teamById.delete(id);
+        batch.urgentTeamIds.delete(id);
+      }
+    }
+    for (const run of matchingRuns) {
+      this.send(connection, { type: "cli.team", run });
+      batch.knownTeam.set(run.id, teamRunBaseline(run));
+    }
+    if (!this.hasPendingBatchData(batch) && batch.windowTimer !== null) {
+      clearTimeout(batch.windowTimer);
+      batch.windowTimer = null;
+    }
+  }
+
   private subscribeList(connection: Connection) {
     connection.offList?.();
     connection.offSummary?.();
@@ -233,15 +876,8 @@ export class CliAgentStream {
     connection.offTeam?.();
     connection.offAccounts?.();
     connection.offAuth?.();
-    connection.offList = this.hub.onList((delta) => this.send(connection, { type: "list.delta", ...delta }));
-    connection.offSummary = this.hub.onSummary((summary) => this.send(connection, { type: "summary", ...summary }));
-    connection.offAttention = this.options.attention
-      ? this.options.attention.onChange((snapshot) => this.send(connection, { type: "attention", ...snapshot }))
-      : null;
-    connection.offWorkbench = this.hub.onWorkbench((message) => this.send(connection, message));
-    connection.offTeam = this.hub.onTeam((message) => this.send(connection, message));
-    connection.offAccounts = this.hub.onAccounts((message) => this.send(connection, message));
-    connection.offAuth = this.hub.onAuth((message) => this.send(connection, message));
+    this.clearListBatch(connection);
+
     const { devices, sessions } = this.hub.list();
     const [first = [], ...rest] = groups(sessions);
     this.send(connection, { type: "list", devices, sessions: first, ...(rest.length ? { continues: true } : {}) });
@@ -250,23 +886,36 @@ export class CliAgentStream {
       type: "list.delta", upserts, removes: [], ...(index < rest.length - 1 ? { continues: true } : {}),
     }));
     this.send(connection, { type: "summary", ...this.hub.summary() });
-    if (this.options.attention) {
-      this.send(connection, { type: "attention", ...this.options.attention.snapshot() });
+    const initialAttention = this.options.attention ? this.options.attention.snapshot() : null;
+    if (initialAttention) {
+      this.send(connection, { type: "attention", ...initialAttention });
     }
     if (this.hub.workbench?.list) {
       this.send(connection, { type: "workbench", sessions: this.hub.workbench.list() });
     }
-    if (this.hub.teamSnapshot) {
-      this.send(connection, { type: "cli.team", runs: this.hub.teamSnapshot() });
+    const initialTeams = this.hub.teamSnapshot ? this.hub.teamSnapshot() : null;
+    if (initialTeams) {
+      this.send(connection, { type: "cli.team", runs: initialTeams });
     }
     // Pending permission and question cards, one message per session that has any.
+    for (const [key, requests] of this.hub.requestsByKey()) this.send(connection, { type: "requests", key, requests });
+
+    connection.listBatch = this.listBatchMs > 0 ? createListBatch(sessions, initialAttention, initialTeams) : null;
+    connection.offList = this.hub.onList((delta) => this.enqueueListDelta(connection, delta));
+    connection.offSummary = this.hub.onSummary((summary) => this.send(connection, { type: "summary", ...summary }));
+    connection.offAttention = this.options.attention
+      ? this.options.attention.onChange((snapshot) => this.enqueueAttention(connection, snapshot))
+      : null;
+    connection.offWorkbench = this.hub.onWorkbench((message) => this.send(connection, message));
+    connection.offTeam = this.hub.onTeam((message) => this.enqueueTeam(connection, message));
+    connection.offAccounts = this.hub.onAccounts((message) => this.send(connection, message));
+    connection.offAuth = this.hub.onAuth((message) => this.send(connection, message));
     connection.offRequests = this.hub.onRequests((message) => {
       if (message.type !== "requests" && message.type !== "request.resolved") return;
       // a session this socket has open already gets them from its own subscription
       if (connection.subscriptions.has(message.key)) return;
       this.send(connection, message);
     });
-    for (const [key, requests] of this.hub.requestsByKey()) this.send(connection, { type: "requests", key, requests });
   }
 
   private sendItems(connection: Connection, key: string, items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string, removeIds?: string[]) {
@@ -361,6 +1010,7 @@ export class CliAgentStream {
   }
 
   private async subscribeSession(connection: Connection, key: string, known?: string[], syncV2 = false, view?: "conversation") {
+    this.flushKeyOnSubscribe(connection, key as CliSessionKey);
     connection.subscriptions.get(key)?.off();
     connection.subscriptions.delete(key);
     if (connection.subscriptions.size >= MAX_SUBSCRIPTIONS) { this.sendError(connection, "busy", undefined, key); return; }

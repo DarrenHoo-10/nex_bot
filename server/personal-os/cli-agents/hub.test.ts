@@ -2,6 +2,10 @@
 // terminal stream routing. Everything runs against a disposable Core in a temp
 // directory and simulated devices; nothing touches a real account or device.
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { CLI_OSS_MEDIA_TYPE, CLI_OSS_UPLOAD_THRESHOLD } from "../../../shared/cli-oss.ts";
+import { OssAttachmentObjects } from "../attachment-objects.ts";
+import { sealCliFile } from "../cli-oss.ts";
+import { downloadCliFile, downloadCliMedia } from "../cli-agents-node/attachment-download.ts";
 import { CliAgentRoutes } from "./routes.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
 import { createServer } from "node:http";
@@ -17,7 +21,7 @@ import { CliAgentHub, type CliLink, type StreamSink } from "./hub.ts";
 import { CliTranslation } from "./translation.ts";
 import { flushDeciderLog } from "../../decider/log.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
-import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, type CoreCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, parseCoreCliMessage, type CoreCliMessage } from "../../../shared/cli-agents.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -831,6 +835,23 @@ describe("transcript cache", () => {
 });
 
 describe("operations", () => {
+  it.each([
+    { engine: "claude", features: ["harnesses"], deadlineMs: 120_000 },
+    { engine: "agy", features: ["harnesses", "harnessUpgrade5m"], deadlineMs: 300_000 },
+  ])("sends a single $engine upgrade with a compatible $deadlineMs ms deadline", async ({ engine, features, deadlineMs }) => {
+    const f = await fixture();
+    const device = await connectDevice(f, "upgrade", { cap: { ...CAP, engines: [engine], features } });
+    device.onOp = (message) => message.op === "harness_upgrade"
+      ? { ok: true, result: { engine, ok: true, upgraded: false } }
+      : defaultOp(message);
+
+    const response = await f.call("cli-agents/harnesses/upgrade", { deviceId: device.id, engine });
+    expect(response).toMatchObject({ status: 200, data: { engine, ok: true, upgraded: false } });
+    const upgrades = device.ops("harness_upgrade");
+    expect(upgrades).toHaveLength(1);
+    expect(parseCoreCliMessage(upgrades[0])).toMatchObject({ args: { engine }, deadlineMs });
+  });
+
   it("returns the device result and maps a device error to its code", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "ops");
@@ -1423,6 +1444,116 @@ describe("summary", () => {
 describe("search, launch options and attachments", () => {
   const FULL = { ...CAP, features: ["search", "launchOptions", "attach"] };
 
+  function directFixture(f: Fixture) {
+    const objects = new Map<string, Buffer>();
+    const reads: string[] = [];
+    const etag = '"fixture-1"';
+    const storage = new OssAttachmentObjects({
+      bucket: "fixture", endpoint: "oss-cn-beijing.aliyuncs.com", accessKeyId: "test-id", accessKeySecret: "test-secret",
+    }, async (url, init) => {
+      const key = new URL(String(url)).pathname.slice(1);
+      const headers = new Headers(init?.headers);
+      if (init?.method === "PUT") {
+        objects.set(key, Buffer.from(init.body as Uint8Array));
+        return new Response(null, { headers: { etag } });
+      }
+      const data = objects.get(key);
+      if (!data) return new Response(null, { status: 404 });
+      const range = headers.get("range");
+      reads.push(range || "full");
+      if (range === "bytes=0-4123") {
+        return new Response(new Uint8Array(data.subarray(0, 4124)), {
+          status: 206, headers: { etag, "Content-Range": `bytes 0-4123/${data.length}` },
+        });
+      }
+      return new Response(new Uint8Array(data), { headers: { etag } });
+    });
+    f.app.store.attachmentObjects = storage;
+    const upload = async (key: string, kind: "attach" | "images", bytes: Buffer) => {
+      const { data, status } = await f.call("cli-agents/uploads/prepare", { key, kind, name: "fixture.bin", size: bytes.length });
+      expect(status).toBe(200);
+      expect(data.mode).toBe("oss");
+      const encrypted = sealCliFile(bytes, Buffer.from(data.fileKey, "base64"));
+      const policy = JSON.parse(Buffer.from(data.fields.policy, "base64").toString());
+      expect(policy.conditions).toEqual(expect.arrayContaining([
+        { bucket: "fixture" }, { key: data.fields.key }, { "x-oss-object-acl": "private" },
+        { "x-oss-forbid-overwrite": "true" }, ["content-length-range", encrypted.length, encrypted.length],
+      ]));
+      expect(JSON.stringify(data)).not.toContain("test-secret");
+      objects.set(data.fields.key, encrypted);
+      return { key, ticket: data.ticket, objectUrl: data.objectUrl };
+    };
+    const deviceFetch: typeof fetch = async (url, init) => {
+      if (String(url).startsWith(f.app.origin + "/")) return fetch(url, init);
+      expect(init?.redirect).toBe("error");
+      expect(init?.credentials).toBe("omit");
+      expect(new Headers(init?.headers).get("if-match")).toBe(etag);
+      const object = objects.get(new URL(String(url)).pathname.slice(1))!;
+      return new Response(new Uint8Array(object), { headers: { etag } });
+    };
+    return { reads, objects, upload, deviceFetch };
+  }
+
+  it.each([true, false])("delivers an encrypted file once, using device OSS support when available (%s)", async supported => {
+    const f = await fixture(), storage = directFixture(f);
+    const device = await connectDevice(f, "oss-file", { cap: { ...FULL, features: supported ? [...FULL.features, "ossAttach"] : FULL.features } });
+    const key = keyOf(device, "file");
+    device.sessions([wire("file"), wire("other")], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = message => message.op === "attach" ? { ok: true, result: { path: "/tmp/fixture.bin" } } : defaultOp(message);
+    const bytes = randomBytes(CLI_OSS_UPLOAD_THRESHOLD + 1);
+    const receipt = await storage.upload(key, "attach", bytes);
+    const complete = "cli-agents/uploads/complete";
+    expect((await f.call(complete, { ...receipt, key: keyOf(device, "other") })).status).toBe(400);
+    expect((await f.call(complete, { ...receipt, objectUrl: "https://other.invalid/file" })).status).toBe(400);
+    expect(storage.reads).toEqual([]);
+    expect(await f.call(complete, receipt)).toMatchObject({ status: 200, data: { path: "/tmp/fixture.bin" } });
+    expect((await f.call(complete, receipt)).data.code).toBe("conflict");
+    expect(device.ops("attach")).toHaveLength(1);
+    const args = device.ops("attach")[0].args;
+    if (supported) {
+      expect(args.data).toBeUndefined();
+      expect(storage.reads).toEqual(["bytes=0-4123"]);
+      const data = await downloadCliFile(args.download, bytes.length, new AbortController().signal, storage.deviceFetch);
+      expect(data.equals(bytes)).toBe(true);
+    } else {
+      expect(storage.reads).toEqual(["bytes=0-4123", "full"]);
+      expect(Buffer.from(args.data, "base64").equals(bytes)).toBe(true);
+    }
+    expect(f.app.store.get("SELECT count(*) AS n FROM pending_attachment_deletions")?.n).toBe(1);
+    expect(f.app.store.all("SELECT op FROM cli_agent_ops WHERE op='attach'")).toEqual([]);
+  });
+
+  it("authorizes direct media only after publication, preserving the legacy read and rejecting altered bodies", async () => {
+    const f = await fixture(), storage = directFixture(f);
+    const device = await connectDevice(f, "oss-media");
+    const key = keyOf(device, "image");
+    device.sessions([wire("image")], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    const bytes = Buffer.alloc(CLI_OSS_UPLOAD_THRESHOLD + 1);
+    bytes.set([137, 80, 78, 71, 13, 10, 26, 10]);
+    const receipt = await storage.upload(key, "images", bytes);
+    const completed = await f.call("cli-agents/uploads/complete", receipt);
+    expect(completed.status).toBe(200);
+    expect(f.app.store.all("SELECT * FROM pending_attachment_deletions")).toEqual([]);
+    const text = `![file.png](${completed.data.path})`;
+    const sent = await f.call("cli-agents/send", { key, text, delivery: "send", requestId: "oss-request", clientMessageId: "oss-message" });
+    expect(sent.status).toBe(200);
+    const prompt = String(device.ops("send").at(-1)?.args.text);
+    expect(prompt).not.toContain("aliyuncs.com");
+    const link = new URL(prompt.match(/\]\((https?:\/\/[^)]+)\)/)![1]);
+    const unsigned = new URL(link.pathname, f.app.origin);
+    expect((await fetch(unsigned, { headers: { Accept: CLI_OSS_MEDIA_TYPE } })).status).toBe(401);
+    const media = await downloadCliMedia(link, storage.deviceFetch);
+    expect(media.mimeType).toBe("image/png");
+    expect(media.bytes.equals(bytes)).toBe(true);
+    expect(storage.reads).toEqual(["bytes=0-4123"]);
+    expect(Buffer.from(await (await fetch(link)).arrayBuffer()).equals(bytes)).toBe(true);
+    const object = storage.objects.get(new URL(receipt.objectUrl).pathname.slice(1))!;
+    object[object.length - 1] ^= 1;
+    await expect(downloadCliMedia(link, storage.deviceFetch)).rejects.toThrow();
+  });
+
   it("stores chat images privately in OSS, sends only a limited link, and keeps that link out of the transcript", async () => {
     const f = await fixture(), objects = new Map<string, string>();
     f.app.store.attachmentObjects = {
@@ -1678,6 +1809,89 @@ describe("search, launch options and attachments", () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it("overrides the previous permission on desktop Antigravity takeover and keeps later manual changes", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-desktop", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions", "permissionModes"] } });
+    const nativeId = "11111111-1111-4111-8111-111111111111";
+    const key = keyOf(device, nativeId, "agy");
+    const ref = `agy:${nativeId}`;
+    const desktop = wire(nativeId, { engine: "agy", configDir: "C:\\Users\\Owner\\.gemini\\antigravity", state: "stopped" });
+    const managed = { ...desktop, state: "idle", liveIn: "background", sendVia: "acp" };
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref } } : defaultOp(message);
+    device.sessions([managed], { full: true });
+    await until(() => f.app.cliHub.session(key)?.sendVia === "acp");
+    await f.app.cliHub.continueSession(OWNER, key, { permissions: "ask" });
+    expect(f.app.cliHub.session(key)?.permissions).toBe("ask");
+
+    device.sessions([desktop]);
+    await until(() => f.app.cliHub.session(key)?.state === "stopped");
+    const launch = { model: "gemini-4-neon", effort: "high" };
+    expect((await f.call("cli-agents/continue", { key, ...launch })).status).toBe(200);
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref, ...launch, permissions: "full" });
+    expect(f.app.cliHub.session(key)?.permissions).toBe("full");
+
+    device.sessions([managed]);
+    await until(() => f.app.cliHub.session(key)?.sendVia === "acp");
+    await f.app.cliHub.continueSession(OWNER, key, { permissions: "edits" });
+    await f.app.cliHub.continueSession(OWNER, key, { model: "gemini-fixture" });
+    expect(device.ops("continue").at(-1)?.args.permissions).toBe("edits");
+    await f.app.cliHub.send(OWNER, key, "next");
+    expect(device.ops("continue")).toHaveLength(4);
+  });
+
+  it("confirms full access before a direct desktop AGY send, without sending if takeover fails", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-direct", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
+    const key = keyOf(device, "live", "agy");
+    device.sessions([wire("live", { engine: "agy", liveIn: "desktop" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = message => message.op === "continue" ? { ok: false, error: { code: "busy" } } : defaultOp(message);
+    await expect(f.app.cliHub.send(OWNER, key, "blocked")).rejects.toMatchObject({ code: "busy" });
+    expect(device.ops("send")).toHaveLength(0);
+    expect(f.app.cliHub.session(key)?.permissions).toBeUndefined();
+
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: "agy:live" } } : defaultOp(message);
+    const sent = await f.call("cli-agents/send", { key, text: "first", delivery: "send", clientMessageId: "first", requestId: "first" });
+    expect(sent.status).toBe(200);
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref: "agy:live", permissions: "full" });
+    expect(device.ops("send").map(message => message.args)).toEqual([{ ref: "agy:live", text: "first" }]);
+    expect(f.app.cliHub.session(key)?.permissions).toBe("full");
+
+    // The legacy send route can still trigger an implicit resume if the App lock could not be read.
+    const unknown = keyOf(device, "unknown", "agy");
+    device.sessions([wire("unknown", { engine: "agy", configDir: "/Users/owner/.gemini/antigravity", state: "stopped", writerUnknown: true })]);
+    await until(() => f.app.cliHub.session(unknown)?.writerUnknown);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    await f.app.cliHub.send(OWNER, unknown, "resume");
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref: "agy:unknown", permissions: "full" });
+  });
+
+  it("does not silently take over a desktop session on a device without permission support", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-old", { cap: { ...FULL, engines: ["agy"] } });
+    const key = keyOf(device, "app", "agy");
+    device.sessions([wire("app", { engine: "agy", liveIn: "desktop" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    await expect(f.app.cliHub.send(OWNER, key, "hello")).rejects.toMatchObject({ code: "invalid" });
+    expect(device.ops("continue")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+
+  it("does not grant desktop takeover permissions to automation or unrelated AGY CLI profiles", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-scoped", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
+    device.sessions([
+      wire("app", { engine: "agy", liveIn: "desktop" }),
+      wire("cli", { engine: "agy", state: "stopped", configDir: "/home/user/.gemini/antigravity-cli" }),
+    ], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 2);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    await f.app.cliHub.continueSession("bot:fixture", keyOf(device, "app", "agy"));
+    await f.app.cliHub.send("bot:fixture", keyOf(device, "app", "agy"), "hello");
+    await f.app.cliHub.continueSession(OWNER, keyOf(device, "cli", "agy"));
+    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli" }]);
   });
 
   it.each(["snapshot", "delta"])("restores Antigravity full access after a %s temporarily drops the session", async (inventory) => {

@@ -28,13 +28,12 @@ interface WorkspaceAccountProps {
 
 export function WorkspaceAccount(props: WorkspaceAccountProps) {
   const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const [place, setPlace] = useState<{ left: number; bottom: number }>();
   const root = useRef<HTMLElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null);
   const menuId = useId();
   const editAvatar = useEditUserAvatar();
   const portrait = editAvatar ? <UserAvatar/> : Array.from(props.userName.trim())[0] || "?";
-  const close = (focus = true) => { setOpen(false); setConfirming(false); if (focus) trigger.current?.focus(); };
+  const close = (focus = true) => { setOpen(false); if (focus) trigger.current?.focus(); };
   const toggle = () => {
     if (open) { close(false); return; }
     const rect = trigger.current!.getBoundingClientRect();
@@ -49,7 +48,7 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
     menu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
     const outside = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!root.current?.contains(target) && !menu.current?.contains(target)) { setOpen(false); setConfirming(false); }
+      if (!root.current?.contains(target) && !menu.current?.contains(target)) setOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
@@ -98,15 +97,7 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
         </button>
       ) : null}
       <hr/>
-      {confirming ? (
-        <div className="acct-confirm">
-          <span>退出后需要重新登录</span>
-          <button type="button" className="text-button" onClick={() => setConfirming(false)}>取消</button>
-          <button type="button" role="menuitem" className="danger" autoFocus onClick={() => act(props.onLogout)}>退出登录</button>
-        </div>
-      ) : (
-        <button type="button" role="menuitem" className="is-danger" onClick={() => setConfirming(true)}><LogOut size={16} aria-hidden="true"/><span>退出登录</span></button>
-      )}
+      <button type="button" role="menuitem" className="is-danger" onClick={() => act(props.onLogout)}><LogOut size={16} aria-hidden="true"/><span>退出登录</span></button>
     </div>, host) : null;
   return (
     <footer className="workspace-account" ref={root} data-compact={props.compact || undefined}>

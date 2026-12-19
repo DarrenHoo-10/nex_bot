@@ -368,6 +368,7 @@ export function installAndroidBridge() {
   host.nex = {
     mode: "client", platform: "android",
     openExternal: (url: string) => action("external", url),
+    coreOrigin: () => action("coreOrigin") as Promise<string>,
     forgetLogin: () => action("forget"), disconnect: () => action("forget"),
     deviceState: async () => ({ available: false }),
     saveFile: (name: string, content: string) => action("save", JSON.stringify({ name, content })),

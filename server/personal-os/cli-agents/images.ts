@@ -2,7 +2,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { parseCliKey } from "../../../shared/cli-agents.ts";
 import { CLI_IMAGE_PREFIX, mapCliImageLinks } from "../../../shared/cli-images.ts";
 import { compressImagePreview } from "../image-preview.ts";
-import { ChatFiles, attachmentLimit, attachmentMime, videoAttachmentLimit } from "../chat-files.ts";
+import { CliDirectUploads, mediaType } from "./direct-uploads.ts";
+import { ChatFiles, attachmentMime } from "../chat-files.ts";
 import { id, now, type CoreStore } from "../store.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
 
@@ -11,21 +12,17 @@ const UNPUBLISHED_TTL = 24 * 60 * 60 * 1000;
 
 export class CliImages {
   private readonly files: ChatFiles;
+  readonly direct: CliDirectUploads;
   private readonly syncing = new Map<string, Promise<{ mime: string; bytes: Buffer }>>();
 
   constructor(private readonly store: CoreStore, private readonly key: Buffer) {
     this.files = new ChatFiles(store);
+    this.direct = new CliDirectUploads(store, this.files);
   }
 
   upload(deviceId: string, origin: string, bytes: Buffer) {
-    if (!bytes.length) throw new CliOpError("too_large", "媒体文件不能为空");
-    const mime = attachmentMime(bytes);
-    const isImage = mime.startsWith("image/");
-    const isVideo = mime.startsWith("video/");
-    if (!isImage && !isVideo) throw new CliOpError("invalid", "请上传 PNG、JPEG、WebP 图片或 MP4、WebM、MOV 视频");
-    const maxBytes = isVideo ? videoAttachmentLimit : attachmentLimit;
-    if (bytes.length > maxBytes) throw new CliOpError("too_large", isVideo ? "视频不能超过 25 MB" : "图片不能超过 5 MB");
-    const fileId = id(), ciphertext = this.store.encrypt(bytes.toString("base64"));
+    const mime = mediaType(bytes);
+    const fileId = id(), ciphertext = this.store.attachmentObjects?.directUpload ? "" : this.store.encrypt(bytes.toString("base64"));
     let expired: string[] = [];
     this.store.transaction(() => {
       expired = this.expireUnpublished();
@@ -33,7 +30,7 @@ export class CliImages {
       this.store.insert("cli_agent_images", { id: fileId, device_id: deviceId, origin, mime, size: bytes.length, ciphertext, created_at: now() });
     });
     void this.deleteObjects(expired);
-    const job = this.persist(fileId, ciphertext);
+    const job = this.persist(fileId, ciphertext, bytes);
     this.store.attachmentJobs.set(fileId, job);
     return job.finally(() => this.store.attachmentJobs.delete(fileId)).then(() => ({ path: CLI_IMAGE_PREFIX + fileId }));
   }
@@ -66,9 +63,10 @@ export class CliImages {
     return count;
   }
 
-  private async persist(fileId: string, ciphertext: string) {
+  private async persist(fileId: string, ciphertext: string, bytes: Buffer) {
     if (!this.store.attachmentObjects) return;
     try {
+      if (await this.direct.storeMedia(fileId, bytes)) return;
       const { key, digest } = await this.files.writeObject(fileId, ciphertext);
       this.store.run("UPDATE cli_agent_images SET ciphertext='',object_key=?,ciphertext_hash=? WHERE id=?", key, digest, fileId);
     } catch (error) {
@@ -148,10 +146,22 @@ export class CliImages {
     return job;
   }
 
+  deviceDownload(fileId: string) {
+    const row = this.store.get("SELECT * FROM cli_agent_images WHERE id=? AND published=1", fileId);
+    const file = row && this.direct.storedFile(fileId, row);
+    return file ? this.direct.download(file) : undefined;
+  }
+
   async read(fileId: string) {
     const readRow = () => this.store.get("SELECT * FROM cli_agent_images WHERE id=? AND published=1", fileId);
     const row = readRow();
     if (!row) return null;
+    const file = this.direct.storedFile(fileId, row);
+    if (file) {
+      const bytes = await this.direct.read(file);
+      if (mediaType(bytes) !== row.mime) throw new CliOpError("invalid", "媒体类型不符");
+      return readRow() ? { mime: String(row.mime), bytes } : null;
+    }
     const ciphertext = String(row.ciphertext) || await this.files.readObject(fileId, row.object_key, row.ciphertext_hash);
     if (!readRow()) return null;
     return { mime: String(row.mime), bytes: Buffer.from(this.store.decrypt(ciphertext), "base64") };
