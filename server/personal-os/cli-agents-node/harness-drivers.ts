@@ -17,7 +17,7 @@ import {
   type CliPermissionMode,
   type CliSessionRef,
 } from "../../../shared/cli-agents.ts";
-import type { AgyRuntime } from "./agy.ts";
+import type { AgyAccountTarget, AgyRuntime } from "./agy.ts";
 import { supportsAgyAcp } from "./agy-native.ts";
 import { archiveClaudeSession, deleteClaudeSession } from "./claude.ts";
 import { DaemonError, codexSkills, manageCodexThread, type CodexDaemons } from "./codex-daemon.ts";
@@ -57,6 +57,14 @@ export interface HarnessDriverHost {
   scheduleRefresh(): void;
   setAgyNeedsUpdate(value: boolean): void;
   resolveAccountDir?(engine: CliEngine, accountId?: string): string | undefined;
+  resolveAccountTarget?(engine: CliEngine, accountId?: string): AgyAccountTarget | undefined;
+  prepareAgyResume?<T>(
+    ref: CliSessionRef,
+    configDir: string,
+    explicitAccountId: string | undefined,
+    rowAccountId: string | undefined,
+    launch: (target: AgyAccountTarget | undefined) => Promise<T>,
+  ): Promise<T>;
 }
 
 function launchOptionsOf(args: CliLaunchOptions, fallback?: CliPermissionMode): CliLaunchOptions {
@@ -373,25 +381,34 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     read(_ref, row, before, limit) {
       return host.agy.page(row.nativeId, before ? { before } : {}, limit);
     },
-    async start(args, cwd, budget) {
-      const dir = host.resolveAccountDir?.("agy", args.accountId);
-      const id = await host.agy.start(cwd, launchOptionsOf(args, "ask"), args.team, dir);
+    async start(args, cwd, budget, accountTarget) {
+      const target = accountTarget ?? host.resolveAccountTarget?.("agy", args.accountId) ?? host.resolveAccountDir?.("agy", args.accountId);
+      const id = await host.agy.start(cwd, launchOptionsOf(args, "ask"), args.team, target);
       const ref = cliRef("agy", id);
       await host.awaitRow(ref, budget - 1000);
       return { ref, cwd };
     },
-    async continueSession(args, row) {
+    async continueSession(args, row, _budget, accountTarget) {
       const terminal = host.addressFor(args.ref);
       if (terminal) return { ref: args.ref, terminal };
       await validateCwd(row.cwd, { platform: host.platform, env: host.env });
-      await host.agy.resume(row, launchOptionsOf(args));
+      const opts = launchOptionsOf(args);
+      if (host.prepareAgyResume) {
+        await host.prepareAgyResume(args.ref, row.configDir, args.accountId, row.accountId, (target) => host.agy.resume(row, opts, target));
+      } else {
+        await host.agy.resume(row, opts, accountTarget);
+      }
       return { ref: args.ref };
     },
     async sendOutside(args, row) {
       if (row.sendVia !== "acp") {
         if (!row.writerUnknown && !row.liveIn) throw host.fail("stopped");
         await validateCwd(row.cwd, { platform: host.platform, env: host.env });
-        await host.agy.resume(row, {});
+        if (host.prepareAgyResume) {
+          await host.prepareAgyResume(args.ref, row.configDir, undefined, row.accountId, (target) => host.agy.resume(row, {}, target));
+        } else {
+          await host.agy.resume(row, {});
+        }
       }
       return host.agy.send(row.nativeId, args.text);
     },
@@ -404,8 +421,9 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       if (row.sendVia !== "acp") return null;
       return host.agy.interrupt(row.nativeId);
     },
-    models(accountId?: string) {
-      return host.agy.models(host.resolveAccountDir?.("agy", accountId));
+    models(accountId?: string, deadlineAt?: number) {
+      const target = host.resolveAccountTarget?.("agy", accountId) ?? host.resolveAccountDir?.("agy", accountId);
+      return host.agy.models(target, deadlineAt);
     },
     extraEnv() {
       return host.agy.proxyEnvironment();

@@ -24,7 +24,8 @@ import {
 import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, updateToolItem, type LocalSession } from "./items.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
-import { HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars } from "./accounts.ts";
+import { AccountConfigError, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars } from "./accounts.ts";
+import { AGY_MODELS_TIMEOUT_MS, agyIsolationEnv, readAgyTokenFile, remainingTimeoutMs, sameAgyDirIdentity, withAgyIsolatedHome, type AgyVerifiedDirIdentity } from "./agy-profile.ts";
 import { normalizeFsKey } from "./codex-shadow-home.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 
@@ -46,6 +47,12 @@ export class AgyError extends Error {
   constructor(readonly code: CliErrorCode, message: string) { super(message); }
 }
 
+export interface AgyAccountTarget {
+  readonly dir: string;
+  readonly builtIn: boolean;
+  readonly accountId?: string;
+}
+
 interface AgyOptions {
   dir: string;
   desktopDir?: string;
@@ -62,11 +69,15 @@ interface AgyOptions {
   onTeamBound?: (pendingId: string, realId: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
   onStreamDone?: (id: string, info: { model?: string }) => void;
+  verifyIsolatedDir?: (dir: string, accountId?: string) => Promise<AgyVerifiedDirIdentity | void>;
+  assertCanConnectDir?: (dir: string) => void;
 }
 
 interface Session {
   id: string;
   dir: string;
+  readonly builtIn?: boolean;
+  readonly accountId?: string;
   cwd: string;
   at: number;
   settings: CliLaunchOptions;
@@ -232,7 +243,8 @@ export class AgyRuntime {
   private desktopWriters: AgyWriters = { sessions: new Set(), unknown: true };
   private writersAt = 0;
   private writersRefresh?: Promise<void>;
-  private readonly catalogs = new Map<string, { until: number; result: Promise<CliModelCatalog> }>();
+  private readonly catalogs = new Map<string, { until: number; tokenKey?: string; result: Promise<CliModelCatalog> }>();
+  private readonly connectingDirs = new Map<string, number>();
   private extraDirs: string[] = [];
   private scans?: Promise<void>;
   private readonly scanErrors = new Map<string, unknown>();
@@ -347,10 +359,25 @@ export class AgyRuntime {
 
   hasActiveSessionForDir(dir: string): boolean {
     const target = normalizeFsKey(dir, this.options.platform);
+    if ((this.connectingDirs.get(target) ?? 0) > 0) return true;
     for (const session of this.sessions.values()) {
       if (normalizeFsKey(session.dir, this.options.platform) === target) return true;
     }
     return false;
+  }
+
+  private async withConnectingDir<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+    const key = normalizeFsKey(dir, this.options.platform);
+    const prev = this.connectingDirs.get(key) ?? 0;
+    if (prev === 0) this.options.assertCanConnectDir?.(dir);
+    this.connectingDirs.set(key, prev + 1);
+    try {
+      return await fn();
+    } finally {
+      const next = (this.connectingDirs.get(key) ?? 1) - 1;
+      if (next <= 0) this.connectingDirs.delete(key);
+      else this.connectingDirs.set(key, next);
+    }
   }
 
   relink(): void {
@@ -365,49 +392,152 @@ export class AgyRuntime {
     await Promise.allSettled([...this.processes].map((acp) => acp.close()));
   }
 
-  async models(dir = this.options.dir): Promise<CliModelCatalog> {
+  private normalizeTarget(target: string | AgyAccountTarget | undefined): { dir: string; builtIn?: boolean; accountId?: string } {
+    if (!target) return { dir: this.options.dir };
+    if (typeof target === "string") return { dir: target || this.options.dir };
+    return {
+      dir: target.dir || this.options.dir,
+      builtIn: target.builtIn,
+      ...(target.accountId ? { accountId: target.accountId } : {}),
+    };
+  }
+
+  async models(target?: string | AgyAccountTarget, deadlineAt?: number): Promise<CliModelCatalog> {
     if (!this.enabled) return { models: [] };
-    const key = dir || this.options.dir;
+    const resolved = this.normalizeTarget(target);
+    const key = resolved.dir;
+    const isolated = this.isIsolatedTarget(key, resolved);
+    const normKey = normalizeFsKey(key, this.options.platform);
+    const cacheKey = isolated
+      ? (resolved.accountId ? `acc:${resolved.accountId}:${normKey}` : `iso:${normKey}`)
+      : normKey;
+    let tokenKey: string | undefined;
+    let verifiedDir: AgyVerifiedDirIdentity | undefined;
+    if (isolated) {
+      if (this.options.verifyIsolatedDir) {
+        try {
+          const id = await this.options.verifyIsolatedDir(key, resolved.accountId);
+          if (id) verifiedDir = id;
+        } catch (error) {
+          this.catalogs.delete(cacheKey);
+          if (error instanceof AgyError) throw error;
+          const code = error instanceof AccountConfigError ? error.code : "conflict";
+          throw new AgyError(code, error instanceof Error ? error.message : "账号目录无效或发生冲突");
+        }
+      }
+      const token = await readAgyTokenFile(verifiedDir?.effectiveReal ?? key, this.options.env, this.options.platform);
+      if (!token) {
+        this.catalogs.delete(cacheKey);
+        throw new AgyError("invalid", "无法读取 Antigravity 模型。请检查此电脑的 agy 登录状态");
+      }
+      tokenKey = `${token.fileName}:${token.fingerprint}`;
+    }
     const now = Date.now();
-    const cached = this.catalogs.get(key);
-    if (cached && cached.until > now) return cached.result;
-    const result = this.readModels(key);
-    this.catalogs.set(key, { until: now + MODEL_TTL, result });
+    const cached = this.catalogs.get(cacheKey);
+    if (cached && cached.until > now && (!isolated || cached.tokenKey === tokenKey)) {
+      return cached.result;
+    }
+    const result = this.readModels(key, isolated, resolved.accountId, deadlineAt);
+    this.catalogs.set(cacheKey, { until: now + MODEL_TTL, ...(tokenKey ? { tokenKey } : {}), result });
     try {
       const catalog = await result;
-      if (!catalog.models.length && this.catalogs.get(key)?.result === result) this.catalogs.delete(key);
+      if (this.catalogs.get(cacheKey)?.result === result) {
+        if (!catalog.models.length) {
+          this.catalogs.delete(cacheKey);
+        } else if (isolated) {
+          let latestDir = verifiedDir?.effectiveReal ?? key;
+          let dirOk = true;
+          if (this.options.verifyIsolatedDir) {
+            try {
+              const afterId = await this.options.verifyIsolatedDir(key, resolved.accountId);
+              if (verifiedDir || afterId) {
+                if (!sameAgyDirIdentity(verifiedDir, afterId ?? undefined)) dirOk = false;
+                else latestDir = afterId!.effectiveReal;
+              }
+            } catch {
+              dirOk = false;
+            }
+          }
+          const latest = dirOk ? await readAgyTokenFile(latestDir, this.options.env, this.options.platform) : null;
+          const latestKey = latest ? `${latest.fileName}:${latest.fingerprint}` : undefined;
+          if (this.catalogs.get(cacheKey)?.result === result && (!latestKey || latestKey !== tokenKey)) {
+            this.catalogs.delete(cacheKey);
+          }
+        }
+      }
       return catalog;
     } catch (error) {
-      if (this.catalogs.get(key)?.result === result) this.catalogs.delete(key);
+      if (this.catalogs.get(cacheKey)?.result === result) this.catalogs.delete(cacheKey);
       throw error;
     }
   }
 
-  private async readModels(dir: string): Promise<CliModelCatalog> {
+  private async readModels(dir: string, isolated: boolean, accountId: string | undefined, deadlineAt?: number): Promise<CliModelCatalog> {
+    const fail = () => new AgyError("invalid", "无法读取 Antigravity 模型。请检查此电脑的 agy 登录状态");
+    const hasExternalDeadline = deadlineAt !== undefined;
+    const effectiveDeadline = deadlineAt ?? (Date.now() + AGY_MODELS_TIMEOUT_MS);
+    const budgetForAttempt = (attempt: number): number | null => {
+      if (!hasExternalDeadline && attempt === 0) return AGY_MODELS_TIMEOUT_MS;
+      return remainingTimeoutMs(effectiveDeadline, AGY_MODELS_TIMEOUT_MS);
+    };
     const executable = await this.options.executable();
     const [settings, proxy] = await Promise.all([agyJson(path.join(dir, "settings.json")), this.proxyEnvironment()]);
-    return new Promise((resolve, reject) => {
-      const env = this.isolatedBaseEnv(dir, { ...proxy, ...this.profileEnv(dir), AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
-      execCli(executable, ["models", ...this.profileArgs(dir)], {
-        env, timeout: 6500, maxBuffer: 1024 * 1024,
-      }, (error, out) => {
-        const catalog = modelsFromOutput(out, agyString(settings.model), agyString(settings.effort));
-        if (!error && catalog.models.length) resolve(catalog);
-        else reject(new AgyError("invalid", "无法读取 Antigravity 模型。请检查此电脑的 agy 登录状态"));
+    const configured = agyString(settings.model);
+    const configuredEffort = agyString(settings.effort);
+    const run = (args: string[], env: NodeJS.ProcessEnv, attempt: number, cwd?: string) => {
+      const timeout = budgetForAttempt(attempt);
+      if (timeout === null) return Promise.reject(fail());
+      return new Promise<CliModelCatalog>((resolve, reject) => {
+        execCli(executable, args, {
+          ...(cwd ? { cwd } : {}),
+          env,
+          timeout,
+          maxBuffer: 1024 * 1024,
+        }, (error, out) => {
+          const catalog = modelsFromOutput(out, configured, configuredEffort);
+          if (!error && catalog.models.length) resolve(catalog);
+          else reject(fail());
+        });
       });
-    });
+    };
+    if (isolated) {
+      const verifyIsolated = this.options.verifyIsolatedDir;
+      const verifyDir = verifyIsolated ? () => verifyIsolated(dir, accountId) : undefined;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (budgetForAttempt(attempt) === null) throw fail();
+        const res = await withAgyIsolatedHome(
+          { appDataDir: dir, baseEnv: this.options.env, platform: this.options.platform, proxyEnv: proxy, verifyDir },
+          ({ home, logFile, env }) => run(["--log-file", logFile, "models"], env, attempt, home),
+        );
+        if (res.kind === "ok") return res.value;
+        if (res.kind === "conflict") throw new AgyError("conflict", "账号目录无效或发生冲突");
+        if (res.kind === "no_token") throw fail();
+      }
+      throw fail();
+    }
+    const env = this.isolatedBaseEnv(dir, { ...proxy, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, false);
+    return run(["models"], env, 0);
   }
 
-  async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta, dir?: string): Promise<string> {
-    const session = this.session("", cwd, settings, dir || this.options.dir, Boolean(team));
-    await this.connect(session, false);
-    this.sessions.set(session.id, session);
+  async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta, target?: string | AgyAccountTarget): Promise<string> {
+    const resolved = this.normalizeTarget(target);
+    const session = this.session("", cwd, settings, resolved.dir, Boolean(team), resolved.builtIn, resolved.accountId);
+    await this.withConnectingDir(session.dir, async () => {
+      const acp = await this.connect(session, false);
+      if (this.disposed) {
+        this.processes.delete(acp);
+        if (session.acp === acp) session.acp = undefined;
+        void acp.close().catch(() => {});
+        throw new AgyError("paused", "本机控制已暂停");
+      }
+      this.sessions.set(session.id, session);
+    });
     this.armIdle(session);
     this.options.changed();
     return session.id;
   }
 
-  async resume(row: Pick<LocalSession, "nativeId" | "cwd" | "configDir">, settings: CliLaunchOptions): Promise<void> {
+  async resume(row: Pick<LocalSession, "nativeId" | "cwd" | "configDir">, settings: CliLaunchOptions, target?: AgyAccountTarget): Promise<void> {
     if (!isAgyId(row.nativeId)) throw new AgyError("not_found", "找不到 Antigravity CLI 会话");
     const known = this.sessions.get(row.nativeId);
     if (known) {
@@ -424,9 +554,25 @@ export class AgyRuntime {
       }
       return;
     }
-    const session = this.session(row.nativeId, row.cwd, settings, row.configDir);
-    await this.connect(session, true);
-    this.sessions.set(session.id, session);
+    const session = this.session(
+      row.nativeId,
+      row.cwd,
+      settings,
+      target?.dir || row.configDir,
+      false,
+      target?.builtIn,
+      target?.accountId,
+    );
+    await this.withConnectingDir(session.dir, async () => {
+      const acp = await this.connect(session, true);
+      if (this.disposed) {
+        this.processes.delete(acp);
+        if (session.acp === acp) session.acp = undefined;
+        void acp.close().catch(() => {});
+        throw new AgyError("paused", "本机控制已暂停");
+      }
+      this.sessions.set(session.id, session);
+    });
     this.armIdle(session);
     this.options.changed();
   }
@@ -519,18 +665,32 @@ export class AgyRuntime {
     return this.sessions.get(id)?.dir ?? this.native.get(id)?.row.configDir ?? this.options.dir;
   }
 
-  profileArgs(dir: string): string[] {
-    if (dir === this.options.desktopDir) return ["--app-data-dir=antigravity"];
-    if (dir && dir !== this.options.dir) {
+  profileArgs(dir: string, isolated?: boolean): string[] {
+    if (isolated !== true && dir === this.options.desktopDir) return ["--app-data-dir=antigravity"];
+    if (isolated ?? this.isIsolatedDir(dir)) {
       const api = this.options.platform === "win32" ? path.win32 : path.posix;
       return ["--gemini-dir", api.dirname(dir), "--app-data-dir", api.basename(dir) || "antigravity-cli"];
     }
     return [];
   }
 
-  private isolatedBaseEnv(dir: string, overrides: Record<string, string | undefined>): NodeJS.ProcessEnv {
+  private isIsolatedDir(dir: string): boolean {
+    if (!dir || dir === this.options.dir || dir === this.options.desktopDir) return false;
+    const key = normalizeFsKey(dir, this.options.platform);
+    if (this.options.dir && key === normalizeFsKey(this.options.dir, this.options.platform)) return false;
+    if (this.options.desktopDir && key === normalizeFsKey(this.options.desktopDir, this.options.platform)) return false;
+    return true;
+  }
+
+  private isIsolatedTarget(dir: string, target?: { readonly builtIn?: boolean }): boolean {
+    if (target?.builtIn === false) return true;
+    if (target?.builtIn === true) return false;
+    return this.isIsolatedDir(dir);
+  }
+
+  private isolatedBaseEnv(dir: string, overrides: Record<string, string | undefined>, isolated?: boolean): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...this.options.env };
-    if (dir && dir !== this.options.dir && dir !== this.options.desktopDir) {
+    if (isolated ?? this.isIsolatedDir(dir)) {
       stripEnvVars(env, HOST_AUTH_STRIP_ENV_VARS, this.options.platform);
     }
     const cleanOverrides: Record<string, string> = {};
@@ -541,76 +701,135 @@ export class AgyRuntime {
     return env;
   }
 
-  private profileEnv(dir: string): Record<string, string> {
-    if (!dir || dir === this.options.dir || dir === this.options.desktopDir) return {};
+  private profileEnv(dir: string, isolated?: boolean): Record<string, string> {
+    if (!(isolated ?? this.isIsolatedDir(dir))) return {};
     const api = this.options.platform === "win32" ? path.win32 : path.posix;
+    return agyIsolationEnv(api.dirname(dir), dir, this.options.env, this.options.platform);
+  }
+
+  private session(
+    id: string,
+    cwd: string,
+    settings: CliLaunchOptions,
+    dir = this.options.dir,
+    isWorker = false,
+    builtIn?: boolean,
+    accountId?: string,
+  ): Session {
     return {
-      GEMINI_HOME: api.dirname(dir),
-      ANTIGRAVITY_CLI_CONFIG_DIR: dir,
-      AGY_ACP_FORCE_FILE_STORAGE: "1",
-      SSH_CONNECTION: this.options.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
+      id,
+      dir,
+      ...(builtIn !== undefined ? { builtIn } : {}),
+      ...(accountId ? { accountId } : {}),
+      cwd,
+      settings,
+      isWorker,
+      at: Date.now(),
+      title: "",
+      tails: [],
+      allowed: new Set(),
+      version: 0,
+      count: 0,
     };
   }
 
-  private session(id: string, cwd: string, settings: CliLaunchOptions, dir = this.options.dir, isWorker = false): Session {
-    return { id, dir, cwd, settings, isWorker, at: Date.now(), title: "", tails: [], allowed: new Set(), version: 0, count: 0 };
-  }
-
   private async connect(session: Session, resume: boolean): Promise<AgyAcp> {
-    await session.closing;
     if (session.acp) return session.acp;
-    if (!this.enabled || this.disposed) throw new AgyError("cli_missing", "请安装或更新到 Antigravity CLI 1.5.15 以上");
-    const pendingId = session.id || randomUUID();
-    const [executable, proxy, teamEnv] = await Promise.all([
-      this.options.executable(),
-      this.proxyEnvironment(),
-      this.options.teamEnv ? this.options.teamEnv(pendingId).catch(() => ({})) : Promise.resolve({}),
-    ]);
-    if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
-    // The first command notification may share a read with the session/new reply.
-    let initialCommands: AgyRecord | undefined;
-    let acp: AgyAcp;
-    try {
-      acp = new AgyAcp(executable, session.cwd, this.isolatedBaseEnv(session.dir, { ...proxy, ...this.profileEnv(session.dir), ...teamEnv }),
-        (method, params, request) => {
-          if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
-            initialCommands = params;
-          } else this.onRpc(session, acp, method, params, request);
-        },
-        () => this.disconnected(session, acp), this.profileArgs(session.dir));
-    } catch (error) {
-      throw operationError(error);
-    }
-    this.processes.add(acp);
-    session.acp = acp;
-    try {
-      await acp.initialize();
-      const base: Record<string, unknown> = { cwd: session.cwd, mcpServers: [] };
-      const native = agyRecord(acp.capabilities.sessionCapabilities);
-      const method = resume && native.resume && typeof native.resume === "object" ? "session/resume" : "session/load";
-      if (resume && method === "session/load" && acp.capabilities.loadSession !== true) {
-        throw new AgyError("invalid", "此 Antigravity CLI 版本无法续接会话");
+    return await this.withConnectingDir(session.dir, async () => {
+      await session.closing;
+      if (session.acp) return session.acp;
+      if (!this.enabled || this.disposed) throw new AgyError("cli_missing", "请安装或更新到 Antigravity CLI 1.5.15 以上");
+      const isolated = this.isIsolatedTarget(session.dir, session);
+      const verifyDirNow = async (): Promise<AgyVerifiedDirIdentity | undefined> => {
+        if (!this.options.verifyIsolatedDir) return undefined;
+        try {
+          const id = await this.options.verifyIsolatedDir(session.dir, session.accountId);
+          return id ?? undefined;
+        } catch (error) {
+          if (error instanceof AgyError) throw error;
+          const code = error instanceof AccountConfigError ? error.code : "conflict";
+          throw new AgyError(code, error instanceof Error ? error.message : "账号目录无效或发生冲突");
+        }
+      };
+      let initialIdentity: AgyVerifiedDirIdentity | undefined;
+      if (isolated) {
+        initialIdentity = await verifyDirNow();
+        const token = await readAgyTokenFile(initialIdentity?.effectiveReal ?? session.dir, this.options.env, this.options.platform);
+        if (!token) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
       }
-      if (!resume && !session.isWorker) {
-        const prompt = sessionInstruction(this.options.teamConfig?.().dispatchMode ?? "prompt");
-        if (prompt) base._meta = { antigravity: { systemPrompt: { append: prompt } } };
+      const pendingId = session.id || randomUUID();
+      const [executable, proxy, teamEnv] = await Promise.all([
+        this.options.executable(),
+        this.proxyEnvironment(),
+        this.options.teamEnv ? this.options.teamEnv(pendingId).catch(() => ({})) : Promise.resolve({}),
+      ]);
+      if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
+      let launchDir = session.dir;
+      if (isolated) {
+        const finalIdentity = await verifyDirNow();
+        if ((initialIdentity || finalIdentity) && !sameAgyDirIdentity(initialIdentity, finalIdentity)) {
+          throw new AgyError("conflict", "账号目录发生变更，请重试");
+        }
+        launchDir = finalIdentity?.effectiveReal ?? initialIdentity?.effectiveReal ?? session.dir;
+        const finalToken = await readAgyTokenFile(launchDir, this.options.env, this.options.platform);
+        if (!finalToken) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
       }
-      const response = resume
-        ? await acp.request(method, { ...base, sessionId: session.id }, AGY_SESSION_OPEN_MS)
-        : await acp.request("session/new", base, AGY_SESSION_OPEN_MS);
-      if (!resume) {
-        if (!isAgyId(response.sessionId)) throw new AgyError("invalid", "Antigravity CLI 返回了无效会话");
-        session.id = response.sessionId;
-        if (initialCommands) this.onRpc(session, acp, "session/update", initialCommands, undefined);
-        initialCommands = undefined;
-        if (pendingId !== session.id) this.options.onTeamBound?.(pendingId, session.id);
+      if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
+      // The first command notification may share a read with the session/new reply.
+      let initialCommands: AgyRecord | undefined;
+      let acp: AgyAcp;
+      try {
+        acp = new AgyAcp(executable, session.cwd, this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...teamEnv }, isolated),
+          (method, params, request) => {
+            if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
+              initialCommands = params;
+            } else this.onRpc(session, acp, method, params, request);
+          },
+          () => this.disconnected(session, acp), this.profileArgs(launchDir, isolated));
+      } catch (error) {
+        throw operationError(error);
       }
-      await this.configure(session, acp, session.settings, response, !resume);
-      return acp;
-    } catch (error) {
-      await this.retire(session);
-      throw operationError(error);
-    }
+      this.processes.add(acp);
+      session.acp = acp;
+      const abortIfDisposed = () => {
+        if (!this.disposed) return;
+        this.processes.delete(acp);
+        if (session.acp === acp) session.acp = undefined;
+        void acp.close().catch(() => {});
+        throw new AgyError("paused", "本机控制已暂停");
+      };
+      try {
+        await acp.initialize();
+        abortIfDisposed();
+        const base: Record<string, unknown> = { cwd: session.cwd, mcpServers: [] };
+        const native = agyRecord(acp.capabilities.sessionCapabilities);
+        const method = resume && native.resume && typeof native.resume === "object" ? "session/resume" : "session/load";
+        if (resume && method === "session/load" && acp.capabilities.loadSession !== true) {
+          throw new AgyError("invalid", "此 Antigravity CLI 版本无法续接会话");
+        }
+        if (!resume && !session.isWorker) {
+          const prompt = sessionInstruction(this.options.teamConfig?.().dispatchMode ?? "prompt");
+          if (prompt) base._meta = { antigravity: { systemPrompt: { append: prompt } } };
+        }
+        const response = resume
+          ? await acp.request(method, { ...base, sessionId: session.id }, AGY_SESSION_OPEN_MS)
+          : await acp.request("session/new", base, AGY_SESSION_OPEN_MS);
+        abortIfDisposed();
+        if (!resume) {
+          if (!isAgyId(response.sessionId)) throw new AgyError("invalid", "Antigravity CLI 返回了无效会话");
+          session.id = response.sessionId;
+          if (initialCommands) this.onRpc(session, acp, "session/update", initialCommands, undefined);
+          initialCommands = undefined;
+          if (pendingId !== session.id) this.options.onTeamBound?.(pendingId, session.id);
+        }
+        await this.configure(session, acp, session.settings, response, !resume);
+        abortIfDisposed();
+        return acp;
+      } catch (error) {
+        await this.retire(session);
+        throw operationError(error);
+      }
+    });
   }
 
   private async configure(session: Session, acp: AgyAcp, settings: CliLaunchOptions, initial?: AgyRecord, newSession = false): Promise<void> {
