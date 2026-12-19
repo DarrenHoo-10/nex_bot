@@ -4,7 +4,7 @@ import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
 import { computeSessionSortUpdates } from "../../../shared/cli-agents";
-import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderRecentChildren, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
 
 describe("recent session branches", () => {
   it("retains orphans, drops ineligible ancestors and safely cuts cycles", () => {
@@ -23,6 +23,37 @@ describe("recent session branches", () => {
     ]);
     const open = recentSessionOutline([lead, worker, review, qa], [review, qa], s => parent.get(s.key), () => false);
     expect(open[2].guides).toEqual([1]);
+  });
+
+  it("keeps root branches ranked by recency while stabilizing sibling order inside each parent", () => {
+    const lead = session({ nativeId: "lead", createdAt: 100, lastActivityAt: 100 });
+    const olderChild = session({ nativeId: "older", createdAt: 200, lastActivityAt: 500 });
+    const newerChild = session({ nativeId: "newer", createdAt: 300, lastActivityAt: 300 });
+    const solo = session({ nativeId: "solo", createdAt: 400, lastActivityAt: 400 });
+    const parent = new Map([[olderChild.key, lead.key], [newerChild.key, lead.key]]);
+    const ranked = [olderChild, solo, newerChild, lead];
+    const rows = recentSessionOutline([lead, olderChild, newerChild, solo], ranked, s => parent.get(s.key), () => false, orderRecentChildren);
+    expect(rows.map(r => [r.session.nativeId, r.depth])).toEqual([
+      ["lead", 0], ["newer", 1], ["older", 1], ["solo", 0],
+    ]);
+  });
+
+  it("keeps recent child order fixed across same-ms createdAt, missing createdAt, sortOrder ties and pendingOrders", () => {
+    const sameA = session({ nativeId: "a", createdAt: 1000, lastActivityAt: 1000 });
+    const sameB = session({ nativeId: "b", createdAt: 1000, lastActivityAt: 9000 });
+    expect(orderRecentChildren([sameB, sameA]).map(s => s.nativeId)).toEqual(["a", "b"]);
+    expect(orderRecentChildren([{ ...sameA, lastActivityAt: 9500 }, { ...sameB, lastActivityAt: 1000 }]).map(s => s.nativeId)).toEqual(["a", "b"]);
+
+    const noCreatedA = session({ nativeId: "x1", createdAt: undefined, lastActivityAt: 100 });
+    const noCreatedB = session({ nativeId: "x2", createdAt: undefined, lastActivityAt: 9000 });
+    expect(orderRecentChildren([noCreatedB, noCreatedA]).map(s => s.nativeId)).toEqual(["x1", "x2"]);
+
+    const tiedA = session({ nativeId: "t1", sortOrder: 500, createdAt: 200, lastActivityAt: 100 });
+    const tiedB = session({ nativeId: "t2", sortOrder: 500, createdAt: 200, lastActivityAt: 9000 });
+    expect(orderRecentChildren([tiedB, tiedA]).map(s => s.nativeId)).toEqual(["t1", "t2"]);
+
+    const overrides = new Map<CliSessionKey, number>([[tiedB.key, 600]]);
+    expect(orderRecentChildren([tiedA, tiedB], overrides).map(s => s.nativeId)).toEqual(["t2", "t1"]);
   });
 });
 

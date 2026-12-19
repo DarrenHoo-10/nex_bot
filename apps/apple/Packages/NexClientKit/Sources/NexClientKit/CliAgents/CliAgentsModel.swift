@@ -58,22 +58,62 @@ public final class CliAgentsModel {
         }
     }
 
+    public struct SessionQueueState: Equatable, Sendable {
+        public var queue: CliSessionQueue?
+        public var anchors: [String: QueueAnchor]
+        public var revision: Int
+        public var compactInFlight: Bool
+
+        public init(queue: CliSessionQueue? = nil, anchors: [String: QueueAnchor] = [:], revision: Int = 0, compactInFlight: Bool = false) {
+            self.queue = queue
+            self.anchors = anchors
+            self.revision = revision
+            self.compactInFlight = compactInFlight
+        }
+    }
+
+    @MainActor @Observable
+    private final class KeyedBox<Value: Equatable> {
+        var value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
     public static let selectedKeyDefault = "nexbot.cliSelected"
     public static let notifyDefault = "nexbot.cliNotify"
 
-    public private(set) var devices: [CliDevice] = []
+    public private(set) var devices: [CliDevice] = [] {
+        didSet { syncDevicesDerived() }
+    }
     public var pendingTerminalKey: CliSessionKey?
     public private(set) var activeAuthFlows: [String: CliAuthFlowView] = [:]
     public private(set) var summarySettingsRevision = 0
     public private(set) var translationVersion = 0
     public private(set) var timelineRevision = 0
-    public private(set) var sessions: [CliSession] = []
+    public private(set) var sessions: [CliSession] = [] {
+        didSet { syncSessionsDerived() }
+    }
     public private(set) var workbench: [CliWorkbenchSession] = []
-    public private(set) var workbenchMeta: [CliSessionKey: CliWorkbenchMeta] = [:]
-    public private(set) var teams: [CliTeamRunView] = []
-    public private(set) var teamIndex: CliTeamIndex = .empty
+    public private(set) var workbenchMeta: [CliSessionKey: CliWorkbenchMeta] = [:] {
+        didSet { syncWorkbenchDerived() }
+    }
+    public private(set) var teams: [CliTeamRunView] = [] {
+        didSet { syncOpenTaskCount() }
+    }
+    public private(set) var teamIndex: CliTeamIndex = .empty {
+        didSet { syncTeamBoxes() }
+    }
     /// Latest `attention` push from Core; nil until received or after disconnect/reconnect/account switch.
-    public private(set) var attention: CliAttentionSnapshot?
+    public private(set) var attention: CliAttentionSnapshot? {
+        didSet { syncAttentionBoxes() }
+    }
+    /// Scalar / value-published summaries so headers & badges do not subscribe to full `attention`/`teams`/`sessions`/`now`.
+    public private(set) var hasAttention = false
+    public private(set) var attentionNeedsYou: Int?
+    public private(set) var attentionUnread = 0
+    public private(set) var attentionCountedKeys: Set<CliSessionKey> = []
+    public private(set) var publishedWaitingCount = 0
+    public private(set) var publishedOpenTaskCount = 0
+    public private(set) var publishedPendingCounts: [CliSessionKey: Int] = [:]
     /// Latest `GET /api/cli-agents/board` snapshot; nil until loaded or after disconnect/reconnect/account switch.
     public private(set) var board: CliBoard?
     /// Error text from the latest `refreshBoard()` failure, if any.
@@ -89,15 +129,25 @@ public final class CliAgentsModel {
     @ObservationIgnored public var visibleSessionKeys: [CliSessionKey] = []
     @ObservationIgnored private var seenTracker = CliAttentionSeenTracker()
     @ObservationIgnored private var seenGeneration = 0
-    public private(set) var deletedKeys: Set<CliSessionKey> = []
-    private var pendingRemovals: [CliSessionKey: UUID] = [:]
+    public private(set) var deletedKeys: Set<CliSessionKey> = [] {
+        didSet { syncDeletedDerived() }
+    }
+    private var pendingRemovals: [CliSessionKey: UUID] = [:] {
+        didSet { syncPendingRemovalsDerived() }
+    }
     private var pendingHides: [CliSessionKey: Int] = [:]
     public var removalError: String?
-    public private(set) var requests = CliRequestStore()
+    public private(set) var requests = CliRequestStore() {
+        didSet { syncRequestsDerived() }
+    }
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
     @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?, nextBefore: String?)] = [:]
-    public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
-    private var compactRequests: [CliSessionKey: UUID] = [:]
+    public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:] {
+        didSet { syncQueueBoxes() }
+    }
+    private var compactRequests: [CliSessionKey: UUID] = [:] {
+        didSet { syncQueueBoxes() }
+    }
     /// A claim can complete between two SwiftUI renders. Keep its original position and the native
     /// user records already present before dispatch until the session subscription closes.
     public struct QueueAnchor: Sendable, Equatable {
@@ -127,12 +177,20 @@ public final class CliAgentsModel {
     public private(set) var workspaceGeneration: Int = 0
     public private(set) var rekeyVersion: Int = 0
     @ObservationIgnored private var rekeyTargets: [CliSessionKey: CliSessionKey] = [:]
-    public private(set) var queueAnchors: [CliSessionKey: [String: QueueAnchor]] = [:]
+    public private(set) var queueAnchors: [CliSessionKey: [String: QueueAnchor]] = [:] {
+        didSet { syncQueueBoxes() }
+    }
     /// Monotonic counter incremented each time a server queue snapshot is received for a session.
-    public private(set) var queueRevision: [CliSessionKey: Int] = [:]
+    public private(set) var queueRevision: [CliSessionKey: Int] = [:] {
+        didSet { syncQueueBoxes() }
+    }
     @ObservationIgnored private var pendingQueuePriorEchoIDs: [CliSessionKey: [String: (echoText: String, ids: Set<String>, epoch: Int, tailID: String?)]] = [:]
-    public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:]
-    public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
+    public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:] {
+        didSet { syncTelemetryBoxes() }
+    }
+    public private(set) var transcripts: [CliSessionKey: Transcript] = [:] {
+        didSet { syncTranscriptBoxes() }
+    }
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     @ObservationIgnored private var nextCloseToken = 0
     @ObservationIgnored private var closeTokens: [CliSessionKey: Int] = [:]
@@ -141,9 +199,13 @@ public final class CliAgentsModel {
     public private(set) var automationPaused = false
     public private(set) var automationPauseBusy = false
     /// New sessions being started, newest first.
-    public private(set) var launches: [CliLaunch] = []
+    public private(set) var launches: [CliLaunch] = [] {
+        didSet { syncLaunchesDerived() }
+    }
     /// The first message of a session started here, until its transcript holds it.
-    public private(set) var echoes: [CliSessionKey: CliLaunchEcho] = [:]
+    public private(set) var echoes: [CliSessionKey: CliLaunchEcho] = [:] {
+        didSet { syncEchoBoxes() }
+    }
     /// The launch key each started session was shown under, so what was typed there can follow it.
     public private(set) var launchedFrom: [CliSessionKey: CliSessionKey] = [:]
     public private(set) var link: CliAgentStream.Status = .idle
@@ -152,8 +214,13 @@ public final class CliAgentsModel {
     /// A first list has arrived.
     public private(set) var loaded = false
     public private(set) var loadError: String?
-    /// Epoch milliseconds, refreshed on every change and when a card expires.
-    public private(set) var now: Int = CliAgentsModel.currentMs()
+    /// Epoch milliseconds, refreshed on request/expiry events and coarsely on list updates.
+    public private(set) var now: Int = CliAgentsModel.currentMs() {
+        didSet {
+            rawNow = now
+            syncRequestsDerived()
+        }
+    }
 
     public var showHidden = false
     public private(set) var selectedKey: CliSessionKey?
@@ -254,13 +321,64 @@ public final class CliAgentsModel {
     @ObservationIgnored private var awaitingCacheAuthorization = false
     @ObservationIgnored private var hasServerList = false
     @ObservationIgnored private var directorySaveTask: Task<Void, Never>?
+    @ObservationIgnored private var directorySaveDirty = false
+    @ObservationIgnored private var directorySaveScope: String?
     @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchTaskToken: UUID?
+    @ObservationIgnored private var prefetchRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchRetryTargetMs: Int?
     @ObservationIgnored private var prefetchTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchWindowSignature: String?
     @ObservationIgnored private var prefetchedActivity: [String: Int] = [:]
+    @ObservationIgnored private var prefetchFailures: [String: (activity: Int, attempts: Int, nextRetryAt: Int)] = [:]
     @ObservationIgnored private var prefetchKey: CliSessionKey?
     @ObservationIgnored private var prefetchPrior: StoredTail?
     @ObservationIgnored private var prefetchResult: Bool?
     @ObservationIgnored private var prefetchContinuation: CheckedContinuation<Bool, Never>?
+    // MARK: Per-key observation backing indexes & boxes (untracked reads avoid subscribing views to whole collections)
+    @ObservationIgnored private var rawNow: Int = CliAgentsModel.currentMs()
+    @ObservationIgnored private var rawDevicesById: [String: CliDevice] = [:]
+    @ObservationIgnored private var rawSessions: [CliSession] = []
+    @ObservationIgnored private var rawSessionsByKey: [CliSessionKey: CliSession] = [:]
+    @ObservationIgnored private var rawDisplaySessionsByKey: [CliSessionKey: CliSession] = [:]
+    @ObservationIgnored private var rawSideCountByParent: [CliSessionKey: Int] = [:]
+    @ObservationIgnored private var rawWorkbenchMetaByKey: [CliSessionKey: CliWorkbenchMeta] = [:]
+    @ObservationIgnored private var rawDeletedKeys: Set<CliSessionKey> = []
+    @ObservationIgnored private var rawPendingRemovalKeys: Set<CliSessionKey> = []
+    @ObservationIgnored private var rawLaunches: [CliLaunch] = []
+    @ObservationIgnored private var rawRequests = CliRequestStore()
+    @ObservationIgnored private var rawPendingCounts: [CliSessionKey: Int] = [:]
+    @ObservationIgnored private var rawCardsByKey: [CliSessionKey: [CliRequestRecord]] = [:]
+    @ObservationIgnored private var rawShownCardsByKey: [CliSessionKey: [CliRequestRecord]] = [:]
+    @ObservationIgnored private var rawCardStatesByKey: [CliSessionKey: [String: CliCardState]] = [:]
+    @ObservationIgnored private var rawAttention: CliAttentionSnapshot?
+    @ObservationIgnored private var rawAttentionByKey: [CliSessionKey: CliAttentionView] = [:]
+    @ObservationIgnored private var rawTeams: [CliTeamRunView] = []
+    @ObservationIgnored private var rawPaneRunsByLead: [CliSessionKey: [CliTeamRunView]] = [:]
+    @ObservationIgnored private var rawLiveRunsByLead: [CliSessionKey: [CliTeamRunView]] = [:]
+    @ObservationIgnored private var rawWorkerBindingByKey: [CliSessionKey: CliTeamWorkerBinding] = [:]
+    @ObservationIgnored private var rawTranscriptsByKey: [CliSessionKey: Transcript] = [:]
+    @ObservationIgnored private var rawQueueStateByKey: [CliSessionKey: SessionQueueState] = [:]
+    @ObservationIgnored private var rawTelemetriesByKey: [CliSessionKey: CliSessionTelemetry] = [:]
+    @ObservationIgnored private var rawEchoesByKey: [CliSessionKey: CliLaunchEcho] = [:]
+
+    @ObservationIgnored private var sessionBoxes: [CliSessionKey: KeyedBox<CliSession?>] = [:]
+    @ObservationIgnored private var displaySessionBoxes: [CliSessionKey: KeyedBox<CliSession?>] = [:]
+    @ObservationIgnored private var deletedKeyBoxes: [CliSessionKey: KeyedBox<Bool>] = [:]
+    @ObservationIgnored private var sideCountBoxes: [CliSessionKey: KeyedBox<Int>] = [:]
+    @ObservationIgnored private var attentionBoxes: [CliSessionKey: KeyedBox<CliAttentionView?>] = [:]
+    @ObservationIgnored private var workbenchMetaBoxes: [CliSessionKey: KeyedBox<CliWorkbenchMeta?>] = [:]
+    @ObservationIgnored private var cardsBoxes: [CliSessionKey: KeyedBox<[CliRequestRecord]>] = [:]
+    @ObservationIgnored private var shownCardsBoxes: [CliSessionKey: KeyedBox<[CliRequestRecord]>] = [:]
+    @ObservationIgnored private var cardStatesBoxes: [CliSessionKey: KeyedBox<[String: CliCardState]>] = [:]
+    @ObservationIgnored private var pendingCountBoxes: [CliSessionKey: KeyedBox<Int>] = [:]
+    @ObservationIgnored private var paneTeamRunBoxes: [CliSessionKey: KeyedBox<[CliTeamRunView]>] = [:]
+    @ObservationIgnored private var liveTeamRunBoxes: [CliSessionKey: KeyedBox<[CliTeamRunView]>] = [:]
+    @ObservationIgnored private var workerBindingBoxes: [CliSessionKey: KeyedBox<CliTeamWorkerBinding?>] = [:]
+    @ObservationIgnored private var transcriptBoxes: [CliSessionKey: KeyedBox<Transcript>] = [:]
+    @ObservationIgnored private var queueStateBoxes: [CliSessionKey: KeyedBox<SessionQueueState>] = [:]
+    @ObservationIgnored private var telemetryBoxes: [CliSessionKey: KeyedBox<CliSessionTelemetry?>] = [:]
+    @ObservationIgnored private var echoBoxes: [CliSessionKey: KeyedBox<CliLaunchEcho?>] = [:]
     @ObservationIgnored private var olderPageCursors: [CliSessionKey: Set<String>] = [:]
     @ObservationIgnored private var terminal: CliTerminalController?
     @ObservationIgnored private let streamFactory: (@MainActor (CliAgentsModel) -> CliAgentStream)?
@@ -288,12 +406,368 @@ public final class CliAgentsModel {
 
     nonisolated static func currentMs() -> Int { Int(Date().timeIntervalSince1970 * 1000) }
 
+    // MARK: Per-key Isolated Observation Helpers
+
+    private func keyedBox<V: Equatable>(
+        in map: inout [CliSessionKey: KeyedBox<V>],
+        key: CliSessionKey,
+        initial: @autoclosure () -> V
+    ) -> KeyedBox<V> {
+        if let existing = map[key] { return existing }
+        let created = KeyedBox(initial())
+        map[key] = created
+        return created
+    }
+
+    private func defaultTranscript(for key: CliSessionKey) -> Transcript {
+        if let stored = rawTranscriptsByKey[key] { return stored }
+        var empty = Transcript()
+        empty.loaded = CliLaunches.isLaunchKey(key)
+        return empty
+    }
+
+    /// Raw session row for `key`, observing only `key` rather than the full `sessions` array.
+    public func session(for key: CliSessionKey) -> CliSession? {
+        keyedBox(in: &sessionBoxes, key: key, initial: rawSessionsByKey[key]).value
+    }
+
+    /// Displayable session row for `key` (applies launches, `pendingRemovals`, `launch.target`, `isDeleted`, and pending request status).
+    public func displaySession(for key: CliSessionKey) -> CliSession? {
+        keyedBox(in: &displaySessionBoxes, key: key, initial: rawDisplaySessionsByKey[key]).value
+    }
+
+    /// Per-session attention view, observing only `key`.
+    public func attention(for key: CliSessionKey) -> CliAttentionView? {
+        keyedBox(in: &attentionBoxes, key: key, initial: rawAttentionByKey[key]).value
+    }
+
+    /// Side-chat count owned by `parentKey`, observing only `parentKey`.
+    public func sideSessionCount(for parentKey: CliSessionKey) -> Int {
+        keyedBox(in: &sideCountBoxes, key: parentKey, initial: rawSideCountByParent[parentKey] ?? 0).value
+    }
+
+    /// Pending request count for `key`, observing only `key`.
+    public func pendingCount(for key: CliSessionKey) -> Int {
+        keyedBox(in: &pendingCountBoxes, key: key, initial: rawPendingCounts[key] ?? 0).value
+    }
+
+    /// Workbench metadata for `key`, observing only `key`.
+    public func workbenchMeta(for key: CliSessionKey) -> CliWorkbenchMeta? {
+        keyedBox(in: &workbenchMetaBoxes, key: key, initial: rawWorkbenchMetaByKey[key]).value
+    }
+
+    /// Stats-stripped worker binding for `key` (ignores volatile `elapsedMs`/`tokens`/`context` updates).
+    public func workerBinding(for key: CliSessionKey) -> CliTeamWorkerBinding? {
+        keyedBox(in: &workerBindingBoxes, key: key, initial: rawWorkerBindingByKey[key]).value
+    }
+
+    /// Stats-stripped team runs led by `key` for headers & transcript dispatch cards (ignores live `elapsedMs`/`tokens`/`context` updates).
+    public func teamPaneRuns(forLead key: CliSessionKey) -> [CliTeamRunView] {
+        keyedBox(in: &paneTeamRunBoxes, key: key, initial: rawPaneRunsByLead[key] ?? []).value
+    }
+
+    /// Full live team runs led by `key` (including `elapsedMs`/`tokens`/`context`) for open team drawers/popovers.
+    public func liveTeamRuns(forLead key: CliSessionKey) -> [CliTeamRunView] {
+        keyedBox(in: &liveTeamRunBoxes, key: key, initial: rawLiveRunsByLead[key] ?? []).value
+    }
+
+    /// Combined atomic queue/anchors/revision state for `key`, observing only `key`.
+    public func queueState(for key: CliSessionKey) -> SessionQueueState {
+        keyedBox(in: &queueStateBoxes, key: key, initial: rawQueueStateByKey[key] ?? SessionQueueState()).value
+    }
+
+    /// Per-session live streaming telemetry, observing only `key`.
+    public func telemetry(for key: CliSessionKey) -> CliSessionTelemetry? {
+        keyedBox(in: &telemetryBoxes, key: key, initial: rawTelemetriesByKey[key]).value
+    }
+
+    /// Per-session launch echo, observing only `key`.
+    public func echo(for key: CliSessionKey) -> CliLaunchEcho? {
+        keyedBox(in: &echoBoxes, key: key, initial: rawEchoesByKey[key]).value
+    }
+
+    private func isDeletedKeyIsolated(_ key: CliSessionKey) -> Bool {
+        keyedBox(in: &deletedKeyBoxes, key: key, initial: rawDeletedKeys.contains(key) || rawWorkbenchMetaByKey[key]?.deleted == true).value
+    }
+
+    private func isArchivedRaw(_ session: CliSession) -> Bool {
+        if session.archived || session.hidden { return true }
+        if rawDevicesById[session.deviceId]?.cliAgents?.features.contains("sessionManage") == true { return false }
+        return rawWorkbenchMetaByKey[session.key]?.archived == true
+    }
+
+    private func sideParentKeyRaw(of session: CliSession) -> CliSessionKey? {
+        if let meta = rawWorkbenchMetaByKey[session.key], meta.kind == .side {
+            return meta.parent
+        }
+        return session.nativeSideParentKey
+    }
+
+    private func isSideSessionRaw(_ session: CliSession) -> Bool {
+        (rawWorkbenchMetaByKey[session.key]?.kind == .side) || (session.nativeSideParentKey != nil)
+    }
+
+    private func syncDevicesDerived() {
+        rawDevicesById = Dictionary(devices.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        rebuildWaitingCount()
+    }
+
+    private func syncSessionsDerived() {
+        rawSessions = sessions
+        rawSessionsByKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (key, box) in sessionBoxes {
+            let next = rawSessionsByKey[key]
+            if box.value != next { box.value = next }
+        }
+        rebuildDisplayAndSideDerived()
+    }
+
+    private func syncWorkbenchDerived() {
+        rawWorkbenchMetaByKey = workbenchMeta
+        for (key, box) in workbenchMetaBoxes {
+            let next = rawWorkbenchMetaByKey[key]
+            if box.value != next { box.value = next }
+        }
+        syncDeletedKeyBoxes()
+        rebuildDisplayAndSideDerived()
+    }
+
+    private func syncDeletedDerived() {
+        rawDeletedKeys = deletedKeys
+        syncDeletedKeyBoxes()
+        rebuildDisplayAndSideDerived()
+    }
+
+    private func syncDeletedKeyBoxes() {
+        for (key, box) in deletedKeyBoxes {
+            let next = rawDeletedKeys.contains(key) || rawWorkbenchMetaByKey[key]?.deleted == true
+            if box.value != next { box.value = next }
+        }
+    }
+
+    private func syncPendingRemovalsDerived() {
+        rawPendingRemovalKeys = Set(pendingRemovals.keys)
+        rebuildDisplayAndSideDerived()
+    }
+
+    private func syncLaunchesDerived() {
+        rawLaunches = launches
+        syncRequestsDerived()
+    }
+
+    private func syncRequestsDerived() {
+        rawRequests = requests
+        var counts = rawRequests.counts(now: rawNow)
+        for launch in rawLaunches {
+            if let target = launch.target, let count = counts[target], count > 0 {
+                counts[launch.key] = count
+            }
+        }
+        rawPendingCounts = counts
+        if publishedPendingCounts != counts { publishedPendingCounts = counts }
+        for (key, box) in pendingCountBoxes {
+            let next = counts[key] ?? 0
+            if box.value != next { box.value = next }
+        }
+
+        rawCardsByKey = rawRequests.records
+        for (key, box) in cardsBoxes {
+            let next = rawCardsByKey[key] ?? []
+            if box.value != next { box.value = next }
+        }
+
+        var nextShown: [CliSessionKey: [CliRequestRecord]] = [:]
+        var nextStates: [CliSessionKey: [String: CliCardState]] = [:]
+        for (key, records) in rawRequests.records {
+            let shown = rawRequests.shown(key, now: rawNow)
+            if !shown.isEmpty { nextShown[key] = shown }
+            var states: [String: CliCardState] = [:]
+            for record in records {
+                states[record.view.id] = CliRequestStore.state(of: record, now: rawNow)
+            }
+            if !states.isEmpty { nextStates[key] = states }
+        }
+        rawShownCardsByKey = nextShown
+        rawCardStatesByKey = nextStates
+        for (key, box) in shownCardsBoxes {
+            let next = nextShown[key] ?? []
+            if box.value != next { box.value = next }
+        }
+        for (key, box) in cardStatesBoxes {
+            let next = nextStates[key] ?? [:]
+            if box.value != next { box.value = next }
+        }
+        rebuildDisplayAndSideDerived()
+    }
+
+    private func rebuildDisplayAndSideDerived() {
+        let starting = Set(rawLaunches.compactMap(\.target))
+        var nextDisplay: [CliSessionKey: CliSession] = [:]
+        var nextSideCounts: [CliSessionKey: Int] = [:]
+        for launch in rawLaunches {
+            let row = CliLaunches.row(launch)
+            let deleted = rawDeletedKeys.contains(row.key) || rawWorkbenchMetaByKey[row.key]?.deleted == true
+            guard !deleted else { continue }
+            nextDisplay[row.key] = row
+            if let parent = sideParentKeyRaw(of: row) {
+                nextSideCounts[parent, default: 0] += 1
+            }
+        }
+        for session in rawSessions {
+            guard !starting.contains(session.key), !rawPendingRemovalKeys.contains(session.key) else { continue }
+            let deleted = rawDeletedKeys.contains(session.key) || rawWorkbenchMetaByKey[session.key]?.deleted == true
+            guard !deleted else { continue }
+            let asked = CliSessions.asked(session, pending: rawPendingCounts[session.key] ?? 0)
+            nextDisplay[session.key] = asked
+            if let parent = sideParentKeyRaw(of: asked) {
+                nextSideCounts[parent, default: 0] += 1
+            }
+        }
+        rawDisplaySessionsByKey = nextDisplay
+        rawSideCountByParent = nextSideCounts
+        for (key, box) in displaySessionBoxes {
+            let next = nextDisplay[key]
+            if box.value != next { box.value = next }
+        }
+        for (parent, box) in sideCountBoxes {
+            let next = nextSideCounts[parent] ?? 0
+            if box.value != next { box.value = next }
+        }
+        rebuildWaitingCount()
+    }
+
+    private func rebuildWaitingCount() {
+        let visible = rawSessions.filter { session in
+            guard !rawPendingRemovalKeys.contains(session.key) else { return false }
+            let deleted = rawDeletedKeys.contains(session.key) || rawWorkbenchMetaByKey[session.key]?.deleted == true
+            return !deleted && !isArchivedRaw(session) && !isSideSessionRaw(session)
+        }
+        let next = CliSessions.waitingCount(visible, asked: Set(rawPendingCounts.keys))
+        if publishedWaitingCount != next { publishedWaitingCount = next }
+    }
+
+    private func syncAttentionBoxes() {
+        rawAttention = attention
+        let nextByKey = attention?.byKey ?? [:]
+        rawAttentionByKey = nextByKey
+        let nextHas = attention != nil
+        if hasAttention != nextHas { hasAttention = nextHas }
+        let nextNeeds = attention?.needsYou
+        if attentionNeedsYou != nextNeeds { attentionNeedsYou = nextNeeds }
+        let nextUnread = attention?.unread ?? 0
+        if attentionUnread != nextUnread { attentionUnread = nextUnread }
+        let nextCounted = Set(nextByKey.values.filter(\.counted).map(\.key))
+        if attentionCountedKeys != nextCounted { attentionCountedKeys = nextCounted }
+        for (key, box) in attentionBoxes {
+            let next = nextByKey[key]
+            if box.value != next { box.value = next }
+        }
+        syncOpenTaskCount()
+    }
+
+    private func syncOpenTaskCount() {
+        rawTeams = teams
+        let next = CliBoard.openBadgeCount(attention: rawAttention, teams: rawTeams)
+        if publishedOpenTaskCount != next { publishedOpenTaskCount = next }
+    }
+
+    private func syncTeamBoxes() {
+        rawLiveRunsByLead = teamIndex.runsByLead
+        var nextPaneRuns: [CliSessionKey: [CliTeamRunView]] = [:]
+        for (lead, runs) in teamIndex.runsByLead {
+            nextPaneRuns[lead] = runs.map { $0.strippingLiveStats() }
+        }
+        rawPaneRunsByLead = nextPaneRuns
+        var nextWorkers: [CliSessionKey: CliTeamWorkerBinding] = [:]
+        for (sessionKey, binding) in teamIndex.workerBySession {
+            nextWorkers[sessionKey] = binding.strippingLiveStats()
+        }
+        rawWorkerBindingByKey = nextWorkers
+        for (lead, box) in liveTeamRunBoxes {
+            let next = rawLiveRunsByLead[lead] ?? []
+            if box.value != next { box.value = next }
+        }
+        for (lead, box) in paneTeamRunBoxes {
+            let next = rawPaneRunsByLead[lead] ?? []
+            if box.value != next { box.value = next }
+        }
+        for (key, box) in workerBindingBoxes {
+            let next = rawWorkerBindingByKey[key]
+            if box.value != next { box.value = next }
+        }
+    }
+
+    private func syncTranscriptBoxes() {
+        rawTranscriptsByKey = transcripts
+        for (key, box) in transcriptBoxes {
+            let next = defaultTranscript(for: key)
+            if box.value != next { box.value = next }
+        }
+    }
+
+    private func syncQueueBoxes() {
+        var keys = Set(queues.keys)
+        keys.formUnion(queueAnchors.keys)
+        keys.formUnion(queueRevision.keys)
+        keys.formUnion(compactRequests.keys)
+        var nextStates: [CliSessionKey: SessionQueueState] = [:]
+        for key in keys {
+            nextStates[key] = SessionQueueState(
+                queue: queues[key],
+                anchors: queueAnchors[key] ?? [:],
+                revision: queueRevision[key] ?? 0,
+                compactInFlight: compactRequests[key] != nil
+            )
+        }
+        rawQueueStateByKey = nextStates
+        for (key, box) in queueStateBoxes {
+            let next = nextStates[key] ?? SessionQueueState()
+            if box.value != next { box.value = next }
+        }
+    }
+
+    private func syncTelemetryBoxes() {
+        rawTelemetriesByKey = telemetries
+        for (key, box) in telemetryBoxes {
+            let next = rawTelemetriesByKey[key]
+            if box.value != next { box.value = next }
+        }
+    }
+
+    private func syncEchoBoxes() {
+        rawEchoesByKey = echoes
+        for (key, box) in echoBoxes {
+            let next = rawEchoesByKey[key]
+            if box.value != next { box.value = next }
+        }
+    }
+
+    private func clearBoxMapsAfterReset() {
+        sessionBoxes.removeAll()
+        displaySessionBoxes.removeAll()
+        deletedKeyBoxes.removeAll()
+        sideCountBoxes.removeAll()
+        attentionBoxes.removeAll()
+        workbenchMetaBoxes.removeAll()
+        cardsBoxes.removeAll()
+        shownCardsBoxes.removeAll()
+        cardStatesBoxes.removeAll()
+        pendingCountBoxes.removeAll()
+        paneTeamRunBoxes.removeAll()
+        liveTeamRunBoxes.removeAll()
+        workerBindingBoxes.removeAll()
+        transcriptBoxes.removeAll()
+        queueStateBoxes.removeAll()
+        telemetryBoxes.removeAll()
+        echoBoxes.removeAll()
+    }
+
     // MARK: Derived
 
     /// Sessions as shown: one that holds a pending request reads as waiting. Sessions being started come first; a started
     /// one keeps its placeholder until its first message is out.
     public var displaySessions: [CliSession] {
-        let counts = pendingCounts
+        let counts = publishedPendingCounts
         let starting = Set(launches.compactMap(\.target))
         return launches.map(CliLaunches.row) + sessions.filter { !starting.contains($0.key) && pendingRemovals[$0.key] == nil }.map { CliSessions.asked($0, pending: counts[$0.key] ?? 0) }
     }
@@ -380,20 +854,20 @@ public final class CliAgentsModel {
     }
 
     public func displayTitle(for session: CliSession) -> String {
-        if let custom = workbenchMeta[session.key]?.title {
+        if let custom = workbenchMeta(for: session.key)?.title {
             let trimmed = CliTranscript.summarizeUserMessage(custom).trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        if let workerTitle = teamIndex.workerBySession[session.key]?.worker.title, !workerTitle.isEmpty {
+        if let workerTitle = workerBinding(for: session.key)?.worker.title, !workerTitle.isEmpty {
             return workerTitle
         }
         return CliSessions.title(session)
     }
     public func isDeleted(_ session: CliSession) -> Bool {
-        deletedKeys.contains(session.key) || workbenchMeta[session.key]?.deleted == true
+        isDeletedKeyIsolated(session.key)
     }
     public func isSessionKeyDeleted(_ key: CliSessionKey) -> Bool {
-        deletedKeys.contains(key) || workbenchMeta[key]?.deleted == true
+        isDeletedKeyIsolated(key)
     }
     public var currentWorkspaceScope: String? { cacheScope() }
     private func isWorkspaceCurrent(generation: Int, scope: String?) -> Bool {
@@ -433,17 +907,17 @@ public final class CliAgentsModel {
     public func isArchived(_ session: CliSession) -> Bool {
         if session.archived || session.hidden { return true }
         if device(session.deviceId)?.cliAgents?.features.contains("sessionManage") == true { return false }
-        return workbenchMeta[session.key]?.archived == true
+        return workbenchMeta(for: session.key)?.archived == true
     }
     public func isSideSession(_ session: CliSession) -> Bool {
-        (workbenchMeta[session.key]?.kind == .side) || (session.nativeSideParentKey != nil)
+        (workbenchMeta(for: session.key)?.kind == .side) || (session.nativeSideParentKey != nil)
     }
     public func isTeamWorker(_ session: CliSession) -> Bool {
-        workbenchMeta[session.key]?.kind == .worker || teamIndex.workerBySession[session.key] != nil
+        workbenchMeta(for: session.key)?.kind == .worker || workerBinding(for: session.key) != nil
     }
     public func parentKey(of session: CliSession) -> CliSessionKey? {
-        if let wbParent = workbenchMeta[session.key]?.parent, !wbParent.isEmpty { return wbParent }
-        if let leadKey = teamIndex.workerBySession[session.key]?.run.leadKey, !leadKey.isEmpty { return leadKey }
+        if let wbParent = workbenchMeta(for: session.key)?.parent, !wbParent.isEmpty { return wbParent }
+        if let leadKey = workerBinding(for: session.key)?.run.leadKey, !leadKey.isEmpty { return leadKey }
         return session.nativeForkParentKey
     }
     public func sideSessions(of parentKey: CliSessionKey) -> [CliSession] {
@@ -469,22 +943,25 @@ public final class CliAgentsModel {
     public var selected: CliSession? { selectedKey.flatMap { key in displaySessions.first { $0.key == key && !isDeleted($0) } } }
     public func device(_ id: String) -> CliDevice? { devices.first { $0.id == id } }
     /// The cards of a session: open ones and the ones closed lately, oldest first.
-    public func cards(_ key: CliSessionKey) -> [CliRequestRecord] { requests.records[key] ?? [] }
+    public func cards(_ key: CliSessionKey) -> [CliRequestRecord] {
+        keyedBox(in: &cardsBoxes, key: key, initial: rawCardsByKey[key] ?? []).value
+    }
     /// What sits above the box: open cards, and handled ones for a moment.
-    public func shownCards(_ key: CliSessionKey) -> [CliRequestRecord] { requests.shown(key, now: now) }
+    public func shownCards(_ key: CliSessionKey) -> [CliRequestRecord] {
+        keyedBox(in: &shownCardsBoxes, key: key, initial: rawShownCardsByKey[key] ?? []).value
+    }
     public func dismissRequests(_ key: CliSessionKey, ids: [String]) {
         guard !ids.isEmpty else { return }
         let before = requests
         requests.dismiss(key, ids: ids)
         if requests != before { scheduleExpiry() }
     }
-    public func cardState(_ record: CliRequestRecord) -> CliCardState { CliRequestStore.state(of: record, now: now) }
+    public func cardState(_ record: CliRequestRecord) -> CliCardState {
+        let states = keyedBox(in: &cardStatesBoxes, key: record.view.key, initial: rawCardStatesByKey[record.view.key] ?? [:]).value
+        return states[record.view.id] ?? CliRequestStore.state(of: record, now: rawNow)
+    }
     public func transcript(_ key: CliSessionKey) -> Transcript {
-        if let transcript = transcripts[key] { return transcript }
-        // A session being started has nothing to load yet: its first message is its echo.
-        var empty = Transcript()
-        empty.loaded = CliLaunches.isLaunchKey(key)
-        return empty
+        keyedBox(in: &transcriptBoxes, key: key, initial: defaultTranscript(for: key)).value
     }
     public var connected: Bool { link == .open }
     public func isSessionOpen(_ key: CliSessionKey) -> Bool { openGeneration[key] != nil }
@@ -540,10 +1017,25 @@ public final class CliAgentsModel {
         }
     }
 
+    private func flushDirtyDirectorySaveBestEffort() {
+        directorySaveTask?.cancel()
+        directorySaveTask = nil
+        guard directorySaveDirty, let scope = directorySaveScope, authorized, authorizedScope == scope else {
+            directorySaveDirty = false
+            return
+        }
+        directorySaveDirty = false
+        let record = StoredDirectory(devices: devices, sessions: sessions, savedAt: Self.currentMs())
+        Task { [contentCache] in
+            await contentCache.enqueue(record, scope: scope, key: Self.directoryCacheKey)
+        }
+    }
+
     private func disconnect() {
         started = false
         idleTask?.cancel(); idleTask = nil
-        directorySaveTask?.cancel(); directorySaveTask = nil
+        flushDirtyDirectorySaveBestEffort()
+        prefetchFailures.removeAll()
         cancelPrefetch()
         eventTask?.cancel(); eventTask = nil
         expiryTask?.cancel(); expiryTask = nil
@@ -583,6 +1075,9 @@ public final class CliAgentsModel {
         transcripts.removeAll()
         olderPageCursors.removeAll()
         prefetchedActivity.removeAll()
+        prefetchFailures.removeAll()
+        directorySaveDirty = false
+        directorySaveScope = nil
         hasServerList = false
         translationVersion = 0
         devices = []; sessions = []; loaded = false; loadError = nil
@@ -599,6 +1094,8 @@ public final class CliAgentsModel {
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         catalogs.removeAll(); supervision = nil
         automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
+        // Existing boxes were notified via property didSets above; drop old account keys cleanly.
+        clearBoxMapsAfterReset()
         onWorkspaceCleared?()
     }
 
@@ -883,10 +1380,12 @@ public final class CliAgentsModel {
 
     private func beginSubscription(_ key: CliSessionKey) {
         guard let openingStream = stream, authorized else { return }
-        if prefetchKey == key { cancelPrefetch() }
+        let interruptedPrefetch = (prefetchKey == key)
+        if interruptedPrefetch { cancelActivePrefetchTaskOnly() }
         let scope = authorizedScope, generation = UUID()
         openGeneration[key] = generation
         pendingSnapshots.insert(key)
+        if interruptedPrefetch { scheduleHotPrefetch() }
         Task {
             let cached = if let scope {
                 await contentCache.load(StoredTail.self, scope: scope, key: "cli-tail:" + key)
@@ -1382,12 +1881,14 @@ public final class CliAgentsModel {
     }
 
     public func hasCompact(_ key: CliSessionKey) -> Bool {
-        compactRequests[key] != nil || queues[key]?.compactEntry != nil
+        let state = queueState(for: key)
+        return state.compactInFlight || state.queue?.compactEntry != nil
     }
 
     public func compactBlocksMessages(_ key: CliSessionKey) -> Bool {
-        if compactRequests[key] != nil { return true }
-        guard let entry = queues[key]?.compactEntry else { return false }
+        let state = queueState(for: key)
+        if state.compactInFlight { return true }
+        guard let entry = state.queue?.compactEntry else { return false }
         return entry.status != "failed"
     }
 
@@ -1396,8 +1897,9 @@ public final class CliAgentsModel {
         if session.engine == .codex && !instructions.isEmpty { return "Codex 压缩不接受参数" }
         if instructions.utf16.count > 4096 { return "压缩指令不能超过 4096 个字符" }
         if instructions.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) { return "压缩指令含无效字符" }
-        let current = queues[session.key]?.compactEntry
-        guard compactRequests[session.key] == nil, current == retry, retry == nil || retry?.status == "failed" else {
+        let qState = queueState(for: session.key)
+        let current = qState.queue?.compactEntry
+        guard !qState.compactInFlight, current == retry, retry == nil || retry?.status == "failed" else {
             return "已有压缩请求或状态已更新"
         }
         return nil
@@ -2426,6 +2928,7 @@ public final class CliAgentsModel {
             }
             link = status
             if status == .open {
+                prefetchFailures.removeAll()
                 // Only HTTP carries deletedKeys. The first connection already has a snapshot in flight.
                 if opened || loadError != nil {
                     let revision = streamRevision
@@ -2446,13 +2949,20 @@ public final class CliAgentsModel {
         case .output:
             terminal?.handle(event)
         case .message(let message):
-            let touchesRequestsOrList: Bool = switch message {
+            let touchesExpiry: Bool = switch message {
             case .list, .listDelta, .requests, .requestResolved: true
             default: false
             }
-            if touchesRequestsOrList { touch() }
+            switch message {
+            case .requests, .requestResolved:
+                touch()
+            case .list, .listDelta:
+                if Self.currentMs() - rawNow >= 60_000 { touch() }
+            default:
+                break
+            }
             apply(message)
-            if touchesRequestsOrList { scheduleExpiry() }
+            if touchesExpiry { scheduleExpiry() }
             switch message {
             case .termOpened, .termSize, .termClosed, .error: terminal?.handle(event)
             default: break
@@ -2516,8 +3026,16 @@ public final class CliAgentsModel {
             timelineRevision &+= 1
             generation += 1
             var next = sessions
+            var indexByKey: [CliSessionKey: Int] = [:]
+            indexByKey.reserveCapacity(next.count)
+            for (idx, existing) in next.enumerated() { indexByKey[existing.key] = idx }
             for session in upserts {
-                if let at = next.firstIndex(where: { $0.key == session.key }) { next[at] = session } else { next.append(session) }
+                if let at = indexByKey[session.key] {
+                    next[at] = session
+                } else {
+                    indexByKey[session.key] = next.count
+                    next.append(session)
+                }
             }
             if !removes.isEmpty {
                 let gone = Set(removes)
@@ -2717,6 +3235,21 @@ public final class CliAgentsModel {
         return Array(sorted.prefix(Self.hotSessionLimit))
     }
 
+    private func prefetchHotWindow() -> [CliSession] {
+        let eligible = sessions.filter {
+            !$0.archived
+                && !$0.hidden
+                && subscribed[$0.key] == nil
+                && !CliLaunches.isLaunchKey($0.key)
+                && $0.state != .running
+        }
+        let sorted = eligible.sorted { lhs, rhs in
+            if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
+            return lhs.key < rhs.key
+        }
+        return Array(sorted.prefix(Self.hotSessionLimit))
+    }
+
     private func restoreCachedDirectory(scope: String) async {
         guard let cached = await contentCache.load(StoredDirectory.self, scope: scope, key: Self.directoryCacheKey) else { return }
         guard authorized, authorizedScope == scope, !hasServerList, generation == 0, sessions.isEmpty else { return }
@@ -2732,54 +3265,153 @@ public final class CliAgentsModel {
             Task { await contentCache.setProtectedSessions(scope: scope, keys: protected) }
             if fromServer {
                 hasServerList = true
-                let snapshotDevices = devices
-                let snapshotSessions = sessions
-                directorySaveTask?.cancel()
-                directorySaveTask = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(500))
-                    guard !Task.isCancelled, let self, self.authorized, self.authorizedScope == scope else { return }
-                    let record = StoredDirectory(devices: snapshotDevices, sessions: snapshotSessions, savedAt: Self.currentMs())
-                    await self.contentCache.enqueue(record, scope: scope, key: Self.directoryCacheKey)
+                if directorySaveDirty, let prevScope = directorySaveScope, prevScope != scope {
+                    flushDirtyDirectorySaveBestEffort()
+                }
+                directorySaveDirty = true
+                directorySaveScope = scope
+                // Fixed 3s throttle window so periodic 2s list deltas do not starve directory persistence.
+                if directorySaveTask == nil {
+                    directorySaveTask = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(3))
+                        guard !Task.isCancelled, let self else { return }
+                        self.directorySaveTask = nil
+                        guard self.directorySaveDirty, self.authorized, self.authorizedScope == scope else { return }
+                        self.directorySaveDirty = false
+                        let record = StoredDirectory(devices: self.devices, sessions: self.sessions, savedAt: Self.currentMs())
+                        await self.contentCache.enqueue(record, scope: scope, key: Self.directoryCacheKey)
+                    }
                 }
                 scheduleHotPrefetch()
             }
         }
     }
 
-    private func scheduleHotPrefetch() {
-        prefetchTask?.cancel()
-        prefetchTask = nil
-        guard authorized, let scope = authorizedScope, hasServerList, started, connected else { return }
-        let candidates = hotSessions().filter { session in
-            subscribed[session.key] == nil
-                && !CliLaunches.isLaunchKey(session.key)
-                && prefetchedActivity["\(scope)\0\(session.key)"] != session.lastActivityAt
-        }
-        guard !candidates.isEmpty else { return }
-        prefetchTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled, let self else { return }
-            await self.runHotPrefetch(scope: scope, candidates: candidates)
-        }
-    }
+    private static let maxPrefetchFailureRetries = 2
+    private static let prefetchRetryBackoffMs = 10_000
 
-    private func runHotPrefetch(scope: String, candidates: [CliSession]) async {
-        for session in candidates {
-            guard !Task.isCancelled, authorized, authorizedScope == scope, started, connected, let activeStream = stream else { return }
+    private func scheduleHotPrefetch() {
+        guard authorized, let scope = authorizedScope, hasServerList, started, connected else {
+            cancelPrefetch()
+            return
+        }
+        let hotWindow = prefetchHotWindow()
+        guard !hotWindow.isEmpty else {
+            cancelPrefetch()
+            return
+        }
+        let signature = "\(scope)\n" + hotWindow.map { "\($0.key)\0\($0.lastActivityAt)" }.joined(separator: "\n")
+        // Reuse an actively running prefetch task when the fixed hot window signature is unchanged.
+        if prefetchTask != nil, prefetchWindowSignature == signature { return }
+
+        let nowMs = Self.currentMs()
+        var hasReadyWork = false
+        var earliestRetryAt: Int?
+        for session in hotWindow {
             if subscribed[session.key] != nil { continue }
             let stampKey = "\(scope)\0\(session.key)"
             if prefetchedActivity[stampKey] == session.lastActivityAt { continue }
+            if let fail = prefetchFailures[stampKey], fail.activity == session.lastActivityAt {
+                if fail.attempts >= Self.maxPrefetchFailureRetries { continue }
+                if nowMs < fail.nextRetryAt {
+                    earliestRetryAt = earliestRetryAt.map { min($0, fail.nextRetryAt) } ?? fail.nextRetryAt
+                    continue
+                }
+            }
+            hasReadyWork = true
+            break
+        }
+
+        if !hasReadyWork {
+            cancelActivePrefetchTaskOnly()
+            if let retryAt = earliestRetryAt {
+                schedulePrefetchRetry(scope: scope, until: retryAt)
+            } else {
+                cancelPrefetchRetry()
+            }
+            return
+        }
+
+        cancelActivePrefetchTaskOnly()
+        cancelPrefetchRetry()
+        let token = UUID()
+        prefetchTaskToken = token
+        prefetchWindowSignature = signature
+        prefetchTask = Task { [weak self] in
+            defer {
+                if let self, self.prefetchTaskToken == token {
+                    self.prefetchTask = nil
+                    self.prefetchTaskToken = nil
+                    self.prefetchWindowSignature = nil
+                }
+            }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self, self.prefetchTaskToken == token else { return }
+            let nextRetryAt = await self.runHotPrefetch(scope: scope, hotWindow: hotWindow)
+            guard !Task.isCancelled, self.prefetchTaskToken == token,
+                  self.authorized, self.authorizedScope == scope, self.started, self.connected else { return }
+            if let nextRetryAt {
+                self.schedulePrefetchRetry(scope: scope, until: nextRetryAt)
+            }
+        }
+    }
+
+    private func schedulePrefetchRetry(scope: String, until targetMs: Int) {
+        if prefetchRetryTask != nil, let existing = prefetchRetryTargetMs, existing <= targetMs {
+            return
+        }
+        cancelPrefetchRetry()
+        prefetchRetryTargetMs = targetMs
+        let waitSeconds = max(0.1, Double(targetMs - Self.currentMs()) / 1000)
+        prefetchRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(waitSeconds))
+            guard !Task.isCancelled, let self, self.authorized, self.authorizedScope == scope, self.started, self.connected else { return }
+            self.prefetchRetryTask = nil
+            self.prefetchRetryTargetMs = nil
+            self.scheduleHotPrefetch()
+        }
+    }
+
+    private func runHotPrefetch(scope: String, hotWindow: [CliSession]) async -> Int? {
+        var earliestRetryAt: Int?
+        for session in hotWindow {
+            guard !Task.isCancelled, authorized, authorizedScope == scope, started, connected, let activeStream = stream else { return nil }
+            if subscribed[session.key] != nil { continue }
+            let stampKey = "\(scope)\0\(session.key)"
+            if prefetchedActivity[stampKey] == session.lastActivityAt { continue }
+            let nowMs = Self.currentMs()
+            if let fail = prefetchFailures[stampKey], fail.activity == session.lastActivityAt {
+                if fail.attempts >= Self.maxPrefetchFailureRetries { continue }
+                if nowMs < fail.nextRetryAt {
+                    earliestRetryAt = earliestRetryAt.map { min($0, fail.nextRetryAt) } ?? fail.nextRetryAt
+                    continue
+                }
+            }
             let cached = await contentCache.load(StoredTail.self, scope: scope, key: "cli-tail:" + session.key)
-            guard !Task.isCancelled, authorized, authorizedScope == scope, connected, stream === activeStream else { return }
+            guard !Task.isCancelled, authorized, authorizedScope == scope, connected, stream === activeStream else { return nil }
+            if subscribed[session.key] != nil { continue }
             if let cached, !cached.items.isEmpty, (cached.syncedActivityAt ?? 0) >= session.lastActivityAt {
                 prefetchedActivity[stampKey] = session.lastActivityAt
+                prefetchFailures.removeValue(forKey: stampKey)
                 continue
             }
-            prefetchedActivity[stampKey] = session.lastActivityAt
-            _ = await awaitPrefetch(key: session.key, cached: cached, stream: activeStream)
-            guard !Task.isCancelled else { return }
+            let ok = await awaitPrefetch(key: session.key, cached: cached, stream: activeStream)
+            guard !Task.isCancelled else { return nil }
+            if ok {
+                prefetchedActivity[stampKey] = session.lastActivityAt
+                prefetchFailures.removeValue(forKey: stampKey)
+            } else {
+                let prev = prefetchFailures[stampKey]
+                let attempts = (prev?.activity == session.lastActivityAt ? prev?.attempts ?? 0 : 0) + 1
+                let retryAt = Self.currentMs() + Self.prefetchRetryBackoffMs
+                prefetchFailures[stampKey] = (session.lastActivityAt, attempts, retryAt)
+                if attempts < Self.maxPrefetchFailureRetries {
+                    earliestRetryAt = earliestRetryAt.map { min($0, retryAt) } ?? retryAt
+                }
+            }
             try? await Task.sleep(for: .milliseconds(400))
         }
+        return earliestRetryAt
     }
 
     private func awaitPrefetch(key: CliSessionKey, cached: StoredTail?, stream: CliAgentStream) async -> Bool {
@@ -2844,10 +3476,23 @@ public final class CliAgentsModel {
         }
     }
 
-    private func cancelPrefetch() {
+    private func cancelActivePrefetchTaskOnly() {
         prefetchTask?.cancel()
         prefetchTask = nil
+        prefetchTaskToken = nil
+        prefetchWindowSignature = nil
         clearPrefetchState()
+    }
+
+    private func cancelPrefetchRetry() {
+        prefetchRetryTask?.cancel()
+        prefetchRetryTask = nil
+        prefetchRetryTargetMs = nil
+    }
+
+    private func cancelPrefetch() {
+        cancelActivePrefetchTaskOnly()
+        cancelPrefetchRetry()
     }
 
     private static func boardAttentionSignature(of snapshot: CliAttentionSnapshot?) -> String {

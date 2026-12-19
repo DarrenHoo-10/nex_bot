@@ -1709,12 +1709,13 @@ struct AgentSessionDetail: View {
             guard item.kind == .user, trackedIDs.contains(item.id) else { return nil }
             return item.id
         }
-        let queueSig = (model.queues[key]?.entries ?? []).map {
+        let qState = model.queueState(for: key)
+        let queueSig = (qState.queue?.entries ?? []).map {
             "\($0.id):\($0.status):\($0.clientMessageId ?? "")"
         }
-        let anchorSig = (model.queueAnchors[key]?.values.map {
+        let anchorSig = qState.anchors.values.map {
             "\($0.entry.id):\($0.entry.status):\($0.entry.clientMessageId ?? "")"
-        } ?? []).sorted()
+        }.sorted()
         return ReconcileToken(
             key: canonical,
             failedIDs: failedIDTokens,
@@ -1731,8 +1732,9 @@ struct AgentSessionDetail: View {
               !state.invalidated,
               !state.failedSubmissions.isEmpty else { return }
 
-        let liveEntries = model.queues[targetKey]?.entries ?? []
-        let anchorEntries = model.queueAnchors[targetKey]?.values.map(\.entry) ?? []
+        let qState = model.queueState(for: targetKey)
+        let liveEntries = qState.queue?.entries ?? []
+        let anchorEntries = qState.anchors.values.map(\.entry)
         let receipts = liveEntries + anchorEntries
         let t = model.transcript(targetKey)
         let userItemIDs = Set(t.items.lazy.filter { $0.kind == .user }.map(\.id))
@@ -1775,7 +1777,7 @@ struct AgentSessionDetail: View {
             )
             emittedSync = true
         }
-        if let session = model.sessions.first(where: { $0.key == targetKey }) {
+        if let session = model.session(for: targetKey) {
             if emittedSync {
                 let capturedEpoch = AgentSendStore.shared.workspaceEpoch
                 let pruneKey = targetKey
@@ -1824,12 +1826,12 @@ struct AgentSessionDetail: View {
               !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
               usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return nil }
         #endif
-        return model.attention?.byKey[key]
+        return model.attention(for: key)
     }
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
-    private var session: CliSession? { model.sessions.first { $0.key == key && !model.isDeleted($0) } ?? launch.map(CliLaunches.row) }
+    private var session: CliSession? { model.session(for: key).flatMap { model.isDeleted($0) ? nil : $0 } ?? launch.map(CliLaunches.row) }
 
     /// Web's header chip: a starting session's launch status, else 运行中 / 离线 / 已停止.
     private static func headerStatus(_ session: CliSession, launch: CliLaunch?) -> (text: String, tone: CliTone)? {
@@ -1985,7 +1987,7 @@ struct AgentSessionDetail: View {
         return QueueVerifyTrigger(
             key: canonical,
             connected: model.connected,
-            revision: model.queueRevision[canonical] ?? 0
+            revision: model.queueState(for: canonical).revision
         )
     }
 
@@ -2243,7 +2245,7 @@ struct AgentSessionDetail: View {
     #endif
 
     private func canMaterializeTerminal(_ session: CliSession) -> Bool {
-        model.workbenchMeta[session.key]?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
+        model.workbenchMeta(for: session.key)?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
     }
 
     private func consumePendingTerminal() {
@@ -2400,12 +2402,12 @@ struct AgentSessionDetail: View {
             model.dismissRequests(requestKey, ids: cards.filter { model.cardState($0) == .expired }.map(\.view.id))
         }
         let pendingCards = cards.filter { model.cardState($0) == .pending }
-        let teamRuns = model.teamIndex.runsByLead[key] ?? []
-        let workerBinding = model.teamIndex.workerBySession[key]
+        let teamRuns = model.teamPaneRuns(forLead: key)
+        let workerBinding = model.workerBinding(for: key)
         let leadTitle: String = workerBinding.flatMap { b in
-            model.sessions.first(where: { $0.key == b.run.leadKey }).map { model.displayTitle(for: $0) } ?? b.run.title
+            model.session(for: b.run.leadKey).map { model.displayTitle(for: $0) } ?? b.run.title
         } ?? ""
-        let sideCount = model.sideSessions(of: key).count
+        let sideCount = model.sideSessionCount(for: key)
 
         let canForkCliSession: Bool = {
             guard !CliLaunches.isLaunchKey(session.key),
@@ -2414,7 +2416,7 @@ struct AgentSessionDetail: View {
                   model.device(session.deviceId)?.cliAgents?.forkEngines?.contains(session.engine) == true else {
                 return false
             }
-            if let parent = model.parentKey(of: session), model.workbenchMeta[parent]?.parent != nil {
+            if let parent = model.parentKey(of: session), model.workbenchMeta(for: parent)?.parent != nil {
                 return false
             }
             return true
@@ -2441,7 +2443,7 @@ struct AgentSessionDetail: View {
             #endif
             ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
-            if !CliLaunches.isLaunchKey(key), let view = model.attention?.byKey[key], let dispatch = view.dispatch {
+            if !CliLaunches.isLaunchKey(key), let view = model.attention(for: key), let dispatch = view.dispatch {
                 AgentDispatchBar(
                     view: view,
                     dispatch: dispatch,
@@ -2477,7 +2479,7 @@ struct AgentSessionDetail: View {
                         binding: workerBinding,
                         leadTitle: leadTitle,
                         session: session,
-                        pendingCount: model.pendingCounts[key] ?? 0,
+                        pendingCount: model.pendingCount(for: key),
                         onOpenLead: onKeyChange
                     )
                     #if os(iOS)
@@ -2492,7 +2494,7 @@ struct AgentSessionDetail: View {
                 #endif
             }
             #if os(iOS)
-            if !usesSidePane, workerBinding == nil, let run = model.teamIndex.activeRunByLead[key] {
+            if !usesSidePane, workerBinding == nil, let run = teamRuns.first(where: { $0.status.isLive }) {
                 AgentTeamSwitcher(model: model, run: run, selectedKey: key, onSelect: onKeyChange, picker: $teamSwitcher)
             }
             #endif
@@ -2603,7 +2605,7 @@ struct AgentSessionDetail: View {
                     isRunning: session.online && session.state == .running,
                     engine: session.engine,
                     deviceId: session.deviceId,
-                    sessionTelemetry: model.telemetries[key] ?? session.telemetry
+                    sessionTelemetry: model.telemetry(for: key) ?? session.telemetry
                 ),
                 refreshQuotas: { await refreshQuotas(force: true) },
                 celebrateNonce: celebrateNonce,
@@ -2975,8 +2977,9 @@ struct AgentSessionDetail: View {
 
     #if os(iOS)
     private func teamPanel(_ teamRuns: [CliTeamRunView], embedded: Bool = false) -> some View {
-        AgentTeamPanel(
-            runs: teamRuns,
+        let liveRuns = model.liveTeamRuns(forLead: key)
+        return AgentTeamPanel(
+            runs: liveRuns.isEmpty ? teamRuns : liveRuns,
             selectedKey: key,
             onOpenSession: { next in teamPanelOpen = false; onKeyChange(next) },
             onPause: { try await model.pauseTeam($0) },
@@ -3200,8 +3203,9 @@ struct AgentSessionDetail: View {
                     }
                     .buttonStyle(.plain)
                     .popover(isPresented: $teamPanelOpen, arrowEdge: .bottom) {
+                        let liveRuns = model.liveTeamRuns(forLead: key)
                         AgentTeamPanel(
-                            runs: teamRuns,
+                            runs: liveRuns.isEmpty ? teamRuns : liveRuns,
                             selectedKey: key,
                             onOpenSession: { next in teamPanelOpen = false; onKeyChange(next) },
                             onPause: { try await model.pauseTeam($0) },
@@ -4565,13 +4569,15 @@ private struct AgentTranscript: View {
             }
             return waitingItems
         }()
-        let queue = model.queues[key]
-        let echo = model.echoes[key].flatMap { launch in
+        let qState = model.queueState(for: key)
+        let queue = qState.queue
+        let rawEcho = model.echo(for: key)
+        let echo = rawEcho.flatMap { launch in
             let recorded = t.items.contains { $0.kind == .user || (launch.nativeQueued && AgentPendingSend.isAgentRecord($0)) }
             return recorded ? nil : launch
         }
         let uploading = sent.contains(where: \.uploading)
-        let waitID = direct.last?.id.uuidString ?? (model.echoes[key] == nil ? nil : key)
+        let waitID = direct.last?.id.uuidString ?? (rawEcho == nil ? nil : key)
         let suspended = suppressWaiting || !session.online || session.state == .waiting || !pendingRequests.isEmpty
             || (session.state == .stopped && !sending && echo == nil)
         let waitingForReply = direct.last?.awaitingAgent(in: t.items, engine: engine, currentEpoch: t.epoch)
@@ -4583,8 +4589,8 @@ private struct AgentTranscript: View {
         let display = presentationCache.presentation(
             t, owner: ObjectIdentifier(model), session: session, active: active, running: running,
             pendingCodexTurn: engine == .codex && waiting && newTail, direct: direct, guides: guides,
-            entries: queue?.entries ?? [], anchors: model.queueAnchors[key] ?? [:],
-            runs: model.teamIndex.runsByLead[key] ?? [])
+            entries: queue?.entries ?? [], anchors: qState.anchors,
+            runs: model.teamPaneRuns(forLead: key))
         let live = t.loaded && display.last?.showsProgress == true ? display.last : nil
         let displayList = displayRows(display.queuedRows ?? display.rows, epoch: t.epoch)
         let revisable = sent.isEmpty && echo == nil ? availableTarget(display.target, for: session) : nil
@@ -4770,7 +4776,7 @@ private struct AgentTranscript: View {
             let entries = snapshot?.entries ?? []
             settleSubmissions(entries)
         }
-        .onChange(of: model.queueRevision[key] ?? 0, initial: true) { _, _ in
+        .onChange(of: qState.revision, initial: true) { _, _ in
             settleSubmissions(queue?.entries ?? [])
         }
         .onChange(of: pending.compactMap(\.outboxID)) { _, _ in settleSubmissions(queue?.entries ?? []) }
@@ -5230,13 +5236,14 @@ private struct AgentTranscript: View {
     }
 
     private func availableTarget(_ target: AgentRevisionTarget?, for session: CliSession) -> AgentRevisionTarget? {
+        let currentQueue = model.queueState(for: key).queue
         guard let target, target.key == key, target != lastRegenerated, editing == nil,
               model.connected, model.isSessionOpen(key), session.online, !model.compactBlocksMessages(key),
-              model.queues[key]?.paused != true,
+              currentQueue?.paused != true,
               model.device(session.deviceId)?.cliAgents?.features.contains("regenerate") == true,
               (session.liveIn == .nexbot && session.terminal?.isEmpty == false) || session.sendVia == "daemon" ||
                   (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol,
-              model.queues[key]?.entries.contains(where: {
+              currentQueue?.entries.contains(where: {
                   $0.revisesMessageId == target.messageID && ["pending", "claimed", "uncertain"].contains($0.status)
               }) != true else { return nil }
         return target
@@ -5278,7 +5285,7 @@ private struct AgentTranscript: View {
     private func settleSubmissions(_ entries: [CliQueuedEntry]) {
         guard !pending.isEmpty else { return }
         let t = model.transcript(key)
-        let receipts = entries + (model.queueAnchors[key]?.values.map(\.entry) ?? [])
+        let receipts = entries + model.queueState(for: key).anchors.values.map(\.entry)
         let clients = Set(receipts.compactMap(\.clientMessageId))
         let ids = Set(receipts.map(\.id))
 
@@ -5456,7 +5463,7 @@ private struct AgentTranscript: View {
                               target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
         let guideStatus: String? = guide.map { guide in
-            let state = model.queues[key]?.entries.first { $0.id == guide.id }?.status
+            let state = model.queueState(for: key).queue?.entries.first { $0.id == guide.id }?.status
             if state == "failed" { return "发送失败" }
             if state == "uncertain" || guide.deliveryStatus == "uncertain" { return "待确认" }
             return ["sent", "confirmed"].contains(guide.deliveryStatus) ? "已引导本轮" : "投递中"
@@ -5483,7 +5490,7 @@ private struct AgentTranscript: View {
             translate: canTranslate ? { item, trigger in
                 try await model.translateReplyOutcome(key, item: item, manual: trigger == .manual, settled: trigger == .settled)
             } : nil,
-            persistedVerdict: model.transcripts[key]?.translationVerdicts[block.id],
+            persistedVerdict: model.transcript(key).translationVerdicts[block.id],
             translationVersion: model.translationVersion,
             autoTranslate: settled,
             unsettledReply: !settled && running,
@@ -8048,11 +8055,11 @@ private struct AgentComposer: View {
         }
     }
     private var canStop: Bool {
-        if model.queues[session.key]?.compactEntry?.status == "claimed" { return false }
+        if model.queueState(for: session.key).queue?.compactEntry?.status == "claimed" { return false }
         if case .send(let running) = composerMode { return running }
         return false
     }
-    private var activeAccountID: String? { model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId }
+    private var activeAccountID: String? { model.workbenchMeta(for: session.key)?.activeAccountId ?? session.accountId }
     private var currentCatalogScope: String { "\(session.deviceId)\n\(session.engine.rawValue)\n\(activeAccountID ?? "")" }
     private var activeCatalog: CliModelCatalog {
         if catalogScope == currentCatalogScope { return catalog }
@@ -8257,7 +8264,7 @@ private struct AgentComposer: View {
         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
     }
 
-    private var queueSnapshot: CliSessionQueue? { model.queues[session.key] }
+    private var queueSnapshot: CliSessionQueue? { model.queueState(for: session.key).queue }
     private var trayMessages: [AgentQueuedMessage] {
         let guided = Set(guides.filter { $0.key == session.key }.map(\.id))
         let liveEntries = (queueSnapshot?.entries ?? []).filter {
@@ -8536,7 +8543,7 @@ private struct AgentComposer: View {
             // Empty <-> non-empty flips `draftPresence.nonempty`; only bump the nonce to restart an expired renew task.
             let needsRenew = !draft.isEmpty && !previousText.isEmpty
                 && (reportedDraftKey != session.key || draftRenewTask == nil)
-                && model.attention != nil && model.connected
+                && model.hasAttention && model.connected
                 && !CliLaunches.isLaunchKey(session.key) && composerVisible
             if needsRenew {
                 draftEditNonce &+= 1
@@ -8781,7 +8788,7 @@ private struct AgentComposer: View {
         let draftPresence = DraftPresenceState(
             key: session.key,
             nonempty: !draft.isEmpty,
-            ready: model.attention != nil && model.connected && !CliLaunches.isLaunchKey(session.key),
+            ready: model.hasAttention && model.connected && !CliLaunches.isLaunchKey(session.key),
             visible: composerVisible,
             editNonce: draftEditNonce
         )
@@ -8833,7 +8840,7 @@ private struct AgentComposer: View {
         }
         .onDisappear {
             preserveLocalDraftIfSharedEmpty(for: session.key)
-            clearDraftPresence(sendFalse: model.attention != nil && model.connected)
+            clearDraftPresence(sendFalse: model.hasAttention && model.connected)
         }
     }
 
@@ -8915,7 +8922,7 @@ private struct AgentComposer: View {
             return Self.draftActiveWindow - Date().timeIntervalSince(editedAt)
         }()
         if let previous = reportedDraftKey, previous != state.key || remaining <= 0 {
-            clearDraftPresence(sendFalse: model.attention != nil && model.connected)
+            clearDraftPresence(sendFalse: model.hasAttention && model.connected)
         }
         guard remaining > 0 else { return }
         if reportedDraftKey == state.key, draftRenewTask != nil { return }
@@ -8931,7 +8938,7 @@ private struct AgentComposer: View {
                     if reportedDraftKey == targetKey {
                         reportedDraftKey = nil
                         draftRenewTask = nil
-                        if model.attention != nil && model.connected {
+                        if model.hasAttention && model.connected {
                             _ = try? await client.reportDraft(key: targetKey, active: false)
                         }
                     }
@@ -8956,7 +8963,7 @@ private struct AgentComposer: View {
 
     private func composerCard(running: Bool, stopped: Bool, state: ComposerSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let entry = model.queues[session.key]?.compactEntry {
+            if let entry = model.queueState(for: session.key).queue?.compactEntry {
                 AgentCompactStatus(model: model, session: session, entry: entry, error: errorBinding).disabled(sending)
             }
             // 1. Attachments first, as on Web: pasted text cards, images and videos, files

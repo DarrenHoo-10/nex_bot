@@ -8,6 +8,9 @@ import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
 import { SessionList, type WorkbenchActions, type WorkbenchMeta } from "./SessionList";
+import { projectTeamRunsForPane, sameAttentionView } from "./CliAgentsWorkspace";
+import type { CliAttentionView } from "./attention";
+import type { CliTeamRunView } from "./team";
 
 const searchSessions = vi.hoisted(() => vi.fn(async (_query: string, _signal?: AbortSignal): Promise<{ key: CliSessionKey; snippet: string }[]> => []));
 const reorderSessions = vi.hoisted(() => vi.fn(async (_orders: readonly { key: CliSessionKey; sortOrder: number | null }[]) => ({ ok: true, count: _orders.length })));
@@ -32,6 +35,7 @@ async function mount(sessions: Row[], options: {
   workbench?: Map<CliSessionKey, WorkbenchMeta>;
   device?: ReturnType<typeof device>;
   onHideProjectSessions?: (deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>;
+  onVisibleOrder?: (keys: CliSessionKey[]) => void;
 } = {}) {
   await act(async () => {
     root.render(createElement(SessionList, {
@@ -42,6 +46,7 @@ async function mount(sessions: Row[], options: {
       onSelect,
       onNew,
       onHideProjectSessions: options.onHideProjectSessions,
+      onVisibleOrder: options.onVisibleOrder,
       reloadSessions: async () => {},
     }));
   });
@@ -528,6 +533,94 @@ describe("time view", () => {
     await click(modeButtons()[0]);
     expect(localStorage.getItem("nexagent.timeSort")).toBe("1");
     expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
+  });
+
+  it("keeps child session order stable inside a parent in desktop recent view when an older child becomes active", async () => {
+    localStorage.setItem("nexagent.timeSort", "1");
+    const lead = session({ nativeId: "lead", title: "主任务", cwd: String.raw`D:\work\alpha`, createdAt: recent(30), lastActivityAt: recent(30) });
+    const first = forked("lead", { nativeId: "c1", title: "子一", cwd: String.raw`D:\work\alpha`, createdAt: recent(20), lastActivityAt: recent(20) });
+    const second = forked("lead", { nativeId: "c2", title: "子二", cwd: String.raw`D:\work\alpha`, createdAt: recent(10), lastActivityAt: recent(10) });
+    const other = session({ nativeId: "other", title: "其他会话", cwd: String.raw`D:\work\beta`, createdAt: recent(5), lastActivityAt: recent(5) });
+
+    await mount([lead, first, second, other]);
+    expect(titles()).toEqual(["其他会话", "主任务", "子二", "子一"]);
+
+    // Earlier-created child emits newer activity: whole parent branch rises, but children keep createdAt order.
+    await mount([
+      lead,
+      { ...first, lastActivityAt: now },
+      second,
+      other,
+    ]);
+    expect(titles()).toEqual(["主任务", "子二", "子一", "其他会话"]);
+  });
+
+  it("paginates recent roots by 60, preserves full visibleOrder for keyboard stepping, and auto-expands on direct jump past page 1", async () => {
+    localStorage.setItem("nexagent.timeSort", "1");
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const rows: Row[] = [];
+    for (let i = 0; i < 65; i++) {
+      rows.push(session({ nativeId: `r${i}`, title: `会话 ${i}`, cwd: String.raw`D:\work\alpha`, createdAt: recent(100 - i), lastActivityAt: recent(100 - i) }));
+    }
+    const lastOrder: CliSessionKey[][] = [];
+    await mount(rows, { onVisibleOrder: (keys) => lastOrder.push(keys) });
+
+    // Initial page renders 60 roots, while keyboard visibleOrder retains all 65.
+    expect(titles()).toHaveLength(60);
+    expect(lastOrder.at(-1)).toHaveLength(65);
+    expect(older()?.textContent).toContain("剩余 5");
+
+    // Directly selecting root #64 (outside page 1, without IntersectionObserver) expands limit and mounts it.
+    const oldest = rows[0]!;
+    await mount(rows, { selectedKey: oldest.key, onVisibleOrder: (keys) => lastOrder.push(keys) });
+    expect(titles()).toHaveLength(65);
+    expect(container.querySelector(`[data-session-key="${oldest.key}"]`)).not.toBeNull();
+  });
+
+  it("strips volatile live team stats in pane projection while preserving alerts, permissions, and empty-worker active runs", () => {
+    const baseRun: CliTeamRunView = {
+      id: "run-1",
+      leadKey: "d1:claude:lead",
+      title: "协作",
+      status: "active",
+      limit: 4,
+      limitHit: "并发已满",
+      heldCount: 1,
+      workers: [{
+        id: "w1",
+        runId: "run-1",
+        name: "codex-1",
+        engine: "codex",
+        sessionKey: "d1:codex:w1",
+        cwd: "/w",
+        title: "审查",
+        permissions: "readonly",
+        status: "running",
+        context: { used: 100, window: 1000 },
+        stats: { elapsedMs: 1200, tokens: 500 },
+        createdAt: 100,
+        updatedAt: 200,
+      }],
+      createdAt: 100,
+      updatedAt: 200,
+    };
+    const statsOnlyUpdate: CliTeamRunView = {
+      ...baseRun,
+      updatedAt: 5000,
+      workers: [{ ...baseRun.workers[0]!, context: { used: 900, window: 1000 }, stats: { elapsedMs: 9900, tokens: 4500 }, updatedAt: 5000 }],
+    };
+    expect(JSON.stringify(projectTeamRunsForPane([baseRun]))).toBe(JSON.stringify(projectTeamRunsForPane([statsOnlyUpdate])));
+
+    const alertChange: CliTeamRunView = { ...baseRun, heldCount: 2 };
+    expect(JSON.stringify(projectTeamRunsForPane([baseRun]))).not.toBe(JSON.stringify(projectTeamRunsForPane([alertChange])));
+
+    const emptyActiveRun: CliTeamRunView = { ...baseRun, workers: [] };
+    expect(projectTeamRunsForPane([emptyActiveRun])?.[0]?.limitHit).toBe("并发已满");
+
+    const attA: CliAttentionView = { key: "d1:claude:a", phase: "done", rank: 20, counted: false, since: 100, pendingResult: true };
+    const attB: CliAttentionView = { ...attA, since: 200 };
+    expect(sameAttentionView(attA, { ...attA })).toBe(true);
+    expect(sameAttentionView(attA, attB)).toBe(false);
   });
 });
 

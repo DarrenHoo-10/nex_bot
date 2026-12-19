@@ -3,7 +3,7 @@ import { userErrorText } from "../../lib/http-errors";
 // the workbench contracts: sends carry idempotency ids, a running session
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
 import { TerminalView } from "./TerminalView";
@@ -129,7 +129,16 @@ function isTailTurnRunning(items: readonly CliItem[]): boolean {
   return items[first]?.turnInfo?.state === "running";
 }
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+/** Live team runs (with volatile elapsedMs/tokens/context stats) consumed only while TeamPanel is open. */
+export const TeamLiveRunsContext = createContext<ReadonlyMap<CliSessionKey, readonly CliTeamRunView[]> | null>(null);
+
+function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessionKey; fallbackRuns: readonly CliTeamRunView[] } & Omit<TeamPanelProps, "runs">) {
+  const liveMap = useContext(TeamLiveRunsContext);
+  const runs = liveMap?.get(leadKey) ?? fallbackRuns;
+  return <TeamPanel runs={runs} {...props} />;
+}
+
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -975,19 +984,22 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
               if (event.key === "Escape") { setTeamOpen(false); teamToggle.current?.focus(); }
             }}
           >
-            <TeamPanel
-              runs={teamRuns}
-              selectedKey={session.key}
-              onOpenSession={(key) => { setTeamOpen(false); onSelectSession?.(key); }}
-              onPause={onTeamPause ?? (async () => {})}
-              onResume={onTeamResume ?? (async () => {})}
-              onCancel={onTeamCancel ?? (async () => {})}
-              onStopWorker={onTeamStopWorker ?? (async () => {})}
-              onRetryWorker={onTeamRetryWorker}
-              onAnswer={onTeamAnswer}
-              permissionDetail={permissionDetail}
-              device={device}
-            />
+            {teamOpen ? (
+              <LiveTeamPanel
+                leadKey={session.key}
+                fallbackRuns={teamRuns}
+                selectedKey={session.key}
+                onOpenSession={(key) => { setTeamOpen(false); onSelectSession?.(key); }}
+                onPause={onTeamPause ?? (async () => {})}
+                onResume={onTeamResume ?? (async () => {})}
+                onCancel={onTeamCancel ?? (async () => {})}
+                onStopWorker={onTeamStopWorker ?? (async () => {})}
+                onRetryWorker={onTeamRetryWorker}
+                onAnswer={onTeamAnswer}
+                permissionDetail={permissionDetail}
+                device={device}
+              />
+            ) : null}
           </div>
         ) : null}
         <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
@@ -1000,3 +1012,5 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     </section>
   );
 }
+
+export const SessionPane = memo(SessionPaneImpl);

@@ -3059,7 +3059,7 @@ export class CliAgentHub {
     this.refreshSummary();
   }
 
-  list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
+  private logicalDirectorySessions(): CliSessionView[] {
     const rows = this.store.all(
       `SELECT * FROM cli_agent_sessions
        WHERE key NOT IN (
@@ -3073,14 +3073,18 @@ export class CliAgentHub {
        ORDER BY last_activity_at DESC,key LIMIT ?`,
       CLI_LIMITS.listSessions,
     );
-    const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
     const heldBuffered = new Set<string>();
     for (const h of this.heldStarts.values()) {
       for (const k of h.buffered.keys()) heldBuffered.add(k);
     }
+    return rows.filter((row) => !heldBuffered.has(String(row.key))).map((row) => this.view(row));
+  }
+
+  list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
+    const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
     return {
       devices: this.listDevices(allDeviceRows),
-      sessions: rows.filter((row) => !heldBuffered.has(String(row.key))).map((row) => this.view(row)),
+      sessions: this.logicalDirectorySessions(),
     };
   }
 
@@ -3088,6 +3092,11 @@ export class CliAgentHub {
   visibleSessions(): CliSessionView[] {
     const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE hidden=0 ORDER BY last_activity_at DESC,key LIMIT ?", CLI_LIMITS.listSessions);
     return rows.map((row) => this.view(row)).filter((session) => !session.archived);
+  }
+
+  /** Non-hidden, non-archived sessions within the exact same truncated logical directory scope as `list()`. */
+  directoryVisibleSessions(): CliSessionView[] {
+    return this.logicalDirectorySessions().filter((session) => !session.hidden && !session.archived);
   }
 
   /** Whether any client is currently subscribed to live updates for `key`. */

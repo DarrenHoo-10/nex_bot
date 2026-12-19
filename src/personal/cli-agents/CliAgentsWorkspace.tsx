@@ -6,7 +6,7 @@ import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
-import { type CliAnswerDecision, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { type CliAnswerDecision, type CliAttentionView, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
@@ -34,13 +34,13 @@ import { Composer, transferComposerDraft, type ComposerProps } from "./Composer"
 import type { AttachmentPreview } from "./composer-additions";
 import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
-import { SessionPane } from "./SessionPane";
+import { SessionPane, TeamLiveRunsContext, type SessionPaneProps } from "./SessionPane";
 import { SessionPeek } from "./SessionPeek";
 import { CliSessionActionsContext, type CliSessionActions } from "./session-actions";
 import { TaskBoard } from "./TaskBoard";
 import { SupervisionPanel } from "./SupervisionPanel";
 import { FileTab } from "./FileTab";
-import { activeWorkingWorkers, isRunLive } from "./team";
+import { activeWorkingWorkers, isRunLive, type CliTeamRunView, type CliTeamWorkerView, type TeamWorkerBinding } from "./team";
 import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
 import { resolveFileRef } from "../../../shared/cli-files";
 import { CliStream } from "./stream";
@@ -56,6 +56,302 @@ const EMPTY_LISTED: CliSessionView[] = [];
 const EMPTY_GROUPS: ReturnType<typeof groupSessions> = [];
 const EMPTY_TIMELINE_NAMES = new Map<CliSessionKey, RowName>();
 const EMPTY_PENDING = new Map<CliSessionKey, number>();
+
+export function sameAttentionView(a: CliAttentionView | undefined, b: CliAttentionView | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.key !== b.key || a.phase !== b.phase || a.rank !== b.rank || a.counted !== b.counted
+    || a.since !== b.since || a.pendingResult !== b.pendingResult || a.error !== b.error) return false;
+  const da = a.dispatch, db = b.dispatch;
+  if (da === db) return true;
+  if (!da || !db) return false;
+  return da.id === db.id && da.botId === db.botId && da.title === db.title
+    && da.status === db.status && da.reworkCount === db.reworkCount && da.question === db.question
+    && da.doneWhen.length === db.doneWhen.length && da.doneWhen.every((item, i) => item === db.doneWhen[i]);
+}
+
+function stripWorkerLiveStats(worker: CliTeamWorkerView): CliTeamWorkerView {
+  const { context: _context, stats: _stats, ...rest } = worker;
+  return { ...rest, updatedAt: 0 };
+}
+
+/** Strips volatile live stats (`context`/`stats`/`updatedAt`) from team runs while keeping all run header
+ * alerts (`status`, `limitHit`, `heldCount`, empty-worker active runs) and worker permissions/dispatch fields. */
+export function projectTeamRunsForPane(runs: readonly CliTeamRunView[] | undefined): CliTeamRunView[] | undefined {
+  if (!runs?.length) return undefined;
+  return runs.map((run) => ({
+    ...run,
+    workers: run.workers.map(stripWorkerLiveStats),
+    updatedAt: 0,
+  }));
+}
+
+export function projectWorkerBindingForPane(binding: TeamWorkerBinding | undefined): TeamWorkerBinding | undefined {
+  if (!binding) return undefined;
+  const projectedRun = projectTeamRunsForPane([binding.run])![0]!;
+  return {
+    run: projectedRun,
+    worker: stripWorkerLiveStats(binding.worker),
+    isActiveRun: binding.isActiveRun,
+    inPrimaryGroup: binding.inPrimaryGroup,
+  };
+}
+
+function teamProjectionKey(value: unknown): string {
+  return value === undefined ? "" : JSON.stringify(value);
+}
+
+interface SelectedSessionPaneHostProps {
+  paneSession: CliSessionView;
+  rawPaneAttention: CliAttentionView | undefined;
+  selectedDevice: CliDeviceView | undefined;
+  selectedWorker: TeamWorkerBinding | undefined;
+  selectedTeamRuns: readonly CliTeamRunView[] | undefined;
+  leadTitle: string | undefined;
+  meta: WorkbenchMeta | undefined;
+  title: string | undefined;
+  bots: SessionPaneProps["bots"];
+  onOpenBot: SessionPaneProps["onOpenBot"];
+  onCancelDispatch: SessionPaneProps["onCancelDispatch"];
+  reportDraft: boolean;
+  review: boolean;
+  launching: ReturnType<typeof useLaunches>["launches"][number] | null | undefined;
+  statusConnected: boolean;
+  dark: boolean;
+  paneVisible: boolean;
+  transcriptPaneVisible: boolean;
+  canSidePane: boolean;
+  canBranchReply: boolean;
+  canOpenFloat: boolean;
+  collapsedTabId: string | undefined;
+  sideCount: number;
+  stream: SessionPaneProps["stream"];
+  requests: SessionPaneProps["requests"];
+  now: number;
+  echo: SessionPaneProps["echo"];
+  onEchoSettled: SessionPaneProps["onEchoSettled"];
+  onBack: SessionPaneProps["onBack"];
+  backLabel: string | undefined;
+  back: SessionPaneProps["back"];
+  onSelectSession: SessionPaneProps["onSelectSession"];
+  onTeamPause: SessionPaneProps["onTeamPause"];
+  onTeamResume: SessionPaneProps["onTeamResume"];
+  onTeamCancel: SessionPaneProps["onTeamCancel"];
+  onTeamStopWorker: SessionPaneProps["onTeamStopWorker"];
+  onTeamRetryWorker: SessionPaneProps["onTeamRetryWorker"];
+  onTeamAnswer: SessionPaneProps["onTeamAnswer"];
+  permissionDetail: SessionPaneProps["permissionDetail"];
+  workspaceTelemetry: SessionPaneProps["workspaceTelemetry"];
+  companionsEnabled: boolean;
+  autoFocusComposer: boolean;
+  onInspectPaste: SessionPaneProps["onInspectPaste"];
+  sessionsByKeyRef: MutableRefObject<Map<CliSessionKey, CliSessionView>>;
+  handlers: {
+    replaceSelection(previous: CliSessionKey, next: CliSessionKey): void;
+    handleSwitchAccount(session: CliSessionView, accountId: string): Promise<void>;
+    openManageAccounts(deviceId: string): void;
+    openSide(session: CliSessionView, quote?: string, message?: string): Promise<void>;
+    restoreSide(tabId: string): void;
+    openFloat?: (key: CliSessionKey) => Promise<void>;
+    answer(key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<void>;
+    dismissRequests(key: CliSessionKey, ids: string[]): void;
+    openForkDialog?: (session: CliSessionView) => void;
+    forkCliSession(session: CliSessionView, at?: CliForkPoint): Promise<void>;
+    retryLaunch(id: string): void;
+    dismissLaunch(id: string, target: CliSessionKey | null): void;
+    setActionError(message: string): void;
+  };
+}
+
+function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
+  const {
+    paneSession, rawPaneAttention, selectedDevice, selectedWorker, selectedTeamRuns,
+    leadTitle, meta, title, bots, onOpenBot, onCancelDispatch, reportDraft, review,
+    launching, statusConnected, dark, paneVisible, transcriptPaneVisible, canSidePane,
+    canBranchReply, canOpenFloat, collapsedTabId, sideCount, stream, requests, now,
+    echo, onEchoSettled, onBack, backLabel, back, onSelectSession, onTeamPause,
+    onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer,
+    permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer,
+    onInspectPaste, sessionsByKeyRef, handlers,
+  } = props;
+
+  const paneKey = paneSession.key;
+  const requestTargetKey = launching?.target ?? paneKey;
+  const paneSessionRef = useRef(paneSession);
+  paneSessionRef.current = paneSession;
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
+  const onEchoSettledRef = useRef(onEchoSettled);
+  onEchoSettledRef.current = onEchoSettled;
+
+  // Value-stabilize attention projection for SessionPane independently of raw `useSeen`.
+  const stableAttentionRef = useRef<CliAttentionView | undefined>(rawPaneAttention);
+  if (!sameAttentionView(stableAttentionRef.current, rawPaneAttention)) {
+    stableAttentionRef.current = rawPaneAttention;
+  }
+  const paneAttention = stableAttentionRef.current;
+
+  // Strip volatile live team stats (`elapsedMs`/`tokens`/`context`) so lead/worker panes
+  // do not re-render or rebuild TranscriptView while TeamPanel is closed.
+  const projectedRunsNext = useMemo(() => projectTeamRunsForPane(selectedTeamRuns), [selectedTeamRuns]);
+  const stableRunsRef = useRef<{ sig: string; value: CliTeamRunView[] | undefined }>({ sig: "", value: undefined });
+  const runsSig = teamProjectionKey(projectedRunsNext);
+  if (stableRunsRef.current.sig !== runsSig) {
+    stableRunsRef.current = { sig: runsSig, value: projectedRunsNext };
+  }
+  const stableTeamRuns = stableRunsRef.current.value;
+
+  const projectedWorkerNext = useMemo(() => projectWorkerBindingForPane(selectedWorker), [selectedWorker]);
+  const stableWorkerRef = useRef<{ sig: string; value: TeamWorkerBinding | undefined }>({ sig: "", value: undefined });
+  const workerSig = teamProjectionKey(projectedWorkerNext);
+  if (stableWorkerRef.current.sig !== workerSig) {
+    stableWorkerRef.current = { sig: workerSig, value: projectedWorkerNext };
+  }
+  const stableWorker = stableWorkerRef.current.value;
+
+  const terminalProp = useMemo(
+    () => ({ connected: statusConnected, dark, visible: paneVisible }),
+    [statusConnected, dark, paneVisible],
+  );
+
+  // Every async callback binds the exact source `paneKey` / `requestTargetKey` (never `selectedKeyRef`),
+  // guarding async completion if the user navigated to another session mid-flight.
+  const latestSourceSession = useCallback(
+    () => sessionsByKeyRef.current.get(paneKey) ?? paneSessionRef.current,
+    [paneKey, sessionsByKeyRef],
+  );
+
+  const canSwitchAccount = !review && !launching && !isLaunchKey(paneKey) && Boolean(selectedDevice?.cliAgents?.features?.includes("accounts"));
+  const handleSwitchAccount = useCallback(
+    (accountId: string) => { void handlersRef.current.handleSwitchAccount(latestSourceSession(), accountId); },
+    [latestSourceSession],
+  );
+  const selectedDeviceId = selectedDevice?.id;
+  const canManageAccounts = !review && Boolean(selectedDeviceId && selectedDevice?.cliAgents?.features?.includes("accounts"));
+  const handleManageAccounts = useCallback(
+    () => { if (selectedDeviceId) handlersRef.current.openManageAccounts(selectedDeviceId); },
+    [selectedDeviceId],
+  );
+  const handleTerminalOpen = useCallback(async (launchOptions?: CliLaunchOptions) => {
+    try {
+      const res = await materializeHandoff(paneKey, launchOptions);
+      if (res.key !== paneKey) {
+        transferComposerDraft(paneKey, res.key);
+        handlersRef.current.replaceSelection(paneKey, res.key);
+      }
+      return res;
+    } catch (cause) {
+      handlersRef.current.setActionError(cliErrorText(cause, "启动新账号终端失败"));
+    }
+  }, [paneKey]);
+  const handleSideOpen = useCallback(
+    (q?: string, m?: string) => handlersRef.current.openSide(latestSourceSession(), q, m),
+    [latestSourceSession],
+  );
+  const handleSideRestore = useCallback(
+    () => { if (collapsedTabId) handlersRef.current.restoreSide(collapsedTabId); },
+    [collapsedTabId],
+  );
+  const handleKeyChange = useCallback(
+    (next: CliSessionKey) => handlersRef.current.replaceSelection(paneKey, next),
+    [paneKey],
+  );
+  const handleOpenFloat = useCallback(() => {
+    const fn = handlersRef.current.openFloat;
+    if (!fn) return;
+    void fn(paneKey).catch(() => handlersRef.current.setActionError("无法打开悬浮窗，请重新登录后再试"));
+  }, [paneKey]);
+  const handleAnswer = useCallback(
+    (id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) =>
+      handlersRef.current.answer(requestTargetKey, id, decision, answers, always),
+    [requestTargetKey],
+  );
+  const handleDismissRequests = useCallback(
+    (ids: string[]) => handlersRef.current.dismissRequests(requestTargetKey, ids),
+    [requestTargetKey],
+  );
+  const canForkDialog = Boolean(bots?.length && handlers.openForkDialog);
+  const handleForkDialog = useCallback(
+    () => handlersRef.current.openForkDialog?.(latestSourceSession()),
+    [latestSourceSession],
+  );
+  const handleBranchReply = useCallback(
+    (itemId: string, turnId?: string) => handlersRef.current.forkCliSession(latestSourceSession(), { itemId, ...(turnId ? { turnId } : {}) }),
+    [latestSourceSession],
+  );
+  const handleEchoSettled = useCallback(
+    (key: CliSessionKey) => onEchoSettledRef.current?.(key),
+    [],
+  );
+
+  const launchFailed = launching?.phase === "failed";
+  const launchError = launching?.error ?? "没能启动";
+  const launchId = launching?.id;
+  const launchTarget = launching?.target ?? null;
+  const startFailure = useMemo(() => {
+    if (!launchFailed || !launchId) return undefined;
+    return {
+      error: launchError,
+      onRetry: () => handlersRef.current.retryLaunch(launchId),
+      onDismiss: () => handlersRef.current.dismissLaunch(launchId, launchTarget),
+    };
+  }, [launchFailed, launchError, launchId, launchTarget]);
+
+  return (
+    <SessionPane
+      session={paneSession}
+      attention={paneAttention}
+      bots={bots}
+      onOpenBot={onOpenBot}
+      onCancelDispatch={onCancelDispatch}
+      reportDraft={reportDraft}
+      device={selectedDevice}
+      activeAccountId={meta?.activeAccountId}
+      hasPendingHandoff={meta?.hasPendingHandoff}
+      onSwitchAccount={canSwitchAccount ? handleSwitchAccount : undefined}
+      onManageAccounts={canManageAccounts ? handleManageAccounts : undefined}
+      title={title}
+      paneVisible={transcriptPaneVisible}
+      terminal={terminalProp}
+      onTerminalOpen={handleTerminalOpen}
+      onSideOpen={canSidePane ? handleSideOpen : undefined}
+      onSideRestore={collapsedTabId ? handleSideRestore : undefined}
+      sideCount={sideCount}
+      stream={stream}
+      onKeyChange={handleKeyChange}
+      onOpenFloat={canOpenFloat ? handleOpenFloat : undefined}
+      onBack={onBack}
+      backLabel={backLabel}
+      back={back}
+      requests={requests}
+      now={now}
+      onAnswer={handleAnswer}
+      onDismissRequests={handleDismissRequests}
+      onFork={canForkDialog ? handleForkDialog : undefined}
+      onBranchReply={canBranchReply ? handleBranchReply : undefined}
+      features={selectedDevice?.cliAgents?.features}
+      echo={echo}
+      onEchoSettled={handleEchoSettled}
+      status={launching ? launchStatus(launching) : undefined}
+      startFailure={startFailure}
+      teamRuns={stableTeamRuns}
+      workerBinding={stableWorker}
+      leadTitle={leadTitle}
+      onSelectSession={onSelectSession}
+      onTeamPause={onTeamPause}
+      onTeamResume={onTeamResume}
+      onTeamCancel={onTeamCancel}
+      onTeamStopWorker={onTeamStopWorker}
+      onTeamRetryWorker={onTeamRetryWorker}
+      onTeamAnswer={onTeamAnswer}
+      permissionDetail={permissionDetail}
+      workspaceTelemetry={workspaceTelemetry}
+      companionsEnabled={companionsEnabled}
+      autoFocusComposer={autoFocusComposer}
+      onInspectPaste={onInspectPaste}
+    />
+  );
+}
 
 export { CliSessionActionsContext, useCliSessionActions, type CliSessionActions } from "./session-actions";
 
@@ -180,12 +476,14 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
     paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, keepAlive);
   const attention = review ? undefined : snapshot;
+  const attentionRef = useRef(attention);
+  attentionRef.current = attention;
   const [dispatchCancel, setDispatchCancel] = useState<{ id: string; title: string } | null>(null);
-  const confirmCancelDispatch = (key: CliSessionKey, title: string) => {
+  const confirmCancelDispatch = useCallback((key: CliSessionKey, title: string) => {
     // The same session can get a different dispatch while the dialog is open.
-    const dispatch = attention?.byKey.get(key)?.dispatch;
+    const dispatch = attentionRef.current?.byKey.get(key)?.dispatch;
     if (dispatch) setDispatchCancel({ id: dispatch.id, title });
-  };
+  }, []);
   const runCancelDispatch = async (id: string) => {
     setDispatchCancel(null);
     setActionError("");
@@ -277,7 +575,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const hotCandidates = useMemo(() => {
     if (!hotScope) return [] as Array<Pick<CliSessionView, "key" | "lastActivityAt">>;
     const activeKey = active ? selectedKey : null;
-    const eligible = sessions.filter((session) => session.key !== activeKey && !isLaunchKey(session.key));
+    const eligible = sessions.filter((session) => session.key !== activeKey && !isLaunchKey(session.key) && session.state !== "running");
     return selectHotSessions(eligible, mobilePrefetch ? 3 : undefined)
       .map((session) => ({ key: session.key, lastActivityAt: session.lastActivityAt }));
   }, [hotScope, active, selectedKey, sessions, mobilePrefetch]);
@@ -360,7 +658,19 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const fromBoard = !!paneOrigin?.board;
   const leadKey = !sidebarList ? paneOrigin?.lead : undefined;
   const returnLead = leadKey && !pendingRemoval.has(leadKey) && sessions.some(s => s.key === leadKey) ? leadKey : null;
+  const navGenRef = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const selectedKeyRef = useRef(selectedKey);
+  selectedKeyRef.current = selectedKey;
+  const mobileViewRef = useRef(mobileView);
+  mobileViewRef.current = mobileView;
+  const sideTabIdRef = useRef<string | undefined>(undefined);
+  const teamsIndexRef = useRef(teams.index);
+  teamsIndexRef.current = teams.index;
+
   const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
+    navGenRef.current += 1;
     didSelect.current=true;
     setOrigin(null);
     setCreating(null);
@@ -381,16 +691,19 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     if (!sidebarList) setOrigin({ key, board: true });
   };
   const openRelatedSession = useCallback((key: CliSessionKey) => {
-    if (key === selectedKey) return;
+    const currentSelected = selectedKeyRef.current;
+    if (key === currentSelected) return;
     select(key);
-    if (sidebarList || !selectedKey) return;
-    if (teams.index.workerBySession.get(key)?.run.leadKey === selectedKey) {
-      setOrigin({ key, board: fromBoard, lead: selectedKey });
-    } else if (fromBoard && teams.index.workerBySession.get(selectedKey)?.run.leadKey === key) {
+    if (sidebarList || !currentSelected) return;
+    const workerMap = teamsIndexRef.current.workerBySession;
+    if (workerMap.get(key)?.run.leadKey === currentSelected) {
+      setOrigin({ key, board: fromBoard, lead: currentSelected });
+    } else if (fromBoard && workerMap.get(currentSelected)?.run.leadKey === key) {
       setOrigin({ key, board: true });
     }
-  }, [select, selectedKey, sidebarList, teams.index, fromBoard]);
+  }, [select, sidebarList, fromBoard]);
   const leavePane = useCallback(() => {
+    navGenRef.current += 1;
     if (returnLead) {
       select(returnLead);
       if (fromBoard) setOrigin({ key: returnLead, board: true });
@@ -447,11 +760,24 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
 
   /** From a reply (`at`): the branch ends there on executors that can cut a session; older ones carry it whole. */
   const forkCliSession = useCallback(async (target: CliSessionView, at?: CliForkPoint) => {
+    const originMainKey = selectedKeyRef.current;
+    const originSideTabId = sideTabIdRef.current;
+    const originMobileView = mobileViewRef.current;
+    const capturedNavGen = navGenRef.current;
     const dev = devices.find((d) => d.id === target.deviceId);
     const forkAt = at && dev?.cliAgents?.features?.includes("forkAt") ? at : undefined;
     const res = await runWorkbenchAction("fork", target, forkAt ? { forkAt } : undefined);
     if (!res.key) throw new Error("分支会话启动失败");
-    select(res.key);
+    // Only navigate to the new branch if the user did not navigate away (list/tasks/timeline/settings/tabs/workspace) while awaiting fork.
+    if (
+      activeRef.current
+      && navGenRef.current === capturedNavGen
+      && selectedKeyRef.current === originMainKey
+      && sideTabIdRef.current === originSideTabId
+      && mobileViewRef.current === originMobileView
+    ) {
+      select(res.key);
+    }
   }, [runWorkbenchAction, select, devices]);
 
   useEffect(() => {
@@ -587,7 +913,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, []);
   // The preview owns callbacks into one composer. Drop them before a different pane paints.
   useLayoutEffect(() => { setPastePreview(null); }, [active, selectedKey, creating, mobileView]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setPastePreview(null); setOrigin(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { navGenRef.current += 1; setPastePreview(null); setOrigin(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -600,7 +926,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [launcher.done, selectedKey, autoFocusKey, replaceSelection]);
   const selected = sessions.find(s => s.key===selectedKey && !review?.records[s.key]?.deleted && !review?.records[s.key]?.archived && review?.records[s.key]?.kind!=="side" && (review || (listMeta.get(s.key)?.kind!=="side" && !s.sideOf))) ?? null;
   // a session being started opens as itself; the computer starts it in the background
-  const paneSession = launching ? launchRow(launching) : selected;
+  const paneSession = useMemo(() => (launching ? launchRow(launching) : selected), [launching, selected]);
   const emptyPane = !paneSession && !creating && selection !== "timeline" && selection !== "tasks";
   useEffect(() => {
     if (!sidebarList && mobileView === "pane" && loaded && emptyPane) leavePane();
@@ -616,6 +942,8 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   });
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
+  const sessionsByKeyRef = useRef<Map<CliSessionKey, CliSessionView>>(new Map());
+  sessionsByKeyRef.current = useMemo(() => new Map(sessions.map((s) => [s.key, s] as const)), [sessions]);
   const sessionDisplayTitle = useCallback((key: CliSessionKey) => {
     const entry = sessionsRef.current.find(s => s.key === key);
     if (!entry) return listMeta.get(key)?.title || "会话";
@@ -630,6 +958,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   rekeyPinnedRef.current = sideChats.rekeyPinned;
   const pinSession = useCallback((key: CliSessionKey) => {
     if (!canPin) return;
+    navGenRef.current += 1;
     setCreating(null);
     setPeek(null);
     onExitSettings?.();
@@ -666,10 +995,31 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     ? sideChats.tabs.find(tab => tab.id === collapsedTabId) : undefined;
   const [executionHost, setExecutionHost] = useState<HTMLDivElement | null>(null);
   const mobileExecution = !!sideChats.execution && !sidebarList;
-  function collapseSide() {
-    if (windowsChrome || sideChats.selected?.pinned || (sideChats.execution && !mobileExecution)) setCollapsedTabId(sideChats.selected?.id);
-    sideChats.select(mobileExecution ? sideChats.execution?.source ?? null : null);
-  }
+  const committedSideTabId = sideChats.selected?.id;
+  sideTabIdRef.current = committedSideTabId;
+  const navRouteSig = `${active ? "1" : "0"}\0${selection ?? ""}\0${mobileView}\0${creating ? "1" : "0"}\0${settingsView ? "1" : "0"}\0${committedSideTabId ?? ""}`;
+  const prevNavRouteSigRef = useRef(navRouteSig);
+  useLayoutEffect(() => {
+    if (prevNavRouteSigRef.current !== navRouteSig) {
+      prevNavRouteSigRef.current = navRouteSig;
+      navGenRef.current += 1;
+    }
+  }, [navRouteSig]);
+  const sideChatsRef = useRef(sideChats);
+  sideChatsRef.current = sideChats;
+  const mobileExecutionRef = useRef(mobileExecution);
+  mobileExecutionRef.current = mobileExecution;
+  const collapseSide = useCallback(() => {
+    navGenRef.current += 1;
+    const sc = sideChatsRef.current;
+    const isMobExec = mobileExecutionRef.current;
+    if (windowsChrome || sc.selected?.pinned || (sc.execution && !isMobExec)) setCollapsedTabId(sc.selected?.id);
+    sc.select(isMobExec ? sc.execution?.source ?? null : null);
+  }, [windowsChrome]);
+  const executionDockValue = useMemo(
+    () => ({ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }),
+    [executionHost, sideChats.execution, sideChats.openExecution, collapseSide],
+  );
   const activeTab = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (windowsChrome || sideChats.execution) activeTab.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -753,9 +1103,9 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [active, loaded, sessions, requests.store, requests.now, select]);
 
   // Use the live card, never copy potentially sensitive arguments into team history.
-  const permissionDetail = (key: CliSessionKey, id: string) => requests.store.get(key)
+  const permissionDetail = useCallback((key: CliSessionKey, id: string) => requests.store.get(key)
     ?.find(record => record.view.id === id && record.view.kind === "permission" && cardState(record, requests.now) === "pending")
-    ?.view.detail?.trim();
+    ?.view.detail?.trim(), [requests.store, requests.now]);
   const answer = useCallback(async (key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
     await answerRequest(id, decision, answers, always);
     requests.answered(key, id, decision, always);
@@ -914,7 +1264,8 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
             <button type="button" className="text-button" disabled={pauseBusy} onClick={() => void togglePause(false)}>恢复</button>
           </div>}
           <CliFileOpenContext.Provider value={openFile}>
-          <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
+          <TeamLiveRunsContext.Provider value={teams.index.runsByLead}>
+          <ExecutionDock.Provider value={executionDockValue}>
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
             data-side-sized={sideOpen && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
@@ -957,64 +1308,39 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 const selectedDevice = devices.find((d) => d.id === paneSession.deviceId);
                 const canBranchReply = canForkCliSession(paneSession, selectedDevice);
                 return (
-                <SessionPane
+                <SelectedSessionPaneHost
                   key={logicalPaneKey(paneSession.key)}
-                  session={paneSession}
-                  attention={paneAttention}
+                  paneSession={paneSession}
+                  rawPaneAttention={paneAttention}
+                  selectedDevice={selectedDevice}
+                  selectedWorker={selectedWorker}
+                  selectedTeamRuns={selectedTeamRuns}
+                  leadTitle={leadTitle}
+                  meta={listMeta.get(paneSession.key)}
+                  title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   bots={bots}
                   onOpenBot={onOpenBot}
                   onCancelDispatch={confirmCancelDispatch}
                   reportDraft={!!attention && status === "open"}
-                  device={selectedDevice}
-                  activeAccountId={listMeta.get(paneSession.key)?.activeAccountId}
-                  hasPendingHandoff={listMeta.get(paneSession.key)?.hasPendingHandoff}
-                  onSwitchAccount={!review && !launching && !isLaunchKey(paneSession.key) && selectedDevice?.cliAgents?.features?.includes("accounts")
-                    ? (accountId) => { void handleSwitchAccount(paneSession, accountId); } : undefined}
-                  onManageAccounts={!review && selectedDevice?.cliAgents?.features?.includes("accounts")
-                    ? () => setManagingAccounts({ deviceId: selectedDevice.id }) : undefined}
-                  title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
-                  paneVisible={transcriptPaneVisible}
-                  terminal={{ connected: status === "open", dark, visible: paneVisible }}
-                  onTerminalOpen={async (launchOptions) => {
-                    try {
-                      const res = await materializeHandoff(paneSession.key, launchOptions);
-                      if (res.key !== paneSession.key) {
-                        transferComposerDraft(paneSession.key, res.key);
-                        replaceSelection(paneSession.key, res.key);
-                      }
-                      return res;
-                    } catch (cause) {
-                      setActionError(cliErrorText(cause, "启动新账号终端失败"));
-                    }
-                  }}
-                  onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
-                  onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
+                  review={Boolean(review)}
+                  launching={launching}
+                  statusConnected={status === "open"}
+                  dark={dark}
+                  paneVisible={paneVisible}
+                  transcriptPaneVisible={transcriptPaneVisible}
+                  canSidePane={canSide(paneSession)}
+                  canBranchReply={canBranchReply}
+                  canOpenFloat={Boolean(openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived)}
+                  collapsedTabId={collapsedTab?.id}
                   sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.executionId && !t.pinned).length}
                   stream={stream}
-                  onKeyChange={(next) => replaceSelection(paneSession.key, next)}
-                  onOpenFloat={openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived
-                    ? () => { void openFloat(paneSession.key).catch(() => setActionError("无法打开悬浮窗，请重新登录后再试")); } : undefined}
+                  requests={requests.store.get(launching?.target ?? paneSession.key)}
+                  now={requests.now}
+                  echo={launcher.echo(paneSession.key)}
+                  onEchoSettled={launcher.clearEcho}
                   onBack={leavePane}
                   backLabel={returnLead ? "返回主会话" : fromBoard ? "返回任务" : undefined}
                   back={paneBack}
-                  requests={requests.store.get(launching?.target ?? paneSession.key)}
-                  now={requests.now}
-                  onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
-                  onDismissRequests={(ids) => requests.dismiss(launching?.target ?? paneSession.key, ids)}
-                  onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
-                  onBranchReply={canBranchReply ? (itemId, turnId) => forkCliSession(paneSession, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
-                  features={selectedDevice?.cliAgents?.features}
-                  echo={launcher.echo(paneSession.key)}
-                  onEchoSettled={launcher.clearEcho}
-                  status={launching ? launchStatus(launching) : undefined}
-                  startFailure={launching?.phase === "failed" ? {
-                    error: launching.error ?? "没能启动",
-                    onRetry: () => launcher.retry(launching.id),
-                    onDismiss: () => { launcher.dismiss(launching.id); select(launching.target ?? null); },
-                  } : undefined}
-                  teamRuns={selectedTeamRuns}
-                  workerBinding={selectedWorker}
-                  leadTitle={leadTitle}
                   onSelectSession={openRelatedSession}
                   onTeamPause={teams.pause}
                   onTeamResume={teams.resume}
@@ -1027,6 +1353,22 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   companionsEnabled={companionsEnabled}
                   autoFocusComposer={paneSession.key === autoFocusKey}
                   onInspectPaste={inspectPaste}
+                  sessionsByKeyRef={sessionsByKeyRef}
+                  handlers={{
+                    replaceSelection,
+                    handleSwitchAccount,
+                    openManageAccounts: (deviceId) => setManagingAccounts({ deviceId }),
+                    openSide: (s, q, m) => sideChats.open(s, q, m),
+                    restoreSide: (tabId) => sideChats.select(tabId),
+                    openFloat,
+                    answer,
+                    dismissRequests: requests.dismiss,
+                    openForkDialog: onOpenTopic ? (s) => setForking({ session: s }) : undefined,
+                    forkCliSession,
+                    retryLaunch: (id) => launcher.retry(id),
+                    dismissLaunch: (id, target) => { launcher.dismiss(id); select(target); },
+                    setActionError,
+                  }}
                 />
                 );
               })() : (
@@ -1076,11 +1418,11 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 {sideChats.tabs.map(t => {
                   const active = t.id === sideChats.selected?.id;
                   return <div key={t.id} ref={active ? activeTab : undefined} className="na-chat-tab" data-active={active} data-pinned={t.pinned ? "1" : undefined}>
-                    <button role="tab" tabIndex={active ? 0 : -1} aria-selected={active} onClick={() => sideChats.select(t.id)} title={t.title}>
+                    <button role="tab" tabIndex={active ? 0 : -1} aria-selected={active} onClick={() => { navGenRef.current += 1; sideChats.select(t.id); }} title={t.title}>
                       {t.id === sideChats.executionId ? <ListTree size={14}/> : t.pinned ? <Pin size={13}/> : t.page ? <CodeXml size={13}/> : t.file ? <FileText size={13}/> : <MessageSquare size={13}/>}
                       <span>{t.title}</span>
                     </button>
-                    <button aria-label={t.pinned ? "取消固定：" + t.title : "关闭标签：" + t.title} title={t.pinned ? "取消固定" : undefined} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
+                    <button aria-label={t.pinned ? "取消固定：" + t.title : "关闭标签：" + t.title} title={t.pinned ? "取消固定" : undefined} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => { if (t.id === sideChats.selected?.id) navGenRef.current += 1; sideChats.close(t.id); }}><X size={12}/></button>
                   </div>;
                 })}
               </div>{selected && canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
@@ -1118,7 +1460,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                       features={sideDevice?.cliAgents?.features}
                       onSideOpen={!isPinned && canSide(side) ? (q, m) => sideChats.open(side, q, m) : undefined}
                       onSelectSession={select}
-                      onBack={() => sideChats.select(null)}
+                      onBack={() => { navGenRef.current += 1; sideChats.select(null); }}
                       onKeyChange={(next) => {
                         if (next !== side.key) paneKeyAliases.current.set(next, paneKeyAliases.current.get(side.key) ?? side.key);
                         sideChats.changeSession(next, side.key);
@@ -1137,6 +1479,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
             </aside>}
           </div>
           </ExecutionDock.Provider>
+          </TeamLiveRunsContext.Provider>
           </CliFileOpenContext.Provider>
           {status === "closed" && <span className="cli-link-state" role="status">连接已断开</span>}
           {readOnlyBanner ? <div style={{ padding: "8px 16px 12px" }}>{readOnlyBanner}</div> : null}

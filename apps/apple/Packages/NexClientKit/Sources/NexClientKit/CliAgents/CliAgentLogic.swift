@@ -301,6 +301,20 @@ public enum CliSessions {
         }
     }
 
+    /// Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+    /// breaking ties by UTF-16 code-unit order on `key` to match Web identically.
+    public static func orderRecentChildren(_ sessions: [CliSession]) -> [CliSession] {
+        sessions.sorted { a, b in
+            let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
+            let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
+            if sa != sb { return sa > sb }
+            let ca = a.createdAt ?? 0
+            let cb = b.createdAt ?? 0
+            if ca != cb { return ca > cb }
+            return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
+        }
+    }
+
     /// Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`.
     public static func computeSessionSortUpdates(
         siblings: [CliSession],

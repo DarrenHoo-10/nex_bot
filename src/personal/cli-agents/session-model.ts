@@ -197,6 +197,22 @@ export function orderSessions<T extends SortableCliSession>(rows: readonly T[], 
   return [...rows].sort((a, b) => compareSessionsByOrder(withOrder(a), withOrder(b)));
 }
 
+/** Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+ * and breaks ties by cross-platform UTF-16 code-unit order on `key`. */
+export function orderRecentChildren<T extends SortableCliSession>(rows: readonly T[], overrides?: ReadonlyMap<CliSessionKey, number>): T[] {
+  const scoreOf = (row: T): number => {
+    const ov = overrides?.get(row.key);
+    return ov ?? row.sortOrder ?? row.createdAt ?? 0;
+  };
+  return [...rows].sort((a, b) => {
+    const scoreDiff = scoreOf(b) - scoreOf(a);
+    if (scoreDiff !== 0) return scoreDiff;
+    const createdDiff = (b.createdAt ?? 0) - (a.createdAt ?? 0);
+    if (createdDiff !== 0) return createdDiff;
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  });
+}
+
 /** Projects whose sessions are hidden from the list per device; the device-level
  * project manager and the archive view still list and restore them. */
 export type HiddenProjects = Record<string, string[]>;
@@ -267,12 +283,14 @@ export function treeParents(rows: readonly CliSessionView[], parentOf: (row: Cli
 }
 
 /** Follow only eligible parents. The newest hit ranks its entire branch,
- * including when the hit is a grandchild and its parent missed the search. */
+ * including when the hit is a grandchild and its parent missed the search.
+ * Optional `orderChildren` fixes sibling order inside each parent while keeping root branches ranked by recency. */
 export function recentSessionOutline(
   eligible: readonly CliSessionView[],
   ranked: readonly CliSessionView[],
   parentOf: (row: CliSessionView) => CliSessionKey | null | undefined,
   isClosed: (key: CliSessionKey) => boolean,
+  orderChildren?: (siblings: readonly CliSessionView[]) => CliSessionView[],
 ) {
   const byKey = new Map(eligible.map(s => [s.key, s]));
   const children = new Map<CliSessionKey | null, CliSessionView[]>();
@@ -302,7 +320,8 @@ export function recentSessionOutline(
   const stack = (children.get(null) ?? []).map(session => ({ session, depth: 0, guides: [] as number[] })).reverse();
   while (stack.length) {
     const node = stack.pop()!;
-    const kids = children.get(node.session.key) ?? [];
+    const rawKids = children.get(node.session.key) ?? [];
+    const kids = orderChildren && rawKids.length > 1 ? orderChildren(rawKids) : rawKids;
     rows.push({ ...node, childCount: kids.length });
     if (!isClosed(node.session.key)) {
       for (let i = kids.length - 1; i >= 0; --i) {

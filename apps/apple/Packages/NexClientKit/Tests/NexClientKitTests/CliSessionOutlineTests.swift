@@ -32,4 +32,47 @@ final class CliSessionOutlineTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), ["b", "a", "c"])
         XCTAssertEqual(rows.map(\.depth), [0, 1, 0])
     }
+
+    func testOrderChildrenKeepsSiblingOrderStableWhileRootFollowsActivity() {
+        let rows = CliSessionOutline.rows(
+            ranked: ["older", "solo", "newer", "lead"],
+            eligible: ["lead", "older", "newer", "solo"],
+            parent: { ["older": "lead", "newer": "lead"][$0] },
+            closed: { _ in false },
+            orderChildren: { siblings in
+                let rank = ["newer": 0, "older": 1]
+                return siblings.sorted { (rank[$0] ?? 99) < (rank[$1] ?? 99) }
+            }
+        )
+        XCTAssertEqual(rows.map(\.id), ["lead", "newer", "older", "solo"])
+        XCTAssertEqual(rows.map(\.depth), [0, 1, 1, 0])
+        XCTAssertEqual(rows[1].guides, [1])
+        XCTAssertEqual(rows[2].guides, [])
+    }
+
+    func testOrderRecentChildrenIgnoresLastActivityAtOnTiesAndMissingCreatedAt() {
+        let sameA = CliSession(key: "d1:claude:a", deviceId: "d1", nativeId: "a", cwd: "/w", lastActivityAt: 100, createdAt: 1000)
+        let sameB = CliSession(key: "d1:claude:b", deviceId: "d1", nativeId: "b", cwd: "/w", lastActivityAt: 9000, createdAt: 1000)
+        XCTAssertEqual(CliSessions.orderRecentChildren([sameB, sameA]).map(\.key), ["d1:claude:a", "d1:claude:b"])
+
+        let missingA = CliSession(key: "d1:claude:x1", deviceId: "d1", nativeId: "x1", cwd: "/w", lastActivityAt: 100, createdAt: nil)
+        let missingB = CliSession(key: "d1:claude:x2", deviceId: "d1", nativeId: "x2", cwd: "/w", lastActivityAt: 9000, createdAt: nil)
+        XCTAssertEqual(CliSessions.orderRecentChildren([missingB, missingA]).map(\.key), ["d1:claude:x1", "d1:claude:x2"])
+
+        let tiedA = CliSession(key: "d1:claude:t1", deviceId: "d1", nativeId: "t1", cwd: "/w", lastActivityAt: 100, createdAt: 200, sortOrder: 500)
+        let tiedB = CliSession(key: "d1:claude:t2", deviceId: "d1", nativeId: "t2", cwd: "/w", lastActivityAt: 9000, createdAt: 200, sortOrder: 500)
+        XCTAssertEqual(CliSessions.orderRecentChildren([tiedB, tiedA]).map(\.key), ["d1:claude:t1", "d1:claude:t2"])
+    }
+
+    func testNilOrderChildrenPreservesAttentionRankedChildPriority() {
+        // Attention mode (`orderChildren: nil`): earlier-created waiting child stays ahead of newer idle sibling.
+        let rows = CliSessionOutline.rows(
+            ranked: ["waitingOlder", "idleNewer", "lead"],
+            eligible: ["lead", "waitingOlder", "idleNewer"],
+            parent: { ["waitingOlder": "lead", "idleNewer": "lead"][$0] },
+            closed: { _ in false },
+            orderChildren: nil
+        )
+        XCTAssertEqual(rows.map(\.id), ["lead", "waitingOlder", "idleNewer"])
+    }
 }
