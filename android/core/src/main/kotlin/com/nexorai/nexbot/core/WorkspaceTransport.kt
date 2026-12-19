@@ -169,22 +169,14 @@ class WorkspaceTransport(
         runCatching {
             if (!isStorageGenerationCurrent(expectedGeneration)) return
             directory.mkdirs()
-            if (!isStorageGenerationCurrent(expectedGeneration)) {
-                directory.deleteRecursively()
-                return
-            }
+            if (!isStorageGenerationCurrent(expectedGeneration)) return
             val tmp = File.createTempFile(prefix, ".tmp", directory)
             try {
                 tmp.writeBytes(bytes)
-                if (!isStorageGenerationCurrent(expectedGeneration)) {
-                    tmp.delete()
-                    directory.deleteRecursively()
-                    return
-                }
+                if (!isStorageGenerationCurrent(expectedGeneration)) return
                 Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                 if (!isStorageGenerationCurrent(expectedGeneration)) {
                     target.delete()
-                    directory.deleteRecursively()
                 }
             } finally {
                 tmp.delete()

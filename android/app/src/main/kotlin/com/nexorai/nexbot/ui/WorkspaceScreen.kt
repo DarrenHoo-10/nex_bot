@@ -118,7 +118,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val connection = requireNotNull(state.connection)
     // Separate persistent web preferences for every account/server, with no credential in the URL.
-    val namespace = remember(connection.origin, connection.account, connection.sessionId, connection.publicCoreId) {
+    val namespace = remember(connection.origin, connection.account, connection.sessionId, connection.publicCoreId, connection.storageEpoch) {
         workspaceNamespace(connection)
     }
     var webGeneration by remember(namespace) { mutableStateOf(0) }
@@ -1029,7 +1029,6 @@ internal class AndroidWorkspace(
                 when (name) {
                     "forget" -> {
                         closed = true
-                        clearPageWebStorage()
                         repository.forgetWorkspace()
                     }
                     "copy" -> {

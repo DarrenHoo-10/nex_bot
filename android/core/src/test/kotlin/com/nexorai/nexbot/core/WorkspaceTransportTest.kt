@@ -139,7 +139,7 @@ class WorkspaceTransportTest {
             }
         }
     }
-    @Test fun `stale storageGeneration never recreates deleted cache directory or writes files`() {
+    @Test fun `stale storageGeneration never recreates deleted cache directory or deletes newer files`() {
         val root = java.nio.file.Files.createTempDirectory("cli-gen-guard").toFile()
         val directory = java.io.File(root, "cli-images/ns-1")
         try {
@@ -159,6 +159,21 @@ class WorkspaceTransportTest {
                 server.enqueue(MockResponse().setHeader("Content-Type", "image/webp").setBody("preview"))
                 assertFailsWith<IOException> { client.imagePreview(path, directory) }
                 assertFalse(directory.exists())
+
+                // If the directory already contains a newer session's file, a stale write must never delete it.
+                directory.mkdirs()
+                val newerFile = java.io.File(directory, "cli-newer.png").apply { writeText("newer-session") }
+                var flipDuringWrite = 0
+                val midWriteClient = WorkspaceTransport(
+                    origin = origin,
+                    token = { "fixture" },
+                    storageGeneration = { if (++flipDuringWrite >= 4) 2L else 1L },
+                    expectedStorageGeneration = 1L,
+                )
+                midWriteClient.saveCachedImage(path, directory, "image/png", byteArrayOf(1, 2, 3), expectedGeneration = 1L)
+                assertTrue(newerFile.isFile)
+                assertEquals("newer-session", newerFile.readText())
+                assertTrue(directory.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
             }
         } finally { root.deleteRecursively() }
     }

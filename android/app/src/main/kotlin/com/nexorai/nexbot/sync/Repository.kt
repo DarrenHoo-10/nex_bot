@@ -78,8 +78,9 @@ class Repository(
     /** Opens a URL in the system browser (never a WebView); false when nothing could open it. */
     private val openBrowser: (String) -> Boolean = { false },
     private val onSessionEnd: () -> Unit = {},
-    private val onClearWorkspaceData: suspend (namespaces: List<String>, webOrigins: List<String>) -> Unit = { _, _ -> },
+    private val onClearWorkspaceData: suspend (namespaces: List<String>, webOrigins: List<String>) -> Boolean = { _, _ -> true },
     private val persistDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onStaleExpireIgnored: () -> Unit = {},
 ) {
     enum class Phase { Starting, Login, Ready }
 
@@ -130,7 +131,8 @@ class Repository(
     private var backgroundJob: Job? = null
     private var started = false
     @Volatile private var foreground = true
-    private var refreshInFlight = false
+    @Volatile private var refreshInFlight = false
+    @Volatile private var streamGeneration = 0L
     private var refreshCeiling = 0L
     private var cursor: String? = null
     @Volatile private var loadedSync: SyncState? = null
@@ -138,8 +140,10 @@ class Repository(
     private val persistenceLock = Any()
     @Volatile private var persistenceGeneration = 0L
     private val workspaceStorageGeneration = AtomicLong(0L)
+    private data class PendingCleanupSpec(val namespaces: List<String>, val webOrigins: List<String>)
     private val cleanupLock = Any()
     private var pendingCleanupJob: Job? = null
+    private var failedCleanupSpec: PendingCleanupSpec? = null
     private val workspaceLock = Any()
     private var activeWorkspaceTeardown: (suspend () -> Unit)? = null
     private var bootstrapJob: Job? = null
@@ -266,7 +270,22 @@ class Repository(
             expire(saved, null, expectedStartingConnection = saved)
             return
         }
-        awaitWorkspaceCleanup()
+        while (!ensureWorkspaceCleanupComplete()) {
+            val current = _state.value
+            if (current.phase != Phase.Starting || current.connection != saved) return
+            _state.update {
+                if (it.phase == Phase.Starting && it.connection == saved) {
+                    it.copy(connected = false, error = "清理本地数据超时，请点击重试")
+                } else it
+            }
+            val remaining = (saved.expiresAt - clock()).coerceAtLeast(0L)
+            if (remaining == 0L) {
+                expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
+                return
+            }
+            withTimeoutOrNull(minOf(retry, remaining)) { bootstrapWake.receive() }
+            retry = (retry * 2).coerceAtMost(15_000)
+        }
         val renewed = saved.copy(sessionId = resumed.sessionId, expiresAt = resumed.expiresAt)
         val committed = withContext(persistDispatcher) {
             synchronized(persistenceLock) {
@@ -546,24 +565,33 @@ class Repository(
         check(session.token.isNotBlank() && session.sessionId.isNotBlank() && session.expiresAt > clock()) { "登录凭证无效或已过期，请重新登录" }
         check(session.coreId == prepared.identity.coreId) { "Core 身份在登录期间发生变化" }
         prepared.core.useToken(session.token)
-        val saved = StoredConnection(
-            origin = prepared.origin,
-            publicCoreId = prepared.identity.coreId,
-            name = deviceName(),
-            account = account,
-            token = session.token,
-            sessionId = session.sessionId,
-            expiresAt = session.expiresAt,
-        )
-        awaitWorkspaceCleanup()
+        if (!ensureWorkspaceCleanupComplete()) {
+            throw IllegalStateException("清理上一账号本地数据超时，请重试")
+        }
         val previous = _state.value.connection
-        if (previous != null && (previous.token.isNotBlank() || previous.sessionId.isNotBlank()) &&
-            workspaceNamespace(previous) != workspaceNamespace(saved)) {
+        if (previous != null && (previous.token.isNotBlank() || previous.sessionId.isNotBlank())) {
+            synchronized(persistenceLock) {
+                workspaceStorageGeneration.incrementAndGet()
+                store.bumpWebStorageEpoch()
+            }
             scheduleWorkspaceCleanup(previous)
-            awaitWorkspaceCleanup()
+            if (!ensureWorkspaceCleanupComplete()) {
+                throw IllegalStateException("清理上一账号本地数据超时，请重试")
+            }
         }
         withContext(persistDispatcher) {
             synchronized(persistenceLock) {
+                val epoch = store.webStorageEpoch()
+                val saved = StoredConnection(
+                    origin = prepared.origin,
+                    publicCoreId = prepared.identity.coreId,
+                    name = deviceName(),
+                    account = account,
+                    token = session.token,
+                    sessionId = session.sessionId,
+                    expiresAt = session.expiresAt,
+                    storageEpoch = epoch,
+                )
                 persistenceGeneration++
                 store.save(saved)
                 client = prepared.core
@@ -693,10 +721,22 @@ class Repository(
         val teardown = synchronized(workspaceLock) { activeWorkspaceTeardown.also { activeWorkspaceTeardown = null } }
         val job = synchronized(cleanupLock) {
             val previous = pendingCleanupJob
+            val priorFailed = failedCleanupSpec
+            val mergedNamespaces = linkedSetOf<String>().apply {
+                if (priorFailed != null) addAll(priorFailed.namespaces)
+                addAll(namespaces)
+            }.toList()
+            val mergedOrigins = linkedSetOf<String>().apply {
+                if (priorFailed != null) addAll(priorFailed.webOrigins)
+                addAll(webOrigins)
+            }.toList()
             scope.launch(start = CoroutineStart.LAZY) {
                 previous?.join()
                 if (teardown != null) runCatching { teardown() }
-                runCatching { onClearWorkspaceData(namespaces, webOrigins) }
+                val completed = runCatching { onClearWorkspaceData(mergedNamespaces, mergedOrigins) }.getOrDefault(false)
+                synchronized(cleanupLock) {
+                    failedCleanupSpec = if (completed) null else PendingCleanupSpec(mergedNamespaces, mergedOrigins)
+                }
             }.also { pendingCleanupJob = it }
         }
         job.start()
@@ -708,6 +748,26 @@ class Repository(
             job.join()
             if (synchronized(cleanupLock) { pendingCleanupJob === job }) return
         }
+    }
+
+    private suspend fun ensureWorkspaceCleanupComplete(): Boolean {
+        awaitWorkspaceCleanup()
+        val retrySpec = synchronized(cleanupLock) { failedCleanupSpec } ?: return true
+        val retryJob = synchronized(cleanupLock) {
+            val previous = pendingCleanupJob
+            scope.launch(start = CoroutineStart.LAZY) {
+                previous?.join()
+                val completed = runCatching {
+                    onClearWorkspaceData(retrySpec.namespaces, retrySpec.webOrigins)
+                }.getOrDefault(false)
+                synchronized(cleanupLock) {
+                    failedCleanupSpec = if (completed) null else retrySpec
+                }
+            }.also { pendingCleanupJob = it }
+        }
+        retryJob.start()
+        awaitWorkspaceCleanup()
+        return synchronized(cleanupLock) { failedCleanupSpec == null }
     }
 
     private fun saveConnectionIfCurrent(
@@ -745,28 +805,40 @@ class Repository(
         clearAccount: Boolean = false,
         expectedClient: CoreClient? = null,
         expectedSessionId: String? = null,
+        expectedToken: String? = null,
         expectedGeneration: Long? = null,
+        expectedStreamGeneration: Long? = null,
         expectedStartingConnection: StoredConnection? = null,
     ): Boolean {
+        var ignored = false
         val cleanupTarget = synchronized(persistenceLock) {
             val current = _state.value
             val active = current.connection
-            if (expectedClient != null && client !== expectedClient) return false
-            if (expectedSessionId != null && active?.sessionId != expectedSessionId) return false
-            if (expectedGeneration != null && persistenceGeneration != expectedGeneration) return false
-            if (expectedStartingConnection != null &&
-                (current.phase != Phase.Starting || active != expectedStartingConnection)
-            ) {
-                return false
+            val mismatch = (expectedClient != null && client !== expectedClient) ||
+                (expectedSessionId != null && active?.sessionId != expectedSessionId) ||
+                (expectedToken != null && active?.token != expectedToken) ||
+                (expectedGeneration != null && persistenceGeneration != expectedGeneration) ||
+                (expectedStreamGeneration != null && (refreshInFlight || streamGeneration != expectedStreamGeneration)) ||
+                (expectedStartingConnection != null && (current.phase != Phase.Starting || active != expectedStartingConnection))
+            if (mismatch) {
+                ignored = true
+                return@synchronized null
             }
             val target = endedForCleanup ?: active ?: connection
             persistenceGeneration++
+            streamGeneration++
+            refreshInFlight = false
             workspaceStorageGeneration.incrementAndGet()
+            store.bumpWebStorageEpoch()
             client = null
             val sanitized = if (clearAccount) clearedConnection(target) else (connection ?: active)?.copy(token = "", sessionId = "")
             _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
             store.clear()
             target
+        }
+        if (ignored) {
+            onStaleExpireIgnored()
+            return false
         }
         synchronized(syncLock) {
             loadedSync = null
@@ -788,7 +860,8 @@ class Repository(
         val current = _state.value
         return if (current.phase == Phase.Ready && current.connection?.origin == saved.origin &&
             current.connection.account == saved.account &&
-            current.connection.sessionId == saved.sessionId) client?.token else null
+            current.connection.sessionId == saved.sessionId &&
+            current.connection.storageEpoch == saved.storageEpoch) client?.token else null
     }
 
     val imagePrivacyEpoch get() = loadedSync?.privacyEpoch
@@ -1006,7 +1079,7 @@ class Repository(
             when (_state.value.phase) {
                 Phase.Starting -> bootstrapWake.trySend(Unit)
                 Phase.Ready -> {
-                    if (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true) startStream()
+                    if (!refreshInFlight && (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true)) startStream()
                     val hasPendingSnapshot = synchronized(syncLock) { snapshotWanted }
                     if (hasPendingSnapshot) requestReload(forceSnapshot = true, immediate = true)
                 }
@@ -1279,6 +1352,7 @@ class Repository(
                         message = "登录已过期，请重新登录",
                         expectedClient = snapshotOwner.client,
                         expectedSessionId = snapshotOwner.connection.sessionId,
+                        expectedToken = snapshotOwner.connection.token,
                         expectedGeneration = snapshotOwner.generation,
                     )
                     return
@@ -1334,6 +1408,7 @@ class Repository(
                     message = "登录已过期，请重新登录",
                     expectedClient = feedOwner.client,
                     expectedSessionId = feedOwner.connection.sessionId,
+                    expectedToken = feedOwner.connection.token,
                     expectedGeneration = feedOwner.generation,
                 )
                 return
@@ -1544,19 +1619,60 @@ class Repository(
         }
     }
 
+    internal data class StreamRevocationHandle(
+        val client: CoreClient,
+        val connection: StoredConnection,
+        val persistenceGeneration: Long,
+        val streamGeneration: Long,
+    )
+
+    internal fun captureStreamHandleForTest(): StreamRevocationHandle? = synchronized(persistenceLock) {
+        val activeClient = client ?: return@synchronized null
+        val activeConnection = _state.value.connection ?: return@synchronized null
+        if (_state.value.phase != Phase.Ready) return@synchronized null
+        StreamRevocationHandle(activeClient, activeConnection, persistenceGeneration, streamGeneration)
+    }
+
+    internal fun deliverStreamRevokedForTest(handle: StreamRevocationHandle): Boolean = expire(
+        connection = handle.connection,
+        message = "登录已过期，请重新登录",
+        expectedClient = handle.client,
+        expectedSessionId = handle.connection.sessionId,
+        expectedToken = handle.connection.token,
+        expectedGeneration = handle.persistenceGeneration,
+        expectedStreamGeneration = handle.streamGeneration,
+    )
+
+    private fun stopStream() {
+        val jobToCancel = synchronized(persistenceLock) {
+            streamGeneration++
+            streamJob.also { streamJob = null }
+        }
+        jobToCancel?.cancel()
+    }
+
     private fun startStream() {
-        val initialOwner = captureOwnership() ?: return
-        val core = initialOwner.client
-        streamJob?.cancel()
+        val (core, myStreamGen, previousJob) = synchronized(persistenceLock) {
+            if (refreshInFlight) return
+            val activeClient = client ?: return
+            if (_state.value.phase != Phase.Ready) return
+            val gen = ++streamGeneration
+            val prev = streamJob
+            streamJob = null
+            Triple(activeClient, gen, prev)
+        }
+        previousJob?.cancel()
         lastStreamFrameAt = null
-        streamJob = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var attempt = 0
             android.util.Log.d("NexBotRepo", "stream starting cursor=$cursor")
             while (isActive && foreground) {
-                val streamOwner = captureOwnership()?.takeIf { it.client === core } ?: break
+                val streamOwner = captureOwnership()?.takeIf {
+                    it.client === core && !refreshInFlight && streamGeneration == myStreamGen
+                } ?: break
                 try {
                     core.events(cursor, "?incremental=1").collect { frame ->
-                        if (client !== core) return@collect
+                        if (client !== core || refreshInFlight || streamGeneration != myStreamGen) return@collect
                         lastStreamFrameAt = clock()
                         when (frame) {
                             is LiveFrame.Change -> {
@@ -1568,7 +1684,7 @@ class Repository(
                             is LiveFrame.Unknown -> Unit
                         }
                     }
-                    if (!foreground || client !== core) break
+                    if (!foreground || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     android.util.Log.d("NexBotRepo", "stream ended, reconnecting")
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (stopped: StreamStopped) {
@@ -1578,6 +1694,9 @@ class Repository(
                         message = "登录已过期，请重新登录",
                         expectedClient = streamOwner.client,
                         expectedSessionId = streamOwner.connection.sessionId,
+                        expectedToken = streamOwner.connection.token,
+                        expectedGeneration = streamOwner.generation,
+                        expectedStreamGeneration = myStreamGen,
                     )
                     break
                 } catch (cancelled: CancellationException) {
@@ -1590,21 +1709,32 @@ class Repository(
                             message = "登录已过期，请重新登录",
                             expectedClient = streamOwner.client,
                             expectedSessionId = streamOwner.connection.sessionId,
+                            expectedToken = streamOwner.connection.token,
                             expectedGeneration = streamOwner.generation,
+                            expectedStreamGeneration = myStreamGen,
                         )
                         break
                     }
-                    if (client !== core) break
+                    if (client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     markLost(failure.message)
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (failure: Exception) {
                     android.util.Log.w("NexBotRepo", "stream failed", failure)
-                    if (!foreground || client !== core) break
+                    if (!foreground || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     markLost(null)
                     delay(SyncPolicy.backoffMs(attempt++))
                 }
             }
         }
+        val shouldStart = synchronized(persistenceLock) {
+            if (!refreshInFlight && client === core && streamGeneration == myStreamGen) {
+                streamJob = job
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) job.start() else job.cancel()
     }
 
     private fun startPolling() {
@@ -1621,13 +1751,23 @@ class Repository(
     }
 
     private fun refreshSessionIfNeeded() {
-        val owner = captureOwnership() ?: return
+        val (owner, previousStreamJob) = synchronized(persistenceLock) {
+            if (refreshInFlight) return
+            val activeClient = client ?: return
+            val current = _state.value
+            val activeConnection = current.connection ?: return
+            if (current.phase != Phase.Ready) return
+            if (activeConnection.expiresAt <= refreshCeiling) return
+            if (!SyncPolicy.shouldRefresh(clock(), activeConnection.expiresAt)) return
+            refreshInFlight = true
+            streamGeneration++
+            val prevStream = streamJob.also { streamJob = null }
+            SessionOwnership(activeClient, activeConnection, persistenceGeneration) to prevStream
+        }
+        previousStreamJob?.cancel()
         val connection = owner.connection
         val expectedGeneration = owner.generation
         val refreshing = owner.client
-        if (refreshInFlight || connection.expiresAt <= refreshCeiling) return
-        if (!SyncPolicy.shouldRefresh(clock(), connection.expiresAt)) return
-        refreshInFlight = true
         scope.launch {
             try {
                 val session = refreshing.refresh()
@@ -1663,18 +1803,30 @@ class Repository(
                 }
             } catch (failure: CoreException) {
                 if (failure.status == 401) {
+                    synchronized(persistenceLock) {
+                        if (client === refreshing) refreshInFlight = false
+                    }
                     expire(
                         connection = connection,
                         message = "登录已过期，请重新登录",
                         expectedClient = refreshing,
                         expectedSessionId = connection.sessionId,
+                        expectedToken = connection.token,
                         expectedGeneration = expectedGeneration,
                     )
                 }
             } catch (_: Exception) {
-                // Keep the existing session; the stream will report a real loss.
+                // Transient refresh failure keeps the existing session; reconnect stream below.
             } finally {
-                if (client === refreshing) refreshInFlight = false
+                val shouldRestartStream = synchronized(persistenceLock) {
+                    if (client === refreshing) {
+                        refreshInFlight = false
+                        foreground && _state.value.phase == Phase.Ready && streamJob?.isActive != true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRestartStream) startStream()
             }
         }
     }
@@ -1698,14 +1850,15 @@ class Repository(
             reloadScheduledUrgent = false
             reloadJob.also { reloadJob = null }
         }
-        streamJob?.cancel()
+        stopStream()
         pollJob?.cancel()
         reloadToCancel?.cancel()
         backgroundJob?.cancel()
-        streamJob = null
         nativeChatVisible = false
         lastStreamFrameAt = null
-        refreshInFlight = false
+        synchronized(persistenceLock) {
+            refreshInFlight = false
+        }
         refreshCeiling = 0L
         pollJob = null
         backgroundJob = null
@@ -1732,7 +1885,7 @@ private fun hashWorkspaceNamespace(origin: String, scope: String): String =
         .joinToString("") { "%02x".format(it) }
 
 internal fun workspaceNamespace(connection: StoredConnection): String {
-    val scope = connection.account.ifBlank { connection.sessionId }.ifBlank { connection.publicCoreId }
+    val scope = "${connection.account}\n${connection.sessionId}\n${connection.publicCoreId}\n${connection.storageEpoch}"
     return hashWorkspaceNamespace(connection.origin, scope)
 }
 
@@ -1740,7 +1893,9 @@ internal fun workspaceCleanupNamespaces(connection: StoredConnection): List<Stri
     if (connection.origin.isBlank()) return emptyList()
     return linkedSetOf<String>().apply {
         add(workspaceNamespace(connection))
-        // Also purge legacy pre-upgrade blank-account and coreId-fallback namespaces.
+        // Also purge legacy pre-epoch namespace formats (account/sessionId/coreId and blank account).
+        val legacyScope = connection.account.ifBlank { connection.sessionId }.ifBlank { connection.publicCoreId }
+        add(hashWorkspaceNamespace(connection.origin, legacyScope))
         add(hashWorkspaceNamespace(connection.origin, ""))
         if (connection.publicCoreId.isNotBlank()) {
             add(hashWorkspaceNamespace(connection.origin, connection.publicCoreId))

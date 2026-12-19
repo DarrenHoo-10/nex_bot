@@ -35,44 +35,56 @@ class NexBotApp : Application() {
             notifier = NotificationNotifier(this),
             onSessionEnd = { phoneAccess.revoke() },
             onClearWorkspaceData = { namespaces, webOrigins ->
-                withContext(Dispatchers.IO) {
+                val dirsCleared = withContext(Dispatchers.IO) {
+                    var ok = true
                     for (namespace in namespaces) {
-                        runCatching { File(cacheDir, "cli-images/$namespace.nexbot.invalid").deleteRecursively() }
-                        runCatching { File(cacheDir, "cli-images/$namespace").deleteRecursively() }
+                        val hostDir = File(cacheDir, "cli-images/$namespace.nexbot.invalid")
+                        val plainDir = File(cacheDir, "cli-images/$namespace")
+                        if (hostDir.exists() && !runCatching { hostDir.deleteRecursively() }.getOrDefault(false)) ok = false
+                        if (plainDir.exists() && !runCatching { plainDir.deleteRecursively() }.getOrDefault(false)) ok = false
                     }
+                    ok
                 }
-                withContext(Dispatchers.Main.immediate) {
+                val webCleared = withContext(Dispatchers.Main.immediate) {
                     runCatching {
                         val storage = WebStorage.getInstance()
                         for (webOrigin in webOrigins) {
                             runCatching { storage.deleteOrigin(webOrigin) }
                         }
                         // All WebView pages run under synthetic *.nexbot.invalid origins; deleteAllData()
-                        // purges localStorage and IndexedDB sequentially before the next WebView mounts.
+                        // purges localStorage and IndexedDB, while webStorageEpoch guarantees a fresh origin next login.
                         if (webOrigins.isNotEmpty() && webOrigins.all { Uri.parse(it).host?.endsWith(".nexbot.invalid") == true }) {
                             storage.deleteAllData()
                         }
                     }
-                    if (!::repository.isInitialized || repository.state.value.phase != Repository.Phase.Ready) {
+                    if (::repository.isInitialized && repository.state.value.phase == Repository.Phase.Ready) {
+                        false
+                    } else {
                         val timedOut = AtomicBoolean(false)
                         val finished = withTimeoutOrNull(10_000L) {
-                            suspendCancellableCoroutine<Unit> { continuation ->
+                            suspendCancellableCoroutine<Boolean> { continuation ->
                                 try {
                                     val cookies = CookieManager.getInstance()
                                     cookies.removeAllCookies {
                                         if (!timedOut.get() && (!::repository.isInitialized || repository.state.value.phase != Repository.Phase.Ready)) {
                                             runCatching { cookies.flush() }
                                         }
-                                        if (continuation.isActive) continuation.resume(Unit)
+                                        if (continuation.isActive) continuation.resume(true)
                                     }
                                 } catch (_: Throwable) {
-                                    if (continuation.isActive) continuation.resume(Unit)
+                                    if (continuation.isActive) continuation.resume(false)
                                 }
                             }
                         }
-                        if (finished == null) timedOut.set(true)
+                        if (finished == null) {
+                            timedOut.set(true)
+                            false
+                        } else {
+                            finished
+                        }
                     }
                 }
+                dirsCleared && webCleared
             },
             scope = appScope,
             deviceName = {

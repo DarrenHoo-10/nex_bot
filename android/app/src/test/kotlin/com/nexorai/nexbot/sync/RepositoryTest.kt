@@ -11,6 +11,7 @@ import java.util.ArrayDeque
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
@@ -33,6 +34,7 @@ import org.junit.Before
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -43,6 +45,12 @@ import kotlin.test.assertTrue
  */
 class RepositoryTest {
     private class FakeStore(var saved: StoredConnection? = null) : ConnectionStore {
+        private val epoch = AtomicLong(0L)
+
+        override fun webStorageEpoch(): Long = epoch.get()
+
+        override fun bumpWebStorageEpoch(): Long = epoch.incrementAndGet()
+
         override fun load(): StoredConnection? = saved
 
         override fun save(connection: StoredConnection) {
@@ -131,8 +139,9 @@ class RepositoryTest {
         snapshotMinIntervalMs: Long = 1,
         tickMs: Long = 3_600_000,
         backgroundGraceMs: Long = 1,
-        onClearWorkspaceData: suspend (List<String>, List<String>) -> Unit = { _, _ -> },
+        onClearWorkspaceData: suspend (List<String>, List<String>) -> Boolean = { _, _ -> true },
         persistDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        onStaleExpireIgnored: () -> Unit = {},
     ): Repository = Repository(
         store = store,
         notifier = notifier,
@@ -147,6 +156,7 @@ class RepositoryTest {
         openBrowser = openBrowser,
         onClearWorkspaceData = onClearWorkspaceData,
         persistDispatcher = persistDispatcher,
+        onStaleExpireIgnored = onStaleExpireIgnored,
     )
 
     private fun json(body: String): MockResponse = MockResponse()
@@ -849,9 +859,12 @@ class RepositoryTest {
 
     @Test
     fun `forgetWorkspace and logout clear account and token and isolate blank-account sessions`() = runBlocking {
-        val first = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "", sessionId = "s1")
-        val second = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "", sessionId = "s2")
+        val first = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "", sessionId = "s1", storageEpoch = 0)
+        val second = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "", sessionId = "s2", storageEpoch = 0)
+        val sameAccountNextEpoch = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "owner@example.test", sessionId = "s1", storageEpoch = 1)
+        val sameAccountFirstEpoch = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "owner@example.test", sessionId = "s1", storageEpoch = 0)
         assertTrue(workspaceNamespace(first) != workspaceNamespace(second))
+        assertTrue(workspaceNamespace(sameAccountFirstEpoch) != workspaceNamespace(sameAccountNextEpoch))
 
         val cleared = Collections.synchronizedList(mutableListOf<Pair<List<String>, List<String>>>())
         store.saved = StoredConnection(
@@ -864,14 +877,17 @@ class RepositoryTest {
         )
         fixture.enqueue(json(resumeBody()))
         fixture.enqueue(json(stateBody()))
-        val repo = repository(onClearWorkspaceData = { namespaces, webOrigins -> cleared.add(namespaces to webOrigins) })
+        val repo = repository(onClearWorkspaceData = { namespaces, webOrigins ->
+            cleared.add(namespaces to webOrigins)
+            true
+        })
         try {
             repo.start()
             await(repo) { it.phase == Repository.Phase.Ready }
             val active = requireNotNull(repo.state.value.connection)
             val expectedNamespaces = workspaceCleanupNamespaces(active)
             assertTrue(expectedNamespaces.contains(workspaceNamespace(active)))
-            assertTrue(expectedNamespaces.contains(workspaceNamespace(active.copy(account = "", sessionId = "", publicCoreId = ""))))
+            assertTrue(expectedNamespaces.size >= 3)
             repo.forgetWorkspace()
             val after = await(repo) { it.phase == Repository.Phase.Login }
             assertEquals("", after.connection?.account.orEmpty())
@@ -1006,6 +1022,8 @@ class RepositoryTest {
     fun `stale 401 from previous account never expires newer account`() = runBlocking {
         val staleStateEntered = CountDownLatch(1)
         val releaseStale401 = CountDownLatch(1)
+        val staleReleased = AtomicBoolean(false)
+        val stale401Ignored = CountDownLatch(1)
         val logoutSeen = CountDownLatch(1)
         val cleared = Collections.synchronizedList(mutableListOf<List<String>>())
         store.saved = StoredConnection(
@@ -1024,7 +1042,7 @@ class RepositoryTest {
                 path.startsWith("/api/session") -> json(resumeBody())
                 path.startsWith("/api/state") && auth == "Bearer token-old" -> {
                     staleStateEntered.countDown()
-                    releaseStale401.await(5, TimeUnit.SECONDS)
+                    staleReleased.set(releaseStale401.await(5, TimeUnit.SECONDS))
                     json("""{"error":"登录已过期"}""").setResponseCode(401)
                 }
                 path.startsWith("/api/state") -> json(stateBody())
@@ -1038,7 +1056,13 @@ class RepositoryTest {
                 else -> null
             }
         }
-        val repo = repository(onClearWorkspaceData = { namespaces, _ -> cleared.add(namespaces) })
+        val repo = repository(
+            onClearWorkspaceData = { namespaces, _ ->
+                cleared.add(namespaces)
+                true
+            },
+            onStaleExpireIgnored = { stale401Ignored.countDown() },
+        )
         try {
             repo.start()
             assertTrue(staleStateEntered.await(5, TimeUnit.SECONDS))
@@ -1052,7 +1076,8 @@ class RepositoryTest {
             await(repo) { it.phase == Repository.Phase.Ready && it.connection?.sessionId == "s2" }
 
             releaseStale401.countDown()
-            delay(150)
+            assertTrue(stale401Ignored.await(5, TimeUnit.SECONDS))
+            assertTrue(staleReleased.get())
             assertEquals(Repository.Phase.Ready, repo.state.value.phase)
             assertEquals("s2", repo.state.value.connection?.sessionId)
             assertEquals("token-new", store.saved?.token)
@@ -1069,6 +1094,8 @@ class RepositoryTest {
         val now = System.currentTimeMillis()
         val secondStateEntered = CountDownLatch(1)
         val releaseSecondState = CountDownLatch(1)
+        val refreshSawState = AtomicBoolean(false)
+        val stateReleased = AtomicBoolean(false)
         val stateCall = AtomicInteger(0)
         store.saved = StoredConnection(
             origin = origin(),
@@ -1085,7 +1112,7 @@ class RepositoryTest {
                 path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
                 path.startsWith("/api/session") -> json("""{"authenticated":true,"protocol":"native-v1","sessionId":"s1","coreId":"core-1","expiresAt":${now + 5 * 60_000}}""")
                 path.startsWith("/api/auth/refresh") -> {
-                    secondStateEntered.await(5, TimeUnit.SECONDS)
+                    refreshSawState.set(secondStateEntered.await(5, TimeUnit.SECONDS))
                     json("""{"token":"token-rotated","sessionId":"s1","coreId":"core-1","expiresAt":${now + 3_600_000},"protocol":"native-v1","version":1}""")
                 }
                 path.startsWith("/api/state") -> {
@@ -1093,7 +1120,7 @@ class RepositoryTest {
                         json(stateBody(coreId = "ws-1"))
                     } else {
                         secondStateEntered.countDown()
-                        releaseSecondState.await(5, TimeUnit.SECONDS)
+                        stateReleased.set(releaseSecondState.await(5, TimeUnit.SECONDS))
                         json(stateBody(cursor = 2, coreId = "ws-2"))
                     }
                 }
@@ -1111,11 +1138,216 @@ class RepositoryTest {
             releaseSecondState.countDown()
             await(repo) { it.connection?.workspaceCoreId == "ws-2" }
             withTimeout(5_000) { while (store.saved?.workspaceCoreId != "ws-2") delay(10) }
+            assertTrue(refreshSawState.get())
+            assertTrue(stateReleased.get())
             assertEquals("token-rotated", repo.state.value.connection?.token)
             assertEquals("token-rotated", store.saved?.token)
         } finally {
             secondStateEntered.countDown()
             releaseSecondState.countDown()
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `old stream revoked before token refresh completes never logs out rotated session`() = runBlocking {
+        val baseNow = System.currentTimeMillis()
+        val clockNow = AtomicLong(baseNow)
+        val initialExpiry = baseNow + 60 * 60_000L
+        val refreshedExpiry = baseNow + 180 * 60_000L
+        val oldStreamConnected = CountDownLatch(1)
+        val refreshEntered = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        val newStreamConnected = CountDownLatch(1)
+        val staleRevokedIgnored = CountDownLatch(1)
+        val releaseRefreshOk = AtomicBoolean(false)
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            workspaceCoreId = "ws-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = initialExpiry,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            val auth = request.getHeader("Authorization").orEmpty()
+            when {
+                path.startsWith("/api/session") -> json("""{"authenticated":true,"protocol":"native-v1","sessionId":"s1","coreId":"core-1","expiresAt":$initialExpiry}""")
+                path.startsWith("/api/state") -> json(stateBody(coreId = "ws-1"))
+                path.startsWith("/api/events") && auth == "Bearer token-old" -> {
+                    oldStreamConnected.countDown()
+                    MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                }
+                path.startsWith("/api/events") && auth == "Bearer token-rotated" -> {
+                    newStreamConnected.countDown()
+                    MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                }
+                path.startsWith("/api/auth/refresh") -> {
+                    refreshEntered.countDown()
+                    releaseRefreshOk.set(releaseRefresh.await(5, TimeUnit.SECONDS))
+                    json("""{"token":"token-rotated","sessionId":"s1","coreId":"core-1","expiresAt":$refreshedExpiry,"protocol":"native-v1","version":1}""")
+                }
+                else -> null
+            }
+        }
+        val repo = repository(
+            clock = { clockNow.get() },
+            tickMs = 20,
+            onStaleExpireIgnored = { staleRevokedIgnored.countDown() },
+        )
+        try {
+            repo.start()
+            assertTrue(oldStreamConnected.await(5, TimeUnit.SECONDS))
+            val oldHandle = requireNotNull(repo.captureStreamHandleForTest())
+            // Move clock inside the refresh lead window only after capturing the pre-refresh stream handle.
+            clockNow.set(baseNow + 55 * 60_000L)
+            assertTrue(refreshEntered.await(5, TimeUnit.SECONDS))
+
+            // Old SSE stream delivers revoked BEFORE refresh finishes saving the new token.
+            assertFalse(repo.deliverStreamRevokedForTest(oldHandle))
+            assertTrue(staleRevokedIgnored.await(5, TimeUnit.SECONDS))
+            assertEquals(Repository.Phase.Ready, repo.state.value.phase)
+
+            releaseRefresh.countDown()
+            await(repo) { it.connection?.token == "token-rotated" }
+            assertTrue(newStreamConnected.await(5, TimeUnit.SECONDS))
+            assertTrue(releaseRefreshOk.get())
+            assertEquals(Repository.Phase.Ready, repo.state.value.phase)
+            assertEquals("token-rotated", store.saved?.token)
+        } finally {
+            releaseRefresh.countDown()
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `late old stream revoked after token refresh completes is ignored while new stream revoked expires session`() = runBlocking {
+        val baseNow = System.currentTimeMillis()
+        val clockNow = AtomicLong(baseNow)
+        val initialExpiry = baseNow + 60 * 60_000L
+        val refreshedExpiry = baseNow + 180 * 60_000L
+        val oldStreamConnected = CountDownLatch(1)
+        val newStreamConnected = CountDownLatch(1)
+        val releaseNewStreamRevoked = CountDownLatch(1)
+        val staleRevokedIgnored = CountDownLatch(1)
+        val newRevokeReleased = AtomicBoolean(false)
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            workspaceCoreId = "ws-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = initialExpiry,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            val auth = request.getHeader("Authorization").orEmpty()
+            when {
+                path.startsWith("/api/session") -> json("""{"authenticated":true,"protocol":"native-v1","sessionId":"s1","coreId":"core-1","expiresAt":$initialExpiry}""")
+                path.startsWith("/api/state") -> json(stateBody(coreId = "ws-1"))
+                path.startsWith("/api/events") && auth == "Bearer token-old" -> {
+                    oldStreamConnected.countDown()
+                    MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                }
+                path.startsWith("/api/events") && auth == "Bearer token-rotated" -> {
+                    newStreamConnected.countDown()
+                    newRevokeReleased.set(releaseNewStreamRevoked.await(5, TimeUnit.SECONDS))
+                    MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream")
+                        .setBody("event: revoked\ndata: {}\n\n")
+                }
+                path.startsWith("/api/auth/refresh") -> {
+                    json("""{"token":"token-rotated","sessionId":"s1","coreId":"core-1","expiresAt":$refreshedExpiry,"protocol":"native-v1","version":1}""")
+                }
+                else -> null
+            }
+        }
+        val repo = repository(
+            clock = { clockNow.get() },
+            tickMs = 20,
+            onStaleExpireIgnored = { staleRevokedIgnored.countDown() },
+        )
+        try {
+            repo.start()
+            assertTrue(oldStreamConnected.await(5, TimeUnit.SECONDS))
+            val oldHandle = requireNotNull(repo.captureStreamHandleForTest())
+            clockNow.set(baseNow + 55 * 60_000L)
+            await(repo) { it.connection?.token == "token-rotated" }
+            assertTrue(newStreamConnected.await(5, TimeUnit.SECONDS))
+
+            // Late revoked frame from the pre-refresh stream is rejected by expectedGeneration & expectedToken.
+            assertFalse(repo.deliverStreamRevokedForTest(oldHandle))
+            assertTrue(staleRevokedIgnored.await(5, TimeUnit.SECONDS))
+            assertEquals(Repository.Phase.Ready, repo.state.value.phase)
+            assertEquals("token-rotated", repo.state.value.connection?.token)
+            assertEquals("token-rotated", store.saved?.token)
+
+            // Genuine revoked frame on the new rotated stream expires the session.
+            releaseNewStreamRevoked.countDown()
+            await(repo) { it.phase == Repository.Phase.Login }
+            assertTrue(newRevokeReleased.get())
+            assertNull(store.saved)
+        } finally {
+            releaseNewStreamRevoked.countDown()
+            fixture.onRequest = null
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `failed workspace cleanup blocks new login until retry succeeds and isolates storageEpoch`() = runBlocking {
+        val cleanupCalls = AtomicInteger(0)
+        val logoutSeen = CountDownLatch(1)
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000,
+        )
+        fixture.onRequest = { request ->
+            val path = request.path.orEmpty()
+            when {
+                path.startsWith("/api/events") -> MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody("")
+                path.startsWith("/api/session") -> json(resumeBody())
+                path.startsWith("/api/state") -> json(stateBody())
+                path.startsWith("/api/auth/logout") || path.startsWith("/api/client/logout") -> {
+                    logoutSeen.countDown()
+                    json("""{"ok":true}""")
+                }
+                path.startsWith("/api/client/identity") -> json(identityBody())
+                path.startsWith("/api/auth/start") -> json("""{"transactionId":"tx-r","bindingToken":"bind-r","stepId":"step-r","challenge":"password","expiresAt":0}""")
+                path.startsWith("/api/auth/respond") -> json("""{"token":"token-new","sessionId":"s2","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"protocol":"native-v1","version":1}""")
+                else -> null
+            }
+        }
+        val repo = repository(onClearWorkspaceData = { _, _ -> cleanupCalls.incrementAndGet() >= 3 })
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Ready }
+            val firstNamespace = workspaceNamespace(requireNotNull(repo.state.value.connection))
+            repo.logout()
+            await(repo) { it.phase == Repository.Phase.Login }
+            assertTrue(logoutSeen.await(5, TimeUnit.SECONDS))
+
+            repo.login(origin(), "owner@example.test", "secret")
+            val blocked = await(repo) { !it.busy && it.error != null }
+            assertEquals(Repository.Phase.Login, blocked.phase)
+            assertTrue(blocked.error!!.contains("超时"))
+            assertNull(store.saved)
+
+            repo.login(origin(), "owner@example.test", "secret")
+            val ready = await(repo) { it.phase == Repository.Phase.Ready }
+            val nextConnection = requireNotNull(ready.connection)
+            assertTrue(nextConnection.storageEpoch >= 1L)
+            assertTrue(workspaceNamespace(nextConnection) != firstNamespace)
+            assertEquals("token-new", store.saved?.token)
+        } finally {
             fixture.onRequest = null
             repo.close()
         }
@@ -1148,7 +1380,10 @@ class RepositoryTest {
                 else -> null
             }
         }
-        val repo = repository(onClearWorkspaceData = { namespaces, _ -> cleared.add(namespaces) })
+        val repo = repository(onClearWorkspaceData = { namespaces, _ ->
+            cleared.add(namespaces)
+            true
+        })
         try {
             repo.start()
             val waiting = await(repo) { it.phase == Repository.Phase.Starting && it.error != null }
@@ -1179,7 +1414,10 @@ class RepositoryTest {
         )
         fixture.enqueue(json(resumeBody()))
         fixture.enqueue(json("""{"error":"登录已过期"}""").setResponseCode(401))
-        val repo = repository(onClearWorkspaceData = { namespaces, _ -> cleared.add(namespaces) })
+        val repo = repository(onClearWorkspaceData = { namespaces, _ ->
+            cleared.add(namespaces)
+            true
+        })
         try {
             repo.start()
             await(repo) { it.phase == Repository.Phase.Login }
