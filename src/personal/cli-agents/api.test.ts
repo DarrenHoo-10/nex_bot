@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as previewEncoder from "./image-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, readLocalCache, sentPreview } from "../local-content-cache";
 import { CLI_ERROR_TEXT, CLI_TRANSLATION_POLICY_VERSION } from "../../../shared/cli-agents";
-import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchItems, fetchTranslationPolicy, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
+import { CliApiError, cliErrorText, cliRequestTimeoutMs, continueSession, fetchBranches, fetchItems, fetchTranslationPolicy, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, translateReply, uploadAttachment } from "./api";
 
 const reply = (status: number, body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
 
@@ -234,5 +234,92 @@ describe("search, launch options and attachments", () => {
     reply(400, { error: "电脑端版本过旧，升级后可用", code: "invalid" });
     const outdated = await uploadAttachment(key, new File(["x"], "a.txt")).catch((cause: unknown) => cause);
     expect(cliErrorText(outdated)).toBe("电脑端版本过旧，升级后可用");
+  });
+});
+
+describe("request timeouts", () => {
+  const key = "dev:claude:abc";
+
+  it("assigns route-appropriate timeout ceilings matching Core op budgets", () => {
+    expect(cliRequestTimeoutMs("/send")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/regenerate")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/steer-waiting")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/queue/steer")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/start")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/translate")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/continue")).toBe(45_000);
+    expect(cliRequestTimeoutMs("/interrupt")).toBe(25_000);
+    expect(cliRequestTimeoutMs("/attach?key=a&name=b")).toBe(120_000);
+    expect(cliRequestTimeoutMs("/images?key=a&name=b")).toBe(120_000);
+    expect(cliRequestTimeoutMs("/queue?key=a")).toBe(15_000);
+    expect(cliRequestTimeoutMs("/notes")).toBe(30_000);
+  });
+
+  it("aborts a hung send request with HTTP 408 instead of locking the composer forever", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      })));
+      const pending = sendMessage(key, "hi", { delivery: "queue", clientMessageId: "c1", requestId: "r1" });
+      const settled = pending.catch((cause: unknown) => cause);
+      await vi.advanceTimersByTimeAsync(90_000);
+      const error = await settled;
+      expect(error).toBeInstanceOf(CliApiError);
+      expect(error).toMatchObject({ status: 408 });
+      expect(cliErrorText(error)).toBe("服务响应超时，请稍后重试");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("also aborts when headers arrive but the response body stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => ({
+        ok: true,
+        status: 200,
+        text: () => new Promise<string>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        }),
+      }) as unknown as Response));
+      const pending = startSession("dev", "claude", "/w");
+      const settled = pending.catch((cause: unknown) => cause);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const error = await settled;
+      expect(error).toBeInstanceOf(CliApiError);
+      expect(error).toMatchObject({ status: 408 });
+      expect(cliErrorText(error)).toBe("服务响应超时，请稍后重试");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves caller AbortError on POST requests while still bounding stalled translations", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new DOMException("aborted", "AbortError"));
+          return;
+        }
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      })));
+      const caller = new AbortController();
+      const cancelled = translateReply(key, "item-1", "Hello world", caller.signal, { manual: true }).catch((cause: unknown) => cause);
+      caller.abort();
+      const abortErr = await cancelled;
+      expect(abortErr).not.toBeInstanceOf(CliApiError);
+      expect((abortErr as Error).name).toBe("AbortError");
+
+      const slowCaller = new AbortController();
+      const timedOut = translateReply(key, "item-2", "Hello world", slowCaller.signal, { manual: true }).catch((cause: unknown) => cause);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const timeoutErr = await timedOut;
+      expect(timeoutErr).toBeInstanceOf(CliApiError);
+      expect(timeoutErr).toMatchObject({ status: 408 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

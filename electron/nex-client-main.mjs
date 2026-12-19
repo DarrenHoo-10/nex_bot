@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { remoteClipboardWriteAllowed, trustedMicrophoneAllowed } from "./app-permissions.mjs";
 import { ClientDevice } from "./nex-client-device.mjs";
-import { installLocalUi } from "./nex-client-ui.mjs";
+import { forwardSessionRequest, installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
 import { localFileTarget, localMediaResponse, localMediaTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
@@ -386,7 +386,7 @@ else {
     };
     const installedLocalUi = installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin, handleLocalMedia);
     if (!installedLocalUi) {
-      const protocolHandler = (req) => handleLocalMedia(req) ?? window.webContents.session.fetch(req, { bypassCustomProtocolHandlers: true });
+      const protocolHandler = (req) => handleLocalMedia(req) ?? forwardSessionRequest(window.webContents.session, req, () => origin);
       window.webContents.session.protocol.handle("https", protocolHandler);
       window.webContents.session.protocol.handle("http", protocolHandler);
     }

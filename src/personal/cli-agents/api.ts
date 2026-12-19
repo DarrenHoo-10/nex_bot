@@ -116,23 +116,74 @@ export function cliErrorText(error: unknown, fallback = "操作失败"): string 
   return userErrorText(error, fallback);
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * Client-side timeout ceiling per route (aligned with Apple `CliAgentsClient` and
+ * above Core's `CLI_OP_TIMEOUT_MS` + grace so healthy device timeouts return Core's
+ * own error while stalled proxy/Electron requests never lock the composer forever).
+ */
+export function cliRequestTimeoutMs(path: string): number {
+  const route = path.split("?", 1)[0];
+  if (route === "/attach" || route === "/images") return 120_000;
+  if (route === "/send" || route === "/regenerate" || route === "/steer-waiting" || route === "/queue/steer") return 90_000;
+  if (route === "/start" || route === "/sessions/materialize-handoff" || route === "/translate") return 60_000;
+  if (route === "/continue" || route === "/file" || route === "/file/site") return 45_000;
+  if (route === "/interrupt" || route === "/answer") return 25_000;
+  if (route === "/queue") return 15_000;
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
+
 /** `body` is sent as JSON, except a Blob, which goes as it is (an attachment). */
-async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
-  let response: Response;
-  try {
-    const init: RequestInit | undefined = body === undefined
-      ? undefined
-      : body instanceof Blob
-        ? { method, headers: { "Content-Type": body.type || "application/octet-stream" }, body }
-        : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-    response = await fetch(`/api/cli-agents${path}`, signal ? { ...init, signal } : init);
-  } catch (error) {
-    // an aborted search is the caller's own doing, not a connection failure
-    if (signal?.aborted) throw error;
-    throw new CliApiError(httpErrorText(0));
+async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal, timeoutMs = cliRequestTimeoutMs(path)): Promise<T> {
+  // Keep caller-owned GET signals untouched (callers abort on navigation/typing);
+  // bound every mutating request and every request without a caller signal.
+  const applyTimeout = timeoutMs > 0 && !(signal && method === "GET");
+  let controller: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  let onCallerAbort: (() => void) | undefined;
+  if (applyTimeout) {
+    controller = new AbortController();
+    if (signal) {
+      if (signal.aborted) controller.abort(signal.reason);
+      else {
+        onCallerAbort = () => controller?.abort(signal.reason);
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    if (!controller.signal.aborted) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller?.abort();
+      }, timeoutMs);
+    }
   }
-  // empty, or a proxy's HTML page while Core restarts
-  const data: unknown = await readJson(response);
+  const requestSignal = controller ? controller.signal : signal;
+  let response: Response;
+  let data: unknown;
+  try {
+    try {
+      const init: RequestInit | undefined = body === undefined
+        ? (requestSignal ? { signal: requestSignal } : undefined)
+        : body instanceof Blob
+          ? { method, headers: { "Content-Type": body.type || "application/octet-stream" }, body, ...(requestSignal ? { signal: requestSignal } : {}) }
+          : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...(requestSignal ? { signal: requestSignal } : {}) };
+      response = await fetch(`/api/cli-agents${path}`, init);
+    } catch (error) {
+      if (timedOut) throw new CliApiError(httpErrorText(408), undefined, 408);
+      // an aborted search is the caller's own doing, not a connection failure
+      if (signal?.aborted) throw error;
+      throw new CliApiError(httpErrorText(0));
+    }
+    // empty, or a proxy's HTML page while Core restarts
+    data = await readJson(response);
+    if (timedOut) throw new CliApiError(httpErrorText(408), undefined, 408);
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError");
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onCallerAbort) signal.removeEventListener("abort", onCallerAbort);
+  }
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
     if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
