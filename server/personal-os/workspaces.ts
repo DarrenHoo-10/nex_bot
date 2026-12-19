@@ -95,7 +95,7 @@ export async function createWorkspaceService(options: AppOptions) {
   type DeletionState = "prepared" | "unknown" | "confirmed";
   type Intent = { key: string; state: DeletionState; subject?: string; at: number; objects?: string[]; inspectFailed?: boolean; feishuCleaned?: boolean };
   type ParsedIntent = { kind: "missing" } | { kind: "corrupt"; reason: string } | { kind: "valid"; intent: Intent };
-  const OBJECT_TABLES = ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects", "pending_attachment_deletions"] as const;
+  const OBJECT_TABLES = ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects", "pending_attachment_deletions", "pending_attachment_uploads"] as const;
   const isMissingTableError = (error: unknown) => error instanceof Error && /no such table/i.test(error.message);
   const intentFile = (key: string) => path.join(trash, key + ".json");
   /** Atomic write via temp file + rename so crashes never produce truncated JSON intent files. */
@@ -194,20 +194,25 @@ export async function createWorkspaceService(options: AppOptions) {
       if (entry === key || (entry.startsWith(key + ".") && entry !== key + ".json" && !entry.startsWith(key + ".json.tmp."))) {
         const full = path.join(trash, entry);
         try {
-          if (lstatSync(full).isDirectory()) dirs.push(full);
+          lstatSync(full);
+          dirs.push(full);
         } catch { /* ignore disappearing entry */ }
       }
     }
     return dirs;
   }
   function readSubjectFromClosedDb(key: string, workspaceDir: string): { subject?: string; failed: boolean; reason?: string } {
-    if (!existsSync(workspaceDir)) return { failed: false };
     const dbPath = path.join(workspaceDir, "core.db");
     if (!existsSync(dbPath)) return { failed: true, reason: "missing_core_db" };
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
+      const providerRow = db.prepare("SELECT base_url FROM identity_provider WHERE id=1").get() as { base_url?: unknown } | undefined;
+      if (!providerRow || typeof providerRow.base_url !== "string" || providerRow.base_url !== issuer) {
+        return { failed: true, reason: "provider_issuer_mismatch" };
+      }
       const rows = db.prepare("SELECT DISTINCT issuer, subject FROM external_identities").all() as Array<{ issuer?: unknown; subject?: unknown }>;
+      if (rows.length === 0) return { failed: true, reason: "empty_external_identities" };
       const pairs = new Set<string>();
       let matchedSubject: string | undefined;
       for (const row of rows) {
@@ -220,25 +225,21 @@ export async function createWorkspaceService(options: AppOptions) {
         }
         matchedSubject = rowSubject;
       }
-      if (pairs.size > 1) return { failed: true, reason: "ambiguous_identities" };
-      try {
-        const providerRow = db.prepare("SELECT base_url FROM identity_provider WHERE id=1").get() as { base_url?: unknown } | undefined;
-        if (providerRow && typeof providerRow.base_url === "string" && providerRow.base_url && providerRow.base_url !== issuer) {
-          return { failed: true, reason: "provider_issuer_mismatch" };
-        }
-      } catch (error) {
-        if (!isMissingTableError(error)) return { failed: true, reason: "provider_read_error" };
-      }
-      return { ...(matchedSubject ? { subject: matchedSubject } : {}), failed: false };
+      if (pairs.size !== 1 || !matchedSubject) return { failed: true, reason: "ambiguous_identities" };
+      return { subject: matchedSubject, failed: false };
     } catch (error) {
-      if (isMissingTableError(error)) return { failed: false };
-      return { failed: true, reason: "db_read_error" };
+      return { failed: true, reason: isMissingTableError(error) ? "missing_identity_table" : "db_read_error" };
     } finally {
       try { db?.close(); } catch { /* ignore */ }
     }
   }
-  function resolveVerifiedSubjectFromStore(key: string, store: App["store"], fallback?: string): { subject?: string; failed: boolean; reason?: string } {
+  function resolveVerifiedSubjectFromStore(key: string, store: App["store"], expectedSubject?: string): { subject?: string; failed: boolean; reason?: string } {
+    const providerRow = store.get("SELECT base_url FROM identity_provider WHERE id=1") as { base_url?: unknown } | undefined;
+    if (!providerRow || typeof providerRow.base_url !== "string" || providerRow.base_url !== issuer) {
+      return { failed: true, reason: "provider_issuer_mismatch" };
+    }
     const rows = store.all("SELECT DISTINCT issuer, subject FROM external_identities");
+    if (rows.length === 0) return { failed: true, reason: "empty_external_identities" };
     const pairs = new Set<string>();
     let matchedSubject: string | undefined;
     for (const row of rows) {
@@ -251,16 +252,9 @@ export async function createWorkspaceService(options: AppOptions) {
       }
       matchedSubject = rowSubject;
     }
-    if (pairs.size > 1) return { failed: true, reason: "ambiguous_identities" };
-    if (matchedSubject) {
-      if (fallback && fallback !== matchedSubject) return { failed: true, reason: "store_intent_subject_mismatch" };
-      return { subject: matchedSubject, failed: false };
-    }
-    if (fallback) {
-      if (!verifyWorkspaceSubject(key, issuer, fallback)) return { failed: true, reason: "fallback_subject_mismatch" };
-      return { subject: fallback, failed: false };
-    }
-    return { failed: true, reason: "subject_not_found" };
+    if (pairs.size !== 1 || !matchedSubject) return { failed: true, reason: "ambiguous_identities" };
+    if (expectedSubject !== undefined && expectedSubject !== matchedSubject) return { failed: true, reason: "store_intent_subject_mismatch" };
+    return { subject: matchedSubject, failed: false };
   }
   function resolveVerifiedSubjectFromClosedDirs(key: string, candidateSubject: string | undefined): { subject?: string; failed: boolean; reason?: string } {
     if (candidateSubject !== undefined && !verifyWorkspaceSubject(key, issuer, candidateSubject)) {
@@ -268,25 +262,30 @@ export async function createWorkspaceService(options: AppOptions) {
     }
     const dirs = findClosedWorkspaceDirs(key);
     if (dirs.length === 0) {
+      // Only when every live and trash workspace directory is already gone may a verified intent subject finish tail cleanup.
       if (candidateSubject !== undefined) return { subject: candidateSubject, failed: false };
       return { failed: true, reason: "no_workspace_dir" };
     }
-    const discovered = new Set<string>();
+    // Whenever any workspace directory exists on disk, EVERY existing directory must independently yield a unique
+    // (issuer, subject) matching both `key` and any `candidateSubject` stored in the intent.
+    let verifiedSubject: string | undefined;
     for (const dir of dirs) {
       const lookup = readSubjectFromClosedDb(key, dir);
-      if (lookup.failed) return { failed: true, reason: lookup.reason };
-      if (lookup.subject) discovered.add(lookup.subject);
+      if (lookup.failed || !lookup.subject) {
+        return { failed: true, reason: lookup.reason ?? "unverified_workspace_dir" };
+      }
+      if (candidateSubject !== undefined && lookup.subject !== candidateSubject) {
+        return { failed: true, reason: "db_intent_subject_mismatch" };
+      }
+      if (verifiedSubject !== undefined && verifiedSubject !== lookup.subject) {
+        return { failed: true, reason: "ambiguous_dirs" };
+      }
+      verifiedSubject = lookup.subject;
     }
-    if (discovered.size > 1) return { failed: true, reason: "ambiguous_dirs" };
-    const [dbSubject] = discovered;
-    if (candidateSubject !== undefined) {
-      if (dbSubject && dbSubject !== candidateSubject) return { failed: true, reason: "db_intent_subject_mismatch" };
-      return { subject: candidateSubject, failed: false };
+    if (!verifiedSubject || !verifyWorkspaceSubject(key, issuer, verifiedSubject)) {
+      return { failed: true, reason: "subject_key_mismatch" };
     }
-    if (!dbSubject || !verifyWorkspaceSubject(key, issuer, dbSubject)) {
-      return { failed: true, reason: dbSubject ? "subject_key_mismatch" : "subject_not_found" };
-    }
-    return { subject: dbSubject, failed: false };
+    return { subject: verifiedSubject, failed: false };
   }
   function detachWorkspace(key: string, app: App) {
     workspaces.delete(key);
@@ -347,7 +346,8 @@ export async function createWorkspaceService(options: AppOptions) {
         if (retiredKeys.has(key)) throw new IdentityError(410, "该账号正在注销，请稍后重试");
         if (quarantined.has(key)) throw new IdentityError(409, "该账号注销状态待确认，暂不可操作");
         if (deleting.has(key)) throw new IdentityError(409, "该账号正在注销，请勿重复操作");
-        if (!verifyWorkspaceSubject(key, issuer, deletingSubject)) {
+        const storeCheck = resolveVerifiedSubjectFromStore(key, app.store, deletingSubject);
+        if (storeCheck.failed || !storeCheck.subject) {
           throw new IdentityError(409, "工作区身份校验不一致，已阻止注销操作");
         }
         deleting.add(key);
@@ -416,17 +416,14 @@ export async function createWorkspaceService(options: AppOptions) {
         try {
           const prev = parseIntent(key);
           const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
-          const verifiedSubject = verifyWorkspaceSubject(key, issuer, deletingSubject)
-            ? deletingSubject
-            : verifyWorkspaceSubject(key, issuer, prevIntent?.subject)
-              ? prevIntent!.subject
-              : undefined;
-          if (!verifiedSubject) {
+          const resolved = resolveVerifiedSubjectFromStore(key, app.store, deletingSubject || prevIntent?.subject);
+          if (resolved.failed || !resolved.subject || (prevIntent?.subject && prevIntent.subject !== resolved.subject)) {
             quarantined.add(key);
-            console.error("Subject verification failed after upstream 202; quarantining workspace without tombstoning", key, deletingSubject);
+            console.error("Subject verification failed after upstream 202; quarantining workspace without tombstoning", key, deletingSubject, resolved.reason);
             writeIntent({ key, state: "confirmed", at: prevIntent?.at ?? Date.now(), ...(prevIntent?.objects ? { objects: prevIntent.objects } : {}), inspectFailed: true });
             return;
           }
+          const verifiedSubject = resolved.subject;
           markDeletedSubject(key, verifiedSubject);
           const harvested = collectObjectsFromStore(app.store);
           const objects = mergeObjects(prevIntent?.objects, harvested.keys);

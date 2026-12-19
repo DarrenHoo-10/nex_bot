@@ -166,6 +166,12 @@ export class AssistantLifecycle {
         const page=s.all("SELECT id FROM chat_attachments WHERE bot_id=? LIMIT 64",bot);
         for(const row of page){
           s.run("INSERT OR IGNORE INTO bot_lifecycle_objects SELECT ?,object_key FROM attachment_objects WHERE attachment_id=?",request,row.id);
+          try {
+            s.run("INSERT OR IGNORE INTO bot_lifecycle_objects SELECT ?,object_key FROM pending_attachment_uploads WHERE attachment_id=?",request,row.id);
+            s.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=?",row.id);
+          } catch (error) {
+            if (!(error instanceof Error && /no such table/i.test(error.message))) throw error;
+          }
           s.run("DELETE FROM chat_attachments WHERE id=?",row.id);
         }
         if(page.length<64)next("messages");

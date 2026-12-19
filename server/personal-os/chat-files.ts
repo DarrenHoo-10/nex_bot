@@ -35,11 +35,34 @@ export function withoutAttachmentReference(content: string, fileId: string): str
 export class ChatFiles {
   private draining: Promise<void> | undefined;
   private drainAgain = false;
+  private readonly inFlightUploadKeys = new Set<string>();
   constructor(readonly store: CoreStore) {
     store.db.exec("CREATE TABLE IF NOT EXISTS pending_attachment_deletions(object_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0) STRICT;");
+    store.db.exec("CREATE TABLE IF NOT EXISTS pending_attachment_uploads(attachment_id TEXT NOT NULL, object_key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(attachment_id, object_key)) STRICT;");
     const columns = new Set(store.all("PRAGMA table_info(pending_attachment_deletions)").map((row) => String(row.name)));
     if (!columns.has("attempts")) store.db.exec("ALTER TABLE pending_attachment_deletions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;");
     if (!columns.has("next_retry_at")) store.db.exec("ALTER TABLE pending_attachment_deletions ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0;");
+  }
+  /** Moves any committed or pending-upload OSS keys for an attachment into pending_attachment_deletions inside the caller's transaction. */
+  enqueueAttachmentDeletionInTx(fileId: string, at = now()): string[] {
+    const keys = new Set<string>();
+    const committed = this.store.get("SELECT object_key FROM attachment_objects WHERE attachment_id=?", fileId);
+    if (typeof committed?.object_key === "string" && committed.object_key) keys.add(committed.object_key);
+    for (const row of this.store.all("SELECT object_key FROM pending_attachment_uploads WHERE attachment_id=?", fileId)) {
+      if (typeof row.object_key === "string" && row.object_key) {
+        const referencedElsewhere = this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=? AND attachment_id<>?", row.object_key, fileId);
+        if (!referencedElsewhere) keys.add(row.object_key);
+      }
+    }
+    for (const key of keys) {
+      this.store.run(
+        "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+        key,
+        at,
+      );
+    }
+    this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=?", fileId);
+    return [...keys];
   }
   upload(data: Record<string, unknown>, sessionId: string) {
     const raw = typeof data.data === "string" ? data.data.trim() : "";
@@ -70,10 +93,7 @@ export class ChatFiles {
         .filter((fileId) => !this.store.attachmentJobs.has(fileId));
       const at = now();
       for (const fileId of candidates) {
-        const obj = this.store.get("SELECT object_key FROM attachment_objects WHERE attachment_id=?", fileId);
-        if (typeof obj?.object_key === "string" && obj.object_key) {
-          this.store.run("INSERT OR IGNORE INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0)", obj.object_key, at);
-        }
+        this.enqueueAttachmentDeletionInTx(fileId, at);
         this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
       }
     });
@@ -103,6 +123,8 @@ export class ChatFiles {
             const row = rows[cursor++];
             if (!row) return;
             const key = String(row.object_key);
+            // Never delete an object key that currently has an in-flight upload/retry.
+            if (this.inFlightUploadKeys.has(key)) continue;
             // If an outer transaction rolled back or re-attached this object, keep OSS intact and drop the queue entry.
             if (this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=?", key)) {
               this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key);
@@ -215,55 +237,71 @@ export class ChatFiles {
       if (!row || !row.ciphertext) return;
       const ciphertext = String(row.ciphertext);
       let key = this.objectKey(fileId);
-      let digest: string;
-      let uploadAttempted = false;
+      let orphanQueued = false;
+      let uploadError: unknown;
+      let failed = false;
+      // Record the pending upload intent BEFORE calling objects.put so even a digest failure followed by
+      // later prune/delete/logout can never orphan the uploaded OSS object.
+      this.inFlightUploadKeys.add(key);
+      this.store.run(
+        "INSERT OR REPLACE INTO pending_attachment_uploads(attachment_id, object_key, created_at) VALUES(?, ?, ?)",
+        fileId,
+        key,
+        now(),
+      );
       try {
-        uploadAttempted = true;
-        const written = await this.writeObject(fileId, ciphertext);
-        key = written.key;
-        digest = written.digest;
-      } catch (error) {
-        if (uploadAttempted) {
-          // If objects.put succeeded (or may have succeeded) before digest verification failed and the attachment row
-          // was concurrently removed/changed without an attachment_objects reference, queue the OSS key for cleanup.
-          let orphanQueued = false;
+        let digest: string;
+        try {
+          const written = await this.writeObject(fileId, ciphertext);
+          key = written.key;
+          digest = written.digest;
+        } catch (error) {
+          failed = true;
+          uploadError = error;
+          // If the attachment row was already deleted (or superseded without an attachment_objects ref),
+          // transfer the pending upload record into pending_attachment_deletions immediately.
+          // If the original row is still intact, keep pending_attachment_uploads so later retries or deletion handle it.
           try {
             this.store.transaction(() => {
               const current = this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId);
               const referenced = this.store.get('SELECT 1 FROM attachment_objects WHERE object_key=?', key);
-              if (!referenced && current?.ciphertext !== ciphertext) {
+              if (!current || (!referenced && current.ciphertext !== ciphertext)) {
                 this.store.run(
                   "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
                   key,
                   now(),
                 );
+                this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=? AND object_key=?", fileId, key);
                 orphanQueued = true;
               }
             });
           } catch { /* store closing or read failure */ }
-          if (orphanQueued) {
-            void this.drainPendingDeletions();
-          }
-        }
-        throw error;
-      }
-      let orphanQueued = false;
-      this.store.transaction(() => {
-        if (this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId)?.ciphertext !== ciphertext) {
-          // Row was deleted or superseded while uploading; queue the uploaded OSS key for deletion (rechecked against attachment_objects before deleting).
-          this.store.run(
-            "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
-            key,
-            now(),
-          );
-          orphanQueued = true;
           return;
         }
-        this.store.run('INSERT INTO attachment_objects VALUES(?,?,?) ON CONFLICT(attachment_id) DO UPDATE SET object_key=excluded.object_key,ciphertext_hash=excluded.ciphertext_hash', fileId, key, digest);
-        this.store.run("UPDATE chat_attachments SET ciphertext='' WHERE id=?", fileId);
-      });
+        this.store.transaction(() => {
+          if (this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId)?.ciphertext !== ciphertext) {
+            // Row was deleted or superseded while uploading; move to pending_attachment_deletions (rechecked before delete).
+            this.store.run(
+              "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+              key,
+              now(),
+            );
+            this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=? AND object_key=?", fileId, key);
+            orphanQueued = true;
+            return;
+          }
+          this.store.run('INSERT INTO attachment_objects VALUES(?,?,?) ON CONFLICT(attachment_id) DO UPDATE SET object_key=excluded.object_key,ciphertext_hash=excluded.ciphertext_hash', fileId, key, digest);
+          this.store.run("UPDATE chat_attachments SET ciphertext='' WHERE id=?", fileId);
+          this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=? AND object_key=?", fileId, key);
+        });
+      } finally {
+        this.inFlightUploadKeys.delete(key);
+      }
       if (orphanQueued) {
         void this.drainPendingDeletions();
+      }
+      if (failed) {
+        throw uploadError;
       }
     })();
     this.store.attachmentJobs.set(fileId, job);
@@ -304,19 +342,15 @@ export class ChatFiles {
     if (task && !TERMINAL_TASK_STATUSES.has(String(task.status))) throw new Error("正在处理，稍后再删除");
     const remaining = withoutAttachmentReference(String(message.content), fileId);
     const todoLinked = "EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)";
-    let objectKeys: string[] = [];
+    const objectKeys: string[] = [];
     this.store.transaction(() => {
-      objectKeys = this.store.all(
-        `SELECT o.object_key FROM chat_attachments a JOIN attachment_objects o ON o.attachment_id=a.id WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"} AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=a.id AND td.deleted_at IS NULL)`,
+      const targetIds = this.store.all(
+        `SELECT a.id FROM chat_attachments a WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"} AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=a.id AND td.deleted_at IS NULL)`,
         ...(remaining ? [botId, fileId] : [botId, messageId]),
-      ).map((row) => row.object_key).filter((key): key is string => typeof key === "string");
+      ).map((row) => String(row.id));
       const at = now();
-      for (const key of objectKeys) {
-        this.store.run(
-          "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
-          key,
-          at,
-        );
+      for (const targetId of targetIds) {
+        objectKeys.push(...this.enqueueAttachmentDeletionInTx(targetId, at));
       }
       if (remaining) {
         this.store.run("UPDATE agent_messages SET content=? WHERE id=? AND bot_id=?", remaining, messageId, botId);

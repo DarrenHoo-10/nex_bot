@@ -1636,9 +1636,13 @@ export class FeishuModule {
     const routedContent = quotedText ? formatQuotedInput(quotedText, userContent) : userContent;
     const clientId = `feishu:${hash(appId + ":" + chatId + ":" + messageId)}`;
     const chatName = typeof group?.name === "string" && group.name ? group.name : undefined;
+    let discardedAttachmentKeys = 0;
     this.store.transaction(() => {
       if (!this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId)) {
-        for (const fileId of uploadedIds) this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+        for (const fileId of uploadedIds) {
+          discardedAttachmentKeys += this.files.enqueueAttachmentDeletionInTx(fileId).length;
+          this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+        }
         return;
       }
       const directJob = activeJob && this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", activeJob.id, receiver);
@@ -1691,6 +1695,7 @@ export class FeishuModule {
       }
       this.store.run("UPDATE personal_feishu_messages SET state='routed',task_id=?,conversation_id=?,root_id=?,parent_id=?,thread_id=?,inline=?,trigger_reason=?,error=NULL WHERE app_id=? AND chat_id=? AND message_id=?", taskId, conversationId, rootId, parentId ?? null, threadId ?? null, inline ? 1 : 0, triggerReason, appId, chatId, messageId);
     });
+    if (discardedAttachmentKeys > 0) void this.files.drainPendingDeletions();
     this.changed();
   }
 
