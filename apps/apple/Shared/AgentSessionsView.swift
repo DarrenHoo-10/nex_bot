@@ -2047,10 +2047,9 @@ struct AgentSessionList: View {
                 let hasWorkers = !(model.teamIndex.workerKeysByLead[target.key]?.isEmpty ?? true)
                 Text(hasWorkers ? "归档后会同步归档其协作工人会话，可在「已归档」中一起恢复。" : "归档后会同步隐藏电脑上的原生会话，可在「已归档」中恢复。")
             }
-            .alert("删除会话？", isPresented: Binding(get: { confirmingDelete != nil }, set: { if !$0 { confirmingDelete = nil } })) {
+            .alert("删除会话？", isPresented: Binding(get: { confirmingDelete != nil }, set: { if !$0 { confirmingDelete = nil } }), presenting: confirmingDelete) { target in
                 Button("取消", role: .cancel) { confirmingDelete = nil }
                 Button("删除", role: .destructive) {
-                    guard let target = confirmingDelete else { return }
                     confirmingDelete = nil
                     let title = model.displayTitle(for: target.session)
                     Task {
@@ -2059,8 +2058,8 @@ struct AgentSessionList: View {
                         catch { model.removalError = "删除「\(title)」：\(CliErrorText.text(for: error))" }
                     }
                 }
-            } message: {
-                Text("将永久删除「\(confirmingDelete.map { model.displayTitle(for: $0.session) } ?? "")」在电脑上的原生会话记录，无法恢复。")
+            } message: { target in
+                Text("将永久删除「\(model.displayTitle(for: target.session))」和它通过协作创建的子会话，无法恢复。其他分支和侧聊会保留。")
             }
             .alert("会话 ID", isPresented: Binding(get: { showingID != nil }, set: { if !$0 { showingID = nil } })) {
                 Button("复制 ID") {

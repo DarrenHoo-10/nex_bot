@@ -556,6 +556,106 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     return { f, dev, leadRef, leadKey } as const;
   }
 
+  it("deletes only this lead's historical and current workers, keeping forks, side chats and another team in the same folder", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    const start = async (ref: CliSessionRef) => {
+      const result = await dev.teamCall(ref, "start", { agent: "agy", title: "复查", body: "复查改动" });
+      expect(result.ok).toBe(true);
+      return dev.started.at(-1)!.ref as CliSessionRef;
+    };
+    const old = await start(leadRef);
+    expect((await dev.teamCall(old, "report", { outcome: "succeeded", body: "完成" })).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "done", { body: "完成" })).ok).toBe(true);
+    const current = await start(leadRef);
+    const otherRef: CliSessionRef = "agy:other";
+    dev.sessions(["other", "fork", "side"].map(nativeId => ({
+      engine: "agy", nativeId, configDir: "C:/cfg", cwd: "C:/repo", title: nativeId,
+      state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    })));
+    await until(() => f.app.cliHub.session(`${dev.id}:${otherRef}`), "other lead");
+    const unrelated = await start(otherRef);
+    const wb = f.app.cliWorkbench;
+    const lead = wb.find(leadKey)!;
+    for (const kind of ["fork", "side"] as const) {
+      const branch = wb.branch(String(lead.id), "keep-" + kind, { kind });
+      wb.bind(String(branch.id), `${dev.id}:agy:${kind}`);
+    }
+    const deletion = (version: number) => f.call("cli-agents/sessions/delete", { id: lead.id, expectedVersion: version });
+    const deletes = () => dev.msgs.filter(m => m.type === "cli.op" && m.op === "delete").map(m => m.args.ref);
+    expect((await deletion(Number(lead.version) + 1)).status).toBe(409);
+    expect(deletes()).toEqual([]);
+    const result = await deletion(Number(lead.version));
+    expect(result.status).toBe(200);
+    expect(deletes().at(-1)).toBe(leadRef);
+    expect(deletes().sort()).toEqual([leadRef, old, current].sort());
+    const removed = [leadRef, old, current].map(ref => `${dev.id}:${ref}`);
+    expect(result.data.deletedKeys.sort()).toEqual(removed.sort());
+    // An in-flight device scan can still announce the old rows. Include a
+    // surviving key so we know Core has consumed the delta before refreshing.
+    dev.sessions([leadRef, old, current, otherRef].map(ref => ({
+      engine: "agy", nativeId: ref.split(":")[1], configDir: "C:/cfg", cwd: "C:/repo",
+      title: "设备重新扫描", state: "idle", lastActivityAt: Date.now(),
+    })));
+    await until(() => f.app.cliHub.session(`${dev.id}:${otherRef}`)?.title === "设备重新扫描", "rescan");
+    const refreshed = (await f.get("cli-agents")).data;
+    expect(refreshed.sessions.map((s: { key: string }) => s.key).sort()).toEqual(
+      [otherRef, unrelated, "agy:fork", "agy:side"].map(ref => `${dev.id}:${ref}`).sort(),
+    );
+    for (const key of removed) {
+      expect(wb.find(key)).toBeUndefined();
+      expect(refreshed.deletedKeys).toContain(key);
+    }
+    expect(wb.find(`${dev.id}:agy:fork`)?.parent_id).toBeNull();
+    expect(wb.find(`${dev.id}:agy:side`)?.kind).toBe("main");
+    expect(f.app.cliTeams.listRuns(leadKey).map(r => r.status).sort()).toEqual(["cancelled", "finished"]);
+    expect(f.app.cliTeams.listRuns(`${dev.id}:${otherRef}`)[0]?.status).toBe("active");
+  });
+
+  it("keeps the lead available on worker deletion failure and accepts an already missing worker on retry", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    expect((await dev.teamCall(leadRef, "start", { agent: "claude", title: "排查", body: "检查" })).ok).toBe(true);
+    const worker = dev.started[0]!.ref;
+    const workerKey = `${dev.id}:${worker}`;
+    const original = dev.onOp;
+    let code = "busy";
+    dev.onOp = m => m.op === "delete" && m.args.ref === worker ? { ok: false, error: { code } } : original(m);
+    const remove = () => f.call("cli-agents/sessions/delete", { key: leadKey });
+    expect((await remove()).data.code).toBe("busy");
+    expect(f.app.cliWorkbench.find(leadKey)).toBeDefined();
+    expect(f.app.cliWorkbench.find(workerKey)).toBeDefined();
+    expect(dev.msgs.filter(m => m.op === "delete").map(m => m.args.ref)).toEqual([worker]);
+    code = "not_found";
+    expect((await remove()).status).toBe(200);
+    expect(f.app.cliHub.session(workerKey)).toBeNull();
+    expect(f.app.cliWorkbench.find(workerKey)).toBeUndefined();
+    expect(f.app.cliHub.session(leadKey)).toBeNull();
+  });
+
+  it("checks a busy lead before deleting anything and resolves workers across account handoff segments", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "分段", body: "继续" })).ok).toBe(true);
+    const workerRef = dev.started[0]!.ref;
+    const wb = f.app.cliWorkbench;
+    const changeLead = async (state: "running" | "idle") => {
+      dev.sessions([{ engine: "agy", nativeId: "new-lead", configDir: "C:/cfg", cwd: "C:/repo",
+        title: "切换账号", state, lastActivityAt: Date.now() }]);
+      await until(() => f.app.cliHub.session(`${dev.id}:agy:new-lead`)?.state === state, state);
+    };
+    await changeLead("running");
+    const nextKey = `${dev.id}:agy:new-lead`;
+    const leadId = String(wb.find(leadKey)!.id);
+    f.app.store.insert("cli_agent_workbench_segments", {
+      workbench_id: leadId, seq: 1, session_key: leadKey, created_at: Date.now(),
+    });
+    wb.bind(leadId, nextKey);
+    const remove = () => f.call("cli-agents/sessions/delete", { key: nextKey });
+    expect((await remove()).data.code).toBe("busy");
+    expect(dev.msgs.filter(m => m.op === "delete")).toHaveLength(0);
+    await changeLead("idle");
+    expect((await remove()).status).toBe(200);
+    expect(dev.msgs.filter(m => m.op === "delete").map(m => m.args.ref)).toEqual([workerRef, leadRef, "agy:new-lead"]);
+  });
+
   it.each(["escalate", "pause"])("keeps worker approvals out of user counts until %s, then only the user can decide", async (action) => {
     const { f, dev, leadRef } = await launchFixture();
     const start = await dev.teamCall(leadRef, "start", { agent: "claude", title: "检查", body: "核对结果" });

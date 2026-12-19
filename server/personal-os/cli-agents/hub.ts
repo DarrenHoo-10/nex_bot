@@ -284,6 +284,7 @@ export interface WorkbenchSink {
   autoSendingKeys(keys: readonly string[]): Set<string>;
   list?(): CliWorkbenchSessionView[];
   foldedSessionKeys?(): Set<string>;
+  deletedKeys?(): CliSessionKey[];
   hasOlderSegments?(key: string): boolean;
   initialNextBefore?(key: string, page: { items: readonly CliItem[]; more?: boolean; view?: "conversation" | "detail" }): string | undefined;
   decorateInitialPage?(key: string, page: { items: CliItem[]; more?: boolean; view?: "conversation" | "detail" }): { items: CliItem[]; more: boolean; nextBefore?: string } | null;
@@ -1122,8 +1123,15 @@ export class CliAgentHub {
       const existing = new Map<string, Row>();
       for (const row of this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId)) existing.set(String(row.key), row);
       const seen = new Set<string>();
+      let deleted: Set<CliSessionKey> | undefined;
       for (const wire of message.upserts) {
         const key = cliKey(deviceId, cliRef(wire.engine, wire.nativeId));
+        // A scan that began before deletion can finish after the device reply.
+        // Only consult tombstones when a previously absent key is announced.
+        if (!existing.has(key)) {
+          deleted ??= new Set(this.workbench?.deletedKeys?.());
+          if (deleted.has(key)) continue;
+        }
         seen.add(key);
         const unknown = wire.writerUnknown === true;
         const unknownChanged = unknown !== this.writerUnknown.has(key);

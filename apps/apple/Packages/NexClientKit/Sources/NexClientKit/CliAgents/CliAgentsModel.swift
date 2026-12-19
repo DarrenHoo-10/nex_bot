@@ -73,7 +73,7 @@ public final class CliAgentsModel {
     }
 
     @MainActor @Observable
-    private final class KeyedBox<Value: Equatable> {
+    fileprivate final class KeyedBox<Value: Equatable> {
         var value: Value
         init(_ value: Value) { self.value = value }
     }
@@ -2513,7 +2513,7 @@ public final class CliAgentsModel {
 
     public func archiveWorkbenchSession(_ session: CliSession, archived: Bool) async throws {
         if archived {
-            try await removeFromDirectory(session, deleting: false)
+            try await removeFromDirectory(session.key, deleting: false)
             return
         }
         // Legacy hidden-only session (not natively archived and not workbench-archived): restore directly via cliHide
@@ -2538,29 +2538,28 @@ public final class CliAgentsModel {
     }
 
     public func deleteWorkbenchSession(_ session: CliSession, expectedId: String? = nil, expectedVersion: Int? = nil) async throws {
-        try await removeFromDirectory(session, deleting: true, expectedId: expectedId, expectedVersion: expectedVersion)
+        try await removeFromDirectory(session.key, deleting: true, expectedId: expectedId, expectedVersion: expectedVersion)
     }
 
     // Keep incoming list updates behind a temporary filter. Only confirmed deletes may discard transcripts.
-    private func removeFromDirectory(_ session: CliSession, deleting: Bool, expectedId: String? = nil, expectedVersion: Int? = nil) async throws {
-        let key = session.key
-        let workers = deleting ? [] : (teamIndex.workerKeysByLead[key] ?? [])
-        let keys = [key] + workers
+    private func removeFromDirectory(_ key: CliSessionKey, deleting: Bool, expectedId: String? = nil, expectedVersion: Int? = nil) async throws {
+        let keys = Set([key] + (teamIndex.workerKeysByLead[key] ?? []))
         guard authorized else { throw CancellationError() }
         guard keys.allSatisfy({ pendingRemovals[$0] == nil }) else {
             throw CoreError(kind: .http, message: "有会话操作正在处理", status: 409)
         }
         let ticket = UUID()
-        for item in keys { pendingRemovals[item] = ticket }
+        pendingRemovals.merge(keys.map { ($0, ticket) }) { _, new in new }
         defer {
-            for item in keys where pendingRemovals[item] == ticket { pendingRemovals[item] = nil }
+            pendingRemovals = pendingRemovals.filter { $0.value != ticket }
         }
         let row = workbenchMeta[key]
         let id = expectedId ?? row?.id
         let ver = expectedVersion ?? row?.version
+        var confirmed: [CliSessionKey] = []
         do {
             if deleting {
-                try await clientProvider().cliDeleteWorkbenchSession(id: id, expectedVersion: ver, key: id == nil ? key : nil)
+                confirmed = try await clientProvider().cliDeleteWorkbenchSession(id: id, expectedVersion: ver, key: id == nil ? key : nil)
             } else {
                 try await clientProvider().cliArchiveWorkbenchSession(id: id, expectedVersion: ver, key: key, archived: true)
             }
@@ -2570,14 +2569,17 @@ public final class CliAgentsModel {
             throw error
         }
         guard authorized, pendingRemovals[key] == ticket else { throw CancellationError() }
+        let removed = Set(confirmed).union([key])
         if deleting {
-            deletedKeys.insert(key)
-            discardTranscript(key, permanentlyDeleted: true)
-            sessions.removeAll { $0.key == key }
+            // Older Cores only confirm the requested key. Never erase a draft
+            // solely because a cached team snapshot listed it as a worker.
+            deletedKeys.formUnion(removed)
+            for item in removed { discardTranscript(item, permanentlyDeleted: true) }
+            sessions.removeAll { removed.contains($0.key) }
         } else if let index = sessions.firstIndex(where: { $0.key == key }) {
             sessions[index].archived = true
         }
-        if selectedKey == key { select(nil) }
+        if let selectedKey, removed.contains(selectedKey) { select(nil) }
         await refresh()
     }
 
@@ -2613,9 +2615,9 @@ public final class CliAgentsModel {
             if let status = CoreError.wrap(error).status, (400..<500).contains(status),
                let cleanupClient = activeClient(generation: gen, scope: scope) {
                 if let orphan = workbench.first(where: { $0.id == created.id }) {
-                    try? await cleanupClient.cliDeleteWorkbenchSession(id: orphan.id, expectedVersion: orphan.version)
+                    _ = try? await cleanupClient.cliDeleteWorkbenchSession(id: orphan.id, expectedVersion: orphan.version)
                 } else {
-                    try? await cleanupClient.cliDeleteWorkbenchSession(id: created.id, expectedVersion: created.version)
+                    _ = try? await cleanupClient.cliDeleteWorkbenchSession(id: created.id, expectedVersion: created.version)
                 }
                 guard isWorkspaceCurrent(generation: gen, scope: scope) else { throw CancellationError() }
                 await refresh()
@@ -2781,11 +2783,7 @@ public final class CliAgentsModel {
 
     /// Permanently deletes a native session on its computer via Core.
     public func deleteSession(_ key: CliSessionKey) async throws {
-        try await clientProvider().cliDeleteSession(key: key)
-        discardTranscript(key, permanentlyDeleted: true)
-        sessions.removeAll { $0.key == key }
-        if selectedKey == key { select(nil) }
-        await refresh()
+        try await removeFromDirectory(key, deleting: true)
     }
 
     /// Answers a pending request. `selection` holds the chosen labels of a question; `other` holds custom "其他" text; `always` allows such calls for the rest of the session.

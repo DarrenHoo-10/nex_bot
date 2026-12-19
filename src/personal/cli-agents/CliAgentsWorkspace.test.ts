@@ -835,6 +835,32 @@ describe("session list", () => {
     expect(text()).not.toContain("修复登录");
   });
 
+  it("warns about workers, does nothing on cancel, then removes only the sessions confirmed by Core", async () => {
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
+    const lead = session({ title: "主会话", lastActivityAt: Date.now() });
+    const worker = session({ nativeId: "worker", title: "协作子会话", lastActivityAt: Date.now() });
+    const other = session({ nativeId: "other", title: "独立会话", lastActivityAt: Date.now() });
+    await mount({ devices: [capable], sessions: [lead, worker, other] }, worker.key);
+    const open = async () => {
+      await click(button("主会话的操作"));
+      await click(button("删除会话", document));
+      return document.querySelector(".na-dialog")!;
+    };
+    const dialog = await open();
+    expect(dialog.textContent).toContain("通过协作创建的子会话");
+    await click(button("关闭", dialog));
+    expect(fixture.deleteWorkbenchSession).not.toHaveBeenCalled();
+    expect(button("协作子会话的操作")).not.toBeNull();
+    fixture.deleteWorkbenchSession.mockResolvedValue({ deletedKeys: [worker.key, lead.key] });
+    fixture.fetchSnapshot.mockImplementation(() => new Promise(() => {}));
+    await click(button("删除会话", await open()));
+    await flush();
+    expect(fixture.deleteWorkbenchSession).toHaveBeenCalledTimes(1);
+    expect(button("主会话的操作")).toBeNull();
+    expect(button("协作子会话的操作")).toBeNull();
+    expect(button("独立会话的操作")).not.toBeNull();
+  });
+
   it("dismisses deletion immediately, ignores stale list pushes and keeps a newly selected session", async () => {
     const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
     const first = session({ title: "待删除", lastActivityAt: Date.now() });

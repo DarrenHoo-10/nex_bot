@@ -552,7 +552,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     const ref: WorkbenchRef = id && version !== undefined ? { id, expectedVersion: version } : { key: session.key };
     if (action === "archive" || action === "delete") {
       const completed = await removeFromDirectory(action, session.key, ref, listTitle(session, value?.row?.title));
-      if (completed) setSelectedKey(current => current === session.key ? null : current);
+      if (completed) setSelectedKey(current => current && current !== "tasks" && current !== "timeline" && completed.has(current) ? null : current);
       return {};
     }
     if (action === "rename") await renameWorkbenchSession(ref, value?.title ?? "");

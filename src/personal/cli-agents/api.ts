@@ -861,7 +861,7 @@ export const renameWorkbenchSession = (ref: WorkbenchRef, title: string) =>
 export const archiveWorkbenchSession = (ref: WorkbenchRef, archived: boolean) =>
   call<{ session: unknown }>(archived ? "/sessions/archive" : "/sessions/restore", ref);
 export const deleteWorkbenchSession = (ref: WorkbenchRef) =>
-  call<{ session: unknown }>("/sessions/delete", ref);
+  call<{ session: unknown; deletedKeys?: CliSessionKey[] }>("/sessions/delete", ref);
 
 /** `triage` classifies finished turns with a model; `decide` and `wake` only act on its verdict. */
 export interface SupervisionSettings { transientRetry: boolean; usageLimit: boolean; wakeup: boolean; triage: boolean; decide: boolean; wake: boolean }

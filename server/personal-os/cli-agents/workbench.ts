@@ -235,6 +235,7 @@ export class CliAgentWorkbench {
       autoSendingKeys: (keys) => this.autoSendingKeys(keys),
       list: () => this.list(),
       foldedSessionKeys: () => this.foldedSessionKeys(),
+      deletedKeys: () => this.deletedKeys(),
       hasOlderSegments: (key) => this.hasOlderSegments(key),
       initialNextBefore: (key, page) => this.initialNextBefore(key, page),
       decorateInitialPage: (key, page) => this.decorateInitialPage(key, page),
@@ -448,8 +449,99 @@ export class CliAgentWorkbench {
     return this.rowOf(logicalId) as Row;
   }
 
-  /** Deletes the logical workbench row (paired with native deletion on the device).
-   * Children move up to their grandparent instead of disappearing with the parent. */
+  /** Called under the lead's workbench lock. Only the scheduler's recorded
+   * workers and explicit worker branches belong to this deletion. In particular
+   * a shared cwd, a native fork or a side chat never establishes ownership. */
+  async deleteWithWorkers(actor: string, lead: Row | undefined, leadKeys: string[], workerKeys: string[]) {
+    const leadId = lead ? String(lead.id) : null;
+    const roots = new Set(leadKeys);
+    const workers = new Map<string, { id: string | null; keys: string[] }>();
+    const addWorker = (row: Row | undefined, key: string | null) => {
+      const workerId = row ? String(row.id) : null;
+      if (workerId && workerId === leadId) return;
+      const identity = workerId ?? key;
+      if (!identity || workers.has(identity)) return;
+      const keys = workerId ? this.allSessionKeysFor(workerId) : key ? [key] : [];
+      if (row?.kind === "fork" || row?.kind === "side" || keys.some(k => roots.has(k))) {
+        throw new CliOpError("conflict", "协作会话归属已变更，请刷新后重试");
+      }
+      // Do not delete a key also claimed by another lead, even with stale tree metadata.
+      for (const k of keys) {
+        const owners = this.store.all(
+          `SELECT DISTINCT r.lead_key FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+           WHERE w.session_key=?`, k,
+        );
+        if (owners.some(owner => !roots.has(String(owner.lead_key))) ||
+            this.store.get("SELECT 1 FROM cli_team_runs WHERE lead_key=? LIMIT 1", k)) {
+          throw new CliOpError("conflict", "协作会话归属已变更，请刷新后重试");
+        }
+      }
+      workers.set(identity, { id: workerId, keys });
+    };
+    const previouslyDeleted = workerKeys.length ? new Set<string>(this.deletedKeys()) : new Set<string>();
+    for (const key of new Set(workerKeys)) {
+      if (roots.has(key)) continue;
+      const row = this.findBySessionKey(key);
+      if (!row && !this.hub.session(key) && previouslyDeleted.has(key)) continue;
+      addWorker(row, key);
+    }
+    if (leadId) {
+      for (const row of this.store.all(
+        "SELECT * FROM cli_agent_workbench WHERE parent_id=? AND kind='worker' AND deleted_at IS NULL", leadId,
+      )) addWorker(row, null);
+    }
+
+    // Check the whole group before sending the first irreversible operation.
+    const targets = [...workers.values(), { id: leadId, keys: leadKeys }];
+    for (const { keys } of targets) {
+      for (const key of keys) {
+        const parsed = parseCliKey(key);
+        if (!parsed) throw new CliOpError("invalid");
+        if (!this.hub.isDeviceOnline(parsed.deviceId)) throw new CliOpError("device_offline");
+        this.hub.requireFeature(parsed.deviceId, "sessionManage");
+        const session = this.hub.session(key);
+        if (session?.state === "running" || session?.state === "waiting") {
+          throw new CliOpError("busy", "会话正在运行，请先停止后再删除");
+        }
+      }
+    }
+
+    const deletedKeys = new Set<string>();
+    const removeOne = async (logicalId: string | null, keys: string[], worker: boolean) => {
+      if (logicalId) {
+        if (!this.rowOf(logicalId)) return null;
+        const current = this.allSessionKeysFor(logicalId);
+        if (current.length !== keys.length || current.some((key, i) => key !== keys[i])) throw new CliOpError("conflict");
+      } else if (keys.some(key => this.findBySessionKey(key))) {
+        throw new CliOpError("conflict");
+      }
+      // The representative key comes first in allSessionKeysFor. Keep it
+      // available until the historical segments have all succeeded.
+      for (const key of [...keys].reverse()) {
+        if (deletedKeys.has(key)) continue;
+        this.store.audit("cli.delete", "cli_session", key, { sessionId: actor, ...(worker ? { leadKey: leadKeys[0] } : {}) });
+        try {
+          await this.hub.deleteSession(actor, key);
+        } catch (err) {
+          if (!(err instanceof CliOpError && err.code === "not_found" && (logicalId || worker))) throw err;
+          this.hub.purgeSessionCache(key);
+        }
+        deletedKeys.add(key);
+      }
+      const latest = logicalId ? this.rowOf(logicalId) : undefined;
+      return latest ? this.remove(String(latest.id), Number(latest.version)) : null;
+    };
+    for (const worker of workers.values()) {
+      const remove = () => removeOne(worker.id, worker.keys, true);
+      if (worker.id) await this.withLock(worker.id, remove);
+      else await remove();
+    }
+    const removed = await removeOne(leadId, leadKeys, false);
+    return { session: removed ? this.viewOf(removed) : null, deleted: true, deletedKeys: [...deletedKeys] };
+  }
+
+  /** Deletes a logical row after native deletion. Remaining children (forks
+   * and side chats) move up to their grandparent. */
   remove(logicalId: string, expectedVersion: number): Row {
     const parent = this.store.get("SELECT parent_id FROM cli_agent_workbench WHERE id=? AND deleted_at IS NULL", logicalId);
     if (!parent) throw new CliOpError("not_found");
@@ -480,7 +572,9 @@ export class CliAgentWorkbench {
   /** Native session keys that have been soft-deleted in the workbench, so clients hide them across restarts. */
   deletedKeys(): CliSessionKey[] {
     return this.store
-      .all("SELECT DISTINCT session_key FROM cli_agent_workbench WHERE deleted_at IS NOT NULL AND session_key IS NOT NULL")
+      .all(`SELECT session_key FROM cli_agent_workbench WHERE deleted_at IS NOT NULL AND session_key IS NOT NULL
+            UNION SELECT s.session_key FROM cli_agent_workbench_segments s
+            JOIN cli_agent_workbench w ON w.id=s.workbench_id WHERE w.deleted_at IS NOT NULL`)
       .map((row) => String(row.session_key) as CliSessionKey);
   }
 
