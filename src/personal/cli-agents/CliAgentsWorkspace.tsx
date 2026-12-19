@@ -14,7 +14,7 @@ import { PlushTabMark } from "../components/WorkspaceTabs";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
-import { ForkDialog, type CliBotChoice } from "./ForkDialog";
+import type { CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
@@ -154,7 +154,6 @@ interface SelectedSessionPaneHostProps {
     openFloat?: (key: CliSessionKey) => Promise<void>;
     answer(key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<void>;
     dismissRequests(key: CliSessionKey, ids: string[]): void;
-    openForkDialog?: (session: CliSessionView) => void;
     forkCliSession(session: CliSessionView, at?: CliForkPoint): Promise<void>;
     retryLaunch(id: string): void;
     dismissLaunch(id: string, target: CliSessionKey | null): void;
@@ -269,11 +268,6 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
     (ids: string[]) => handlersRef.current.dismissRequests(requestTargetKey, ids),
     [requestTargetKey],
   );
-  const canForkDialog = Boolean(bots?.length && handlers.openForkDialog);
-  const handleForkDialog = useCallback(
-    () => handlersRef.current.openForkDialog?.(latestSourceSession()),
-    [latestSourceSession],
-  );
   const handleBranchReply = useCallback(
     (itemId: string, turnId?: string) => handlersRef.current.forkCliSession(latestSourceSession(), { itemId, ...(turnId ? { turnId } : {}) }),
     [latestSourceSession],
@@ -326,7 +320,6 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
       now={now}
       onAnswer={handleAnswer}
       onDismissRequests={handleDismissRequests}
-      onFork={canForkDialog ? handleForkDialog : undefined}
       onBranchReply={canBranchReply ? handleBranchReply : undefined}
       features={selectedDevice?.cliAgents?.features}
       echo={echo}
@@ -396,11 +389,6 @@ function writeSelected(key: Selection): void {
   } catch { /* storage unavailable */ }
 }
 
-/** The assistant the user last talked to, to start the pick from. */
-function readLastBot(): string | undefined {
-  try { return localStorage.getItem("nexbot.selectedAgent") || undefined; } catch { return undefined; }
-}
-
 /** What the NexAgent sidebar shows in place of the contacts. */
 export interface CliSidebarSlot { list: ReactNode; onCreate(): void; }
 
@@ -422,11 +410,9 @@ export interface CliAgentsWorkspaceProps {
   onDeviceSettings?(): void;
   /** Opens usage statistics focused on a specific calendar date (YYYY-MM-DD). */
   onOpenStatsDate?(date: string): void;
-  /** the user's assistants, for "交给助手" */
+  /** the user's assistants, for dispatch banners and attribution */
   bots?: readonly CliBotChoice[];
   onOpenBot?(botId: string): void;
-  /** after a fork: open the assistant's new topic */
-  onOpenTopic?(botId: string, conversationId: string): void;
   /** The app keeps the timeline entry off. Only an explicit preview can enable it. */
   canViewTimeline?: boolean;
   /** Settings content shown in the main pane while keeping the NexAgent sidebar mounted. */
@@ -461,7 +447,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.keepAlive === next.keepAlive && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
-function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
@@ -630,7 +616,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const [mobileView, setMobileView] = mobileNavigation ?? localNavigation;
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
-  const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
   const [peek, setPeek] = useState<{ key: CliSessionKey; anchor: HTMLElement | null } | null>(null);
   const openPeek = useCallback((key: CliSessionKey, anchor: HTMLElement | null = null) => {
     setPeek(current => current?.key === key ? null : { key, anchor });
@@ -1175,7 +1160,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       if (showingSettings) return;
       if (closeTopLayer()) return;
       if (peek) { setPeek(null); return; }
-      if (forking) { setForking(null); return; }
       if (pastePreview) { setPastePreview(null); return; }
       if (sideChats.selected) { collapseSide(); return; }
       if (paneBack.current?.()) return;
@@ -1185,7 +1169,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [active, showingSettings, peek, forking, pastePreview, sideChats, sidebarList, mobileView, leavePane]);
+  }, [active, showingSettings, peek, pastePreview, sideChats, sidebarList, mobileView, leavePane]);
 
   if (!active) return null;
 
@@ -1353,7 +1337,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                     openFloat,
                     answer,
                     dismissRequests: requests.dismiss,
-                    openForkDialog: onOpenTopic ? (s) => setForking({ session: s }) : undefined,
                     forkCliSession,
                     retryLaunch: (id) => launcher.retry(id),
                     dismissLaunch: (id, target) => { launcher.dismiss(id); select(target); },
@@ -1484,16 +1467,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
           </>}
         </main>
       </WorkspaceFrame>
-      {!showingSettings && forking && bots && onOpenTopic ? (
-        <ForkDialog
-          session={forking.session}
-          itemId={forking.itemId}
-          bots={bots}
-          initialBotId={readLastBot()}
-          onClose={() => setForking(null)}
-          onForked={(botId, conversationId) => { setForking(null); onOpenTopic(botId, conversationId); }}
-        />
-      ) : null}
       {dispatchCancel && <ConfirmDialog open
         title="取消派活"
         description={dispatchCancel.title ? `取消派活「${dispatchCancel.title}」？` : "取消当前派活？"}

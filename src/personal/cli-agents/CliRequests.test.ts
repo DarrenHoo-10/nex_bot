@@ -86,7 +86,6 @@ const button = (label: string) => [...container.querySelectorAll("button")].find
 const push = (message: unknown) => act(async () => { socket.push(message); });
 /** A single choice shows its pick for a moment before the next question comes in. */
 const advance = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 480)); });
-const submit = (form: Element) => act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
 
 interface Rows { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; requests?: CliRequestView[] }
 
@@ -526,32 +525,12 @@ describe("request notifications", () => {
   });
 });
 
-describe("hand over to an assistant", () => {
+describe("session reply actions", () => {
   const bots = [{ id: "bot1", name: "财务" }, { id: "bot2", name: "日常" }];
 
-  it("offers it only when assistants and a way to open the topic are known", async () => {
-    await open();
+  it("omits the 交给助手 button from the header even when assistants exist", async () => {
+    await open(undefined, { bots });
     expect(button("交给助手")).toBeNull();
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await open(undefined, { bots, onOpenTopic: () => {} });
-    expect(button("交给助手")).not.toBeNull();
-  });
-
-  it("forks to the chosen assistant and opens its new topic", async () => {
-    fixture.forkSession.mockResolvedValue({ botId: "bot2", conversationId: "conv9" });
-    const onOpenTopic = vi.fn();
-    localStorage.setItem("nexbot.selectedAgent", "bot1");
-    await open(undefined, { bots, onOpenTopic });
-    await click(button("交给助手"));
-    const dialog = container.querySelector("[role=dialog][aria-label=交给助手]")!;
-    expect(dialog.querySelector("[aria-pressed=true]")?.textContent).toBe("财务");
-    await click([...dialog.querySelectorAll("button")].find((entry) => entry.textContent === "日常") ?? null);
-    await submit(dialog);
-    await flush();
-    expect(fixture.forkSession).toHaveBeenCalledWith(KEY, "bot2");
-    expect(onOpenTopic).toHaveBeenCalledWith("bot2", "conv9");
-    expect(container.querySelector("[role=dialog]")).toBeNull();
   });
 
   it("copies and forks a CLI session from the selected conclusion, with no actions on interim replies", async () => {
@@ -564,10 +543,9 @@ describe("hand over to an assistant", () => {
     ] });
     fixture.branchSession.mockResolvedValue({ id: "wb-fork-1", version: 1 });
     fixture.startSession.mockResolvedValue({ key: "dev1:claude:s2" });
-    const onOpenTopic = vi.fn();
     const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     try {
-      await open(undefined, { bots, onOpenTopic });
+      await open(undefined, { bots });
       expect(container.textContent).not.toContain("Working on the task");
       const [first, last] = container.querySelectorAll('[data-testid="cli-assistant"]');
       await click(first.querySelector('button[aria-label="执行详情"]'));
@@ -586,7 +564,6 @@ describe("hand over to an assistant", () => {
       expect(fixture.branchSession).toHaveBeenCalledWith(KEY, "", expect.any(String));
       expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", "D:\\work\\alpha", { parentId: "wb-fork-1", forkFrom: KEY });
       expect(fixture.forkSession).not.toHaveBeenCalled();
-      expect(onOpenTopic).not.toHaveBeenCalled();
     } finally {
       write.mockRestore();
     }
@@ -662,19 +639,6 @@ describe("hand over to an assistant", () => {
       selection.removeAllRanges();
       write.mockRestore();
     }
-  });
-
-  it("keeps the dialog open with Core's text when the fork fails", async () => {
-    fixture.forkSession.mockRejectedValueOnce(new CliApiError("x", "device_offline", 502));
-    const onOpenTopic = vi.fn();
-    await open(undefined, { bots, onOpenTopic });
-    await click(button("交给助手"));
-    const dialog = container.querySelector("[role=dialog]")!;
-    await submit(dialog);
-    await flush();
-    expect(onOpenTopic).not.toHaveBeenCalled();
-    expect(dialog.querySelector("[role=alert]")?.textContent).toContain("电脑离线");
-    expect(dialog.querySelector("button[type=submit]")!.hasAttribute("disabled")).toBe(false);
   });
 });
 

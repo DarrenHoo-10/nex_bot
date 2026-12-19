@@ -4,7 +4,7 @@ import { userErrorText } from "../../lib/http-errors";
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, SquareTerminal, X } from "lucide-react";
+import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
 import { TerminalView } from "./TerminalView";
 import { terminalLabels } from "./terminal-i18n";
@@ -56,8 +56,6 @@ export interface SessionPaneProps extends DispatchActions {
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
   /** persists dismissal of lapsed cards in the workspace store across session switches */
   onDismissRequests?(ids: readonly string[]): void;
-  /** hand the session to an assistant; absent when there is no assistant to take it */
-  onFork?(): void;
   onBranchReply?(itemId: string, turnId?: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   /** Only the main session owns a terminal, never a side chat or a floating window. */
@@ -138,7 +136,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   return <TeamPanel runs={runs} {...props} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -1000,7 +998,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           </button>
         ) : null}
         {sideCount>0 && onSideOpen && !compact ? <button type="button" className="cli-open-local na-side-count" title="侧边会话" aria-label={"侧边会话 "+sideCount} onClick={()=>void onSideOpen()}><MessageSquare size={14}/>{sideCount}</button> : null}
-        {onFork ? <button type="button" className="cli-open-local na-square" title="交给助手" aria-label="交给助手" onClick={onFork}><Share2 size={15} /></button> : null}
         {onOpenFloat && <button type="button" className="na-workspace-toggle" title="在悬浮窗中打开" aria-label="在悬浮窗中打开" onClick={onOpenFloat}><PictureInPicture2 size={17}/></button>}
         {!compact && <button type="button" ref={workspaceToggle} className="na-workspace-toggle"
           aria-label="Git 工作区" aria-controls={workspaceId} aria-expanded={workspaceOpen}

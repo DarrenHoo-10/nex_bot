@@ -1619,13 +1619,10 @@ struct AgentSessionDetail: View {
     /// The session continues under another key (or user navigates to a lead/worker session).
     let onKeyChange: (CliSessionKey) -> Void
 
-    @State private var forking = false
     @State private var statsQuotas: CliStatsQuotasResponse?
     @State private var quotaReadFailed = false
     @State private var celebrateNonce = 0
     @State private var prevSessionState: CliSessionState?
-    @State private var forkItemId: String?
-    @State private var branchedChat: CliForkResult?
     #if os(iOS)
     @Environment(Navigation.self) private var phoneNavigation: Navigation?
     @State private var phoneActionsOpen = false
@@ -1821,7 +1818,7 @@ struct AgentSessionDetail: View {
 
     private var visibleAttention: CliAttentionView? {
         guard detailVisible, scenePhase == .active, model.selectedKey == key,
-              !CliLaunches.isLaunchKey(key), session != nil, !forking else { return nil }
+              !CliLaunches.isLaunchKey(key), session != nil else { return nil }
         #if os(macOS)
         guard controlActiveState == .key else { return nil }
         #else
@@ -2123,7 +2120,7 @@ struct AgentSessionDetail: View {
         }
         #if os(iOS)
         .background {
-            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !teamSwitcher.coversDetail && !forking && confirmingCancelDispatch == nil {
+            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !teamSwitcher.coversDetail && confirmingCancelDispatch == nil {
                 Group {
                     Button("") { stepDetailSession(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
@@ -2147,27 +2144,6 @@ struct AgentSessionDetail: View {
             Button("知道了", role: .cancel) { terminalError = nil }
         } message: {
             Text(terminalError ?? "")
-        }
-        .sheet(isPresented: $forking, onDismiss: {
-            forkItemId = nil
-            branchedChat = nil
-        }) {
-            if let branchedChat {
-                FinanceTopicsView(workspace: workspace, botID: branchedChat.botId, conversationID: branchedChat.conversationId,
-                                  onClose: { forking = false })
-                    #if os(macOS)
-                    .frame(minWidth: 520, minHeight: 460)
-                    #endif
-            } else if let session {
-                AgentForkSheet(model: model, workspace: workspace, session: session, itemId: forkItemId) { result in
-                    if forkItemId != nil {
-                        branchedChat = result
-                    } else {
-                        forking = false
-                        openAssistant(result.botId)
-                    }
-                }
-            }
         }
     }
 
@@ -2253,9 +2229,6 @@ struct AgentSessionDetail: View {
                     .lineLimit(2).padding(.bottom, 8)
                 actionRow("工作区面板", "sidebar.right") { teamPanelOpen = false; sessionInfoOpen = true }
                 if hasTeam { actionRow("协作", "network") { sessionInfoOpen = false; teamPanelOpen = true } }
-                if !workspace.bots.isEmpty {
-                    actionRow("交给助手", "arrow.triangle.branch") { forking = true }
-                }
                 if let phoneNavigation, phoneNavigation.regularWidth {
                     Divider().padding(.vertical, 4)
                     actionRow("返回 Bot", "bubble.left.and.bubble.right") { phoneNavigation.selectTab(.bot) }
@@ -2836,10 +2809,7 @@ struct AgentSessionDetail: View {
             }
         }
         .sheet(isPresented: $projectSessionsOpen, onDismiss: performPendingPhoneAction) {
-            ProjectSessionPicker(model: model, current: session, handoff: AgentSessionLayout.isPhone && !workspace.bots.isEmpty ? {
-                pendingPhoneAction = { forking = true }
-                projectSessionsOpen = false
-            } : nil) { target in
+            ProjectSessionPicker(model: model, current: session) { target in
                 projectSessionsOpen = false
                 if target != key { onKeyChange(target) }
             }
@@ -2943,7 +2913,7 @@ struct AgentSessionDetail: View {
                 let activeRun = teamRuns.first(where: { $0.status.isLive })
                 let visibleWorkers = activeRun?.visibleWorkers ?? []
                 let hasVisibleHistory = teamRuns.contains { $0.id != activeRun?.id && !$0.visibleWorkers.isEmpty }
-                // Web order and icons: 协作 · 侧聊 · 交给助手 · Git 工作区. The workspace button is always present and
+                // Web order and icons: 协作 · 侧聊 · Git 工作区. The workspace button is always present and
                 // stays rightmost, so buttons that load later grow the group leftwards instead of pushing it around.
                 // The remote terminal lives in the workspace panel, as on Web.
                 if activeRun != nil || hasVisibleHistory {
@@ -2975,12 +2945,6 @@ struct AgentSessionDetail: View {
                         .foregroundStyle(Theme.nexAgentInk)
                     }
                     .accessibilityLabel("侧边会话 \(sideCount)")
-                }
-                if !workspace.bots.isEmpty {
-                    Button { forking = true } label: {
-                        LucideIcon(glyph: .share, size: 17).foregroundStyle(Theme.nexAgentInk)
-                    }
-                    .accessibilityLabel("交给助手")
                 }
                 Button {
                     teamPanelOpen = false
@@ -3350,18 +3314,6 @@ struct AgentSessionDetail: View {
                     .accessibilityLabel("远程终端")
                 }
 
-                if !workspace.bots.isEmpty {
-                    Button { forking = true } label: {
-                        LucideIcon(glyph: .share, size: 14)
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("交给助手")
-                    .accessibilityLabel("交给助手")
-                }
-
                 if let onOpenFloat = agentOpenFloat, !CliLaunches.isLaunchKey(key), !session.hidden, !model.isArchived(session) {
                     Button { onOpenFloat(key) } label: {
                         Image(systemName: "pip.enter")
@@ -3404,7 +3356,6 @@ struct AgentSessionDetail: View {
 private struct ProjectSessionPicker: View {
     let model: CliAgentsModel
     let current: CliSession
-    let handoff: (() -> Void)?
     let choose: (CliSessionKey) -> Void
 
     private var sessions: [CliSession] {
@@ -3426,12 +3377,6 @@ private struct ProjectSessionPicker: View {
             HStack {
                 Image(systemName: "folder")
                 Text(CliSessions.projectLabel(current)).lineLimit(1).truncationMode(.middle)
-                if let handoff {
-                    Spacer(minLength: 4)
-                    Button("交给助手", action: handoff)
-                        .font(Theme.font(14, weight: .medium))
-                        .chatPress(.button).fixedSize()
-                }
             }
             .font(Theme.font(18, weight: .semibold)).padding(.horizontal, 12).padding(.top, 24)
             PhoneSwitcherList(items: sessions, selected: current.id, prompt: "搜索会话、分支或引擎",

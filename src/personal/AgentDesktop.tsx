@@ -566,9 +566,8 @@ export function AgentDesktop() {
   const modelSelection = useModelChoice(botId, bot, {
     connectionId: selectedConnection?.id ?? "", model: str(bot?.selected_model), reasoning: (bot?.selected_reasoning ?? null) as ReasoningChoice | null,
   }, connections);
-  const [forkBotId, setForkBotId] = useState<string>();
   const startsNewTopic = bot?.chat_mode === "topics";
-  const topicMode = startsNewTopic || Boolean(botId && (forkBotId === botId || Number(bot?.topic_count) > 0));
+  const topicMode = startsNewTopic || Boolean(botId && Number(bot?.topic_count) > 0);
   const [topicId, setTopicId] = useState<string>();
   const [topicCatalog, setTopicCatalog] = useState<{ scope: string; botId: string; syncKey: string; topics: FinanceTopic[] }>({ scope: "", botId: "", syncKey: "", topics: EMPTY_TOPICS });
   const topics = topicCatalog.scope === workspaceScope && topicCatalog.botId === botId ? topicCatalog.topics : EMPTY_TOPICS;
@@ -1194,7 +1193,7 @@ export function AgentDesktop() {
     }
     if(initialTopicList && "error" in initialTopicList)throw initialTopicList.error;
     const nextBotRow = next.bots.find((entry) => entry.id === current);
-    const nextHasTopics = Boolean(nextBotRow && (nextBotRow.chat_mode === "topics" || forkBotId === current || Number(nextBotRow.topic_count ?? 0) > 0));
+    const nextHasTopics = Boolean(nextBotRow && (nextBotRow.chat_mode === "topics" || Number(nextBotRow.topic_count ?? 0) > 0));
     let topicList: { topics: FinanceTopic[] } | undefined = initialTopicList;
     if (!topicList && wantsTopics && nextHasTopics) {
       topicList = await api<{topics:FinanceTopic[]}>(`agents/topics?${topicQuery}`, undefined, signal);
@@ -1417,7 +1416,7 @@ export function AgentDesktop() {
       if (pendingCreatedBotId.current === current) setCreatedBot(undefined);
       publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setConnected(true); setError(""); setHistoryLoading(false); releaseSend();
     }
-  }, [chatVisible, topicMode, forkBotId, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty]);
+  }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty]);
 
   // Keep the right-panel group directory fresh when the work tab opens while viewing a background job,
   // including when the panel was closed while the first group chat arrived and advanced workspace sync.
@@ -2657,7 +2656,6 @@ export function AgentDesktop() {
   const modelChoice = modelSelection.choice;
   const botConnection = connections.find((item) => item.id === modelChoice.connectionId) ?? defaultConnection;
   const chosenModel = modelChoice.model || botConnection?.defaultModel || str(state.config?.default_model);
-  const openForkedTopic = (target: string, conversationId: string) => { setForkBotId(target); select(target); openTopic(conversationId); };
   const modelLabel = chosenModel ? modelName(botConnection, chosenModel) : "未连接模型";
   const openToolPolicy = () => {
     if (!bot) return;
@@ -2759,7 +2757,7 @@ export function AgentDesktop() {
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { navigate("agent"); select(id); }}
-    onOpenTopic={openForkedTopic} openSession={cliSessionTarget} overlay={dialogOverlay}/>;
+    openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
     : page === "groups" ? <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>
