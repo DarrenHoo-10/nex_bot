@@ -44,7 +44,7 @@ struct AgentComposerAdd: View {
     @State private var menuPresented = false
     @State private var menuPage: MenuPage = .root
     @State private var importerPresented = false
-    @State private var hoveredRow: String?
+    @State private var menuGlide = ToneHoverGlideState()
     #if os(iOS)
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
@@ -73,7 +73,7 @@ struct AgentComposerAdd: View {
     var body: some View {
         Button {
             menuPage = .root
-            hoveredRow = nil
+            menuGlide.clearImmediately()
             menuPresented.toggle()
         } label: {
             ComposerAddIcon()
@@ -153,10 +153,12 @@ struct AgentComposerAdd: View {
                 }
             }
         }
+        .toneGlideContainer(fill: Theme.wash, cornerRadius: ToneRadius.md, state: menuGlide)
         .padding(6)
         .frame(width: 240)
         .background(Theme.nexAgentSurface)
         .animation(.easeOut(duration: 0.14), value: menuPage)
+        .onChange(of: menuPage) { _, _ in menuGlide.clearImmediately() }
     }
 
     // Same fixed top-to-bottom order as Web: 添加附件 · (技能) · 目标模式 · (模型) · 权限模式.
@@ -252,7 +254,8 @@ struct AgentComposerAdd: View {
                 .frame(height: 30)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(TonePressStyle(.button))
+            .buttonStyle(TonePressStyle(.row))
+            .toneGlideItem(id: "subpage-back")
             Divider().overlay(Theme.hairline).padding(.horizontal, 4)
         }
         .padding(.bottom, 2)
@@ -300,13 +303,10 @@ struct AgentComposerAdd: View {
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 38)
-            .background(hoveredRow == id ? Theme.wash : .clear, in: shape)
             .contentShape(shape)
         }
-        .buttonStyle(TonePressStyle(.button))
-        #if os(macOS)
-        .onHover { inside in hoveredRow = inside ? id : (hoveredRow == id ? nil : hoveredRow) }
-        #endif
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: id)
     }
 
     private func importAttachments(_ urls: [URL]) {

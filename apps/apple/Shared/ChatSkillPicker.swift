@@ -14,7 +14,6 @@ struct ChatSkillPicker: View {
     @State private var attempt = 0
     @FocusState private var searching: Bool
     @FocusState private var focusedID: String?
-    @State private var hoveredID: String?
 
     private func score(_ text: String, term: String) -> Int? {
         if text == term { return 0 }
@@ -81,15 +80,14 @@ struct ChatSkillPicker: View {
                                 .padding(.horizontal, 12).padding(.vertical, 7)
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                             }
-                            .buttonStyle(PickerRowStyle(selected: focusedID == skill.id, hovered: hoveredID == skill.id))
+                            .buttonStyle(PickerRowStyle(selected: focusedID == skill.id))
                             .focused($focusedID, equals: skill.id).focusEffectDisabled()
-                            .onHover { over in
-                                if over { hoveredID = skill.id }
-                                else if hoveredID == skill.id { hoveredID = nil }
-                            }
+                            .toneGlideItem(id: skill.id, suppressed: focusedID == skill.id)
                         }
                     }
+                    .toneGlideContainer(fill: Theme.wash, cornerRadius: 8)
                 }
+                .scrollBounceBehavior(.basedOnSize)
             } else if let error {
                 Text(error).font(.caption).foregroundStyle(Theme.danger)
                 Button("重试") { attempt += 1 }
@@ -119,14 +117,16 @@ struct ChatSkillPicker: View {
 
 private struct PickerRowStyle: ButtonStyle {
     let selected: Bool
-    let hovered: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         let active = selected || configuration.isPressed
         configuration.label
-            .background(Color.accentColor.opacity(active ? 0.12 : hovered ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 8))
+            .background(Color.accentColor.opacity(active ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(alignment: .leading) {
                 if active { Capsule().fill(Color.accentColor).frame(width: 3, height: 22).padding(.leading, 3) }
             }
+            .scaleEffect(!reduceMotion && configuration.isPressed ? TonePressTarget.row.scale : 1)
+            .animation(ToneAnimation.press(configuration.isPressed, reduceMotion: reduceMotion), value: configuration.isPressed)
     }
 }

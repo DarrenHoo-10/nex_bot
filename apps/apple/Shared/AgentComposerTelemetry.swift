@@ -555,7 +555,6 @@ struct AgentTelemetryPopover: View {
     @State private var animateTube = false
     #if os(macOS)
     @State private var pickingAccount = false
-    @State private var hoveredAccountId: String?
     @State private var hoveringPicker = false
     @State private var hoveringRefresh = false
     #endif
@@ -894,11 +893,13 @@ struct AgentTelemetryPopover: View {
                     #if os(macOS)
                     VStack(alignment: .leading, spacing: 5) {
                         Button {
-                            pickingAccount.toggle()
+                            withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                                pickingAccount.toggle()
+                            }
                         } label: {
                             quotaLabel(account, selectable: true, expanded: pickingAccount, hovered: hoveringPicker)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TonePressStyle(.row))
                         .onHover { hoveringPicker = $0 }
                         .accessibilityLabel("选择额度账号，当前" + account.title)
                         if pickingAccount {
@@ -908,6 +909,7 @@ struct AgentTelemetryPopover: View {
                                         quotaOptionRow(item, selected: item.id == account.id)
                                     }
                                 }
+                                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 8)
                             }
                             .scrollBounceBehavior(.basedOnSize)
                             .frame(height: min(220, CGFloat(accounts.count) * 48 + CGFloat(max(0, accounts.count - 1)) * 2))
@@ -915,6 +917,7 @@ struct AgentTelemetryPopover: View {
                             .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong, lineWidth: 1))
                             .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -3)))
                         }
                     }
                     #else
@@ -958,7 +961,6 @@ struct AgentTelemetryPopover: View {
             expandedWindows.removeAll()
             #if os(macOS)
             pickingAccount = false
-            hoveredAccountId = nil
             #endif
         }
     }
@@ -975,7 +977,6 @@ struct AgentTelemetryPopover: View {
 
     #if os(macOS)
     private func quotaOptionRow(_ item: AgentQuotaAccountInfo, selected: Bool) -> some View {
-        let hovered = hoveredAccountId == item.id
         let valueColor: Color = switch item.statusTone {
         case "exhaust": Theme.nexAgentDanger
         case "tight": Theme.nexAgentWarn
@@ -984,8 +985,9 @@ struct AgentTelemetryPopover: View {
         }
         return Button {
             selectedAccountID = item.id
-            pickingAccount = false
-            hoveredAccountId = nil
+            withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                pickingAccount = false
+            }
         } label: {
             HStack(spacing: 8) {
                 if let engine = item.engine { AgentEngineIcon(engine: engine, tone: .idle, size: 26, showStatusDot: false) }
@@ -1010,16 +1012,13 @@ struct AgentTelemetryPopover: View {
             .padding(.horizontal, 6).padding(.vertical, 6)
             .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
             .background(
-                selected ? Theme.nexAgentSoft.opacity(0.55) : (hovered ? Theme.nexAgentInset : .clear),
+                selected ? Theme.nexAgentSoft.opacity(0.55) : .clear,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered in
-            if isHovered { hoveredAccountId = item.id }
-            else if hoveredAccountId == item.id { hoveredAccountId = nil }
-        }
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: item.id, suppressed: selected)
     }
     #endif
 

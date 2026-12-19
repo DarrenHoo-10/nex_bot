@@ -48,6 +48,8 @@ private struct AgentBranchPicker: View {
     var occupiedBy: ((String) -> String?)? = nil
     var onPick: ((String, Bool) -> Void)? = nil
     @State private var query = ""
+    @State private var triggerHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var ordered: [Option] {
         var out: [Option] = []
@@ -94,7 +96,9 @@ private struct AgentBranchPicker: View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                expanded.toggle()
+                withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                    expanded.toggle()
+                }
                 if !expanded { query = "" }
             } label: {
                 HStack(spacing: 8) {
@@ -117,15 +121,23 @@ private struct AgentBranchPicker: View {
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: expanded)
                 }
                 .padding(.horizontal, 10).frame(height: 36)
                 .background(expanded ? Theme.nexAgentSurface : Theme.nexAgentInset, in: shape)
-                .overlay(shape.strokeBorder(expanded ? Theme.nexAgentAccent : Theme.nexAgentBorder, lineWidth: 1))
+                .overlay(
+                    shape.strokeBorder(expanded ? Theme.nexAgentAccent : (triggerHovered ? Theme.nexAgentBorderStrong : Theme.nexAgentBorder), lineWidth: 1)
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: expanded || triggerHovered)
+                )
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TonePressStyle(.row))
+            #if os(macOS)
+            .onHover { triggerHovered = $0 }
+            #endif
             .accessibilityLabel(label)
 
             if expanded {
@@ -191,8 +203,9 @@ private struct AgentBranchPicker: View {
                                         .opacity(busy == nil ? 1 : 0.56)
                                         .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TonePressStyle(.row))
                                     .disabled(busy != nil)
+                                    .toneGlideItem(id: option.id, suppressed: busy != nil || chosen)
                                 }
                                 if canCreate {
                                     Divider().overlay(Theme.nexAgentBorder).padding(.vertical, 2)
@@ -210,10 +223,13 @@ private struct AgentBranchPicker: View {
                                         .padding(.horizontal, 8).frame(minHeight: 32)
                                         .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TonePressStyle(.row))
+                                    .toneGlideItem(id: "__create__")
                                 }
                             }
+                            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 8)
                         }
+                        .scrollBounceBehavior(.basedOnSize)
                         #if os(iOS)
                         .frame(maxHeight: 240)
                         #else
@@ -1939,8 +1955,13 @@ struct AgentMacModelPopover: View {
     var error: String = ""
     var onRetry: (() -> Void)? = nil
     @State private var query = ""
-    @State private var hoveredModelId: String?
+    @State private var activeRowID: String?
+    @State private var glide = ToneHoverGlideState()
+    @State private var scrollNonce = 0
+    @State private var resetScrollNonce = 0
     @FocusState private var searchFocused: Bool
+    @FocusState private var listFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var searchable: Bool { catalog.models.count > 8 }
 
@@ -1955,16 +1976,87 @@ struct AgentMacModelPopover: View {
         }
     }
 
+    private func selectableIDs(trimmed: String, filtered: [CliModelOption]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        if trimmed.isEmpty {
+            seen.insert("")
+            out.append("")
+        }
+        for row in filtered where seen.insert(row.id).inserted {
+            out.append(row.id)
+        }
+        return out
+    }
+
+    private func navigationActiveID(in ids: [String]) -> String? {
+        if let activeRowID, ids.contains(activeRowID) { return activeRowID }
+        if let hovered = glide.visibleActiveValue(as: String.self), ids.contains(hovered) { return hovered }
+        return nil
+    }
+
+    private func committableActiveID(in ids: [String]) -> String? {
+        if let activeRowID {
+            guard ids.contains(activeRowID), glide.isVisiblyActive(id: activeRowID) else { return nil }
+            return activeRowID
+        }
+        if let hovered = glide.visibleActiveValue(as: String.self), ids.contains(hovered) { return hovered }
+        return nil
+    }
+
+    private func moveActive(_ delta: Int, ids: [String]) {
+        guard !ids.isEmpty else {
+            activeRowID = nil
+            glide.clearImmediately()
+            return
+        }
+        let current = navigationActiveID(in: ids).flatMap { ids.firstIndex(of: $0) }
+            ?? ids.firstIndex(of: selection)
+            ?? (delta > 0 ? -1 : 0)
+        let next = (current + delta + ids.count) % ids.count
+        glide.suppressHoverUntilPointerMoves()
+        activeRowID = ids[next]
+        scrollNonce &+= 1
+    }
+
+    private func commitActive(ids: [String], trimmed: String) -> Bool {
+        if let id = committableActiveID(in: ids) {
+            chooseRow(id)
+            return true
+        }
+        if let target = activeRowID, ids.contains(target) {
+            // Keyboard target scrolled offscreen: reveal and restore its highlight first before committing.
+            glide.suppressHoverUntilPointerMoves()
+            scrollNonce &+= 1
+            return true
+        }
+        if !trimmed.isEmpty, let first = ids.first {
+            // No row is currently highlighted (e.g. hovered row scrolled offscreen): reveal the first match first.
+            glide.suppressHoverUntilPointerMoves()
+            activeRowID = first
+            resetScrollNonce &+= 1
+            return true
+        }
+        return false
+    }
+
+    private func chooseRow(_ id: String) {
+        selection = id
+        onDismiss()
+    }
+
     var body: some View {
         let trimmed = searchable ? query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let matches = filtered
+        let ids = selectableIDs(trimmed: trimmed, filtered: matches)
         let defaultSubtitle = fallback.isEmpty ? nil : CliLaunches.modelDisplayLabel(catalog.models, id: fallback)
-        let hasSubtitle = filtered.contains { row in
+        let hasSubtitle = matches.contains { row in
             [row.providerLabel, row.providerBadge, row.description].contains { $0?.isEmpty == false }
         }
-        let defaultHeight: CGFloat = trimmed.isEmpty ? (defaultSubtitle == nil ? 38 : 48) + (filtered.isEmpty ? 0 : 13) : 0
-        let statusHeight: CGFloat = (loading || !error.isEmpty || filtered.isEmpty) ? 38 : 0
+        let defaultHeight: CGFloat = trimmed.isEmpty ? (defaultSubtitle == nil ? 38 : 48) + (matches.isEmpty ? 0 : 13) : 0
+        let statusHeight: CGFloat = (loading || !error.isEmpty || matches.isEmpty) ? 38 : 0
         let rowHeight: CGFloat = hasSubtitle ? 48 : 38
-        let rowsHeight: CGFloat = filtered.isEmpty ? 0 : CGFloat(filtered.count) * rowHeight + CGFloat(filtered.count - 1) * 2
+        let rowsHeight: CGFloat = matches.isEmpty ? 0 : CGFloat(matches.count) * rowHeight + CGFloat(matches.count - 1) * 2
         let listHeight = min(300, max(38, defaultHeight + rowsHeight + statusHeight + (statusHeight > 0 && rowsHeight > 0 ? 2 : 0)))
         VStack(alignment: .leading, spacing: 0) {
             Text("模型")
@@ -1983,6 +2075,13 @@ struct AgentMacModelPopover: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Theme.nexAgentMuted)
                     TextField("搜索模型", text: $query).textFieldStyle(.plain).font(Theme.font(13)).focused($searchFocused)
+                        .toneFieldArrowMonitor(active: searchFocused) { up in
+                            guard !ids.isEmpty else { return false }
+                            moveActive(up ? -1 : 1, ids: ids)
+                            return true
+                        }
+                        .onSubmit { _ = commitActive(ids: ids, trimmed: trimmed) }
+                        .onKeyPress(.escape) { onDismiss(); return .handled }
                     if !query.isEmpty {
                         Button {
                             query = ""
@@ -1998,53 +2097,142 @@ struct AgentMacModelPopover: View {
                 .padding(.bottom, 6)
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    if trimmed.isEmpty {
-                        modelRow("", title: "默认", subtitle: defaultSubtitle)
-                        if !filtered.isEmpty {
-                            Divider()
-                                .overlay(Theme.nexAgentBorder)
-                                .padding(.vertical, 4)
-                                .padding(.horizontal, 8)
-                        }
-                    }
-                    ForEach(filtered) { row in
-                        let sub = [row.providerLabel, row.providerBadge, row.description].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
-                        modelRow(row.id, title: row.label, subtitle: sub.isEmpty ? nil : sub)
-                    }
-                    if loading {
-                        Text("正在获取模型…").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
-                    } else if !error.isEmpty {
-                        HStack(spacing: 8) {
-                            Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
-                            if let onRetry {
-                                Button("重试") { onRetry() }.font(Theme.font(12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if trimmed.isEmpty {
+                            modelRow("", title: "默认", subtitle: defaultSubtitle, clearsOnLeave: true)
+                                .id("")
+                            if !matches.isEmpty {
+                                Divider()
+                                    .overlay(Theme.nexAgentBorder)
+                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 8)
                             }
                         }
-                        .padding(10)
-                    } else if filtered.isEmpty && trimmed.isEmpty {
-                        Text("暂无可用模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
-                    } else if filtered.isEmpty {
-                        Text("没有匹配的模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                        ForEach(matches) { row in
+                            let sub = [row.providerLabel, row.providerBadge, row.description].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
+                            modelRow(row.id, title: row.label, subtitle: sub.isEmpty ? nil : sub, clearsOnLeave: trimmed.isEmpty)
+                                .id(row.id)
+                        }
+                        if loading {
+                            Text("正在获取模型…").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                        } else if !error.isEmpty {
+                            HStack(spacing: 8) {
+                                Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
+                                if let onRetry {
+                                    Button("重试") { onRetry() }.font(Theme.font(12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
+                                }
+                            }
+                            .padding(10)
+                        } else if matches.isEmpty && trimmed.isEmpty {
+                            Text("暂无可用模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                        } else if matches.isEmpty {
+                            Text("没有匹配的模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                    .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 9, clearsOnExit: trimmed.isEmpty && activeRowID == nil, state: glide)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: listHeight)
+                .onChange(of: scrollNonce) { _, _ in
+                    guard let id = activeRowID else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                        proxy.scrollTo(id, anchor: nil)
                     }
                 }
-                .padding(.horizontal, 2)
+                .onChange(of: resetScrollNonce) { _, _ in
+                    if let first = ids.first {
+                        proxy.scrollTo(first, anchor: .top)
+                    }
+                }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(height: listHeight)
         }
         .padding(6)
         .frame(width: 320)
         .background(Theme.nexAgentSurface)
+        .focusable(!searchable)
+        .focusEffectDisabled()
+        .focused($listFocused)
+        .task(id: searchable) {
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            if searchable {
+                if !searchFocused { searchFocused = true }
+            } else {
+                if !listFocused { listFocused = true }
+            }
+        }
+        .onChange(of: query) { _, _ in
+            glide.suppressHoverUntilPointerMoves()
+            let nextTrimmed = searchable ? query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let nextIDs = selectableIDs(trimmed: nextTrimmed, filtered: filtered)
+            if nextTrimmed.isEmpty {
+                activeRowID = nil
+                glide.clearImmediately()
+            } else {
+                activeRowID = nextIDs.first
+                if activeRowID == nil { glide.clearImmediately() }
+            }
+            resetScrollNonce &+= 1
+        }
+        .onChange(of: ids) { oldIDs, nextIDs in
+            let nextTrimmed = searchable ? query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            var resetToFirst = false
+            if let current = activeRowID {
+                if let newIndex = nextIDs.firstIndex(of: current) {
+                    if oldIDs.firstIndex(of: current) != newIndex {
+                        scrollNonce &+= 1
+                    }
+                } else if nextTrimmed.isEmpty {
+                    activeRowID = nil
+                    glide.clearImmediately()
+                } else {
+                    resetToFirst = true
+                }
+            }
+            if let hovered = glide.activeValue(as: String.self), !nextIDs.contains(hovered) {
+                glide.clearImmediately()
+                if !nextTrimmed.isEmpty && activeRowID == nil {
+                    resetToFirst = true
+                }
+            }
+            if !nextTrimmed.isEmpty && oldIDs.isEmpty && !nextIDs.isEmpty && activeRowID == nil {
+                resetToFirst = true
+            }
+            if resetToFirst {
+                glide.suppressHoverUntilPointerMoves()
+                activeRowID = nextIDs.first
+                if activeRowID == nil {
+                    glide.clearImmediately()
+                } else {
+                    resetScrollNonce &+= 1
+                }
+            }
+        }
+        .onKeyPress(.downArrow) {
+            guard listFocused, !searchFocused else { return .ignored }
+            moveActive(1, ids: ids)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard listFocused, !searchFocused else { return .ignored }
+            moveActive(-1, ids: ids)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            guard listFocused, !searchFocused else { return .ignored }
+            return commitActive(ids: ids, trimmed: trimmed) ? .handled : .ignored
+        }
+        .onKeyPress(.escape) { onDismiss(); return .handled }
     }
 
-    private func modelRow(_ id: String, title: String, subtitle: String?) -> some View {
+    private func modelRow(_ id: String, title: String, subtitle: String?, clearsOnLeave: Bool) -> some View {
         let on = selection == id
-        let hovered = hoveredModelId == id
+        let controlled: Bool? = activeRowID.map { $0 == id }
         return Button {
-            selection = id
-            onDismiss()
+            chooseRow(id)
         } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -2070,15 +2258,16 @@ struct AgentMacModelPopover: View {
             .padding(.vertical, 7)
             .frame(minHeight: 38)
             .background(
-                on ? Theme.nexAgentSoft.opacity(0.55) : (hovered ? Theme.nexAgentInset : .clear),
+                on ? Theme.nexAgentSoft.opacity(0.55) : .clear,
                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered in
-            if isHovered { hoveredModelId = id }
-            else if hoveredModelId == id { hoveredModelId = nil }
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: id, isActive: controlled, clearsOnLeave: clearsOnLeave) { inside in
+            if inside && activeRowID != nil {
+                activeRowID = nil
+            }
         }
     }
 }
@@ -2438,7 +2627,6 @@ struct AgentDirectoryBrowser: View {
     @State private var query = ""
     @State private var known: [String: Bool] = [:]
     @State private var began = false
-    @State private var hovered: String?
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     #endif
@@ -2560,7 +2748,9 @@ struct AgentDirectoryBrowser: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 10)
             }
+            .scrollBounceBehavior(.basedOnSize)
             .frame(minHeight: 160)
             Divider().overlay(Theme.nexAgentBorder)
             HStack(spacing: 12) {
@@ -2731,11 +2921,10 @@ struct AgentDirectoryBrowser: View {
             .padding(.horizontal, 8).padding(.vertical, 5)
             #endif
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hovered == row.id ? Theme.nexAgentInset : Color.clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { inside in hovered = inside ? row.id : (hovered == row.id ? nil : hovered) }
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: row.id)
     }
 
     private func act(_ row: Row) {
