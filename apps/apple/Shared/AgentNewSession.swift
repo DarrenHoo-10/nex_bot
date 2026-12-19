@@ -248,6 +248,13 @@ private struct AgentPickChip<Label: View>: View {
     }
 }
 
+enum CliCatalogLoadState: Equatable {
+    case unloaded
+    case loadedEmpty
+    case loadedNonEmpty
+    case failed
+}
+
 private enum NewSessionPicker: Hashable { case directory, options, model, skills }
 
 struct AgentNewSessionPage: View {
@@ -339,6 +346,8 @@ struct AgentNewSessionPage: View {
     #endif
     @State private var catalog = CliModelCatalog()
     @State private var catalogScope = ""
+    @State private var catalogState: CliCatalogLoadState = .unloaded
+    @State private var chosenModelFromUser = false
     @State private var lastModelScope = ""
     @State private var modelLoadGeneration = 0
     @State private var loadingModels = false
@@ -490,6 +499,46 @@ struct AgentNewSessionPage: View {
         if catalogScope == currentCatalogScope { return catalog }
         return deviceId.isEmpty ? CliModelCatalog() : (model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id) ?? CliModelCatalog())
     }
+    private var activeCatalogState: CliCatalogLoadState {
+        if catalogScope == currentCatalogScope { return catalogState }
+        if !deviceId.isEmpty,
+           let cached = model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id),
+           !cached.models.isEmpty {
+            return .loadedNonEmpty
+        }
+        return .unloaded
+    }
+    private var isDynamicCatalogEngine: Bool { engine == .agy || engine == .zcode }
+    private var isDynamicChosenModelOmitted: Bool {
+        guard isDynamicCatalogEngine, !chosenModel.isEmpty else { return false }
+        switch activeCatalogState {
+        case .loadedNonEmpty:
+            return !activeCatalog.models.contains(where: { $0.id == chosenModel })
+        case .loadedEmpty:
+            return true
+        case .unloaded, .failed:
+            return !chosenModelFromUser
+        }
+    }
+    private var outboundChosenModel: String {
+        isDynamicChosenModelOmitted ? "" : chosenModel
+    }
+    private var outboundEffort: String {
+        guard !effort.isEmpty else { return "" }
+        let targetModel = outboundChosenModel
+        let validEfforts = offeredEfforts(for: targetModel)
+        if isDynamicCatalogEngine {
+            switch activeCatalogState {
+            case .loadedNonEmpty:
+                guard !validEfforts.isEmpty, validEfforts.contains(effort) else { return "" }
+            case .loadedEmpty:
+                return ""
+            case .unloaded, .failed:
+                if !chosenModelFromUser { return "" }
+            }
+        }
+        return CliLaunches.resolveEffort(engine: engine, offered: validEfforts, preferred: effort) ?? ""
+    }
     private var fallbackModel: String { activeCatalog.current ?? "" }
     private func offeredEfforts(for modelId: String) -> [String] {
         let m = modelId.isEmpty ? fallbackModel : modelId
@@ -503,6 +552,7 @@ struct AgentNewSessionPage: View {
     private var offered: [String] { offeredEfforts(for: chosenModel) }
     private func selectModel(_ nextModel: String) {
         chosenModel = nextModel
+        chosenModelFromUser = true
         let nextOffered = offeredEfforts(for: nextModel)
         if nextOffered.isEmpty {
             effort = ""
@@ -824,9 +874,11 @@ struct AgentNewSessionPage: View {
                 let scopeChanged = scope != lastModelScope
                 lastModelScope = scope
                 if scopeChanged {
-                    chosenModel = ""; effort = ""; probeError = ""
-                    catalog = deviceId.isEmpty ? CliModelCatalog() : (model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id) ?? CliModelCatalog())
+                    chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
+                    let cached = deviceId.isEmpty ? nil : model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id)
+                    catalog = cached ?? CliModelCatalog()
                     catalogScope = scope
+                    catalogState = (cached?.models.isEmpty == false) ? .loadedNonEmpty : .unloaded
                     modelError = ""
                 }
                 await reloadModels()
@@ -850,8 +902,10 @@ struct AgentNewSessionPage: View {
         let targetAccount = activeAccount?.id
         let scope = "\(targetDevice)\n\(targetEngine.rawValue)\n\(targetAccount ?? "")"
         if catalogScope != scope {
-            catalog = model.cachedModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount) ?? CliModelCatalog()
+            let cached = model.cachedModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
+            catalog = cached ?? CliModelCatalog()
             catalogScope = scope
+            catalogState = (cached?.models.isEmpty == false) ? .loadedNonEmpty : .unloaded
         }
         let previousError = modelError
         loadingModels = true
@@ -867,6 +921,7 @@ struct AgentNewSessionPage: View {
                   deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
             catalog = options
             catalogScope = scope
+            catalogState = options.models.isEmpty ? .loadedEmpty : .loadedNonEmpty
             modelError = ""
         } catch {
             if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
@@ -881,15 +936,15 @@ struct AgentNewSessionPage: View {
                 catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
                 catalogScope = scope
             }
+            catalogState = .failed
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
     }
 
     private func retryModelsIfNeeded() {
         guard !loadingModels, !deviceId.isEmpty, canListModels,
-              !modelError.isEmpty || activeCatalog.models.isEmpty else { return }
+              !modelError.isEmpty || activeCatalog.models.isEmpty || activeCatalogState == .loadedEmpty || activeCatalogState == .failed else { return }
         loadingModels = true
-        modelError = ""
         Task { await reloadModels() }
     }
 
@@ -1025,7 +1080,7 @@ struct AgentNewSessionPage: View {
                                 let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
                                 Button {
                                     if engine != e || accountByKey["\(deviceId)\n\(e.rawValue)"] != acc.id {
-                                        chosenModel = ""; effort = ""; probeError = ""
+                                        chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
                                     }
                                     engine = e
                                     pickedEngine = true
@@ -1041,7 +1096,7 @@ struct AgentNewSessionPage: View {
                     } else {
                         Button {
                             if engine != e {
-                                chosenModel = ""; effort = ""; probeError = ""
+                                chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
                             }
                             engine = e
                             pickedEngine = true
@@ -1805,7 +1860,8 @@ struct AgentNewSessionPage: View {
                             model: Binding(get: { chosenModel }, set: { selectModel($0) }),
                             fallback: fallbackModel,
                             hasRunningModel: false,
-                            dynamicCatalog: engine == .agy || engine == .zcode,
+                            dynamicCatalog: isDynamicCatalogEngine,
+                            catalogState: activeCatalogState,
                             levels: effortLevels,
                             selection: selectedEffort,
                             chooseEffort: { effort = $0 },
@@ -1871,8 +1927,8 @@ struct AgentNewSessionPage: View {
         let chosenPermissions = canChoosePermissions ? selectedPermissions : nil
         if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
         lastStartAt = Date()
-        let launchModel = canChoose ? chosenModel : ""
-        let launchEffort = (canChoose && !effort.isEmpty) ? (resolvedEffort ?? "") : ""
+        let launchModel = canChoose ? outboundChosenModel : ""
+        let launchEffort = canChoose ? outboundEffort : ""
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
                                                 message: payload, model: launchModel, effort: launchEffort, createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
@@ -2194,6 +2250,7 @@ struct AgentComposerModelOptions: View {
     var fallback: String = ""
     var hasRunningModel: Bool = false
     var dynamicCatalog: Bool = false
+    var catalogState: CliCatalogLoadState = .unloaded
     let levels: [String]
     let selection: String?
     let chooseEffort: (String) -> Void
@@ -2248,16 +2305,17 @@ struct AgentComposerModelOptions: View {
     }
     private var outOfCatalogStatus: OutOfCatalogStatus? {
         guard trimmedQuery.isEmpty else { return nil }
+        let catalogConfirmed = catalogState == .loadedNonEmpty || catalogState == .loadedEmpty
         if !model.isEmpty {
             guard !catalog.models.contains(where: { $0.id == model }) else { return nil }
             let title = CliLaunches.modelDisplayLabel(catalog.models, id: model)
-            let subtitle = catalog.models.isEmpty ? "已选模型" : "已选模型（当前不可用，发送将自动切换）"
+            let subtitle = catalogConfirmed ? "已选模型（当前不可用，发送将自动切换）" : "已选模型"
             return OutOfCatalogStatus(title: title, subtitle: subtitle)
         }
         if hideDefaultRowForRunningDynamic && !resolvedFallback.isEmpty {
             guard !catalog.models.contains(where: { $0.id == resolvedFallback }) else { return nil }
             let title = CliLaunches.modelDisplayLabel(catalog.models, id: resolvedFallback)
-            let subtitle = catalog.models.isEmpty ? "当前会话模型" : "当前会话模型（当前不可用，发送将自动切换）"
+            let subtitle = catalogConfirmed ? "当前会话模型（当前不可用，发送将自动切换）" : "当前会话模型"
             return OutOfCatalogStatus(title: title, subtitle: subtitle)
         }
         return nil

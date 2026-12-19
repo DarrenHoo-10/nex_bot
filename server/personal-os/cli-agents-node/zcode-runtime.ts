@@ -123,6 +123,40 @@ interface ModelMeta {
   contextWindow?: number;
 }
 
+type ZcodeDiagnosticKind = "timeout" | "closed" | "rpc_error" | "invalid" | "busy" | "cli_missing" | "paused" | "unknown";
+
+interface ZcodeDiagnostic {
+  op: string;
+  kind: ZcodeDiagnosticKind;
+  rpcCode?: number;
+  at: number;
+}
+
+function classifyDiagnostic(error: unknown): { kind: ZcodeDiagnosticKind; rpcCode?: number } {
+  if (error instanceof ZcodeError) {
+    switch (error.code) {
+      case "invalid":
+      case "busy":
+      case "cli_missing":
+      case "paused":
+        return { kind: error.code };
+      default:
+        return { kind: "unknown" };
+    }
+  }
+  if (error instanceof ZcodeProtocolError) {
+    if (typeof error.rpcCode === "number" && Number.isFinite(error.rpcCode)) {
+      return { kind: "rpc_error", rpcCode: Math.trunc(error.rpcCode) };
+    }
+    if (error.message === "ZCode 响应超时") return { kind: "timeout" };
+    if (error.message === "ZCode 已断开" || error.message === "无法启动 ZCode" || error.message === "ZCode 仍在退出") {
+      return { kind: "closed" };
+    }
+    return { kind: "unknown" };
+  }
+  return { kind: "unknown" };
+}
+
 interface ModelSelection {
   providerId: string;
   modelId: string;
@@ -471,7 +505,7 @@ export class ZcodeRuntime {
   private modelMeta = new Map<string, ModelMeta>();
   private catalog?: { until: number; result: Promise<CliModelCatalog> };
   private scans?: Promise<void>;
-  private diagnostic?: { op: string; reason: string; at: number };
+  private diagnostic?: ZcodeDiagnostic;
 
   constructor(private readonly options: ZcodeRuntimeOptions) {
     const homes = options.homes ?? [];
@@ -700,14 +734,14 @@ export class ZcodeRuntime {
       });
   }
 
-  get lastDiagnostic(): Readonly<{ op: string; reason: string; at: number }> | undefined {
+  get lastDiagnostic(): Readonly<ZcodeDiagnostic> | undefined {
     return this.diagnostic;
   }
 
   private recordDiagnostic(op: string, error: unknown): void {
-    const reason = safeError(error);
-    this.diagnostic = { op, reason, at: Date.now() };
-    console.warn(`[zcode] ${op}: ${reason}`);
+    const { kind, rpcCode } = classifyDiagnostic(error);
+    this.diagnostic = { op, kind, ...(rpcCode !== undefined ? { rpcCode } : {}), at: Date.now() };
+    console.warn(rpcCode !== undefined ? `[zcode] ${op}: ${kind} (${rpcCode})` : `[zcode] ${op}: ${kind}`);
   }
 
   private borrowServer(server: ZcodeAppServer): void {
@@ -943,6 +977,26 @@ export class ZcodeRuntime {
     };
   }
 
+  private normalizeModelSelection(selection: ModelSelection | undefined): ModelSelection | undefined {
+    if (!selection) return undefined;
+    const fullId = `${selection.providerId}/${selection.modelId}`;
+    const meta = this.modelMeta.get(fullId);
+    if (!meta) return selection;
+    if (!meta.requiresReasoning || meta.efforts.length === 0) {
+      if (!selection.reasoningLevel) return selection;
+      return { providerId: selection.providerId, modelId: selection.modelId };
+    }
+    const level =
+      selection.reasoningLevel && meta.efforts.includes(selection.reasoningLevel)
+        ? selection.reasoningLevel
+        : (meta.defaultLevel ?? meta.efforts[0]);
+    return {
+      providerId: selection.providerId,
+      modelId: selection.modelId,
+      ...(level ? { reasoningLevel: level } : {}),
+    };
+  }
+
   private absorbSettings(session: Session, settings: ZcodeRecord): void {
     const parsed = parseAvailableModels(settings, this.providerMeta());
     if (parsed.meta.size > 0) this.modelMeta = parsed.meta;
@@ -952,7 +1006,19 @@ export class ZcodeRuntime {
     if (currentRef) {
       session.model = currentRef.id;
       const meta = this.modelMeta.get(currentRef.id);
-      const level = thoughtLevel ?? (meta?.requiresReasoning ? meta.defaultLevel : undefined);
+      let level: string | undefined;
+      if (meta) {
+        if (meta.requiresReasoning && meta.efforts.length > 0) {
+          level = thoughtLevel && meta.efforts.includes(thoughtLevel)
+            ? thoughtLevel
+            : (meta.defaultLevel ?? meta.efforts[0]);
+        } else {
+          level = undefined;
+          delete session.settings.effort;
+        }
+      } else {
+        level = thoughtLevel;
+      }
       session.modelSelection = {
         providerId: currentRef.providerId,
         modelId: currentRef.modelId,
@@ -1175,31 +1241,44 @@ export class ZcodeRuntime {
             { sessionId: session.id, model: this.toWireModelParam(resolved.selection) },
             10_000,
           );
-          if (result.settings) this.absorbSettings(session, asZcodeRecord(result.settings));
-          session.model = resolved.fullId ?? settings.model;
-          session.modelSelection = resolved.selection;
+          const resultSettings = result.settings ? asZcodeRecord(result.settings) : undefined;
+          if (resultSettings) this.absorbSettings(session, resultSettings);
+          const observedThoughtLevel = resultSettings ? (readThoughtLevel(resultSettings.thoughtLevel) || undefined) : undefined;
+          const appliedModelId = resolved.fullId ?? settings.model;
+          const postMeta = this.modelMeta.get(appliedModelId);
+          const postSupportsReasoning = postMeta
+            ? (postMeta.requiresReasoning && postMeta.efforts.length > 0)
+            : resolved.supportsReasoning;
+          const normalizedSelection = this.normalizeModelSelection(resolved.selection) ?? resolved.selection;
+          session.model = appliedModelId;
           session.settings.model = settings.model;
-          if (resolved.supportsReasoning === false) {
+          if (postSupportsReasoning === false) {
+            session.modelSelection = { providerId: normalizedSelection.providerId, modelId: normalizedSelection.modelId };
             delete session.settings.effort;
           } else if (resolved.thoughtLevel) {
-            try {
+            if (!resultSettings) {
+              session.modelSelection = normalizedSelection;
+            } else {
+              session.modelSelection = this.normalizeModelSelection(session.modelSelection ?? normalizedSelection);
+            }
+            if (observedThoughtLevel === resolved.thoughtLevel) {
+              session.modelSelection = normalizedSelection;
+              session.settings.effort = resolved.thoughtLevel;
+            } else {
               const thoughtResult = await server.request(
                 "session/setThoughtLevel",
                 { sessionId: session.id, thoughtLevel: resolved.thoughtLevel },
                 10_000,
               );
               if (thoughtResult.settings) this.absorbSettings(session, asZcodeRecord(thoughtResult.settings));
+              session.modelSelection = this.normalizeModelSelection({
+                ...(session.modelSelection ?? normalizedSelection),
+                reasoningLevel: resolved.thoughtLevel,
+              });
               session.settings.effort = resolved.thoughtLevel;
-            } catch (error) {
-              this.recordDiagnostic("applySettings.setThoughtLevel", error);
-              if (session.modelSelection?.reasoningLevel === resolved.thoughtLevel) {
-                const { reasoningLevel: _dropped, ...rest } = session.modelSelection;
-                session.modelSelection = rest;
-              }
-              if (session.settings.effort === resolved.thoughtLevel) {
-                delete session.settings.effort;
-              }
             }
+          } else {
+            session.modelSelection = normalizedSelection;
           }
         }
       } else if (settings.effort) {
@@ -1209,9 +1288,15 @@ export class ZcodeRuntime {
           10_000,
         );
         if (result.settings) this.absorbSettings(session, asZcodeRecord(result.settings));
-        session.settings.effort = settings.effort;
-        if (session.modelSelection) {
-          session.modelSelection = { ...session.modelSelection, reasoningLevel: settings.effort };
+        const currentMeta = session.model ? this.modelMeta.get(session.model) : undefined;
+        if (currentMeta && (!currentMeta.requiresReasoning || currentMeta.efforts.length === 0)) {
+          delete session.settings.effort;
+          session.modelSelection = this.normalizeModelSelection(session.modelSelection);
+        } else {
+          session.settings.effort = settings.effort;
+          if (session.modelSelection) {
+            session.modelSelection = this.normalizeModelSelection({ ...session.modelSelection, reasoningLevel: settings.effort });
+          }
         }
       }
     } catch (error) {
@@ -1340,7 +1425,15 @@ export class ZcodeRuntime {
       active.items.push(optimistic);
       active.version += 1;
 
-      const modelSelection = session.modelSelection ? this.toWireModelParam(session.modelSelection) : undefined;
+      const normalizedSelection = this.normalizeModelSelection(session.modelSelection);
+      session.modelSelection = normalizedSelection;
+      if (normalizedSelection && !normalizedSelection.reasoningLevel) {
+        const currentMeta = this.modelMeta.get(`${normalizedSelection.providerId}/${normalizedSelection.modelId}`);
+        if (currentMeta && (!currentMeta.requiresReasoning || currentMeta.efforts.length === 0)) {
+          delete session.settings.effort;
+        }
+      }
+      const modelSelection = normalizedSelection ? this.toWireModelParam(normalizedSelection) : undefined;
       try {
         if (steer) {
           const ack = await server.request(
