@@ -167,10 +167,10 @@ try {
     writeFileSync(path.resolve("release/client-executor-verification", file), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
   }
   cases.push("minimal-settings-copy");
-  // Standalone 长期记忆 tab was removed in 390eb1743; its switch now lives under 模型 -> general.
+  // Standalone 长期记忆 tab was removed in 390eb1743; in 1d4d7cacf it moved under 模型 -> 记忆与压缩.
   if (await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].some(button=>button.textContent==='长期记忆')")) throw new Error("Standalone memory tab remains");
   await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='模型').click();true");
-  await second.evaluate("document.querySelector('button[data-model-tab=general]')?.click();true");
+  await second.evaluate("document.querySelector('button[data-model-entry=memory]')?.click();true");
   await until(() => second.evaluate("!!document.querySelector('input[name=personalMemoryEnabled]:not(:disabled)')"));
   mkdirSync(path.resolve("release/personal-client-mac"), { recursive: true });
   writeFileSync(path.resolve("release/personal-client-mac/shell-settings.png"), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));

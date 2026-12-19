@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import { isCliCommandRecord, isInterruptRecord } from "../../../shared/cli-agents.ts";
 
@@ -128,7 +129,7 @@ export async function compactReceipt(file: string, engine: "claude" | "codex", n
       if (reachedRequest) break;
     }
     let offset = size;
-    return async (beforeSend = false): Promise<Outcome | undefined> => {
+    const poll = async (beforeSend = false): Promise<Outcome | undefined> => {
       signal.throwIfAborted();
       const current = await stat(file);
       if (current.dev !== dev || current.ino !== ino || current.size < offset) return "unknown";
@@ -152,5 +153,13 @@ export async function compactReceipt(file: string, engine: "claude" | "codex", n
         if (beforeSend) return "unknown";
       } finally { await next.close(); }
     };
+    // The final recovery-key check must not yield between stat and write.
+    return Object.assign(poll, {
+      unchangedSinceSubmit() {
+        if (signal.aborted || offset !== size) return false;
+        const current = statSync(file, { throwIfNoEntry: false });
+        return !!current && current.dev === dev && current.ino === ino && current.size === size;
+      },
+    });
   } finally { await handle.close(); }
 }

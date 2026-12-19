@@ -1,14 +1,14 @@
 import { CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, normalizeCliTaskItem, parseCliDeviceView, parseCliItems, parseCliSessionView, type CliDeviceView, type CliItem, type CliSessionKey, type CliSessionView, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
-import { localCacheScope, queueLocalCache, readLocalCache, removeLocalCache, removeLocalCachePrefix, setProtectedSessions } from "../local-content-cache";
+import { flushLocalCache, localCacheScope, queueLocalCache, readLocalCache, removeLocalCache, removeLocalCachePrefix, setProtectedSessions } from "../local-content-cache";
 import { parseConversationItems } from "./api";
 import type { CliStream } from "./stream";
 import { sameCliItem, type TranscriptSyncState } from "./transcript";
 
 export const HOT_SESSION_LIMIT = 20;
-const DIRECTORY_CACHE_KEY = "cli-dir";
+export const DIRECTORY_CACHE_KEY = "cli-dir";
 const PREFETCH_TIMEOUT_MS = 4000;
 
-type Settings = { translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
+type Settings = { translationEnabled?: boolean | null; translationAuto?: boolean; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
 export type StoredTail = Settings & { items: CliItem[]; marks: string[]; epoch?: number; view?: "conversation"; syncedActivityAt?: number };
 export type StoredDirectory = { devices: CliDeviceView[]; sessions: CliSessionView[]; savedAt: number };
 export type StoredOlderPage = { items: CliItem[]; more: boolean; epoch?: number; view?: "conversation"; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; nextBefore?: string };
@@ -81,8 +81,10 @@ export function forgetTranscript(stream: CliStream, key: CliSessionKey) {
 export function dropMissingTranscripts(stream: CliStream, sessions: readonly { key: CliSessionKey }[]) {
   const keys = new Set(recent.get(stream)?.keys());
   details.get(stream)?.forEach(page => keys.add(page.key));
+  if (!keys.size) return;
+  const present = new Set(sessions.map(session => session.key));
   for (const key of keys) {
-    if (!sessions.some(session => session.key === key)) forgetTranscript(stream, key);
+    if (!present.has(key)) forgetTranscript(stream, key);
   }
 }
 
@@ -126,7 +128,7 @@ function tailPage(page: TranscriptSyncState & Settings, limit: number, disk: boo
     const verdict = page.translationVerdicts?.[item.id];
     if (verdict) translationVerdicts[item.id] = verdict;
   }
-  return { items, translationEnabled: page.translationEnabled, translationVerdicts, epoch: page.epoch, view };
+  return { items, translationEnabled: page.translationEnabled, translationAuto: page.translationAuto, translationVerdicts, epoch: page.epoch, view };
 }
 
 export function rememberTranscript(stream: CliStream, key: CliSessionKey, page: TranscriptSyncState & Settings, known: StoredTail | undefined, refreshedAt: number, position?: ReadingPosition) {
@@ -150,6 +152,19 @@ export async function readDirectory(scope: string): Promise<StoredDirectory | un
 export function persistDirectory(scope: string | undefined, devices: readonly CliDeviceView[], sessions: readonly CliSessionView[]) {
   if (!scope || scope !== localCacheScope()) return;
   queueLocalCache(scope, DIRECTORY_CACHE_KEY, { devices: [...devices], sessions: [...sessions], savedAt: Date.now() });
+}
+
+/** Best-effort immediate handoff of the cached directory snapshot when hiding/leaving the page. */
+export function flushDirectoryCache(scope: string | undefined, devices: readonly CliDeviceView[], sessions: readonly CliSessionView[]) {
+  if (!scope || scope !== localCacheScope()) return;
+  queueLocalCache(scope, DIRECTORY_CACHE_KEY, { devices: [...devices], sessions: [...sessions], savedAt: Date.now() });
+  flushLocalCache(scope, DIRECTORY_CACHE_KEY);
+}
+
+/** Promotes any already-queued directory snapshot still waiting in the idle write queue for `scope`. */
+export function flushQueuedDirectoryCache(scope: string | undefined) {
+  if (!scope || scope !== localCacheScope()) return;
+  flushLocalCache(scope, DIRECTORY_CACHE_KEY);
 }
 
 function isPersistableItem(item: CliItem): boolean {
@@ -208,10 +223,12 @@ export async function prefetchHotSession(
   scope: string,
   session: { key: CliSessionKey; lastActivityAt: number },
   signal: AbortSignal,
+  shouldContinue?: () => boolean,
 ): Promise<boolean> {
-  if (signal.aborted || !stream.isOpen || localCacheScope() !== scope) return false;
+  const canProceed = () => !signal.aborted && stream.isOpen && localCacheScope() === scope && (shouldContinue ? shouldContinue() : true);
+  if (!canProceed()) return false;
   const cached = await readTail(scope, session.key);
-  if (signal.aborted || !stream.isOpen || localCacheScope() !== scope) return false;
+  if (!canProceed()) return false;
   if (cached && cached.items.length > 0 && (cached.syncedActivityAt ?? 0) >= session.lastActivityAt) return true;
   return await new Promise<boolean>((resolve) => {
     let settled = false;
@@ -233,6 +250,7 @@ export async function prefetchHotSession(
       if (event.type !== "message") return;
       const message = event.message;
       if (message.type !== "items" || message.key !== session.key) return;
+      if (!canProceed()) { finish(false); return; }
       if (message.snapshot) {
         const byMark = new Map(cached?.marks.map((mark, index) => [mark, cached.items[index]]));
         const changed = new Map(message.items.map(item => [item.id, item]));

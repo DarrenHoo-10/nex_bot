@@ -140,9 +140,11 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var accountId: String?
     public var images: [CliImageUpload]
     public var files: [CliLaunchFile]
+    /// Preserve leading/trailing whitespace verbatim even on single-line messages (e.g. pasted text cards); when false, multi-line messages keep the existing newline heuristic.
+    public var preserveWhitespace: Bool
     public init(deviceId: String, engine: CliEngine, cwd: String, repoRoot: String? = nil, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
                 permissions: CliPermissionMode? = nil, accountId: String? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false,
-                files: [CliLaunchFile] = []) {
+                files: [CliLaunchFile] = [], preserveWhitespace: Bool = false) {
         self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.repoRoot = repoRoot
         self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
@@ -150,6 +152,7 @@ public struct CliLaunchRequest: Sendable, Hashable {
         self.accountId = accountId
         self.images = images
         self.files = files
+        self.preserveWhitespace = preserveWhitespace
     }
 }
 
@@ -317,6 +320,8 @@ public enum CliLaunches {
         if case .failed = launch.phase { failed = true }
         return CliSession(key: launch.key, deviceId: launch.request.deviceId, engine: launch.request.engine, nativeId: String(launch.key.split(separator: ":").last ?? ""),
                           cwd: launch.request.cwd, title: first.isEmpty ? "新会话" : String(first.prefix(80)), gitBranch: launch.request.branch ?? launch.request.switchBranch,
-                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, createdAt: launch.createdAt, repoRoot: launch.request.repoRoot, permissions: launch.request.permissions)
+                          state: failed ? .stopped : .running, model: launch.request.model.isEmpty ? nil : launch.request.model,
+                          lastActivityAt: launch.createdAt, createdAt: launch.createdAt, repoRoot: launch.request.repoRoot,
+                          permissions: launch.request.permissions, accountId: launch.request.accountId)
     }
 }

@@ -752,6 +752,7 @@ private final class AgentListKeyMonitorBox {
     weak var hostWindow: NSWindow?
     var onSpace: @MainActor () -> Bool = { false }
     var onEscape: @MainActor () -> Bool = { false }
+    var onF2: @MainActor () -> Bool = { false }
     private var token: Any?
 
     func install() {
@@ -759,9 +760,11 @@ private final class AgentListKeyMonitorBox {
         token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard !event.isARepeat else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard flags.isEmpty else { return event }
             let code = event.keyCode
-            guard code == 49 || code == 53 else { return event }
+            let isSpaceOrEsc = (code == 49 || code == 53) && flags.isEmpty
+            // macOS sets `.function` on hardware function keys (F1–F12).
+            let isF2 = code == 120 && flags.subtracting([.function, .capsLock]).isEmpty
+            guard isSpaceOrEsc || isF2 else { return event }
             let handled = MainActor.assumeIsolated { () -> Bool in
                 guard let self, self.active else { return false }
                 guard let window = event.window,
@@ -780,6 +783,9 @@ private final class AgentListKeyMonitorBox {
                 if code == 49 {
                     return self.onSpace()
                 }
+                if code == 120 {
+                    return self.onF2()
+                }
                 return self.onEscape()
             }
             return handled ? nil : event
@@ -797,6 +803,7 @@ private struct AgentListKeyboardModifier: ViewModifier {
     let allowInPopover: Bool
     let onSpace: @MainActor () -> Bool
     let onEscape: @MainActor () -> Bool
+    let onF2: @MainActor () -> Bool
     @State private var box = AgentListKeyMonitorBox()
 
     func body(content: Content) -> some View {
@@ -805,6 +812,7 @@ private struct AgentListKeyboardModifier: ViewModifier {
             box.allowInPopover = allowInPopover
             box.onSpace = onSpace
             box.onEscape = onEscape
+            box.onF2 = onF2
         }()
         content
             .background {
@@ -819,6 +827,7 @@ private struct AgentListKeyboardModifier: ViewModifier {
                 box.allowInPopover = allowInPopover
                 box.onSpace = onSpace
                 box.onEscape = onEscape
+                box.onF2 = onF2
                 box.install()
             }
             .onChange(of: active) { _, next in
@@ -836,15 +845,16 @@ private struct AgentListKeyboardModifier: ViewModifier {
 }
 
 extension View {
-    /// Installs a local key monitor for Space (peek focused row) and Escape (dismiss peek or active filter),
-    /// active only while a row in the owning list/board holds focus (or its popover is open).
+    /// Installs a local key monitor for Space (peek focused row), Escape (dismiss peek or active filter),
+    /// and optionally F2 (rename focused row), active only while a row in the owning list/board holds focus (or its popover is open).
     func agentListKeyboard(
         active: Bool,
         allowInPopover: Bool = false,
         onSpace: @escaping @MainActor () -> Bool,
-        onEscape: @escaping @MainActor () -> Bool
+        onEscape: @escaping @MainActor () -> Bool,
+        onF2: (@MainActor () -> Bool)? = nil
     ) -> some View {
-        modifier(AgentListKeyboardModifier(active: active, allowInPopover: allowInPopover, onSpace: onSpace, onEscape: onEscape))
+        modifier(AgentListKeyboardModifier(active: active, allowInPopover: allowInPopover, onSpace: onSpace, onEscape: onEscape, onF2: onF2 ?? { false }))
     }
 }
 #endif

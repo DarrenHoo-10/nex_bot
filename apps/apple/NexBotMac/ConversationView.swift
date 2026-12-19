@@ -30,6 +30,7 @@ struct ConversationView: View {
     @State private var videoPreview: ChatVideoPreview?
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
+    @State private var scrollPillVisible = false
     @State private var computerPreviewTarget: ComputerPreviewMacTarget?
 
     private var dropHighlight: some View {
@@ -74,6 +75,7 @@ struct ConversationView: View {
                     bot: bot,
                     isActive: isMainChatActive,
                     messageSelection: $messageSelection,
+                    scrollPillVisible: $scrollPillVisible,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
                     onOpenTopic: { openTopicID = $0 }
@@ -103,7 +105,7 @@ struct ConversationView: View {
                     if messageSelection != nil {
                         ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
                     } else {
-                        Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 })
+                        Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 }, hideCompanions: scrollPillVisible)
                     }
                 }
                 .frame(maxWidth: Theme.readingWidth)
@@ -114,12 +116,16 @@ struct ConversationView: View {
         .overlay { if dropTargeted { dropHighlight } }
         .onChange(of: botID) {
             messageSelection = nil
+            scrollPillVisible = false
             computerPreviewTarget = nil
             memoryNotice = nil
             memoryDetail = nil
             memoryBaseline = memorySignatures
         }
-        .onChange(of: openTopicID) { messageSelection = nil }
+        .onChange(of: openTopicID) {
+            messageSelection = nil
+            scrollPillVisible = false
+        }
         .onChange(of: modelBanner) { _, next in if next == nil { modelChooserOpen = false } }
         .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
@@ -304,6 +310,7 @@ private struct MessageList: View {
     let bot: Bot?
     let isActive: Bool
     @Binding var messageSelection: Set<String>?
+    @Binding var scrollPillVisible: Bool
     @State private var actionMessageID: String?
     let onOpenImage: (ChatImagePreview) -> Void
     var onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil
@@ -311,6 +318,7 @@ private struct MessageList: View {
     let onOpenTopic: (String) -> Void
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
+    @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var atBottom = true
     @State private var unseenCount = 0
     @State private var lastObservedSeq = 0
@@ -323,6 +331,9 @@ private struct MessageList: View {
     /// top row must not page in older history: on a cold start the lazy stack first lays
     /// out from the top, and loading older messages there left the view on unmeasured rows.
     @State private var settled = false
+    @State private var expandHold = false
+    @State private var scrollCoalescer = BotScrollCoalescer()
+    @State private var streamHandoff = MarkdownStreamHandoff()
     @Environment(\.colorScheme) private var scheme
 
     private var botID: String { conversation.botID }
@@ -339,11 +350,6 @@ private struct MessageList: View {
         let excluded = conversation.topicActiveTaskIDs
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
     }
-    private var processing: Bool {
-        workspace.connection == .connected && conversation.streaming.isEmpty && livePlans.isEmpty
-            && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
-    }
-
     private var focusedID: String? { conversation.focusedMessageID }
 
     /// Changes when a search-result view finishes loading, so the target is scrolled to once per opening and not on each poll.
@@ -353,16 +359,16 @@ private struct MessageList: View {
     private var livePlansKey: String {
         livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
     }
-    private var tailKey: String {
-        "\(conversation.messages.last?.seq ?? 0)|\(conversation.topics.count)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(livePlansKey)|\(conversation.activeTask?.id ?? "")|\(processing)"
-    }
 
     /// Centers the searched message. Row heights are estimated until laid out, so the jump is repeated once they are known.
     private func scrollToFocused(_ proxy: ScrollViewProxy) async {
         guard let id = focusedID, conversation.isLoaded else { return }
+        expandHold = false
+        scrollCoalescer.cancel()
         for delay in [50, 300] {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, conversation.messages.contains(where: { $0.id == id }) else { return }
+            scrollCoalescer.cancel()
             proxy.scrollTo("msg:\(id)", anchor: .center)
         }
     }
@@ -370,6 +376,8 @@ private struct MessageList: View {
     /// Scrolls to the earliest unread message or unread topic card when entering an unread chat, otherwise stays at the end.
     private func settleAtBottom(_ proxy: ScrollViewProxy) async {
         settled = false
+        expandHold = false
+        scrollCoalescer.cancel()
         guard conversation.isLoaded else { return }
         if focusedID == nil {
             if let unreadID = conversation.unreadAnchorID,
@@ -377,17 +385,20 @@ private struct MessageList: View {
                 atBottom = false
                 await Task.yield()
                 guard !Task.isCancelled else { return }
+                scrollCoalescer.cancel()
                 proxy.scrollTo("msg:\(unreadID)", anchor: .top)
             } else if let unreadTopicID = conversation.unreadTopicAnchorID,
                       conversation.topics.contains(where: { $0.id == unreadTopicID }) {
                 atBottom = false
                 await Task.yield()
                 guard !Task.isCancelled else { return }
+                scrollCoalescer.cancel()
                 proxy.scrollTo("topic:\(unreadTopicID)", anchor: .top)
             } else {
                 atBottom = true
                 await Task.yield()
                 guard !Task.isCancelled, atBottom else { return }
+                scrollCoalescer.markScrolled()
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
@@ -536,6 +547,7 @@ private struct MessageList: View {
                                 Text("回复后台任务：\(title)").font(Theme.font(11)).foregroundStyle(Theme.muted)
                             }
                             ChatMarkdown(source: optimistic.text, hug: true)
+                                .equatable()
                                 .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                                 .padding(.horizontal, 16).padding(.vertical, 9)
                                 .background(Theme.userBubble, in: Bubble.user)
@@ -545,9 +557,7 @@ private struct MessageList: View {
                         .padding(.leading, 56).padding(.top, 14)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    ForEach(conversation.streaming, id: \.taskId) { stream in
-                        StreamingReply(workspace: workspace, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
-                    }
+                    BotStreamingRows(workspace: workspace, conversation: conversation, bot: bot, livePlans: livePlans)
                     ForEach(livePlans) { plan in
                         NexBotPlanCard(
                             plan: plan,
@@ -561,13 +571,7 @@ private struct MessageList: View {
                         )
                         .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
                     }
-                    if processing {
-                        NexBotThinkingRow(
-                            name: bot?.name ?? "Agent",
-                            phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
-                        )
-                        .padding(.top, 14)
-                    }
+                    BotProcessingRow(workspace: workspace, conversation: conversation, bot: bot, livePlans: livePlans, tasks: tasks)
                     if let error = conversation.sendError {
                         HStack(spacing: 8) {
                             Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -584,19 +588,33 @@ private struct MessageList: View {
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
-                        .onAppear { atBottom = true; unseenCount = 0 }
-                        .onDisappear { atBottom = false }
+                        .onAppear { atBottom = true; unseenCount = 0; expandHold = false }
+                        .onDisappear { atBottom = false; scrollCoalescer.cancel() }
                 }
                 .frame(maxWidth: Theme.readingWidth)
                 .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 20)
                 .frame(maxWidth: .infinity)
             }
-            .defaultScrollAnchor(.bottom)
+            .modifier(BotScrollAnchorModifier(anchorSize: atBottom && !expandHold) { exact in
+                let rechecking = scrollCoalescer.recordMeasuredBottom(exact)
+                if exact && expandHold && !rechecking {
+                    expandHold = false
+                    if !atBottom {
+                        atBottom = true
+                        unseenCount = 0
+                    }
+                }
+            })
+            .environment(\.markdownStreamHandoff, streamHandoff)
+            .environment(\.transcriptContentResize) { handleContentResize($0) }
             .onTapGesture { actionMessageID = nil }
             .onChange(of: messageSelection != nil) { actionMessageID = nil }
             .onChange(of: isActive) { actionMessageID = nil }
             .onChange(of: actionMessageID) {
-                if actionMessageID != nil && atBottom && focusedID == nil { proxy.scrollTo("bottom", anchor: .bottom) }
+                if actionMessageID != nil && atBottom && focusedID == nil {
+                    scrollCoalescer.markScrolled()
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
             // The transcript fades out at both edges instead of ending in a hard line.
             .mask {
@@ -607,21 +625,23 @@ private struct MessageList: View {
                 }
             }
             .overlay {
-                if !conversation.isLoaded {
-                    VStack(spacing: 10) {
-                        ProgressView().controlSize(.large)
-                        Text("正在载入历史会话…").font(Theme.font(12)).foregroundStyle(Theme.muted)
-                    }
-                } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && livePlans.isEmpty && !processing {
+                BotEmptyOverlay(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
                     welcome
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil {
+                let showsScrollPill = (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil
+                if showsScrollPill {
                     let showBadge = focusedID == nil && unseenCount > 0
                     Button {
                         if focusedID != nil { workspace.showLatest(botID: botID) }
-                        else { atBottom = true; unseenCount = 0; withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        else {
+                            atBottom = true
+                            unseenCount = 0
+                            expandHold = false
+                            scrollCoalescer.markScrolled()
+                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
@@ -673,15 +693,24 @@ private struct MessageList: View {
             .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
                 guard findOpen, let hit = activeFindMatch else { return }
                 atBottom = false
+                expandHold = false
+                scrollCoalescer.cancel()
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(hit.scrollID, anchor: .center)
                 }
             }
+            .onChange(of: (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil, initial: true) { _, next in
+                if scrollPillVisible != next { scrollPillVisible = next }
+            }
+            .onDisappear { scrollPillVisible = false }
             .onChange(of: botID) { _, _ in
                 actionMessageID = nil
                 findOpen = false
                 findQuery = ""
                 findSelectedID = nil
+                expandHold = false
+                scrollCoalescer.cancel()
+                streamHandoff.clear()
             }
             .onReceive(NotificationCenter.default.publisher(for: .nexSessionFind)) { _ in
                 guard isActive else { return }
@@ -696,13 +725,29 @@ private struct MessageList: View {
                 }
                 lastObservedSeq = max(lastObservedSeq, nextSeq)
             }
-            .onChange(of: tailKey) {
-                guard focusedID == nil else { return }
-                if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
+            .modifier(BotFollowObserver(
+                workspace: workspace,
+                conversation: conversation,
+                livePlans: livePlans,
+                livePlansKey: livePlansKey,
+                tasks: tasks,
+                streamHandoff: streamHandoff
+            ) {
+                guard focusedID == nil, atBottom, !expandHold else { return }
+                scrollCoalescer.schedule(proxy) { atBottom && !expandHold && focusedID == nil }
+            })
             .onChange(of: conversation.sendRevision) {
                 actionMessageID = nil
-                atBottom = true; unseenCount = 0; proxy.scrollTo("bottom", anchor: .bottom)
+                atBottom = true
+                unseenCount = 0
+                expandHold = false
+                scrollCoalescer.markScrolled()
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .onDisappear {
+                expandHold = false
+                scrollCoalescer.cancel()
+                streamHandoff.clear()
             }
             .task(id: loadKey) {
                 lastObservedSeq = conversation.messages.last?.seq ?? 0
@@ -802,23 +847,38 @@ private struct MessageList: View {
     private var welcome: some View {
         let peers = workspace.bots.filter { $0.id != botID }
         let instructions = bot?.instructions ?? ""
-        return VStack(spacing: 12) {
-            if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: workspace.companionState(botID), size: 84, animated: preferences.motionEnabled) }
-            Text("长期陪伴，随时开始").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.brand)
-                .padding(.horizontal, 12).padding(.vertical, 4).background(Theme.brandSoft, in: Capsule())
-            Text(bot?.name ?? "").font(Theme.font(22, weight: .semibold))
-            Text(instructions.isEmpty ? "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。" : instructions)
-                .font(Theme.font(13)).foregroundStyle(Theme.foreground).multilineTextAlignment(.center).lineLimit(6).frame(maxWidth: 460)
-            Text("直接发消息，让我帮你安排任务。").font(Theme.font(11)).foregroundStyle(Theme.muted)
-            HStack(spacing: 8) {
-                chip("sparkles", "添加长期记忆") { AgentUI.shared.editMemory(botID: botID) }
-                if let peer = peers.first {
-                    chip("at", "让 \(peer.name) 协作") { conversation.draft = "@\(peer.name) "; ui.composerFocusTick += 1 }
+        let steps = onboardingHidden ? [] : (workspace.state?.pendingOnboardingSteps(forBotID: botID) ?? [])
+        return ScrollView {
+            VStack(spacing: 12) {
+                if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: workspace.companionState(botID), size: steps.isEmpty ? 84 : 68, animated: preferences.motionEnabled) }
+                if steps.isEmpty {
+                    Text("长期陪伴，随时开始").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.brand)
+                        .padding(.horizontal, 12).padding(.vertical, 4).background(Theme.brandSoft, in: Capsule())
+                }
+                Text(bot?.name ?? "").font(Theme.font(22, weight: .semibold))
+                Text(instructions.isEmpty ? "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。" : instructions)
+                    .font(Theme.font(13)).foregroundStyle(Theme.foreground).multilineTextAlignment(.center).lineLimit(steps.isEmpty ? 6 : 2).frame(maxWidth: 460)
+                if steps.isEmpty {
+                    Text("直接发消息，让我帮你安排任务。").font(Theme.font(11)).foregroundStyle(Theme.muted)
+                    HStack(spacing: 8) {
+                        chip("sparkles", "添加长期记忆") { AgentUI.shared.editMemory(botID: botID) }
+                        if let peer = peers.first {
+                            chip("at", "让 \(peer.name) 协作") { conversation.draft = "@\(peer.name) "; ui.composerFocusTick += 1 }
+                        }
+                    }
+                    .padding(.top, 4)
+                } else {
+                    OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }) {
+                        ui.composerFocusTick += 1
+                    }
+                    .padding(.top, 8)
                 }
             }
-            .padding(.top, 4)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 24)
         }
-        .padding(.bottom, 40)
+        .defaultScrollAnchor(.center)
     }
 
     private func chip(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
@@ -833,17 +893,127 @@ private struct MessageList: View {
         .buttonStyle(.plain)
     }
 
+    private func handleContentResize(_ kind: TranscriptContentResize) {
+        switch kind {
+        case .expand:
+            guard atBottom, focusedID == nil else { return }
+            scrollCoalescer.cancel()
+            expandHold = true
+            scrollCoalescer.scheduleResizeRecheck({ stillAtBottom in
+                if stillAtBottom {
+                    expandHold = false
+                } else if atBottom {
+                    atBottom = false
+                }
+            }, fallbackAtBottom: { atBottom })
+        case .collapse:
+            guard expandHold || !atBottom else { return }
+            scrollCoalescer.scheduleResizeRecheck({ stillAtBottom in
+                if stillAtBottom {
+                    expandHold = false
+                    if !atBottom {
+                        atBottom = true
+                        unseenCount = 0
+                    }
+                }
+            }, fallbackAtBottom: { atBottom })
+        }
+    }
+
     private func loadOlder(_ proxy: ScrollViewProxy) {
         guard conversation.hasOlder, !conversation.isLoadingOlder, let firstID = conversation.messages.first?.id else { return }
         let anchor = "msg:\(firstID)"
+        expandHold = false
+        scrollCoalescer.cancel()
         Task {
             await conversation.loadOlder()
+            scrollCoalescer.cancel()
             proxy.scrollTo(anchor, anchor: .top)
         }
     }
 
     static func dayLabel(_ date: Date?) -> String? {
         date.map { TimeFormat.dayLabel($0) }
+    }
+}
+
+private struct OnboardingChecklist: View {
+    let steps: [OnboardingStep]
+    let dismiss: () -> Void
+    let write: () -> Void
+    @Environment(UIState.self) private var ui
+    @State private var hoveredStep: OnboardingStep?
+
+    var body: some View {
+        let total = OnboardingStep.allCases.count
+        let completed = total - steps.count
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("开始使用").font(Theme.font(13, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("已完成 \(completed)/\(total)").font(Theme.font(12).monospacedDigit()).foregroundStyle(Theme.muted)
+                Spacer()
+                Button("不再显示", action: dismiss)
+                    .buttonStyle(.plain)
+                    .font(Theme.font(12))
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            ForEach(steps, id: \.self) { step in
+                Rectangle().fill(Theme.border).frame(height: 1)
+                row(for: step)
+            }
+        }
+        .foregroundStyle(Theme.foreground)
+        .frame(maxWidth: 440)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    @ViewBuilder private func row(for step: OnboardingStep) -> some View {
+        switch step {
+        case .model:
+            row(step, title: "连接模型", icon: "sparkles", detail: "选好模型服务，填入密钥。", action: "去连接") { ui.openSettings(.model) }
+        case .firstMessage:
+            row(step, title: "和它说第一句话", icon: "bubble.left", detail: "问个问题，或告诉它你的偏好。", action: "写一句", run: write)
+        case .computer:
+            row(step, title: "接入电脑", icon: "desktopcomputer", detail: "在 Agent 页查看电脑上的会话。", optional: true, action: "去接入") { ui.openSettings(.devices) }
+        case .feishu:
+            row(step, title: "连接飞书", icon: "paperplane", detail: "在飞书里也能找到你的助手。", optional: true, action: "去连接") { ui.openSettings(.connectors) }
+        }
+    }
+
+    private func row(_ step: OnboardingStep, title: String, icon: String, detail: String, optional: Bool = false, action: String, run: @escaping () -> Void) -> some View {
+        let hovered = hoveredStep == step
+        return Button(action: run) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 20).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                        if optional { Text("可选").font(Theme.font(11)).foregroundStyle(Theme.muted) }
+                    }
+                    Text(detail).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(action)
+                    .font(Theme.font(12, weight: .medium))
+                    .foregroundStyle(Theme.foreground)
+                    .padding(.horizontal, 10).frame(height: 28)
+                    .background(hovered ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(hovered ? Theme.wash : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered in
+            if isHovered { hoveredStep = step }
+            else if hoveredStep == step { hoveredStep = nil }
+        }
     }
 }
 
@@ -987,6 +1157,30 @@ private struct MessageRow: View {
         }
     }
 
+    @ViewBuilder private func mediaQueueView(_ media: [AttachmentLink], trailing: Bool) -> some View {
+        let videos = media.filter(\.isVideo)
+        let photos = media.filter(\.isImage)
+        if !videos.isEmpty {
+            VStack(alignment: trailing ? .trailing : .leading, spacing: 8) {
+                ForEach(videos) { link in mediaThumbnail(link) }
+            }
+        }
+        if !photos.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(photos) { link in
+                        mediaThumbnail(link)
+                            .frame(width: 68, height: 68)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .fixedSize(horizontal: photos.count <= 4, vertical: false)
+        }
+    }
+
     @ViewBuilder private func mediaThumbnail(_ link: AttachmentLink) -> some View {
         if link.isVideo {
             VideoAttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenVideo)
@@ -1004,19 +1198,16 @@ private struct MessageRow: View {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(Theme.font(11)).foregroundStyle(Theme.muted)
             }
-            if !media.isEmpty {
-                VStack(alignment: .trailing, spacing: 8) {
-                    ForEach(media) { link in
-                        mediaThumbnail(link)
-                    }
-                }
-            }
             if !parsed.body.isEmpty {
                 ChatMarkdown(source: parsed.body, hug: true)
+                    .equatable()
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(Theme.userBubble, in: Bubble.user)
                     .chatActionTrigger(message.id, active: $actionMessageID)
+            }
+            if !media.isEmpty {
+                mediaQueueView(media, trailing: true)
             }
             ForEach(files) { link in
                 AttachmentCard(link: link, conversation: workspace.conversation(for: botID))
@@ -1075,15 +1266,12 @@ private struct MessageRow: View {
                         .chatActionTrigger(message.id, active: $actionMessageID)
                 } else {
                     let media = AttachmentLink.embeddedImages(message.content)
-                    let body = AttachmentLink.stripped(message.content)
+                    // Markdown indentation and blank lines inside code must survive the streaming handoff.
+                    let body = message.role == "assistant" && media.isEmpty ? message.content : AttachmentLink.stripped(message.content)
+                    if !body.allSatisfy(\.isWhitespace) { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
                     if !media.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(media) { link in
-                                mediaThumbnail(link)
-                            }
-                        }
+                        mediaQueueView(media, trailing: false)
                     }
-                    if !body.isEmpty { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
                 }
             }
             if message.role == "assistant", let refs = message.references {
@@ -1108,10 +1296,14 @@ private struct MessageRow: View {
 
     /// A long reply (headings, or many lines) becomes a document card; anything else a card bubble.
     @ViewBuilder private func replyCard(_ body: String) -> some View {
+        let taskID = message.role == "assistant" ? message.taskID : nil
         if message.role == "assistant", ReplyLayout.of(body).document {
-            DocumentCard(outline: ReplyLayout.outline(body), tail: groupEnd) { ChatMarkdown(source: body) }
+            DocumentCard(outline: ReplyLayout.outline(body), tail: groupEnd) {
+                ChatMarkdown(source: body, handoffTaskID: taskID).equatable()
+            }
         } else {
-            ChatMarkdown(source: body, hug: true)
+            ChatMarkdown(source: body, hug: true, handoffTaskID: taskID)
+                .equatable()
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(Theme.assistantBubble, in: Bubble.assistant(tail: groupEnd && message.role == "assistant"))
         }
@@ -1193,7 +1385,12 @@ private struct MessageRow: View {
         AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
-                FoldedReply(content: message.content, recipient: peer?.name ?? "Agent", pending: false)
+                FoldedReply(
+                    content: message.content,
+                    recipient: peer?.name ?? "Agent",
+                    pending: false,
+                    handoffTaskID: message.role == "assistant" ? message.taskID : nil
+                )
                 if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(Theme.font(10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4) }
             }
         }
@@ -1205,24 +1402,45 @@ private struct FoldedReply: View {
     let content: String
     let recipient: String
     let pending: Bool
-    @State private var open = false
+    var handoffTaskID: String? = nil
+    @Environment(\.markdownStreamHandoff) private var streamHandoff
+    @State private var open: Bool?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button { open.toggle() } label: {
+        let handedOpen = !pending && open == nil && handoffTaskID.map {
+            streamHandoff?.peekFoldedOpen(taskID: $0, source: content) == true
+        } == true
+        let isOpen = open ?? handedOpen
+        if pending, isOpen, let tid = handoffTaskID {
+            streamHandoff?.recordFolded(taskID: tid, source: content, open: true)
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                let next = !isOpen
+                open = next
+                if pending, let tid = handoffTaskID {
+                    streamHandoff?.recordFolded(taskID: tid, source: content, open: next)
+                }
+            } label: {
                 HStack(spacing: 6) {
                     Text("\(pending ? "正在回复给" : "已回复给")\(recipient)").font(Theme.font(12, weight: .medium))
                     Text("·")
-                    Text(open ? "收起" : "展开")
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0))
+                    Text(isOpen ? "收起" : "展开")
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(isOpen ? 180 : 0))
                 }
                 .font(Theme.font(12)).foregroundStyle(Theme.foreground).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if open { ChatMarkdown(source: content, pending: pending) }
+            if isOpen { ChatMarkdown(source: content, pending: pending, handoffTaskID: handoffTaskID).equatable() }
         }
         .padding(.horizontal, 14).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onAppear {
+            if !pending, open == nil, let tid = handoffTaskID,
+               streamHandoff?.claimFoldedOpen(taskID: tid, source: content) == true {
+                open = true
+            }
+        }
     }
 }
 
@@ -1240,13 +1458,14 @@ private struct StreamingReply: View {
                 AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, avatarLift: 0, state: bot.map { workspace.companionState($0.id) } ?? .idle) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
-                        FoldedReply(content: stream.text, recipient: peer?.name ?? "Agent", pending: true)
+                        FoldedReply(content: stream.text, recipient: peer?.name ?? "Agent", pending: true, handoffTaskID: stream.taskId)
                     }
                 }
             } else {
                 AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, state: bot.map { workspace.companionState($0.id) } ?? .idle) {
                     VStack(alignment: .leading, spacing: 4) {
-                        ChatMarkdown(source: stream.text, hug: true, pending: true)
+                        ChatMarkdown(source: stream.text, hug: true, pending: true, handoffTaskID: stream.taskId)
+                            .equatable()
                             .padding(.horizontal, 16).padding(.vertical, 10)
                             .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                         if showStatus {
@@ -1276,6 +1495,220 @@ private struct TypingDots: View {
                 }
             }
         }
+    }
+}
+
+@MainActor private func isBotProcessing(
+    workspace: WorkspaceStore,
+    conversation: ConversationStore,
+    livePlans: [NexBotPlan],
+    tasks: [AgentTask]
+) -> Bool {
+    workspace.connection == .connected && !conversation.hasStreamingReplies && livePlans.isEmpty
+        && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
+}
+
+private struct BotScrollAnchorModifier: ViewModifier {
+    let anchorSize: Bool
+    let onMeasuredBottom: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.bottom, for: .alignment)
+                .defaultScrollAnchor(anchorSize ? .bottom : nil, for: .sizeChanges)
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let visible = geo.containerSize.height - geo.contentInsets.bottom
+                    return geo.contentSize.height - geo.contentOffset.y - visible <= 1
+                } action: { _, exactAtBottom in
+                    onMeasuredBottom(exactAtBottom)
+                }
+        } else {
+            content.defaultScrollAnchor(anchorSize ? .bottom : nil)
+        }
+    }
+}
+
+/// Coalesces repeated automatic bottom-follow scrolls to at most once per display frame.
+@MainActor private final class BotScrollCoalescer {
+    private var task: Task<Void, Never>?
+    private var resizeTask: Task<Void, Never>?
+    private var lastScrollAt: ContinuousClock.Instant?
+    private var pendingProxy: ScrollViewProxy?
+    private var shouldScroll: (@MainActor () -> Bool)?
+    private var hasMeasuredBottom = false
+    private var exactAtBottom = true
+    private var measureEpoch: UInt64 = 0
+
+    func recordMeasuredBottom(_ value: Bool) -> Bool {
+        hasMeasuredBottom = true
+        exactAtBottom = value
+        measureEpoch &+= 1
+        return resizeTask != nil
+    }
+
+    func scheduleResizeRecheck(
+        _ finish: @escaping @MainActor (Bool) -> Void,
+        fallbackAtBottom: @escaping @MainActor () -> Bool
+    ) {
+        resizeTask?.cancel()
+        let startEpoch = measureEpoch
+        resizeTask = Task { @MainActor [weak self] in
+            let interval = max(Duration.milliseconds(16), TranscriptFollow.macFrameInterval)
+            for step in 0..<6 {
+                do { try await Task.sleep(for: interval, clock: .continuous) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if self.hasMeasuredBottom, (self.measureEpoch != startEpoch || step == 5) {
+                    self.resizeTask = nil
+                    finish(self.exactAtBottom)
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.resizeTask = nil
+            finish(self.hasMeasuredBottom ? self.exactAtBottom : fallbackAtBottom())
+        }
+    }
+
+    func schedule(_ proxy: ScrollViewProxy, shouldScroll: @escaping @MainActor () -> Bool) {
+        pendingProxy = proxy
+        self.shouldScroll = shouldScroll
+        guard task == nil else { return }
+        let delay: Duration
+        if let last = lastScrollAt {
+            let elapsed = last.duration(to: .now)
+            let interval = TranscriptFollow.macFrameInterval
+            delay = elapsed < interval ? interval - elapsed : .zero
+        } else {
+            delay = .zero
+        }
+        task = Task { @MainActor [weak self] in
+            if delay > .zero {
+                do { try await Task.sleep(for: delay, clock: .continuous) } catch { return }
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.task = nil
+            let target = self.pendingProxy
+            let check = self.shouldScroll
+            self.pendingProxy = nil
+            self.shouldScroll = nil
+            guard let target, check?() == true else { return }
+            self.lastScrollAt = .now
+            target.scrollTo("bottom", anchor: .bottom)
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        resizeTask?.cancel()
+        resizeTask = nil
+        pendingProxy = nil
+        shouldScroll = nil
+    }
+
+    func markScrolled() {
+        cancel()
+        lastScrollAt = .now
+    }
+}
+
+/// Keeps streaming text reads out of `MessageList.body` so deltas do not rebuild historical rows.
+private struct BotStreamingRows: View {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let bot: Bot?
+    let livePlans: [NexBotPlan]
+
+    var body: some View {
+        ForEach(conversation.streaming, id: \.taskId) { stream in
+            StreamingReply(workspace: workspace, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
+        }
+    }
+}
+
+private struct BotProcessingRow: View {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let bot: Bot?
+    let livePlans: [NexBotPlan]
+    let tasks: [AgentTask]
+
+    var body: some View {
+        if isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+            NexBotThinkingRow(
+                bot: bot, bots: workspace.bots,
+                phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
+            )
+            .padding(.top, 14)
+        }
+    }
+}
+
+private struct BotEmptyOverlay<Welcome: View>: View {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let livePlans: [NexBotPlan]
+    let tasks: [AgentTask]
+    @ViewBuilder let welcome: () -> Welcome
+
+    var body: some View {
+        if !conversation.isLoaded {
+            VStack(spacing: 10) {
+                ProgressView().controlSize(.large)
+                Text("正在载入历史会话…").font(Theme.font(12)).foregroundStyle(Theme.muted)
+            }
+        } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty
+                    && !conversation.hasStreamingReplies && livePlans.isEmpty
+                    && !isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+            welcome()
+        }
+    }
+}
+
+private struct BotFollowObserver: ViewModifier {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let livePlans: [NexBotPlan]
+    let livePlansKey: String
+    let tasks: [AgentTask]
+    let streamHandoff: MarkdownStreamHandoff
+    let onTailChange: () -> Void
+
+    private struct Trigger: Equatable {
+        let lastSeq: Int
+        let topicCount: Int
+        let optimisticCount: Int
+        let streamingCount: Int
+        let streamingBytes: Int
+        let approvalCount: Int
+        let livePlansKey: String
+        let activeTaskID: String
+        let processing: Bool
+    }
+
+    func body(content: Content) -> some View {
+        let streaming = conversation.streaming
+        let bytes = streaming.reduce(0) { $0 + $1.text.utf8.count }
+        let trigger = Trigger(
+            lastSeq: conversation.messages.last?.seq ?? 0,
+            topicCount: conversation.topics.count,
+            optimisticCount: conversation.optimisticMessages.count,
+            streamingCount: streaming.count,
+            streamingBytes: bytes,
+            approvalCount: workspace.approvals.count,
+            livePlansKey: livePlansKey,
+            activeTaskID: conversation.activeTask?.id ?? "",
+            processing: isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks)
+        )
+        content
+            .onChange(of: trigger) { onTailChange() }
+            .onChange(of: streaming.map(\.taskId)) { _, ids in
+                streamHandoff.syncActiveTasks(Set(ids))
+            }
     }
 }
 

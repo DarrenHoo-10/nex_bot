@@ -7,7 +7,9 @@ struct DevicesView: View {
     let workspace: WorkspaceStore
     @State private var reconciling: UnknownCall?
     @State private var deleteTarget: ManagedDevice?
-    @State private var accountsTarget: ManagedDevice?
+    @State private var manageTarget: DeviceManageTarget?
+    @State private var renameTarget: ManagedDevice?
+    @State private var renameDraft = ""
     @State private var displayedDevices: [ManagedDevice] = []
     @State private var pendingDeleteID: String?
     @State private var reconcileError: String?
@@ -39,7 +41,12 @@ struct DevicesView: View {
                     hostDeviceID: workspace.state?.hostDeviceID,
                     pendingDeleteID: pendingDeleteID,
                     onDelete: { deleteTarget = $0 },
-                    onManageAccounts: { accountsTarget = $0 }
+                    onManageHarnesses: { manageTarget = DeviceManageTarget(device: $0, tab: .harnesses) },
+                    onManageAccounts: { manageTarget = DeviceManageTarget(device: $0, tab: .accounts) },
+                    onRename: { target in
+                        renameDraft = target.name
+                        renameTarget = target
+                    }
                 )
             }
 
@@ -50,15 +57,28 @@ struct DevicesView: View {
             ForEach(node?.unknownCalls ?? [], id: \.callID) { call in unknownCall(call) }
         }
         .onChange(of: workspace.managedDevices, initial: true) { syncDevices() }
-        .sheet(item: $accountsTarget) { target in
-            if let did = target.deviceId {
-                CliAccountManagerSheet(
+        .sheet(item: $manageTarget) { target in
+            if let did = target.device.deviceId {
+                DeviceManageSheet(
                     client: workspace.client,
                     deviceId: did,
-                    deviceName: target.name,
-                    isCurrentDevice: target.isCurrent
+                    deviceName: target.device.name,
+                    isCurrentDevice: target.device.isCurrent,
+                    initialTab: target.tab
                 )
             }
+        }
+        .alert(
+            "重命名设备",
+            isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }),
+            presenting: renameTarget
+        ) { target in
+            TextField(target.hostname ?? "设备名称", text: $renameDraft)
+            Button("保存") {
+                let draft = renameDraft
+                Task { await performRename(target, name: draft) }
+            }
+            Button("取消", role: .cancel) {}
         }
         .task { await poll() }
         .iosToneConfirmSheet(
@@ -119,6 +139,18 @@ struct DevicesView: View {
         defer { pendingDeleteID = nil }
         do {
             try await workspace.deleteDevice(target)
+            syncDevices()
+        } catch {
+            actionError = coreMessage(error)
+        }
+    }
+
+    private func performRename(_ target: ManagedDevice, name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.deviceId == nil && trimmed.isEmpty { return }
+        actionError = nil
+        do {
+            try await workspace.renameDevice(target, name: trimmed)
             syncDevices()
         } catch {
             actionError = coreMessage(error)

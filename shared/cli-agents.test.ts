@@ -60,6 +60,7 @@ import {
   truncateUtf8,
   utf8ByteLength,
   type CliItem,
+  type CliOp,
 } from "./cli-agents.ts";
 
 const UUID = "3f2b8c1e-9a4d-4e7b-8c55-0a1b2c3d4e5f";
@@ -277,14 +278,14 @@ describe("constants and tables", () => {
       answer: 10_000,
       git: 20_000,
       search: 10_000,
-      attach: 20_000,
+      attach: 60_000,
       archive: 20_000,
       delete: 20_000,
     });
     expect([...CLI_OP_MUTATING].sort()).toEqual([
       "account_remove", "account_set_default", "account_upsert", "answer", "archive",
       "auth_cancel", "auth_start", "auth_submit", "compact", "continue", "delete",
-      "interrupt", "send", "start", "steer", "stop_session",
+      "harness_upgrade", "interrupt", "send", "start", "steer", "stop_session",
     ]);
   });
 });
@@ -765,8 +766,8 @@ describe("parseDeviceCliMessage", () => {
 describe("parseCoreCliMessage", () => {
   const ref = `codex:${UUID}`;
 
-  it("accepts every op with its args", () => {
-    const ops: Record<string, unknown> = {
+  it("accepts every op with its args and the deadline Core sends", () => {
+    const ops: Record<CliOp, unknown> = {
       read: { ref, before: "x:1", limit: 40 },
       watch: { ref },
       unwatch: { ref },
@@ -798,12 +799,22 @@ describe("parseCoreCliMessage", () => {
       auth_submit: { flowId: "flow-1", value: "code-123" },
       auth_cancel: { flowId: "flow-1" },
       stop_session: { ref, force: true },
+      harness_status: { refresh: true },
+      harness_upgrade: { engine: "codex" },
     };
-    expect(Object.keys(ops).sort()).toEqual([...CLI_OPS].sort());
-    for (const [op, args] of Object.entries(ops)) {
-      const message = { type: "cli.op", opId: "op-9", op, args, deadlineMs: 5000 };
+    for (const op of CLI_OPS) {
+      const message = { type: "cli.op", opId: "op-9", op, args: ops[op], deadlineMs: CLI_OP_TIMEOUT_MS[op] };
       expect(parseCoreCliMessage(message), op).toEqual(message);
     }
+  });
+
+  it("allows a five-minute deadline for harness upgrades only within the configured limit", () => {
+    const upgrade = { type: "cli.op", opId: "op-upgrade", op: "harness_upgrade", args: { engine: "claude" }, deadlineMs: 300_000 };
+    expect(parseCoreCliMessage(upgrade)).toEqual(upgrade);
+    expect(parseCoreCliMessage({ ...upgrade, deadlineMs: upgrade.deadlineMs + 1 })).toBeNull();
+    const status = { ...upgrade, op: "harness_status", args: {}, deadlineMs: CLI_LIMITS.deadlineMs };
+    expect(parseCoreCliMessage(status)).toEqual(status);
+    expect(parseCoreCliMessage({ ...status, deadlineMs: status.deadlineMs + 1 })).toBeNull();
   });
 
   it("accepts the stream and resync messages", () => {
@@ -1216,6 +1227,16 @@ describe("search and attach ops", () => {
     expect(base64DecodedLength("aGk=")).toBe(2);
     expect(base64DecodedLength("aGk")).toBe(-1);
     expect(base64DecodedLength("a$k=")).toBe(-1);
+    const download = {
+      url: `https://fixture.oss-cn-beijing.aliyuncs.com/nexbot/attachments/v1/${"1".repeat(64)}/${UUID}.enc?OSSAccessKeyId=fixture&Expires=1999999999&Signature=sig`,
+      size: 2048, fileKey: "A".repeat(43) + "=", etag: '"v1"',
+    };
+    const args = { ref, name: "file.txt", download };
+    expect(parseCliOpArgs("attach", args)).toEqual(args);
+    expect(parseCliOpArgs("attach", { ...args, data: "aGk=" })).toBeNull();
+    for (const patch of [{ url: "https://other.invalid/x" }, { size: -1 }, { size: 8388609 }, { etag: "*" }, { fileKey: "raw" }]) {
+      expect(parseCliOpArgs("attach", { ...args, download: { ...download, ...patch } })).toBeNull();
+    }
     expect(parseCliOpArgs("attach", { ref, name: "a.png", data: "aGk=" })).toEqual({ ref, name: "a.png", data: "aGk=" });
     expect(parseCliOpArgs("attach", { ref, name: "", data: "aGk=" })).toBeNull();
     expect(parseCliOpArgs("attach", { ref, name: "x".repeat(201), data: "aGk=" })).toBeNull();

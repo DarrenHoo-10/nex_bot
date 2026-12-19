@@ -94,6 +94,9 @@ describe("conversation and execution are separate feeds", () => {
     expect(open.items[0].turnInfo).toMatchObject({ state: "running", activity: "正在执行命令", hasDetails: true });
     expect(open.items[0].turnInfo?.preview).toBeUndefined();
     expect(JSON.stringify(open.items)).not.toMatch(/not public/);
+    const [quiet] = projectConversation(raw, true, { streamThinking: false });
+    expect(quiet.items.map(i => i.id)).toEqual(["u2", "old", "new", "u5"]);
+    expect(quiet.details.map(i => i.id)).toContain("thought");
     const final: CliItem = { kind: "assistant", id: "final", text: "ready", ts: 8, replyPhase: "final" };
     const [streaming] = projectConversation([...raw, final], true);
     expect(streaming.items.at(-1)).toEqual({ ...final, turnId: "first" });

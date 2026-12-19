@@ -58,7 +58,7 @@ final class UIState {
     static let railWidths: ClosedRange<CGFloat> = 220...520
     var railWidth: CGFloat = {
         let saved = CGFloat(UserDefaults.standard.double(forKey: UIState.railWidthKey))
-        return UIState.railWidths.contains(saved) ? saved : 252
+        return UIState.railWidths.contains(saved) ? saved : 320
     }() {
         didSet { UserDefaults.standard.set(Double(railWidth), forKey: UIState.railWidthKey) }
     }
@@ -114,6 +114,7 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        FloatingPanelController.shared.close()
         guard LocalDeviceController.shared.isRunning else { return .terminateNow }
         Task { @MainActor in
             await LocalDeviceController.shared.shutdown()
@@ -172,7 +173,9 @@ struct NexBotMacApp: App {
         .defaultSize(width: 1440, height: 960)
         .commands {
             CommandGroup(replacing: .appSettings) {
-                Button("设置…") { ui.openSettings() }.keyboardShortcut(",", modifiers: .command)
+                Button("设置…") { ui.openSettings() }
+                    .keyboardShortcut(",", modifiers: .command)
+                    .disabled(model.workspace == nil)
             }
             CommandGroup(replacing: .newItem) {
                 Button("新消息") { ui.composerFocusTick += 1 }
@@ -228,49 +231,22 @@ struct RootView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Group {
-            switch model.phase {
-            case .launching:
-                ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .resuming, .loggedOut:
+        LaunchSurface(model: model) {
+            if case .loggedOut = model.phase {
                 LoginView()
-            case .connected:
-                if let workspace = model.workspace {
-                    MainView(workspace: workspace)
-                        .environment(workspace)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+            } else if let workspace = model.workspace {
+                MainView(workspace: workspace)
+                    .environment(workspace)
             }
         }
         .frame(minWidth: 760, idealWidth: 1280, minHeight: 600, idealHeight: 880)
         .background(Theme.background)
         .background(WindowSizer())
-        .onChange(of: ui.settingsTick) { NSApp.activate(); openWindow(id: "settings") }
-    }
-}
-
-/// Flat ink account avatar matching `src/personal/tone.css:342-347`.
-struct PersonAvatar: View {
-    var initial = "N"
-    var size: CGFloat = 34
-    var online = true
-    var agentMode = false
-
-    var body: some View {
-        Circle()
-            .fill(Theme.ink)
-            .frame(width: size, height: size)
-            .overlay(Text(initial).font(Theme.font(size * 0.42, weight: .semibold)).foregroundStyle(Theme.onInk))
-            .overlay(alignment: .bottomTrailing) {
-                if online {
-                    Circle()
-                        .fill(Theme.success)
-                        .frame(width: max(8, size * 0.3), height: max(8, size * 0.3))
-                        .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
-                }
-            }
-            .accessibilityHidden(true)
+        .onChange(of: ui.settingsTick) {
+            guard model.workspace != nil else { return }
+            NSApp.activate()
+            openWindow(id: "settings")
+        }
     }
 }
 

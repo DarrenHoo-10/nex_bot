@@ -1,6 +1,11 @@
 package com.nexorai.nexbot.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.remember
@@ -12,14 +17,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nexorai.nexbot.core.BotRow
@@ -82,36 +87,62 @@ fun companionBadge(state: CompanionState, extra: NexExtraColors): Color? = when 
     CompanionState.Idle, CompanionState.Done -> null
 }
 
-/**
- * The brand mark from `src/personal/assets/nexbot-mark.svg`: a blue companion
- * with two attentive eyes and an upward swept corner.
- */
 @Composable
 fun NexMark(size: Dp, modifier: Modifier = Modifier) {
-    Canvas(modifier.size(size)) {
-        val scale = this.size.minDimension / 512f
-        val body = Path().apply {
-            moveTo(64f * scale, 267f * scale)
-            cubicTo(64f * scale, 153f * scale, 138f * scale, 78f * scale, 249f * scale, 78f * scale)
-            cubicTo(291f * scale, 78f * scale, 330f * scale, 91f * scale, 360f * scale, 111f * scale)
-            cubicTo(382f * scale, 104f * scale, 402f * scale, 85f * scale, 419f * scale, 64f * scale)
-            cubicTo(430f * scale, 100f * scale, 427f * scale, 138f * scale, 413f * scale, 166f * scale)
-            cubicTo(438f * scale, 194f * scale, 450f * scale, 230f * scale, 448f * scale, 271f * scale)
-            cubicTo(444f * scale, 378f * scale, 367f * scale, 440f * scale, 257f * scale, 440f * scale)
-            cubicTo(143f * scale, 440f * scale, 64f * scale, 382f * scale, 64f * scale, 267f * scale)
-            close()
+    val assets = LocalContext.current.assets
+    val theme = if (LocalNexExtra.current == DarkExtra) "dark" else "light"
+    val icon = remember(assets, theme) {
+        assets.open("workspace/brand/nexbot-icon-$theme.webp").use { stream ->
+            requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
         }
-        drawPath(
-            path = body,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF5285FF), Color(0xFF2859DC)),
-                start = Offset(150f * scale, 85f * scale),
-                end = Offset(346f * scale, 435f * scale),
-            ),
-        )
-        val eye = Color(0xFFF2F6FF)
-        drawRoundRect(eye, Offset(174f * scale, 212f * scale), Size(43f * scale, 82f * scale), CornerRadius(21.5f * scale))
-        drawRoundRect(eye, Offset(285f * scale, 212f * scale), Size(43f * scale, 82f * scale), CornerRadius(21.5f * scale))
+    }
+    Image(icon, null, modifier.size(size).clip(RoundedCornerShape(22)))
+}
+
+@Composable
+private fun companionLayers(appearance: CompanionLook): List<androidx.compose.ui.graphics.ImageBitmap> {
+    val assets = LocalContext.current.assets
+    return remember(appearance, assets) {
+        val eyes = if (appearance == CompanionLook.Green) "green-eyes" else "blue-eyes"
+        listOf(appearance.file, eyes).map { file ->
+            assets.open("workspace/companions/plush/$file.webp").use { stream ->
+                requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
+            }
+        }
+    }
+}
+
+@Composable
+fun LaunchMascot() {
+    val look = CompanionLook.Blue
+    val layers = companionLayers(look)
+    val phase = rememberInfiniteTransition(label = "launch").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing)),
+        label = "glance",
+    )
+    fun ease(start: Float, end: Float): Float {
+        val t = ((phase.value - start) / (end - start)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+    Box(Modifier.size(64.dp).semantics { contentDescription = "NexBot 正在启动" }.graphicsLayer {
+        val tilt = ease(0f, .21f) - ease(.27f, .53f)
+        val turn = ease(.31f, .54f) - ease(.59f, .84f)
+        rotationZ = 10f * tilt - 8f * turn
+        translationY = -size.height * (.035f * tilt + .015f * turn)
+    }) {
+        Image(layers[0], null, Modifier.fillMaxSize())
+        Image(layers[1], null, Modifier.fillMaxSize().graphicsLayer {
+            val right = ease(0f, .13f) - ease(.26f, .42f)
+            val left = ease(.31f, .45f) - ease(.58f, .74f)
+            val blink = ease(.29f, .32f) - ease(.32f, .36f)
+            translationX = size.width * (look.x - .5f + look.width * (.24f * right - .13f * left))
+            translationY = size.height * (look.y - .5f - look.width * .61f * (.24f * right + .05f * left))
+            rotationZ = look.tilt
+            scaleX = look.width
+            scaleY = look.width * (1f - .9f * blink)
+        })
     }
 }
 
@@ -131,15 +162,7 @@ fun CompanionAvatar(
             .size(size)
             .rotate(if (state == CompanionState.Approval) -6f else 0f),
     ) {
-        val assets = LocalContext.current.assets
-        val layers = remember(appearance, assets) {
-            val eyes = if (appearance == CompanionLook.Green) "green-eyes" else "blue-eyes"
-            listOf(appearance.file, eyes).map { file ->
-                assets.open("workspace/companions/plush/$file.webp").use { stream ->
-                    requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
-                }
-            }
-        }
+        val layers = companionLayers(appearance)
         Image(layers[0], null, Modifier.fillMaxSize())
         Image(layers[1], null, Modifier.fillMaxSize().graphicsLayer {
             translationX = (appearance.x - .5f) * badgePx

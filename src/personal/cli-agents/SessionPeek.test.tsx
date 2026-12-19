@@ -15,6 +15,7 @@ const fixture = vi.hoisted(() => ({
   fetchSnapshot: vi.fn(),
   fetchTeams: vi.fn(async () => []),
   fetchTranslationEnabled: vi.fn(async () => false),
+  fetchTranslationPolicy: vi.fn(async () => ({ enabled: false, auto: false })),
   fetchItems: vi.fn(),
   fetchQueue: vi.fn(),
   fetchGit: vi.fn(),
@@ -81,6 +82,7 @@ beforeEach(() => {
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchTeams.mockResolvedValue([]);
   fixture.fetchTranslationEnabled.mockResolvedValue(false);
+  fixture.fetchTranslationPolicy.mockResolvedValue({ enabled: false, auto: false });
   fixture.fetchQueue.mockResolvedValue({ workbenchId: "wb", sessionKey: "dev1:claude:s1", paused: false, entries: [] });
   fixture.fetchGit.mockResolvedValue({});
   fixture.fetchSummarySettings.mockResolvedValue({ available: false });

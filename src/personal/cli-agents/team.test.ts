@@ -129,6 +129,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
         onSelect: vi.fn(), onVisibleOrder, onNew: vi.fn(), reloadSessions: async () => {},
       })));
     };
+    localStorage.setItem("nexagent.timeSort", "0");
     const waiting: CliAttentionView = { key: lead.key, phase: "needs_you", counted: true, rank: 10, since: 200 };
     await draw(false, [waiting]);
     expect(container.querySelector(".cli-device .cli-waiting-tag")?.textContent).toBe("等你处理 2");

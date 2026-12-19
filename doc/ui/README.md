@@ -107,7 +107,7 @@ node scripts/smoke-personal-workspace.mjs
 - 全局设置以 `src/personal/panels.tsx`、`src/personal/auth.tsx` 和 `src/personal/settings.css` 为准；入口在 `src/personal/components/ContactSidebar.tsx`。
 - 聊天和右侧详情在 `src/personal/AgentDesktop.tsx`；公共布局在 `workspace.css`、`identity.css`；连接器在 `ConnectorsPage.tsx`。
 - 连接器和设备已收进设置分类，账号菜单不再提供单独入口；聊天区的管理快捷入口会定位到相应设置分类。设备页使用账号登录记录；其他设备按最近 90 秒内的登录心跳显示在线状态。
-- 蓝色应用图标使用 `src/personal/assets/nexbot-mark.svg`。内置助手头像使用 `public/companions/plush/` 中的图层。
+- NexBot 应用图标使用 `src/personal/assets/nexbot-app-icon.png` 与 `nexbot-app-icon-dark.png` 两张 1024 像素 RGB 方图。`node scripts/build-nexbot-icons.mjs` 同步 iOS、macOS、Windows、Web 和应用内标识。Android 启动图标另用 `drawable-nodpi/ic_launcher_plush.png` 保留自适应裁切余量。内置助手头像使用 `public/companions/plush/` 中的图层。
 - 头像选择器的状态按钮用于预览。聊天中的思考、执行、待确认和完成表情由真实任务状态驱动；左侧联系人在思考、执行工具时也播放对应动画，空闲及等待确认时静止；静态截图不能证明动效，应结合演示验收脚本。
 - 拉取 `main` 后，以本目录截图和源码为准。默认薄客户端仍加载服务端页面，拉取源码本身不会更新正式站点；本机 Windows 使用可选的本地 UI 包。Mac 对照可运行下面的独立验收脚本，正式客户端构建与发布另行处理。
 - Mac 端沿用同一 Web UI；原生标题栏、字体渲染、系统权限和桌面连接页需在 macOS 单独验收。不要据此复制 Windows 系统装饰。

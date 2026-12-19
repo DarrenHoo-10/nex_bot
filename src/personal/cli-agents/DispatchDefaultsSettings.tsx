@@ -418,7 +418,7 @@ function DispatchDefaultsModal({
   );
 }
 
-export function GlobalDispatchDefaults({ active }: { active: boolean }) {
+export function GlobalDispatchDefaults({ active, variant = "default" }: { active: boolean; variant?: "default" | "row" }) {
   const { defaults, setDefaults, devices, loaded } = useDispatchDefaultsState(active);
   const { saveState, begin, done, fail } = useSaveFlash();
   const [open, setOpen] = useState(false);
@@ -444,6 +444,38 @@ export function GlobalDispatchDefaults({ active }: { active: boolean }) {
     }
   }
 
+  const modal = open ? (
+    <DispatchDefaultsModal
+      title="Bot 派发 NexAgent · 全局默认"
+      isGlobal
+      config={current}
+      devices={devices}
+      saveState={saveState}
+      error={error}
+      onSave={(next) => void commit(next)}
+      onReset={() => void commit(emptyDispatchConfig())}
+      onClose={() => setOpen(false)}
+    />
+  ) : null;
+
+  if (variant === "row") {
+    return (
+      <>
+        <button type="button" className="ms-row has-icon" onClick={() => setOpen(true)}>
+          <span className="ms-row-left">
+            <span className="ms-row-ico" aria-hidden="true"><Terminal size={15} /></span>
+            <span className="ms-row-title">Bot 派发 NexAgent</span>
+          </span>
+          <span className="ms-row-right">
+            <span className={`ms-row-val${summary === "未设置" || !loaded ? " is-empty" : ""}`}>{summary}</span>
+            <ChevronRight size={15} className="ms-row-chev" aria-hidden="true" />
+          </span>
+        </button>
+        {modal}
+      </>
+    );
+  }
+
   return (
     <section className="preferences-section dd-global" aria-label="Bot 派发 NexAgent 默认">
       <button type="button" className="dd-entry-row" onClick={() => setOpen(true)}>
@@ -464,19 +496,7 @@ export function GlobalDispatchDefaults({ active }: { active: boolean }) {
         </span>
       </button>
 
-      {open ? (
-        <DispatchDefaultsModal
-          title="Bot 派发 NexAgent · 全局默认"
-          isGlobal
-          config={current}
-          devices={devices}
-          saveState={saveState}
-          error={error}
-          onSave={(next) => void commit(next)}
-          onReset={() => void commit(emptyDispatchConfig())}
-          onClose={() => setOpen(false)}
-        />
-      ) : null}
+      {modal}
     </section>
   );
 }

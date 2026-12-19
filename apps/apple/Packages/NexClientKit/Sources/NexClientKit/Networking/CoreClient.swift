@@ -224,6 +224,8 @@ struct SessionBody: Encodable { let token: String }
 struct StartBody: Encodable { let account: String; let name: String; let clientInstanceId: String? }
 struct RevokeBody: Encodable { let sessionId: String }
 struct DeleteDeviceBody: Encodable { let deviceId: String?; let sessionId: String? }
+struct RenameDeviceBody: Encodable { let deviceId: String?; let sessionId: String?; let name: String }
+struct RenameDeviceResult: Decodable, Sendable { let ok: Bool; let name: String }
 struct CleanOfflineResult: Decodable, Sendable { let ok: Bool; let removed: Int }
 struct SecretPatchBody: Encodable {
     let expectedVersion: Int
@@ -305,6 +307,11 @@ extension CoreClient {
     public func revoke(sessionID: String) async throws { try await post("/api/clients/revoke", body: RevokeBody(sessionId: sessionID)) }
     public func deleteDevice(deviceID: String?, sessionID: String?) async throws {
         try await post("/api/devices/delete", body: DeleteDeviceBody(deviceId: deviceID, sessionId: sessionID))
+    }
+    @discardableResult
+    public func renameDevice(deviceID: String?, sessionID: String?, name: String) async throws -> String {
+        let result: RenameDeviceResult = try await post("/api/devices/rename", body: RenameDeviceBody(deviceId: deviceID, sessionId: sessionID, name: name))
+        return result.name
     }
     public func cleanOfflineDevices() async throws -> Int {
         let result: CleanOfflineResult = try await post("/api/devices/clean-offline", body: EmptyBody())

@@ -236,6 +236,7 @@ describe("M2: web.fetch secret injection & echo masking", () => {
       },
       undefined,
       { material: resolved.material, mask: resolved.mask },
+      { allowPrivateNetwork: true },
     );
 
     expect(result.ok).toBe(true);

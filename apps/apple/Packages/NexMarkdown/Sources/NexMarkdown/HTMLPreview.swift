@@ -1,6 +1,31 @@
 import Foundation
 import cmark_gfm
 
+/// Byte-exact `String` dictionary key so canonically equivalent UTF-8 sequences
+/// (such as precomposed `é` vs `e` + U+0301) never collide in source caches.
+struct UTF8StringKey: Hashable, Sendable {
+    let raw: String
+
+    init(_ raw: String) {
+        self.raw = raw
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.raw.utf8.count == rhs.raw.utf8.count && lhs.raw.utf8.elementsEqual(rhs.raw.utf8)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(raw.utf8.count)
+        let hashed = raw.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+            return true
+        }
+        if hashed == nil {
+            Array(raw.utf8).withUnsafeBytes { hasher.combine(bytes: $0) }
+        }
+    }
+}
+
 public enum HTMLPreviewPart: Equatable, Sendable {
     case markdown(String)
     case preview(source: String, complete: Bool)
@@ -16,9 +41,68 @@ public enum HTMLPreview {
         return text
     }
 
+    private final class PartsCache: @unchecked Sendable {
+        struct Entry {
+            let parts: [HTMLPreviewPart]
+            let bytes: Int
+            var tick: UInt64
+        }
+
+        let lock = NSLock()
+        var entries: [UTF8StringKey: Entry] = [:]
+        var clock: UInt64 = 0
+        var totalBytes = 0
+        let limit = 64
+        let maxEntryBytes = 200_000
+        let maxTotalBytes = 2_000_000
+
+        func get(_ source: String) -> [HTMLPreviewPart]? {
+            let key = UTF8StringKey(source)
+            lock.lock(); defer { lock.unlock() }
+            guard let entry = entries[key] else { return nil }
+            clock &+= 1
+            entries[key]?.tick = clock
+            return entry.parts
+        }
+
+        func set(_ source: String, parts: [HTMLPreviewPart]) {
+            let bytes = source.utf8.count
+            guard bytes <= maxEntryBytes else { return }
+            let key = UTF8StringKey(source)
+            lock.lock(); defer { lock.unlock() }
+            clock &+= 1
+            if let existing = entries[key] {
+                totalBytes -= existing.bytes
+            }
+            entries[key] = Entry(parts: parts, bytes: bytes, tick: clock)
+            totalBytes += bytes
+            while entries.count > limit || (totalBytes > maxTotalBytes && entries.count > 1) {
+                guard let victim = entries.min(by: { $0.value.tick < $1.value.tick })?.key,
+                      let removed = entries.removeValue(forKey: victim) else { break }
+                totalBytes -= removed.bytes
+            }
+        }
+    }
+    private static let cache = PartsCache()
+
+    private static func mayContainPreviewFence(_ source: String) -> Bool {
+        source.contains("html-preview") && (source.contains("```") || source.contains("~~~"))
+    }
+
+    /// Bounded cached variant for settled messages. Plain messages skip locking entirely.
+    public static func cachedParts(_ source: String) -> [HTMLPreviewPart] {
+        guard mayContainPreviewFence(source) else { return [.markdown(source)] }
+        if let hit = cache.get(source) { return hit }
+        let parsed = parts(source)
+        cache.set(source, parts: parsed)
+        return parsed
+    }
+
     public static func parts(_ source: String) -> [HTMLPreviewPart] {
-        guard source.contains("html-preview") else { return [.markdown(source)] }
-        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        guard mayContainPreviewFence(source) else { return [.markdown(source)] }
+        let normalized = source.utf8.contains(13)
+            ? source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : source
         let lines = normalized.components(separatedBy: "\n")
         guard let document = normalized.withCString({ cmark_parse_document($0, normalized.utf8.count, CMARK_OPT_DEFAULT) }) else { return [.markdown(source)] }
         defer { cmark_node_free(document) }

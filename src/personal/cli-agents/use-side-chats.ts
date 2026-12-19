@@ -250,12 +250,19 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     });
     setActive(current=>current===pinTabId(previous)?pinTabId(nextKey):current);
   },[]);
-  function openExecution(next: ExecutionTarget) {
-    if(!parent || (next.key!==parent && next.key!==session?.key))return;
-    const source=next.key===parent ? undefined : active ?? undefined;
-    setExecutions(current=>[...current.filter(entry=>entry.parent!==parent),{...next,parent,source}]);
-    setActive(executionId);
-  }
+  const activeRef=useRef(active);
+  activeRef.current=active;
+  const sessionKeyRef=useRef(session?.key);
+  sessionKeyRef.current=session?.key;
+  const executionIdRef=useRef(executionId);
+  executionIdRef.current=executionId;
+  const openExecution=useCallback((next: ExecutionTarget)=>{
+    const currentParent=parentRef.current;
+    if(!currentParent || (next.key!==currentParent && next.key!==sessionKeyRef.current))return;
+    const source=next.key===currentParent ? undefined : activeRef.current ?? undefined;
+    setExecutions(current=>[...current.filter(entry=>entry.parent!==currentParent),{...next,parent:currentParent,source}]);
+    setActive(executionIdRef.current);
+  },[]);
   function patch(id:string,delta:Partial<Draft>) {
     setDrafts(current=>current.map(d=>d.id===id?{...d,...delta}:d));
   }

@@ -2,6 +2,9 @@
 // outbox. Never persist a terminal frame, draft, CLI output or arbitrary error.
 export const CODEX_INPUT_HINTS = {
   unrecognized: "未识别到 Codex 空输入框",
+  footer: "Codex 输入区布局无法确认，未发送",
+  unstable: "Codex 终端仍在刷新，未发送",
+  unavailable: "Codex 终端尚未就绪，未发送",
   draft: "Codex 输入框可能有草稿",
   dialog: "请先处理 Codex 终端提示",
   selection: "请先退出 Codex 文本选择模式",
@@ -13,6 +16,13 @@ export const CODEX_INPUT_HINTS = {
 } as const;
 
 export type CodexInputBlock = keyof typeof CODEX_INPUT_HINTS;
+
+const queueable = new Set<string>([CODEX_INPUT_HINTS.unrecognized, CODEX_INPUT_HINTS.footer, CODEX_INPUT_HINTS.unstable, CODEX_INPUT_HINTS.unavailable]);
+
+/** Only an asynchronous card reply may fall back after these definite pre-write failures. */
+export function canQueueCodexAnswer(message: string): boolean {
+  return queueable.has(message);
+}
 
 const allowed = new Set<string>(Object.values(CODEX_INPUT_HINTS));
 export function isCodexInputHint(value: unknown): value is string {

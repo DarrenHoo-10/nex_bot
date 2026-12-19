@@ -40,6 +40,15 @@ enum ToneAnimation {
     static func tactile(reduceMotion: Bool) -> Animation {
         reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.22, 1.08, 0.36, 1, duration: 0.38)
     }
+
+    /// Gliding list highlight between rows (`motion.css` `.hover-lens`, `composer.css` `[data-glide]`).
+    static func glide(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.22)
+    }
+
+    static func glideFade(visible: Bool, reduceMotion: Bool) -> Animation {
+        reduceMotion ? .linear(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: visible ? 0.14 : 0.16)
+    }
 }
 
 enum TonePressTarget {
@@ -520,6 +529,22 @@ struct OutlineFlow: Layout {
         }
         if !row.tiles.isEmpty { rows.append(row) }
         return rows
+    }
+}
+
+/// Caps a single child's width without stretching a narrower child to fill `maxWidth`.
+struct MaxWidthCap: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let capped = proposal.width.map { min($0, maxWidth) } ?? maxWidth
+        return child.sizeThatFits(ProposedViewSize(width: capped, height: proposal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 

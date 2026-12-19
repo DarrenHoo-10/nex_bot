@@ -2,16 +2,25 @@ import { userErrorText } from "../lib/http-errors";
 import { useEffect, useRef, useState } from "react";
 import { desktop, type ClientUpdateState } from "./api";
 import { BrandMark } from "./components/BrandMark";
+import { privacyPolicyUrl } from "./privacy-url";
 import { webUpdates } from "./web-updates";
 
 export function AboutSettings() {
   const updater = desktop ?? webUpdates;
   const [update, setUpdate] = useState<ClientUpdateState>();
+  const [privacyUrl, setPrivacyUrl] = useState(() => privacyPolicyUrl());
   const [pendingAction, setPendingAction] = useState<"install" | "check" | null>(null);
   const [error, setError] = useState("");
   const operation = useRef(false);
   const updateRef = useRef<ClientUpdateState | undefined>(undefined);
   updateRef.current = update;
+  const readOrigin = desktop?.coreOrigin;
+  useEffect(() => {
+    if (!readOrigin) { setPrivacyUrl(privacyPolicyUrl()); return; }
+    let active = true;
+    void readOrigin().then(origin => { if (active) setPrivacyUrl(privacyPolicyUrl(origin)); }, () => {});
+    return () => { active = false; };
+  }, [readOrigin]);
   useEffect(() => {
     let active = true, changed = false;
     const unsubscribe = updater.onUpdateState?.(state => { changed = true; if (active) setUpdate(state); });
@@ -52,7 +61,12 @@ export function AboutSettings() {
           <BrandMark size={42}/>
           <div className="about-brand-meta">
             <h3>NexBot</h3>
-            <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div><div><dt>字体</dt><dd>Inter · MiSans（小米）</dd></div></dl>
+            <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div><div><dt>字体</dt><dd>Inter · MiSans（小米）</dd></div><div><dt>隐私</dt><dd><a href={privacyUrl} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+              if (desktop?.openExternal) {
+                event.preventDefault();
+                void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));
+              }
+            }}>隐私政策</a></dd></div></dl>
           </div>
           <div className="preferences-actions">
             {ready && updater.installUpdate ? <>

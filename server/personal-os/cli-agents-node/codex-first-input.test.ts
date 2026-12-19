@@ -21,8 +21,29 @@ describe("Codex empty input box", () => {
     ["shortcut-only footer", ["  ? for shortcuts"]],
     ["context footer", ["  92% context left", hints]],
     ["status split before its path", ["  GPT-6.2-Astra xhigh fast ·", "  D:\\work\\example · Example session", hints]],
+    ["session title word-wrapped at CJK token", [
+      "  GPT-6.3-Astra xhigh · D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\nexagent-new-feature-pro-ced59a9a · NexAgent",
+      "  新会话 · 05f9886c",
+      hints,
+    ]],
+    ["multi-line NexAgent footer after separator", [status + " ·", "  NexAgent 新会话 ·", "  05f9886c", hints]],
   ] as const)("recognizes %s", (_layout, footer) => {
     expect(codexEmptyComposer([prompt, "", ...footer].join("\r\n"), 120)).not.toBeNull();
+  });
+
+  it("recognizes a narrow managed status only for the exact path and session, even with a pending async question", () => {
+    const target = { cwd: "D:\\Projects\\.worktrees\\long-directory\\中文项目", nativeId: "019a0000-0000-7000-8000-000000000037" };
+    const rows = ["• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer", prompt,
+      "  GPT-6.3-Astra xhigh ·", "  D:\\Projects\\", "  .worktrees\\long-", "  directory\\中文项目 ·", "  NexAgent 新会话 ·", "  00000037", hints];
+    const screen = rows.join("\n");
+    const check = (text: string) => inspectCodexComposer(text, 28, "working", target).frame;
+    expect(check(screen)).not.toBeNull();
+    expect(check(screen.replace("2 warnings", "1 warning"))).toEqual(check(screen));
+    expect(check(screen.replace("00000037", "00000038"))).toBeNull();
+    expect(check(screen.replace("中文项目", "另一个目录"))).toBeNull();
+    expect(check(screen.replace(prompt, `${prompt}\n  private draft`))).toBeNull();
+    expect(check(screen.replace("  ? 1 question", "› 1. Allow"))).toBeNull();
+    expect(check(`${screen}\n  unexpected overlay`)).toBeNull();
   });
 
   it("does not confuse a numbered answer above an empty box with a menu", () => {
@@ -37,7 +58,8 @@ describe("Codex empty input box", () => {
     ["selection", ["Text selection · Enter to copy · Esc to cancel", prompt, status, hints]],
     ["working", ["Working · esc to interrupt", prompt, status, hints]],
     ["draft", ["› unsent words", status, hints]],
-    ["unrecognized", [prompt, "  unknown footer"]],
+    ["unrecognized", ["no input visible"]],
+    ["footer", [prompt, "  unknown footer"]],
   ] as const)("reports %s without exposing terminal text", (reason, rows) => {
     expect(inspectCodexComposer(rows.join("\n"), 120)).toEqual({ frame: null, reason });
   });

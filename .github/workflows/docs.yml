@@ -5,7 +5,7 @@ on:
     paths:
       - "apps/docs/**"
       - "docs/screenshots/**"
-      - "src/personal/assets/nexbot-mark.svg"
+      - "public/brand/**"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -15,7 +15,7 @@ on:
     paths:
       - "apps/docs/**"
       - "docs/screenshots/**"
-      - "src/personal/assets/nexbot-mark.svg"
+      - "public/brand/**"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"

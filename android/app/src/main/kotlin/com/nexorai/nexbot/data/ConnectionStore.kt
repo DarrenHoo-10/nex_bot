@@ -19,10 +19,26 @@ data class StoredConnection(
     val token: String = "",
     val sessionId: String = "",
     val expiresAt: Long = 0,
+    val storageEpoch: Long = 0,
 )
 
 interface ConnectionStore {
     fun clientInstanceId(): String? = null
+
+    fun webStorageEpoch(): Long = 0L
+
+    fun bumpWebStorageEpoch(): Long = webStorageEpoch()
+
+    fun loadPendingCleanupNamespaces(): Set<String> = emptySet()
+
+    fun savePendingCleanupNamespaces(namespaces: Set<String>): Boolean = true
+
+    fun clearConnectionAndRecordCleanup(pendingNamespaces: Set<String>, nextEpoch: Long): Boolean {
+        val savedPending = savePendingCleanupNamespaces(pendingNamespaces)
+        if (webStorageEpoch() < nextEpoch) bumpWebStorageEpoch()
+        clear()
+        return savedPending
+    }
 
     fun load(): StoredConnection?
 
@@ -44,6 +60,33 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
     override fun clientInstanceId(): String = prefs.getString(INSTANCE_KEY, null)
         ?: UUID.randomUUID().toString().also { prefs.edit().putString(INSTANCE_KEY, it).apply() }
 
+    override fun webStorageEpoch(): Long = prefs.getLong(STORAGE_EPOCH_KEY, 0L)
+
+    override fun bumpWebStorageEpoch(): Long {
+        val current = prefs.getLong(STORAGE_EPOCH_KEY, 0L)
+        val next = current + 1L
+        return if (prefs.edit().putLong(STORAGE_EPOCH_KEY, next).commit()) next else current
+    }
+
+    override fun loadPendingCleanupNamespaces(): Set<String> =
+        prefs.getStringSet(PENDING_CLEANUP_KEY, null)?.toSet().orEmpty()
+
+    override fun savePendingCleanupNamespaces(namespaces: Set<String>): Boolean {
+        val editor = prefs.edit()
+        if (namespaces.isEmpty()) editor.remove(PENDING_CLEANUP_KEY)
+        else editor.putStringSet(PENDING_CLEANUP_KEY, HashSet(namespaces))
+        return editor.commit()
+    }
+
+    override fun clearConnectionAndRecordCleanup(pendingNamespaces: Set<String>, nextEpoch: Long): Boolean {
+        val editor = prefs.edit()
+            .remove(KEY)
+            .putLong(STORAGE_EPOCH_KEY, maxOf(prefs.getLong(STORAGE_EPOCH_KEY, 0L), nextEpoch))
+        if (pendingNamespaces.isEmpty()) editor.remove(PENDING_CLEANUP_KEY)
+        else editor.putStringSet(PENDING_CLEANUP_KEY, HashSet(pendingNamespaces))
+        return editor.commit()
+    }
+
     override fun load(): StoredConnection? {
         val sealed = prefs.getString(KEY, null) ?: return null
         val plain = box.open(sealed) ?: run {
@@ -61,11 +104,15 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
     }
 
     override fun clear() {
-        prefs.edit().remove(KEY).apply()
+        if (!prefs.edit().remove(KEY).commit()) {
+            prefs.edit().remove(KEY).apply()
+        }
     }
 
     private companion object {
         const val KEY = "connection"
         const val INSTANCE_KEY = "client_instance_id"
+        const val STORAGE_EPOCH_KEY = "web_storage_epoch"
+        const val PENDING_CLEANUP_KEY = "pending_cleanup_namespaces"
     }
 }

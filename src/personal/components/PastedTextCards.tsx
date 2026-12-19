@@ -1,97 +1,212 @@
-import { useState } from "react";
-import { Check, Copy, FileText, X } from "lucide-react";
-import type { PastedTextCard } from "../paste-cards";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Check, Copy, FileText, Trash2, X } from "lucide-react";
+import { copyText } from "../../lib/copy-text";
+import { PASTE_CARD_LABEL, type PastedTextCard } from "../paste-cards";
 import "./pasted-text-cards.css";
 
-export function PastedTextCards({
+export const PastedTextCards = memo(function PastedTextCards({
   cards,
   disabled = false,
+  lockedIds,
   onInspect,
   onExpand,
   onRemove,
 }: {
   cards: readonly PastedTextCard[];
   disabled?: boolean;
+  lockedIds?: ReadonlySet<string>;
   onInspect?(card: PastedTextCard): void;
-  onExpand(card: PastedTextCard): void;
+  onExpand?(card: PastedTextCard): void;
   onRemove(card: PastedTextCard): void;
 }) {
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const previewCard = !onInspect && previewId ? cards.find((card) => card.id === previewId) ?? null : null;
+  const previewLocked = Boolean(disabled || (previewCard && lockedIds?.has(previewCard.id)));
+  useEffect(() => {
+    if (previewId && !previewCard) setPreviewId(null);
+  }, [previewId, previewCard]);
   if (!cards.length) return null;
   return (
-    <div className="paste-card-list" role="list" aria-label="粘贴文本卡片">
-      {cards.map((card) => (
-        <div key={card.id} className="paste-card" role="listitem" data-testid="paste-text-card">
-          <button
-            type="button"
-            className="paste-card-main"
-            title={onInspect ? `${card.preview}（点击在右侧查看全文）` : card.preview}
-            onClick={() => onInspect?.(card)}
-          >
-            <FileText size={14} className="paste-card-icon" aria-hidden="true" />
-            <span className="paste-card-preview">{card.preview}</span>
-            <span className="paste-card-count">{card.charCount} 字</span>
-          </button>
-          <button
-            type="button"
-            className="paste-card-expand"
-            disabled={disabled}
-            onClick={() => onExpand(card)}
-          >
-            在文本框中显示
-          </button>
-          <button
-            type="button"
-            className="paste-card-remove"
-            aria-label="移除粘贴文本"
-            title="移除"
-            disabled={disabled}
-            onClick={() => onRemove(card)}
-          >
-            <X size={12} aria-hidden="true" />
-          </button>
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="paste-card-list" role="list" aria-label="粘贴文本卡片">
+        {cards.map((card, index) => {
+          const cardLocked = disabled || Boolean(lockedIds?.has(card.id));
+          const inspectLabel = cards.length > 1 ? `查看第 ${index + 1} 段${PASTE_CARD_LABEL}` : `查看${PASTE_CARD_LABEL}`;
+          const removeLabel = cards.length > 1 ? `移除第 ${index + 1} 段${PASTE_CARD_LABEL}` : `移除${PASTE_CARD_LABEL}`;
+          return (
+            <div key={card.id} className="paste-card" role="listitem" data-testid="paste-text-card">
+              <button
+                type="button"
+                className="paste-card-main"
+                aria-label={inspectLabel}
+                title={PASTE_CARD_LABEL}
+                onClick={() => (onInspect ? onInspect(card) : setPreviewId(card.id))}
+              >
+                <FileText size={14} className="paste-card-icon" aria-hidden="true" />
+                <span className="paste-card-preview">{PASTE_CARD_LABEL}</span>
+              </button>
+              <button
+                type="button"
+                className="paste-card-remove"
+                aria-label={removeLabel}
+                title="移除"
+                disabled={cardLocked}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => { if (!cardLocked) onRemove(card); }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      {previewCard ? (
+        <PastedTextPreviewDialog
+          card={previewCard}
+          onExpand={!previewLocked && onExpand ? () => onExpand(previewCard) : undefined}
+          onRemove={!previewLocked ? () => onRemove(previewCard) : undefined}
+          onClose={() => setPreviewId(null)}
+        />
+      ) : null}
+    </>
+  );
+});
+
+function PastedTextPreviewDialog({
+  card,
+  onExpand,
+  onRemove,
+  onClose,
+}: {
+  card: PastedTextCard;
+  onExpand?: () => void;
+  onRemove?: () => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.dataset.dark = document.documentElement.dataset.dark ?? dialog.closest<HTMLElement>("[data-dark]")?.dataset.dark ?? "0";
+    if (!dialog.open) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+    }
+    return () => {
+      if (dialog.open) {
+        if (typeof dialog.close === "function") dialog.close();
+        else dialog.removeAttribute("open");
+      }
+    };
+  }, []);
+  const closeNow = () => {
+    const dialog = dialogRef.current;
+    if (dialog?.open) {
+      if (typeof dialog.close === "function") dialog.close();
+      else dialog.removeAttribute("open");
+    }
+    onClose();
+  };
+  return (
+    <dialog
+      ref={dialogRef}
+      className="paste-preview-dialog"
+      aria-label="粘贴文本全文"
+      onCancel={(event) => {
+        event.preventDefault();
+        closeNow();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) closeNow();
+      }}
+    >
+      <PastedTextPreviewPane card={card} onExpand={onExpand} onRemove={onRemove} onClose={closeNow} />
+    </dialog>
   );
 }
 
 export function PastedTextPreviewPane({
   card,
   onExpand,
+  onRemove,
   onClose,
   className,
 }: {
   card: PastedTextCard;
   onExpand?: () => void;
+  onRemove?: () => void;
   onClose: () => void;
   className?: string;
 }) {
-  const [copied, setCopied] = useState(false);
-  const lineCount = card.content.split(/\r?\n/).length;
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const timerRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const activeCardIdRef = useRef(card.id);
+  activeCardIdRef.current = card.id;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+  useEffect(() => {
+    setCopyState("idle");
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+  }, [card.id]);
   const copyAll = () => {
-    void navigator.clipboard?.writeText(card.content).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {});
+    const cardId = card.id;
+    const content = card.content;
+    const write = async (): Promise<boolean> => {
+      const result = await copyText(content);
+      if (result === "copied") return true;
+      // `copyText` skips whitespace-only payloads; preserve pasted whitespace verbatim when copying.
+      if (result === "empty" && content.length > 0 && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(content);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+    void write().then((ok) => {
+      if (!mountedRef.current || activeCardIdRef.current !== cardId) return;
+      setCopyState(ok ? "copied" : "failed");
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined;
+        setCopyState("idle");
+      }, 1500);
+    });
   };
   return (
     <section className={className ? `paste-preview-pane ${className}` : "paste-preview-pane"} aria-label="粘贴文本全文">
       <header className="paste-preview-head">
         <div className="paste-preview-title">
           <FileText size={15} aria-hidden="true" />
-          <strong title={card.preview}>{card.preview}</strong>
-          <span className="paste-preview-meta">{card.charCount} 字 · {lineCount} 行</span>
+          <strong>{PASTE_CARD_LABEL}</strong>
         </div>
         <div className="paste-preview-actions">
           {onExpand ? (
-            <button type="button" className="paste-preview-btn" onClick={() => { onExpand(); onClose(); }}>
-              在文本框中显示
+            <button type="button" className="paste-preview-btn" title="展开回输入框编辑" onClick={() => { onClose(); onExpand(); }}>
+              展开编辑
             </button>
           ) : null}
           <button type="button" className="paste-preview-btn" onClick={copyAll}>
-            {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-            <span>{copied ? "已复制" : "复制"}</span>
+            {copyState === "copied" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+            <span>{copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制"}</span>
           </button>
+          {onRemove ? (
+            <button type="button" className="paste-preview-btn paste-preview-btn-danger" aria-label={`移除${PASTE_CARD_LABEL}`} onClick={() => { onRemove(); onClose(); }}>
+              <Trash2 size={13} aria-hidden="true" />
+              <span>移除</span>
+            </button>
+          ) : null}
           <button type="button" className="paste-card-remove" aria-label="关闭全文预览" title="关闭" onClick={onClose}>
             <X size={15} aria-hidden="true" />
           </button>

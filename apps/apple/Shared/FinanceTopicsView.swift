@@ -150,7 +150,7 @@ struct FinanceTopicsView: View {
     @State private var atBottom = true
     #if os(iOS)
     @State private var previewFile: TopicPreviewFile?
-    @State private var switchingAssistant = false
+    @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
     @Environment(Navigation.self) private var phoneNavigation: Navigation?
 
     private var standaloneNavigation: Navigation? {
@@ -176,7 +176,7 @@ struct FinanceTopicsView: View {
         VStack(spacing: 0) {
             if embeddedInChat {
                 embeddedContextBar
-            } else {
+            } else if showsTopicHeader {
                 topHeader
                 Divider().overlay(Theme.border)
             }
@@ -186,43 +186,72 @@ struct FinanceTopicsView: View {
                     ProgressView("正在重新同步…")
                     Spacer()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(iOS)
+                .contentShape(Rectangle())
+                .iosDismissKeyboardOnTapAndSwipeDown(
+                    bridge: keyboardDismissBridge,
+                    enabled: previewFile == nil && messageSelection == nil
+                ) {
+                    composerFocused = false
+                }
+                #endif
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if let current {
-                                // Isolate opened topic: only render this topic's thread (matching Web).
-                                openTopicThread(current)
-                            } else if conversationID != nil {
-                                HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
-                            } else {
-                                ForEach(topics) { topic in
-                                    topicSummaryCard(topic).id(topic.id)
-                                }
-                                if topics.isEmpty {
-                                    VStack(spacing: 8) {
-                                        if let bot {
-                                            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 64)
-                                        }
-                                        Text("新建一段话题").font(.headline)
-                                        Text("输入消息开始一个新的私人话题。").font(.caption).foregroundStyle(Theme.muted)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 48)
-                                }
+                    let topicContent = LazyVStack(alignment: .leading, spacing: 12) {
+                        if let current {
+                            // Isolate opened topic: only render this topic's thread (matching Web).
+                            openTopicThread(current)
+                        } else if conversationID != nil {
+                            HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
+                        } else {
+                            ForEach(topics) { topic in
+                                topicSummaryCard(topic).id(topic.id)
                             }
-                            Color.clear.frame(height: 1).id("topic-bottom")
-                                .onAppear { atBottom = true }
-                                .onDisappear { atBottom = false }
+                            if topics.isEmpty {
+                                VStack(spacing: 8) {
+                                    if let bot {
+                                        AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 64)
+                                    }
+                                    Text("新建一段话题").font(.headline)
+                                    Text("输入消息开始一个新的私人话题。").font(.caption).foregroundStyle(Theme.muted)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
+                            }
                         }
-                        .frame(maxWidth: Theme.readingWidth)
-                        .padding(.horizontal, 14).padding(.vertical, 14)
-                        .frame(maxWidth: .infinity)
+                        Color.clear.frame(height: 1).id("topic-bottom")
+                            .onAppear { atBottom = true }
+                            .onDisappear { atBottom = false }
                     }
-                    .defaultScrollAnchor(.bottom)
-                    #if os(iOS)
-                    .scrollDismissesKeyboard(.interactively)
-                    #endif
+                    .frame(maxWidth: Theme.readingWidth)
+                    .padding(.horizontal, 14).padding(.vertical, 14)
+
+                    Group {
+                        #if os(iOS)
+                        GeometryReader { area in
+                            ScrollView {
+                                topicContent
+                                    .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: selected != nil ? .bottom : .top)
+                                    .contentShape(Rectangle())
+                            }
+                            .defaultScrollAnchor(.bottom)
+                            .scrollDismissesKeyboard(.interactively)
+                            .iosDismissKeyboardOnTapAndSwipeDown(
+                                bridge: keyboardDismissBridge,
+                                enabled: previewFile == nil && messageSelection == nil
+                            ) {
+                                composerFocused = false
+                            }
+                        }
+                        #else
+                        ScrollView {
+                            topicContent
+                                .frame(maxWidth: .infinity)
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        #endif
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if selected != nil && !atBottom && !messages.isEmpty {
                             Button {
@@ -291,6 +320,9 @@ struct FinanceTopicsView: View {
                     }
                 } else if onClose == nil || current != nil {
                     composerDock
+                        #if os(iOS)
+                        .iosKeyboardDismissScope(bridge: keyboardDismissBridge)
+                        #endif
                 }
             }
         }
@@ -336,7 +368,7 @@ struct FinanceTopicsView: View {
         .fullScreenCover(item: $videoPreview) { preview in
             ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
-        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, nav: standaloneNavigation, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
+        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, nav: standaloneNavigation, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail, openModel: showsTopicHeader ? nil : { modelOpen = true }))
         #endif
     }
 
@@ -375,11 +407,12 @@ struct FinanceTopicsView: View {
         .frame(maxWidth: .infinity)
     }
 
-    @ViewBuilder private var topicOwner: some View {
-        Text(bot?.name ?? "话题").font(Theme.font(15, weight: .semibold)).lineLimit(1)
-        if let bot {
-            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
-        }
+    private var showsTopicHeader: Bool {
+        #if os(iOS)
+        return standaloneNavigation == nil || selected != nil
+        #else
+        return true
+        #endif
     }
 
     private var topHeader: some View {
@@ -405,15 +438,10 @@ struct FinanceTopicsView: View {
                     Text(current.contextSubtitle).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             } else {
-                #if os(iOS)
-                if let nav = standaloneNavigation {
-                    AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: true, switchingAssistant: $switchingAssistant)
-                } else {
-                    topicOwner
+                Text(bot?.name ?? "话题").font(Theme.font(15, weight: .semibold)).lineLimit(1)
+                if let bot {
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                 }
-                #else
-                topicOwner
-                #endif
             }
             Spacer(minLength: 8)
             Button("模型") { modelOpen = true }
@@ -978,6 +1006,8 @@ private struct StandaloneTopicToolbar: ViewModifier {
     let workspace: WorkspaceStore
     let botID: String
     let onOpenDetail: (() -> Void)?
+    let openModel: (() -> Void)?
+    @State private var switchingAssistant = false
 
     @ViewBuilder func body(content: Content) -> some View {
         if enabled {
@@ -987,12 +1017,11 @@ private struct StandaloneTopicToolbar: ViewModifier {
                 .toolbar {
                     if let nav {
                         ToolbarItem(placement: .principal) {
-                            PhoneWorkspaceSwitch(active: .bot, agentWaiting: nav.agentWaitingCount) {
-                                nav.selectTab($0)
-                            }
+                            AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: true, switchingAssistant: $switchingAssistant)
                         }
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
+                        if let openModel { Button("模型", action: openModel) }
                         if let onOpenDetail {
                             if nav != nil {
                                 BotDetailButton(workspace: workspace, botID: botID, action: onOpenDetail)

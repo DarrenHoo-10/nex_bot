@@ -2,6 +2,7 @@
 // Settings, the name opens the account menu with appearance and sign-out (plan §5).
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
 import { LogOut, Moon, Settings } from "lucide-react";
 import { eventOrigin, SegmentedControl } from "../ui/motion";
 
@@ -25,12 +26,12 @@ interface WorkspaceAccountProps {
 
 export function WorkspaceAccount(props: WorkspaceAccountProps) {
   const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const [place, setPlace] = useState<{ left: number; bottom: number }>();
   const root = useRef<HTMLElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null);
   const menuId = useId();
-  const initial = Array.from(props.userName.trim())[0] || "?";
-  const close = (focus = true) => { setOpen(false); setConfirming(false); if (focus) trigger.current?.focus(); };
+  const editAvatar = useEditUserAvatar();
+  const portrait = editAvatar ? <UserAvatar/> : Array.from(props.userName.trim())[0] || "?";
+  const close = (focus = true) => { setOpen(false); if (focus) trigger.current?.focus(); };
   const toggle = () => {
     if (open) { close(false); return; }
     const rect = trigger.current!.getBoundingClientRect();
@@ -45,7 +46,7 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
     menu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
     const outside = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!root.current?.contains(target) && !menu.current?.contains(target)) { setOpen(false); setConfirming(false); }
+      if (!root.current?.contains(target) && !menu.current?.contains(target)) setOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
@@ -71,7 +72,11 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
         items[next]?.focus();
       }}>
       <div className="acct-head">
-        <span className="account-avatar" aria-hidden="true">{initial}</span>
+        {editAvatar ? (
+          <button type="button" className="account-avatar acct-avatar-btn" aria-label="更换头像" title="更换头像" aria-haspopup="dialog" onClick={() => act(editAvatar)}>{portrait}</button>
+        ) : (
+          <span className="account-avatar" aria-hidden="true">{portrait}</span>
+        )}
         <div><strong>{props.userName}</strong><span>{props.connected ? "在线" : "正在重新连接…"}</span></div>
       </div>
       <hr/>
@@ -82,22 +87,14 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
         <SegmentedControl label="外观" options={THEME_OPTIONS} value={props.theme} onChange={(value, event) => props.onTheme(value, eventOrigin(event))}/>
       </div>
       <hr/>
-      {confirming ? (
-        <div className="acct-confirm">
-          <span>退出后需要重新登录</span>
-          <button type="button" className="text-button" onClick={() => setConfirming(false)}>取消</button>
-          <button type="button" role="menuitem" className="danger" autoFocus onClick={() => act(props.onLogout)}>退出登录</button>
-        </div>
-      ) : (
-        <button type="button" role="menuitem" className="is-danger" onClick={() => setConfirming(true)}><LogOut size={16} aria-hidden="true"/><span>退出登录</span></button>
-      )}
+      <button type="button" role="menuitem" className="is-danger" onClick={() => act(props.onLogout)}><LogOut size={16} aria-hidden="true"/><span>退出登录</span></button>
     </div>, host) : null;
   return (
     <footer className="workspace-account" ref={root} data-compact={props.compact || undefined}>
       <button type="button" ref={trigger} className="workspace-account-name" aria-label={`${props.userName}，账号菜单`} aria-haspopup="menu"
         aria-expanded={open} aria-controls={open ? menuId : undefined} onClick={toggle}
         onKeyDown={event => { if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !open) { event.preventDefault(); toggle(); } }}>
-        <span className="account-avatar" aria-hidden="true">{initial}<i className={props.connected ? "online" : "offline"}/></span>
+        <span className="account-avatar" aria-hidden="true">{portrait}<i className={props.connected ? "online" : "offline"}/></span>
         {props.compact ? null : <span className="workspace-account-copy"><strong>{props.userName}</strong>{props.connected ? null : <small>正在重新连接…</small>}</span>}
       </button>
       {props.compact ? null : (

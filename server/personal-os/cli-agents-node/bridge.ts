@@ -9,6 +9,7 @@
 // its terminals; it just stops watching them. While linked, a terminal whose
 // session sat idle for long (or whose collaboration ended) is hibernated: its
 // CLI exits and the next message resumes the session (see sweepIdleSessions).
+import { downloadCliFile, downloadCliMedia } from "./attachment-download.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
@@ -17,6 +18,8 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   CLI_ATTACH_MAX_BYTES,
+  CLI_COMPACT_BUSY_HINTS,
+  CLI_ENGINES,
   CLI_ERROR_TEXT,
   CLI_FEATURES,
   cliRegenerationTarget,
@@ -29,10 +32,10 @@ import {
   MAX_SESSIONS,
   MAX_SEND_TEXT,
   PAGE_SIZE,
-  base64DecodedLength,
   clampTermSize,
   cliModelEfforts,
   cliRef,
+  isCliAccountEngine,
   isCliEngine,
   parseCliOpResult,
   parseCliRef,
@@ -42,6 +45,8 @@ import {
   type CliAgentsCapability,
   type CliEngine,
   type CliErrorCode,
+  type CliHarnessStatus,
+  type CliHarnessUpgradeResult,
   type CliItem,
   type CliLaunchOptions,
   type CliOp,
@@ -58,27 +63,26 @@ import {
 import { DEFAULT_TEAM_DEVICE_CONFIG } from "../../../shared/cli-team.ts";
 import { boundedSessionActivity } from "../../../shared/cli-session-activity.ts";
 import {
-  CLI_IMAGE_MAX_BYTES,
   CLI_IMAGE_PREFIX,
   CLI_VIDEO_MAX_BYTES,
   cliVideoMime,
   imageExtensionForMime,
   isVideoFileName,
-  isVideoMime,
   localizeCliImageReferences,
   mapCliImageLinks,
   videoExtensionForMime,
 } from "../../../shared/cli-images.ts";
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
-import { AgyError, AgyRuntime } from "./agy.ts";
+import { killCliTree, spawnCli } from "../../procs.ts";
+import { AgyError, AgyRuntime, type AgyAccountTarget } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
-import { lastCodexTurnAborted } from "./codex.ts";
+import { codexTurnClosed, lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { codexComposerContainsDraft, inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
 import { compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
-import { CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
+import { canQueueCodexAnswer, CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
 import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
@@ -94,6 +98,7 @@ import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from ".
 import { stopHerdrCoreIfIdle, sweepIdleHerdrCores, type IdleStopOutcome } from "./hc-sweep.ts";
 import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
+import { codexConfigMcpServerNames } from "../../drivers/codex-mcp-names.ts";
 import { codexMcpArgs, ensureTeamBin, prependPath, sessionInstruction, type TeamBinPaths } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
@@ -247,7 +252,7 @@ export interface CliAgentBridgeOptions {
   housekeeping?: boolean;
   /** Test seam: ends a terminal's process tree (default: taskkill /T on Windows, SIGTERM elsewhere). */
   endProcess?: (pid: number) => Promise<boolean>;
-  /** Test seam: HTTP fetch used when downloading signed Core media to local temp files for Claude/Codex. */
+  /** HTTP transport for signed Core media and private device attachment downloads. */
   fetch?: typeof fetch;
 }
 
@@ -262,8 +267,24 @@ class OpFailure extends Error {
   }
 }
 
+class CodexInputBlocked extends OpFailure {
+  constructor(reason: CodexInputBlock) {
+    super("read_only", CODEX_INPUT_HINTS[reason]);
+  }
+}
+
 function terminalInstance(terminal: HcTerminal): string {
   return `${terminal.created_ms}:${terminal.pid}`;
+}
+
+function terminalStatus(terminal: HcTerminal): unknown {
+  const { status } = terminal;
+  return status && typeof status === "object" && "state" in status ? status.state : status;
+}
+
+function refusedBeforeTyping(error: unknown): error is HcError {
+  return error instanceof HcError && (error.kind === "status_mismatch" ||
+    (error.kind === "unavailable" && /nothing was typed/i.test(`${error.message} ${error.hint}`)));
 }
 
 interface TerminalInfo {
@@ -403,11 +424,14 @@ export class CliAgentBridge {
   private readonly watches = new Map<string, Watch>();
   private readonly transcriptEpochs = new Map<string, { epoch: number; file?: TranscriptReader["checkpoint"]; persisted?: number }>();
   private readonly terminals = new Map<string, TerminalInfo>();
+  /** Recent owners are only candidates. A missing list entry alone cannot authorize a resume. */
+  private readonly lostTerminals = new Map<string, { owner: TerminalInfo; at: number }>();
   private readonly pending: PendingClaim[] = [];
   private readonly inflight = new Map<string, Promise<StoredReply>>();
   private readonly pendingReplies = new Map<string, StoredReply>();
   private readonly activeStarts = new Map<string, Promise<CliOpResult["start"]>>();
   private readonly busyRefs = new Set<string>();
+  private readonly upgradingHarnesses = new Set<CliEngine>();
   /** Like an exclusive operation, except Stop must still reach the terminal while we await a receipt. */
   private readonly compactions = new Map<string, AbortController>();
   private codexRecovery = new AbortController();
@@ -476,23 +500,33 @@ export class CliAgentBridge {
   constructor(private readonly options: CliAgentBridgeOptions) {
     this.platform = options.platform ?? process.platform;
     this.store = new CliLocalStore(path.join(options.dir, "cli-agents.db"));
+    const agyDir = options.agyDir ?? agyConfigDir(options.env, options.homedir, this.platform);
+    const defaultGeminiDir = path.join(options.homedir ?? os.homedir(), ".gemini");
+    const desktopDir = options.agyDesktopDir ?? (!options.claudeDirs && !options.agyDir && agyDir === path.join(defaultGeminiDir, "antigravity-cli")
+      ? path.join(defaultGeminiDir, "antigravity") : undefined);
+    const reservedAgyDirs = [agyDir, desktopDir].filter((dir): dir is string => Boolean(dir));
+    const accountProxy = (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => this.resolveAccountProxyEnv(platform, env);
     this.accounts = new CliAccountManager({
       store: this.store,
       dataDir: options.dir,
       platform: this.platform,
       homedir: options.homedir,
       env: options.env,
+      defaultAgyDir: agyDir,
+      reservedAgyDirs,
       findCli: (engine) => this.findCli(engine),
+      systemProxy: accountProxy,
       onChanged: (accounts) => {
         this.sendJson({ type: "cli.accounts", accounts });
       },
-      probeQuota: (resolved, executable) => createAccountQuotaProbe(this.accounts, options.env)(resolved, executable),
+      probeQuota: (resolved, executable, deadlineAt) => createAccountQuotaProbe(this.accounts, options.env, accountProxy)(resolved, executable, deadlineAt),
     });
     this.accountAuth = new CliAccountAuth({
       accounts: this.accounts,
       findCli: (engine) => this.findCli(engine),
       env: options.env,
       platform: this.platform,
+      systemProxy: accountProxy,
       onUpdate: (flow) => {
         this.sendJson({ type: "cli.auth", flow });
       },
@@ -511,18 +545,33 @@ export class CliAgentBridge {
     });
     // Sessions that outlived the previous client call the relay at once, so it does not wait for a launch.
     void this.streamObserver.listen().then(() => this.scheduleStaleSweep());
-    const agyDir = options.agyDir ?? agyConfigDir(options.env, options.homedir);
-    const defaultGeminiDir = path.join(options.homedir ?? os.homedir(), ".gemini");
-    const desktopDir = options.agyDesktopDir ?? (!options.claudeDirs && !options.agyDir && agyDir === path.join(defaultGeminiDir, "antigravity-cli")
-      ? path.join(defaultGeminiDir, "antigravity") : undefined);
     this.agy = new AgyRuntime({
       dir: agyDir, desktopDir, platform: this.platform,
+      modelCacheFile: path.join(options.dir, "agy-models-cache.json"),
       writers: options.agyWriters,
       env: options.agyDir ? { ...(options.env ?? process.env), ANTIGRAVITY_CLI_CONFIG_DIR: agyDir } : options.env ?? process.env,
       executable: () => this.cliPath("agy"),
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
+      verifyIsolatedDir: async (dir, accountId) => {
+        if (accountId) {
+          const resolved = this.accounts.resolveById(accountId, "agy");
+          if (!resolved || resolved.row.builtIn) {
+            throw new AccountConfigError("conflict", "账号无效或已变更");
+          }
+          if (normalizeFsKey(resolved.effectiveDir, this.platform) !== normalizeFsKey(dir, this.platform)) {
+            throw new AccountConfigError("conflict", "账号目录已变更，请重试");
+          }
+          return this.accounts.verifyAccountDirIdentity(resolved);
+        }
+        return this.accounts.verifyIsolatedAgyDirIdentity(dir);
+      },
+      assertCanConnectDir: (dir) => {
+        if (this.accountAuth.hasActiveForDir(dir, this.platform)) {
+          throw new AgyError("conflict", "该 Antigravity 账号正在登录，请完成后重试");
+        }
+      },
       ended: (id, turn, reason, error) => {
         this.regenerationStops.get(cliRef("agy", id))?.(reason);
         this.streamObserver.finishExternalStream(cliRef("agy", id), { persistToDisk: true });
@@ -584,9 +633,9 @@ export class CliAgentBridge {
     });
     this.screens = new ScreenPrompts({
       terminals: () => this.screenTerminals(),
-      reported: (ref) =>
+      reported: (ref, prompt) =>
         (this.hooks?.pendingFor(ref) ?? 0) > 0 ||
-        this.codexQuestions.hasPendingFor(ref) ||
+        (prompt?.mode === "choice" && !prompt.trust && this.codexQuestions.matches(ref, prompt.question)) ||
         (ref.startsWith("codex:") && this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1))),
       maybeWaiting: (terminal) => this.maybeWaiting(terminal),
       read: (terminal) => this.readPromptScreen(terminal),
@@ -673,11 +722,25 @@ export class CliAgentBridge {
       setAgyNeedsUpdate: (value) => { this.agyNeedsUpdate = value; },
       resolveAccountDir: (engine, accountId) => {
         const resolved = this.accounts.resolveById(accountId, engine);
+        if (accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
         return resolved?.effectiveDir;
       },
+      resolveAccountTarget: (engine, accountId) => {
+        const resolved = this.accounts.resolveById(accountId, engine);
+        if (accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
+        if (!resolved) return undefined;
+        return { dir: resolved.effectiveDir, builtIn: resolved.row.builtIn, accountId: resolved.row.id };
+      },
+      prepareAgyResume: (ref, configDir, explicitAccountId, rowAccountId, launch) =>
+        prepareAgyResume(this.accounts, this.store, this.platform, ref, configDir, explicitAccountId, rowAccountId, launch),
     });
     if (accountRoots) this.agy.setExtraDirs(accountRoots.agyDirs);
     for (const driver of options.drivers ?? []) this.drivers.set(driver.id, driver);
+  }
+
+  private resolveAccountProxyEnv(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Promise<Record<string, string>> {
+    if (this.teamConfig.networkProxy === "off") return Promise.resolve({});
+    return (this.options.systemProxy ?? systemProxyEnvironment)(platform, env).catch(() => ({}));
   }
 
   private syncAccountRoots(): void {
@@ -697,6 +760,77 @@ export class CliAgentBridge {
     const file = await find(engine);
     if (!file) return { available: false, version: null };
     return { available: true, version: await version(file).catch(() => null) };
+  }
+
+  private async opHarnessStatus(refresh: boolean): Promise<CliOpResult["harness_status"]> {
+    if (refresh) await this.reprobe();
+    const runningByEngine = new Map<CliEngine, number>();
+    for (const row of this.discovery.snapshot()) {
+      if (row.state === "running") {
+        runningByEngine.set(row.engine, (runningByEngine.get(row.engine) ?? 0) + 1);
+      }
+    }
+    const harnesses: CliHarnessStatus[] = await Promise.all(
+      CLI_ENGINES.map(async (engine) => {
+        const probed = await this.probeCli(engine).catch(() => ({ available: false, version: null }));
+        const version = probed.version ? normalizeHarnessVersion(probed.version) : undefined;
+        return {
+          engine,
+          installed: probed.available,
+          ...(version ? { version } : {}),
+          canUpgrade: engine === "codex" || engine === "claude" || engine === "agy",
+          running: Math.min(runningByEngine.get(engine) ?? 0, MAX_SESSIONS),
+        };
+      }),
+    );
+    return { harnesses };
+  }
+
+  private async opHarnessUpgrade(engine: CliEngine, deadline: number): Promise<CliHarnessUpgradeResult> {
+    if (engine !== "codex" && engine !== "claude" && engine !== "agy") {
+      throw new OpFailure("invalid", "该工具暂不支持在线升级，请手动更新");
+    }
+    if (this.upgradingHarnesses.has(engine)) {
+      throw new OpFailure("busy", "该工具正在升级中");
+    }
+    const file = await this.findCli(engine);
+    if (!file) throw new OpFailure("cli_missing", "未检测到该工具");
+    this.upgradingHarnesses.add(engine);
+    try {
+      const before = await this.probeCli(engine).catch(() => ({ available: true, version: null }));
+      const previousVersion = before.version ? normalizeHarnessVersion(before.version) : undefined;
+      const baseEnv: NodeJS.ProcessEnv = { ...(this.options.env ?? process.env) };
+      const proxyEnv = this.teamConfig.networkProxy === "off"
+        ? {}
+        : await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, baseEnv).catch(() => ({}));
+      const env: NodeJS.ProcessEnv = { ...baseEnv, ...proxyEnv };
+      const timeoutMs = Math.max(10_000, Math.min(CLI_OP_TIMEOUT_MS.harness_upgrade - 5000, deadline - Date.now() - 2000));
+      const run = await runCliUpdate(file, env, timeoutMs);
+      if (!run.ok) {
+        return {
+          engine,
+          ok: false,
+          upgraded: false,
+          ...(previousVersion ? { previousVersion, version: previousVersion } : {}),
+          error: run.error,
+          ...(run.output ? { output: run.output } : {}),
+        };
+      }
+      await this.reprobe();
+      const after = await this.probeCli(engine).catch(() => ({ available: true, version: null }));
+      const version = after.version ? normalizeHarnessVersion(after.version) : previousVersion;
+      this.scheduleRefresh();
+      return {
+        engine,
+        ok: true,
+        upgraded: Boolean(version && previousVersion ? version !== previousVersion : version && !previousVersion),
+        ...(previousVersion ? { previousVersion } : {}),
+        ...(version ? { version } : {}),
+        ...(run.output ? { output: run.output } : {}),
+      };
+    } finally {
+      this.upgradingHarnesses.delete(engine);
+    }
   }
 
   // -- what the device tells Core about itself ---------------------------------
@@ -859,6 +993,7 @@ export class CliAgentBridge {
     this.discovery.stop();
     if (this.accountProbeTimer) { clearInterval(this.accountProbeTimer); this.accountProbeTimer = null; }
     await this.accountAuth.dispose().catch(() => {});
+    this.accounts.dispose();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     if (this.expiryTimer) clearTimeout(this.expiryTimer);
     if (this.graceTimer) clearTimeout(this.graceTimer);
@@ -1311,7 +1446,11 @@ export class CliAgentBridge {
       // An unmarked reply can become final on idle without another byte on disk.
       for (const row of diff.upserts) {
         const watch = this.watches.get(cliRef(row.engine, row.nativeId));
-        if (watch?.compact) this.track(this.updateConversation(watch, index => index.state(isActive(row))));
+        if (!watch) continue;
+        const active = isActive(row);
+        if (watch.compact) this.track(this.updateConversation(watch, index => index.state(active)));
+        if (watch.app) this.track(watch.app.poll().catch(() => {}));
+        else if (active && watch.reader) this.track(watch.reader.poll().catch(() => {}));
       }
     }
     if (this.ledger) for (const row of diff.upserts) {
@@ -1469,6 +1608,7 @@ export class CliAgentBridge {
         term.state !== "live" || term.address !== address || terminalInstance(term) !== instance ||
         term.labels.nexbot !== "1" || term.labels["nexbot.engine"] !== engine ||
         (native !== PENDING_NATIVE_ID && native !== parseCliRef(ref)?.nativeId)) return "";
+    if (engine === "codex" && !screen.complete) throw new OpFailure("busy", CODEX_INPUT_HINTS.unstable);
     return screen.text;
   }
 
@@ -1710,6 +1850,7 @@ export class CliAgentBridge {
         ...(known?.usedAt ? { usedAt: known.usedAt } : {}),
         ...(labels[RELAY_LABEL] ? { relay: labels[RELAY_LABEL] } : {}),
       };
+      this.lostTerminals.delete(terminal.address);
       this.terminals.set(terminal.address, info);
       if (!storedRow) {
         this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd: terminal.cwd });
@@ -1721,6 +1862,7 @@ export class CliAgentBridge {
         this.scheduleGraceCheck(REGISTER_GRACE_MS - (now - info.registeredAt) + 50);
         continue;
       }
+      this.rememberLostTerminal(info);
       this.terminals.delete(address);
       this.store.endTerminal(address);
     }
@@ -1749,7 +1891,24 @@ export class CliAgentBridge {
     return this.nexbotTerminals().get(ref) ?? null;
   }
 
+  private rememberLostTerminal(owner: TerminalInfo): void {
+    if (!owner.nativeId || owner.teamRun || this.streams.hasWriter(owner.address) ||
+        (owner.engine !== "codex" && owner.engine !== "claude")) return;
+    const ref = cliRef(owner.engine, owner.nativeId);
+    const row = this.discovery.get(ref);
+    if (!row || row.archived || row.state === "waiting" || row.waitingFor || this.hooks?.pendingFor(ref) ||
+        this.screens.hasPendingFor(ref) || this.codexQuestions.hasPendingFor(ref)) return;
+    const at = Date.now();
+    for (const [key, lost] of this.lostTerminals) {
+      if (at - lost.at > 60_000 || (lost.owner.nativeId === owner.nativeId && lost.owner.engine === owner.engine)) this.lostTerminals.delete(key);
+    }
+    this.lostTerminals.set(owner.address, { owner, at });
+  }
+
   private terminalEnded(address: string, exitCode: number | undefined): void {
+    const owner = this.terminals.get(address);
+    if (owner && exitCode) this.rememberLostTerminal(owner);
+    else this.lostTerminals.delete(address);
     this.store.endTerminal(address, exitCode ?? null);
     this.terminals.delete(address);
     this.discovery.reapply({ flush: true });
@@ -1895,7 +2054,7 @@ export class CliAgentBridge {
         this.sendItems(watch.ref, [], { view: "conversation", epoch, reset: true });
         return;
       }
-      const index = new ConversationIndex(source, isActive(this.discovery.get(watch.ref)));
+      const index = new ConversationIndex(source, isActive(this.discovery.get(watch.ref)), { streamThinking: watch.engine !== "claude" });
       watch.compact = { epoch, index, ready: index.load(watch.app ? page : undefined) };
     }
     const compact = watch.compact;
@@ -2170,7 +2329,7 @@ export class CliAgentBridge {
       case "search":
         return this.opSearch(args as CliOpArgs["search"], budget);
       case "attach":
-        return this.opAttach(args as CliOpArgs["attach"]);
+        return this.opAttach(args as CliOpArgs["attach"], budget);
       case "skills": {
         const query = args as CliOpArgs["skills"];
         const session = query.ref ? this.session(query.ref) : undefined;
@@ -2182,8 +2341,12 @@ export class CliAgentBridge {
       case "models": {
         const query = args as CliOpArgs["models"];
         const engine = query.engine;
+        const deadlineAt = Date.now() + budget;
+        if (query.accountId && (!isCliAccountEngine(engine) || !this.accounts.resolveById(query.accountId, engine))) {
+          throw new OpFailure("not_found", "账号不存在");
+        }
         const custom = this.driver(engine)?.models;
-        if (custom) return custom(query.accountId);
+        if (custom) return custom(query.accountId, deadlineAt);
         const resolved = query.accountId ? this.accounts.resolveById(query.accountId, engine) : this.accounts.resolveById(undefined, engine);
         const env = { ...(this.options.env ?? process.env), ...(resolved ? this.accounts.processEnv(resolved, this.options.env) : {}) };
         return cliModels(engine, { platform: this.platform, env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
@@ -2203,12 +2366,21 @@ export class CliAgentBridge {
       }
       case "probe":
         return { capability: await this.reprobe() };
+      case "harness_status":
+        return this.opHarnessStatus((args as CliOpArgs["harness_status"]).refresh === true);
+      case "harness_upgrade":
+        return this.opHarnessUpgrade((args as CliOpArgs["harness_upgrade"]).engine, Date.now() + budget);
       case "account_upsert": {
         try {
           const account = await this.accounts.upsert(args as CliOpArgs["account_upsert"], {
+            deadlineAt: Date.now() + budget,
             onIdentityChange: async (targetId) => {
               this.assertAccountIdle(targetId, "该账号仍有正在运行的会话，无法更改目录配置");
               await this.accountAuth.cancelForAccount(targetId);
+              this.assertAccountIdle(targetId, "该账号仍有正在退出的登录或运行中的会话，无法更改目录配置", { includeActiveAuth: true });
+            },
+            assertIdleBeforeCommit: (targetId) => {
+              this.assertAccountIdle(targetId, "该账号仍有正在退出的登录或运行中的会话，无法更改目录配置", { includeActiveAuth: true });
             },
           });
           this.syncAccountRoots();
@@ -2221,9 +2393,15 @@ export class CliAgentBridge {
       case "account_remove": {
         try {
           const targetId = (args as CliOpArgs["account_remove"]).id;
-          this.assertAccountIdle(targetId, "该账号仍有正在运行的会话，请先停止后再移除");
-          await this.accountAuth.cancelForAccount(targetId);
-          await this.accounts.remove(targetId);
+          await this.accounts.remove(targetId, {
+            onBeforeRemove: async (id) => {
+              this.assertAccountIdle(id, "该账号仍有正在运行的会话，请先停止后再移除");
+              await this.accountAuth.cancelForAccount(id);
+            },
+            assertIdleBeforeCommit: (id) => {
+              this.assertAccountIdle(id, "该账号仍有正在退出的登录或运行中的会话，请先停止后再移除", { includeActiveAuth: true });
+            },
+          });
           this.syncAccountRoots();
           return { ok: true as const };
         } catch (error) {
@@ -2242,14 +2420,25 @@ export class CliAgentBridge {
       }
       case "account_probe": {
         const q = args as CliOpArgs["account_probe"];
-        const accounts = await this.accounts.probeAll({ id: q.id, includeQuota: q.includeQuota, emit: true, force: true });
+        const accounts = await this.accounts.probeAll({
+          id: q.id,
+          includeQuota: q.includeQuota,
+          emit: true,
+          force: true,
+          deadlineAt: Date.now() + budget,
+        });
         return { accounts };
       }
       case "auth_start": {
         try {
-          const flow = await this.accountAuth.start(args as CliOpArgs["auth_start"]);
+          const input = args as CliOpArgs["auth_start"];
+          if (input.accountId && this.accounts.resolveById(input.accountId, "agy")) {
+            this.assertAccountIdle(input.accountId, "该 Antigravity 账号仍有正在运行的会话，请先停止后再登录");
+          }
+          const flow = await this.accountAuth.start(input);
           return { flow };
         } catch (error) {
+          if (error instanceof OpFailure) throw error;
           throw new OpFailure("invalid", error instanceof Error ? error.message : "无法启动登录");
         }
       }
@@ -2768,7 +2957,7 @@ export class CliAgentBridge {
           await driver.read!(args.ref, row, before, limit) ?? { items: [], more: false });
       } else return { items: [], more: false };
     }
-    const index = new ConversationIndex(source, isActive(row));
+    const index = new ConversationIndex(source, isActive(row), { streamThinking: row.engine !== "claude" });
     try { return await index.read(options); } finally { index.close(); close?.(); }
   }
 
@@ -2917,6 +3106,18 @@ export class CliAgentBridge {
     return { ...env, ...harnessConfigEnv(engine, configDir, homedir, this.platform) };
   }
 
+  /** Reads `[mcp_servers.<name>]` names already declared in the target Codex home's `config.toml`
+   * so single-launch `-c mcp_servers.<name>.*` overrides never collide with user-configured servers. */
+  private codexTakenMcpNames(planEnv: Record<string, string>, fallbackConfigDir?: string): Set<string> {
+    const baseEnv = this.options.env ?? process.env;
+    const codexHome =
+      planEnv.CODEX_HOME ||
+      fallbackConfigDir ||
+      this.launchEnvironment("codex", undefined).CODEX_HOME ||
+      path.join(this.options.homedir ?? os.homedir(), ".codex");
+    return codexConfigMcpServerNames({ ...baseEnv, ...planEnv, CODEX_HOME: codexHome });
+  }
+
   private async launchOptions(engine: CliEngine, args: CliLaunchOptions, configDir?: string, sessionModel?: string, fallback?: CliPermissionMode) {
     let effort = args.effort;
     if (harnessFor(engine)?.features.modelPicker) {
@@ -2983,6 +3184,9 @@ export class CliAgentBridge {
   }
 
   private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string, accountId?: string | null, permissions?: CliPermissionMode): TerminalInfo {
+    for (const [address, lost] of this.lostTerminals) {
+      if (address === terminal.address || (lost.owner.engine === engine && lost.owner.nativeId === nativeId)) this.lostTerminals.delete(address);
+    }
     const now = Date.now();
     const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now, accountId: accountId ?? null,
       ...(permissions ? { permissions } : {}),
@@ -3038,13 +3242,22 @@ export class CliAgentBridge {
     return null;
   }
 
-  private assertAccountIdle(targetId: string, message: string): void {
+  private assertAccountIdle(targetId: string, message: string, opts?: { includeActiveAuth?: boolean }): void {
     for (const [address, info] of this.terminals) {
       const acc = info.accountId ?? this.store.terminal(address)?.accountId;
       if (acc === targetId) throw new OpFailure("conflict", message);
     }
+    if (opts?.includeActiveAuth && this.accountAuth.hasActiveForAccount(targetId)) {
+      throw new OpFailure("conflict", message);
+    }
     const resolvedAgy = this.accounts.resolveById(targetId, "agy");
-    if (resolvedAgy && this.agy.hasActiveSessionForDir(resolvedAgy.effectiveDir)) {
+    if (
+      resolvedAgy
+      && (this.agy.hasActiveSessionForDir(resolvedAgy.effectiveDir)
+        || (opts?.includeActiveAuth
+          ? this.accountAuth.hasActiveForDir(resolvedAgy.effectiveDir, this.platform)
+          : this.accountAuth.hasTerminatingForDir(resolvedAgy.effectiveDir, this.platform)))
+    ) {
       throw new OpFailure("conflict", message);
     }
   }
@@ -3205,16 +3418,32 @@ export class CliAgentBridge {
         const switched = await this.git.switchBranch(cwd, args.branch, args.branchDirty, args.branchCreate === true);
         if (!switched.ok) throw new OpFailure("invalid", switched.error);
       }
-      if (args.accountId || !this.options.claudeDirs) {
+      if (args.accountId || !this.options.claudeDirs || args.engine === "agy") {
         const resolved = this.accounts.resolveById(args.accountId, args.engine);
         if (args.accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
+        const version = resolved ? this.accounts.accountVersion(resolved.row.id) : undefined;
+        const pinnedDirKey = resolved ? normalizeFsKey(resolved.effectiveDir, this.platform) : undefined;
         if (resolved && !resolved.row.builtIn) {
           await this.accounts.prepareForUse(resolved).catch((error) => {
             throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
           });
         }
-        const started = await customStart(args, cwd, budget);
-        if (resolved) this.store.setSessionAccount(started.ref, resolved.row.id);
+        let target: AgyAccountTarget | undefined;
+        if (resolved) {
+          const current = this.accounts.resolveById(resolved.row.id, args.engine);
+          if (!current) throw new OpFailure("not_found", "账号不存在");
+          if (
+            this.accounts.accountVersion(resolved.row.id) !== version
+            || normalizeFsKey(current.effectiveDir, this.platform) !== pinnedDirKey
+          ) {
+            throw new OpFailure("conflict", "账号配置已变更，请重试");
+          }
+          target = { dir: current.effectiveDir, builtIn: current.row.builtIn, accountId: current.row.id };
+        }
+        const started = await customStart(args, cwd, budget, target);
+        if (resolved && this.accounts.resolveById(resolved.row.id, args.engine)) {
+          this.store.setSessionAccount(started.ref, resolved.row.id);
+        }
         return started;
       }
       return customStart(args, cwd, budget);
@@ -3353,6 +3582,7 @@ export class CliAgentBridge {
             httpUrl: teamEnv.NEX_HTTP,
             sessionToken: teamEnv.NEX_SESSION,
             allowInAsk: this.teamConfig.allowNexInAsk,
+            takenServerNames: this.codexTakenMcpNames(plan.env, codexHome ?? (fork && !resolvedAccount ? fork.row.configDir : undefined)),
           }));
         }
       }
@@ -3413,27 +3643,20 @@ export class CliAgentBridge {
     this.expiryTimer.unref?.();
   }
 
-  private async opContinue(args: CliOpArgs["continue"], budget: number): Promise<CliOpResult["continue"]> {
+  private async opContinue(args: CliOpArgs["continue"], budget: number, beforeRecoveryLaunch?: () => void): Promise<CliOpResult["continue"]> {
     const parsed = parseCliRef(args.ref);
     if (!parsed) throw new OpFailure("invalid");
     refuseUnsupportedLaunchOptions(parsed.engine, args);
     const existing = this.session(args.ref);
     const customContinueDriver = this.driver(parsed.engine)?.continueSession;
     if (customContinueDriver) {
-      if (parsed.engine === "agy") {
-        const chosen = this.resolveContinueAccount("agy", args.ref, existing.configDir, args.accountId);
-        if (chosen && !chosen.row.builtIn) {
-          await this.accounts.prepareForUse(chosen).catch((error) => {
-            throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
-          });
-        }
-      }
       const customContinue = await customContinueDriver(args, existing, budget);
       if (customContinue) return customContinue;
     }
     const hc = await this.requireHc();
     await this.refreshTerminals();
     const mapped = this.addressFor(args.ref);
+    if (mapped && beforeRecoveryLaunch) throw new OpFailure("open_elsewhere");
     // already running in our terminal: verify the requested account AND permissions are known and match before reusing
     if (mapped && !(await this.retireStaleNow(args.ref, mapped))) {
       const termInfo = this.terminals.get(mapped);
@@ -3504,8 +3727,10 @@ export class CliAgentBridge {
         httpUrl: teamEnv.NEX_HTTP,
         sessionToken: teamEnv.NEX_SESSION,
         allowInAsk: this.teamConfig.allowNexInAsk,
+        takenServerNames: this.codexTakenMcpNames(plan.env, effectiveConfigDir),
       }));
     }
+    beforeRecoveryLaunch?.();
     const terminal = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows));
     this.register(terminal, parsed.engine, parsed.nativeId, plan.cwd, resolvedContinueAccount?.row.id ?? null, launchOptions.permissions);
     if (features?.unknownWriterCheck && writer === "unknown") await this.checkEarlyExit(hc, terminal.address);
@@ -3564,6 +3789,7 @@ export class CliAgentBridge {
   }
 
   private cancelTerminalGuards(): void {
+    this.lostTerminals.clear();
     for (const op of this.compactions.values()) op.abort();
     this.codexRecovery.abort();
     this.codexRecovery = new AbortController();
@@ -3609,31 +3835,33 @@ export class CliAgentBridge {
       if (!row || row.liveIn !== "nexbot" || row.terminal !== address || row.sendVia !== "terminal" || row.configDir !== configDir ||
           row.archived || this.addressFor(ref) !== address || this.discovery.transcriptFor(ref) !== file || owner?.nativeId !== nativeId ||
           owner.firstCodexInput !== gate || this.modelPathStale(owner)) throw new OpFailure("stopped");
-      if (idle && (row.state !== "idle" || row.waitingFor || this.hooks?.pendingFor(ref) || this.codexQuestions.hasPendingFor(ref) ||
-          (engine === "codex" && this.codexDaemons.hasPendingFor(nativeId)))) throw new OpFailure("busy", "请先等待会话空闲并处理终端提示");
+      if (idle && (row.waitingFor || this.hooks?.pendingFor(ref) || this.screens.hasPendingFor(ref) || this.codexQuestions.hasPendingFor(ref) ||
+          (engine === "codex" && this.codexDaemons.hasPendingFor(nativeId)))) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.blocked);
+      if (idle && row.state !== "idle") throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.changed);
     };
-    let pid: number | null | undefined;
+    let instance: string | undefined;
     const inspect = async (idle: boolean) => {
       check(idle);
       const [term, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
       check(idle);
       const label = term.labels["nexbot.native"], home = term.labels["nexbot.codex-home"];
-      if (term.state !== "live" || term.address !== address || (pid !== undefined && pid !== term.pid) || term.labels.nexbot !== "1" ||
+      if (term.state !== "live" || term.address !== address || (instance !== undefined && instance !== terminalInstance(term)) || term.labels.nexbot !== "1" ||
           term.labels["nexbot.engine"] !== engine || (label !== nativeId && !(engine === "codex" && label === PENDING_NATIVE_ID)) ||
           (home && !this.codexHomeMatches(home, configDir))) throw new OpFailure("stopped");
-      pid = term.pid;
+      instance = terminalInstance(term);
       const failed = compactScreenFailure(screen.text);
-      if (!idle) return { failed, frame: "" };
-      const status = term.status;
-      const state = status && typeof status === "object" && "state" in status ? status.state : status;
-      if ((state !== "idle" && state !== "done") || parsePromptScreen(screen.text)) throw new OpFailure("busy", "终端尚未空闲，请稍后重试");
+      if (!idle) return { failed, frame: "", term, state: undefined, screen };
+      const state = terminalStatus(term);
+      if (state === "blocked" || parsePromptScreen(screen.text)) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.blocked);
+      if (state !== "idle" && state !== "done") throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.changed);
       if (engine === "codex") {
-        const composer = inspectCodexComposer(screen.text, term.cols);
+        if (!screen.complete) throw new CodexInputBlocked("unstable");
+        const composer = inspectCodexComposer(screen.text, term.cols, "idle", { cwd: term.cwd, nativeId });
         if (composer.frame === null) throw new OpFailure("read_only", CODEX_INPUT_HINTS[composer.reason]);
-        return { failed, frame: composer.frame };
+        return { failed, frame: composer.frame, term, state, screen };
       }
       if (!emptyClaudePrompt(screen.text)) throw new OpFailure("read_only", "请确认 Claude 输入框为空");
-      return { failed, frame: "" };
+      return { failed, frame: "", term, state, screen };
     };
     const first = await inspect(true);
     const poll = await compactReceipt(file, engine, nativeId, requestedAt, signal).catch(() => {
@@ -3646,30 +3874,75 @@ export class CliAgentBridge {
     const skipped = new Error("already compacted");
     const unknown = new OpFailure("unknown", "无法确认压缩结果，请先检查会话记录，不要重复操作");
     const failed = new OpFailure("invalid", "压缩失败，请检查终端后重试");
-    let attempted = false, previousFailure = first.failed;
-    try {
-      await hc.sendGuarded({ terminal: address, text, if: "idle" }, { signal, giveUpMs, beforeSend: async () => {
-        await delay(200, undefined, { signal });
-        const latest = await inspect(true);
-        if (latest.frame !== first.frame) throw new OpFailure("busy", "终端输入框已变化，请稍后重试");
-        previousFailure = latest.failed;
-        const prior = await poll(true).catch(() => "unknown" as const);
-        check(true);
-        if (prior === "complete") throw skipped;
-        if (prior) throw new OpFailure("busy", "会话已变化，请稍后重试");
-        if (Date.now() + giveUpMs >= deadline) throw new DeadlineError();
-        attempted = true;
-      } });
-    } catch (error) {
-      if (error === skipped) return { skipped: true };
-      if (!attempted) throw error;
-      if (error instanceof HcError && (error.kind === "blocked" || error.kind === "status_mismatch" ||
-          (error.kind === "unavailable" && /nothing was typed/i.test(`${error.message} ${error.hint}`)))) {
-        throw new OpFailure("busy", "终端未就绪，压缩命令未发送");
+    let previousFailure = first.failed;
+    const daemonOwner = (term: HcTerminal) => engine === "codex" && term.pid != null &&
+      term.labels["nexbot.native"] === nativeId && !!term.labels["nexbot.codex-home"] &&
+      this.codexHomeMatches(term.labels["nexbot.codex-home"], configDir) && !term.argv.includes("--no-daemon") &&
+      !this.terminals.get(address)?.teamRun &&
+      ![...this.terminals.values()].some(t => t.address !== address && t.engine === engine && t.nativeId === nativeId);
+    const verify = async () => {
+      const latest = await inspect(true);
+      previousFailure = latest.failed;
+      const prior = await poll(true).catch(() => "unknown" as const);
+      check(true);
+      if (prior === "complete") throw skipped;
+      if (prior || latest.frame !== first.frame || latest.term.turn !== first.term.turn) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.changed);
+      return latest;
+    };
+    let native = false;
+    if (daemonOwner(first.term) && this.codexDaemons.threads(configDir)?.has(nativeId)) {
+      try {
+        native = await this.codexDaemons.compactLoaded(configDir, nativeId, async () => {
+          const latest = await verify();
+          if (!daemonOwner(latest.term) || this.streams.hasWriter(address)) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.changed);
+        });
+      } catch (error) {
+        if (error === skipped) return { skipped: true };
+        if (error instanceof DaemonError && error.code === "busy") throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.changed);
+        throw error;
       }
-      // hc_draft also covers a timeout racing a successful paste.
-      throw unknown;
     }
+    // A finished TUI can still be settling. Keep the same command, transcript
+    // cursor and deadline. Only retry refusals that guarantee no input was sent.
+    const settleMs = [200, 400, 800];
+    let rejectedDone = false;
+    for (let attempt = 0; !native; attempt++) {
+      let attempted = false;
+      let checkedDone = false;
+      // hc has no "if done" predicate. Only relax "if idle" after a proven
+      // rejection on the same completed turn. Keep draft and dialog protections.
+      const acceptDone = rejectedDone && attempt === settleMs.length - 1 && engine === "codex" &&
+        first.state === "done" && first.term.pid != null && Number.isSafeInteger(first.term.turn) &&
+        !this.streams.hasWriter(address) && await codexTurnClosed(file).catch(() => false);
+      try {
+        const params: HcSendParams = { terminal: address, text, if: "idle" };
+        await hc.sendGuarded(params, { signal, giveUpMs, beforeSend: async () => {
+          await delay(settleMs[attempt], undefined, { signal });
+          const latest = await verify();
+          checkedDone = latest.state === "done";
+          if (acceptDone && checkedDone && !this.streams.hasWriter(address)) delete params.if;
+          if (Date.now() + giveUpMs >= deadline) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.settling);
+          attempted = true;
+        } });
+        break;
+      } catch (error) {
+        if (error === skipped) return { skipped: true };
+        if (!attempted) throw error;
+        // hc_draft also covers a timeout racing a successful paste.
+        if (!(error instanceof HcError)) throw unknown;
+        if (error.kind === "blocked") throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.blocked);
+        const mismatch = error.kind === "status_mismatch";
+        rejectedDone = mismatch && checkedDone;
+        if (!refusedBeforeTyping(error)) throw unknown;
+        const nextWait = settleMs[attempt + 1];
+        if (nextWait === undefined || Date.now() + giveUpMs + nextWait >= deadline) {
+          throw new OpFailure("busy", mismatch ? CLI_COMPACT_BUSY_HINTS.changed : CLI_COMPACT_BUSY_HINTS.settling);
+        }
+      }
+    }
+    // On ConPTY the paste can stick without its Enter. Only complete our own
+    // exact, still-visible command once, on the original unchanged rollout.
+    let mayFinishPaste = !native && engine === "codex" && !!first.term.pid && Number.isSafeInteger(first.term.turn);
     let nextScreen = Date.now() + 1000;
     try {
       for (;;) {
@@ -3682,6 +3955,28 @@ export class CliAgentBridge {
           const current = await inspect(false);
           if (current.failed && !previousFailure) throw failed;
           previousFailure = current.failed;
+          if (mayFinishPaste && hc.enterGuarded) {
+            mayFinishPaste = false;
+            const allow = (term: HcTerminal, screen: string) => {
+              check(true);
+              const state = terminalStatus(term);
+              return (state === "idle" || state === "done") && term.state === "live" && term.address === address &&
+                terminalInstance(term) === instance && term.turn === first.term.turn && term.cols === first.term.cols &&
+                term.labels.nexbot === "1" && term.labels["nexbot.engine"] === engine &&
+                term.labels["nexbot.native"] === first.term.labels["nexbot.native"] &&
+                term.labels["nexbot.codex-home"] === first.term.labels["nexbot.codex-home"] &&
+                !this.streams.hasWriter(address) && !parsePromptScreen(screen) &&
+                codexComposerContainsDraft(screen, term.cols, text, "idle", { cwd: term.cwd, nativeId }) &&
+                poll.unchangedSinceSubmit();
+            };
+            try {
+              if (current.screen.complete && allow(current.term, current.screen.text)) {
+                await hc.enterGuarded(address, Math.min(deadline, Date.now() + 750), allow, signal);
+              }
+            } catch {
+              // Keep polling for the original receipt. Never resend or retry the key.
+            }
+          }
           nextScreen = Date.now() + 1500;
         }
         await delay(300, undefined, { signal });
@@ -3691,8 +3986,13 @@ export class CliAgentBridge {
     }
   }
 
-  /** Paste once into a stable empty composer. Only a verified multiline steer may need a recovery Enter. */
-  private async sendToEmptyCodex(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean } | undefined, deadline: number, { steer = false, validateTerminal }: { steer?: boolean; validateTerminal?: (current: HcTerminal) => void } = {}): Promise<CliOpResult["send"]> {
+  private codexDialogPending(ref: CliSessionRef): boolean {
+    return this.screens.hasPendingFor(ref) || this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1));
+  }
+
+  /** Paste once into a stable empty composer. Complete a verified stuck paste
+   * with one guarded Enter, never by erasing a draft or pasting a second time. */
+  private async sendToEmptyCodex(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean } | undefined, deadline: number, { steer = false, validateTerminal, checkQuestion }: { steer?: boolean; validateTerminal?: (current: HcTerminal) => void; checkQuestion?: () => void } = {}): Promise<CliOpResult["send"]> {
     // A lost receipt or a native queue ACK must not restart a 30 s startup
     // window on every follow-up. Neither is permission to skip the screen check.
     const now = Date.now();
@@ -3705,9 +4005,10 @@ export class CliAgentBridge {
     const link = this.link_;
     const recoverySignal = this.codexRecovery.signal;
     const nativeId = parseCliRef(args.ref)?.nativeId;
-    let reason: CodexInputBlock = "unrecognized";
-    const notReady = (block: CodexInputBlock = reason) => new OpFailure("read_only", CODEX_INPUT_HINTS[block]);
+    let reason: CodexInputBlock = "unavailable";
+    const notReady = (block: CodexInputBlock = reason) => new CodexInputBlocked(block);
     const slash = !steer && /^\/[\w-]+(?:\s|$)/.test(args.text.trimStart());
+    const recover = args.recoverTerminal === address && !steer && !slash && !checkQuestion && !args.regenerateFrom;
     if (!plainCodexInput(slash ? args.text.trimStart().slice(1) : args.text)) throw notReady("unsafe");
     let receipt: Awaited<ReturnType<typeof codexReceipt>> = null;
     const instance = this.terminals.get(address)?.instance;
@@ -3728,34 +4029,51 @@ export class CliAgentBridge {
           terminal.labels["nexbot.engine"] !== "codex" || (label !== nativeId && label !== PENDING_NATIVE_ID) ||
           (home && row && !this.codexHomeMatches(home, row.configDir))) throw new OpFailure("stopped");
       validateTerminal?.(terminal);
-      const { status } = terminal;
-      const state = status && typeof status === "object" && "state" in status ? status.state : status;
-      return { state, blocked: state === "blocked" || row?.state === "waiting" };
+      const state = terminalStatus(terminal);
+      return { state, blocked: state === "blocked" || row?.state === "waiting" || this.codexDialogPending(args.ref) ||
+        (recover && (row?.state !== "idle" || !!row.waitingFor || !!this.hooks?.pendingFor(args.ref) || this.codexQuestions.hasPendingFor(args.ref))) };
     };
-    const submit = async () => {
+    const submit = async (afterMismatch: boolean) => {
       const hc = await this.requireHc();
       activeHc = hc;
+      const prior = pastedIn;
+      const params: HcSendParams = { terminal: address, text: args.text, if: steer ? "working" : "idle" };
+      const priorFile = prior && this.discovery.transcriptFor(args.ref);
+      const acceptDone = afterMismatch && prior && terminalStatus(prior) === "done" && prior.pid != null &&
+        Number.isSafeInteger(prior.turn) && priorFile && await codexTurnClosed(priorFile).catch(() => false);
       const check = () => {
         if (expired || Date.now() >= readyBy) throw notReady();
         if (!ownsTerminal(hc)) throw new OpFailure("stopped");
+        checkQuestion?.();
       };
-      return hc.sendGuarded({ terminal: address, text: args.text, if: steer ? "working" : "idle" }, { giveUpMs, beforeSend: async () => {
+      return hc.sendGuarded(params, { giveUpMs, beforeSend: async () => {
         let previous: string | null = null;
+        let turn: unknown;
         for (;;) {
           check();
           const [terminal, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
           check();
           const { state, blocked } = inspectTerminal(terminal);
-          if (steer && (state === "idle" || state === "done")) throw new OpFailure("turn_changed");
-          const composer = inspectCodexComposer(screen.text, terminal.cols, steer ? "working" : "idle");
+          if (prior && (prior.turn !== terminal.turn || blocked || !screen.complete || this.streams.hasWriter(address) ||
+              !receipt?.unchangedSinceSubmit() || parsePromptScreen(screen.text))) throw notReady("unstable");
+          if (steer && (state === "idle" || state === "done" || (turn !== undefined && turn !== terminal.turn))) throw new OpFailure("turn_changed");
+          turn = terminal.turn;
+          const target = nativeId ? { cwd: terminal.cwd, nativeId } : undefined;
+          const composer = inspectCodexComposer(screen.text, terminal.cols, steer ? "working" : "idle", target);
           const ready = steer ? state === "working" : state === "idle" || state === "done";
-          const frame = !blocked && ready ? composer.frame : null;
-          reason = blocked ? "dialog" : !steer && state === "working" ? "working" : composer.frame === null ? composer.reason : "unrecognized";
+          if (prior && composer.frame === null) throw notReady(composer.reason);
+          const frame = !blocked && ready && screen.complete && composer.frame ? `${terminal.cols}:${composer.frame}` : null;
+          reason = blocked ? "dialog" : !steer && state === "working" ? "working" : !ready ? "unavailable" :
+            !screen.complete ? "unstable" : composer.frame === null ? composer.reason : "unstable";
           if (frame && frame === previous) {
             // Baseline at the write boundary, not on the first (possibly
             // stale) frame. A receipt that arrived during preflight is old.
-            receipt = await codexReceipt(this.discovery.transcriptFor(args.ref), nativeId);
+            const file = this.discovery.transcriptFor(args.ref);
+            if (prior && file !== priorFile) throw notReady("receipt");
+            if (checkQuestion && (!file || !(await this.codexQuestions.check(args.ref, file)))) throw notReady("receipt");
+            receipt ??= await codexReceipt(file, nativeId);
             if (!receipt) throw notReady("receipt");
+            if (acceptDone && state === "done") delete params.if;
             pastedIn = terminal;
             break;
           }
@@ -3764,6 +4082,7 @@ export class CliAgentBridge {
         }
         // Recheck at the mutation boundary, even if a read / connection finished after the op expired.
         check();
+        if (this.codexDialogPending(args.ref)) throw notReady("dialog");
         attempted = true;
       } });
     };
@@ -3772,7 +4091,8 @@ export class CliAgentBridge {
       if (!handle) return "unconfirmed";
       const activeThread = steer ? nativeId : undefined;
       const confirmUntil = Math.min(deadline - 150, Date.now() + confirmMs);
-      if (steer && args.text.trim().includes("\n") && original?.pid != null && hc?.enterGuarded) {
+      if (((steer && args.text.trim().includes("\n")) || (recover && Number.isSafeInteger(original?.turn))) &&
+          original?.pid != null && hc?.enterGuarded) {
         const firstUntil = Math.min(confirmUntil, Date.now() + Math.min(1000, Math.max(1, Math.floor(confirmMs / 2))));
         const first = await handle.poll(args.text, firstUntil, activeThread).catch(() => "unavailable" as const);
         if (first === "confirmed") return "confirmed";
@@ -3785,7 +4105,11 @@ export class CliAgentBridge {
               terminal.labels["nexbot.native"] !== original.labels["nexbot.native"] ||
               terminal.labels["nexbot.codex-home"] !== original.labels["nexbot.codex-home"]) return false;
           const { state, blocked } = inspectTerminal(terminal);
-          return state === "working" && !blocked && codexComposerContainsDraft(screen, terminal.cols, args.text, "working") && handle.unchangedAtEof();
+          checkQuestion?.();
+          const ready = steer ? state === "working" : (state === "idle" || state === "done") &&
+            !this.streams.hasWriter(address) && !parsePromptScreen(screen) && handle.unchangedSinceSubmit();
+          return ready && !blocked && terminal.turn === original.turn &&
+            codexComposerContainsDraft(screen, terminal.cols, args.text, steer ? "working" : "idle", nativeId ? { cwd: terminal.cwd, nativeId } : undefined) && handle.unchangedAtEof();
         };
         try {
           const [terminal, screen] = await withDeadline(Promise.all([hc.get(address), hc.read(address, { lines: 0 })]), confirmUntil - Date.now());
@@ -3798,7 +4122,19 @@ export class CliAgentBridge {
       }
       return await handle.confirmed(args.text, confirmUntil, activeThread).catch(() => false) ? "confirmed" : "unconfirmed";
     };
-    const sending = submit();
+    const sending = (async () => {
+      let retryDone = false;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await submit(attempt > 0 && retryDone);
+        } catch (error) {
+          if (!recover || !attempted || !refusedBeforeTyping(error) || attempt >= 2 || Date.now() + 450 >= readyBy) throw error;
+          retryDone = error.kind === "status_mismatch";
+          attempted = false;
+          await delay(200, undefined, { signal: recoverySignal });
+        }
+      }
+    })();
     try {
       // Also bound an unresponsive terminal.read or side connection. If no write began,
       // prevent its pending callback from submitting after the failure reply.
@@ -3811,10 +4147,10 @@ export class CliAgentBridge {
     } catch (error) {
       if (error instanceof OpFailure) throw error;
       if (error instanceof HcError) {
-        if (error.kind === "status_mismatch") throw steer ? new OpFailure("turn_changed") : notReady("unrecognized");
+        if (error.kind === "status_mismatch") throw steer ? new OpFailure("turn_changed") : notReady("unstable");
         if (error.kind === "blocked") throw notReady("dialog");
         if (error.kind === "unavailable" && /nothing was typed/i.test(`${error.message} ${error.hint}`)) {
-          throw steer ? new OpFailure("busy", "Codex 终端尚未就绪，引导未发送。") : notReady("unrecognized");
+          throw steer && !checkQuestion ? new OpFailure("busy", "Codex 终端尚未就绪，引导未发送。") : notReady("unavailable");
         }
       }
       if (!attempted) throw hcErrorCode(error) === "stopped" ? new OpFailure("stopped") : notReady();
@@ -3828,12 +4164,21 @@ export class CliAgentBridge {
     }
   }
 
-  private async sendManagedCodex(args: CliOpArgs["send"], address: string, deadline: number): Promise<CliOpResult["send"] | null> {
+  private async sendManagedCodex(args: CliOpArgs["send"], address: string, deadline: number,
+    { checkQuestion, queueOnly = false }: { checkQuestion?: () => void; queueOnly?: boolean } = {}): Promise<CliOpResult["send"] | null> {
     const link = this.link_;
     const row = this.discovery.get(args.ref);
     if (!row || row.engine !== "codex") return null;
     const hc = await this.requireHc();
     const terminal = await hc.get(address);
+    if (terminal.state !== "live" && args.recoverTerminal === address && !checkQuestion && !args.regenerateFrom) {
+      // The list can still be one event behind. No delivery has been attempted.
+      await this.refreshTerminals();
+      if (!this.addressFor(args.ref)) {
+        const replacement = await this.resumeLostTerminal(args.ref, address, deadline);
+        return this.opSend({ ref: args.ref, text: args.text }, deadline, false, undefined, replacement);
+      }
+    }
     const version = terminal.labels["nexbot.codex-version"] ?? row.cliVersion;
     // PATH can point to a different installation after the desktop app restarts.
     const file = terminal.argv[0];
@@ -3845,15 +4190,18 @@ export class CliAgentBridge {
       const native = current.labels["nexbot.native"];
       if (!link || this.link_ !== link || this.detached || this.hc !== hc || current.state !== "live" || current.pid !== terminal.pid ||
         current.labels.nexbot !== "1" || current.labels["nexbot.engine"] !== "codex" || known?.nativeId !== row.nativeId ||
+        current.address !== address || terminalInstance(current) !== known.instance ||
         (native !== row.nativeId && native !== PENDING_NATIVE_ID) || current.argv[0] !== file || current.labels["nexbot.codex-home"] !== boundHome ||
         this.addressFor(args.ref) !== address || this.discovery.get(args.ref)?.configDir !== row.configDir) throw new OpFailure("stopped");
-      if (Date.now() >= deadline - 200) throw new OpFailure("read_only", CODEX_INPUT_HINTS.unrecognized);
+      checkQuestion?.();
+      if (Date.now() >= deadline - 200) throw new CodexInputBlocked("unavailable");
     };
     validate(terminal);
     // An interrupted TUI can acknowledge external queue writes indefinitely without starting a turn.
     // Choose a single delivery route *before* writing. Never use a paste to replay an accepted entry.
     const stoppedAt = this.terminals.get(address)?.codexStoppedAt ?? 0;
     const interrupted = !!args.regenerateFrom || Date.now() - stoppedAt < 5000 || await lastCodexTurnAborted(this.discovery.transcriptFor(args.ref));
+    if (queueOnly && interrupted) return null;
     const onFallback = (reason: string) => this.log("debug", `Codex queue unavailable: ${reason}`);
     if (!version || !canConsumeCodexQueue(version) || !file || !paths.isAbsolute(file) || !/^codex(?:\.exe)?$/i.test(paths.basename(file))) {
       onFallback(!canConsumeCodexQueue(version) ? "consumer" : "executable");
@@ -3878,7 +4226,16 @@ export class CliAgentBridge {
     const queued = await (this.options.managedCodexQueue ?? tryManagedCodexQueue)({
       file, version, home: effectiveHome, threadId: row.nativeId, cwd: terminal.cwd, platform: this.platform, env: queueEnv, text: args.text, onFallback,
     }, async () => {
-      validate(await hc.get(address));
+      if (checkQuestion) {
+        const file = this.discovery.transcriptFor(args.ref);
+        if (!file || !(await this.codexQuestions.check(args.ref, file))) throw new CodexInputBlocked("receipt");
+        if (await lastCodexTurnAborted(file)) throw new OpFailure("turn_changed");
+      }
+      const current = await hc.get(address);
+      validate(current);
+      const status = current.status;
+      const state = status && typeof status === "object" && "state" in status ? status.state : status;
+      if (checkQuestion && state === "blocked") throw new CodexInputBlocked("dialog");
       return Math.max(1, Math.min(8_000, deadline - 150 - Date.now()));
     });
     if (queued) return { turn: 0, started: false, delivery: "unconfirmed", nativeQueued: true };
@@ -3908,42 +4265,13 @@ export class CliAgentBridge {
     const dir = path.join(this.options.attachDir ?? path.join(os.tmpdir(), "nexbot-attachments"), `${parsed.engine}-${parsed.nativeId}`);
     const downloaded = new Map<string, { kind: "image" | "video"; path: string }>();
     for (const [id, url] of media.entries()) {
-      let response: Response;
-      try {
-        response = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
-      } catch {
+      const { bytes, mimeType, isVideo } = await downloadCliMedia(url, fetchImpl).catch(() => {
         throw new OpFailure("invalid", "无法下载媒体文件到电脑，请重新上传");
-      }
-      const mimeType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-      const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
-      const isVideo = isVideoMime(mimeType);
-      if (!response.ok || (!isImage && !isVideo)) {
-        await response.body?.cancel();
-        throw new OpFailure("invalid", "无法下载媒体文件到电脑，请重新上传");
-      }
-      const maxBytes = isVideo ? CLI_VIDEO_MAX_BYTES : CLI_IMAGE_MAX_BYTES;
-      const reader = response.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      try {
-        while (reader) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.byteLength;
-          if (size > maxBytes) {
-            await reader.cancel();
-            throw new Error("media_too_large");
-          }
-          chunks.push(value);
-        }
-        if (!size) throw new Error("empty_media");
-      } catch {
-        throw new OpFailure("invalid", isVideo ? "无法下载视频到电脑，请重新上传" : "无法下载图片到电脑，请重新上传");
-      }
+      });
       await mkdir(dir, { recursive: true });
       const ext = isVideo ? videoExtensionForMime(mimeType) : imageExtensionForMime(mimeType);
       const target = path.join(dir, `${id}.${ext}`);
-      await writeFile(target, Buffer.concat(chunks), { mode: 0o600 });
+      await writeFile(target, bytes, { mode: 0o600 });
       downloaded.set(id, { kind: isVideo ? "video" : "image", path: path.resolve(target) });
     }
     return localizeCliImageReferences(text, (id) => downloaded.get(id));
@@ -4034,24 +4362,81 @@ export class CliAgentBridge {
     return this.opSend({ ref, text: guidance, regenerateFrom: expected }, deadline);
   }
 
-  private async opSend(args: CliOpArgs["send"], deadline: number, steer = false): Promise<CliOpResult["send"]> {
+  /** Resume only the recently crashed owner of an unsent human message. No
+   * interrupt, no new thread, no replay after a write or a native queue ACK. */
+  private async resumeLostTerminal(ref: CliSessionRef, address: string, deadline: number): Promise<string> {
+    const lost = this.lostTerminals.get(address);
+    const link = this.link_, hc = this.hc;
+    const row = this.session(ref);
+    const transcript = this.discovery.transcriptFor(ref);
+    if (!lost || !link || !hc || !transcript) throw new OpFailure("stopped");
+    const { owner } = lost;
+    const check = () => {
+      const current = this.discovery.get(ref);
+      if (this.detached || link !== this.link_ || this.hc !== hc || hc.state().status !== "ready" ||
+          this.lostTerminals.get(address) !== lost || Date.now() - lost.at > 60_000 || deadline - Date.now() < 5000 ||
+          this.addressFor(ref) || !current || current.state !== "stopped" || current.archived || current.waitingFor ||
+          current.engine !== owner.engine || current.nativeId !== owner.nativeId || current.configDir !== row.configDir ||
+          this.discovery.transcriptFor(ref) !== transcript ||
+          normalizeDir(current.cwd, this.platform) !== normalizeDir(owner.cwd, this.platform) ||
+          this.streams.hasWriter(address) || this.hooks?.pendingFor(ref) || this.screens.hasPendingFor(ref) ||
+          this.codexQuestions.hasPendingFor(ref) || this.codexDaemons.hasPendingFor(current.nativeId) ||
+          (current.engine === "codex" && this.codexDaemons.threads(current.configDir)?.has(current.nativeId))) throw new OpFailure("stopped");
+    };
+    check();
+    const old = await hc.get(address).catch(() => null);
+    const accountId = owner.accountId ?? undefined;
+    if (!old || old.address !== address || terminalInstance(old) !== owner.instance ||
+        old.labels.nexbot !== "1" || old.labels["nexbot.engine"] !== owner.engine ||
+        (old.labels["nexbot.native"] !== owner.nativeId && old.labels["nexbot.native"] !== PENDING_NATIVE_ID) ||
+        old.state !== "finished" || !old.exit_code || [130, 143, -1073741510, 3221225786].includes(old.exit_code) ||
+        (this.store.getSessionAccount(ref) ?? undefined) !== accountId) throw new OpFailure("stopped");
+    check();
+    let resumed: CliOpResult["continue"];
+    try {
+      resumed = await this.opContinue({ ref, accountId, permissions: owner.permissions }, deadline - Date.now() - 3000, () => {
+        check();
+        this.lostTerminals.delete(address);
+      });
+    } catch (error) {
+      if (error instanceof OpFailure && error.code === "open_elsewhere") throw error;
+      throw new OpFailure("stopped");
+    }
+    const current = this.discovery.get(ref);
+    if (this.link_ !== link || this.detached || hc !== this.hc || resumed.ref !== ref || !resumed.terminal ||
+        this.addressFor(ref) !== resumed.terminal || current?.configDir !== row.configDir || current.state !== "idle" ||
+        current.waitingFor || current.archived || this.hooks?.pendingFor(ref) || this.screens.hasPendingFor(ref) ||
+        this.codexQuestions.hasPendingFor(ref) || this.discovery.transcriptFor(ref) !== transcript ||
+        Date.now() >= deadline) throw new OpFailure("stopped");
+    return resumed.terminal;
+  }
+
+  private async opSend(args: CliOpArgs["send"], deadline: number, steer = false, checkQuestion?: () => void, resumedAddress?: string): Promise<CliOpResult["send"]> {
     const link = this.link_;
+    const alreadyLocalized = !!resumedAddress;
     if (args.text.length === 0) throw new OpFailure("invalid");
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
     // A replacement belongs to the already validated live session. Never restart it.
-    if (!steer && !args.regenerateFrom) await this.healStale(args.ref, deadline - Date.now() - 5000);
+    if (!steer && !args.regenerateFrom && !resumedAddress) await this.healStale(args.ref, deadline - Date.now() - 5000);
+    if (args.recoverTerminal && !steer && !args.regenerateFrom && !checkQuestion && !this.addressFor(args.ref)) {
+      resumedAddress = await this.resumeLostTerminal(args.ref, args.recoverTerminal, deadline);
+      args = { ref: args.ref, text: args.text };
+    }
     const managedAddress = this.addressFor(args.ref);
+    if (resumedAddress && managedAddress !== resumedAddress) throw new OpFailure("stopped");
     const outsideRow = managedAddress ? null : this.discovery.get(args.ref);
-    if (!args.regenerateFrom && (args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
+    if (!args.regenerateFrom && !alreadyLocalized && (args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
       const localized = await this.localizeCliMedia(args.ref, args.text);
       if (localized !== args.text) args = { ...args, text: localized };
     }
+    checkQuestion?.();
     if (!managedAddress && outsideRow) {
       const sent = await this.driver(outsideRow.engine)?.sendOutside?.(args, outsideRow);
       if (sent) return sent;
       if (outsideRow.sendVia === "inbox" || outsideRow.sendVia === "daemon" || outsideRow.sendVia === "host") return this.sendOutside(args, outsideRow);
     }
     const address = this.terminalOf(args.ref);
+    if (resumedAddress && (address !== resumedAddress || this.link_ !== link)) throw new OpFailure("stopped");
     // Managed Claude sessions with a live native inbox can receive multiline/team messages directly without PTY paste (Phase 0 verified).
     if (!steer && args.ref.startsWith("claude:") && !args.text.trimStart().startsWith("/") && utf8ByteLength(args.text) <= 8192) {
       const row = this.discovery.get(args.ref);
@@ -4074,7 +4459,7 @@ export class CliAgentBridge {
     // Slash commands belong to the TUI; queueing one would send the literal command to the model.
     if (!steer && args.ref.startsWith("codex:") && !/^\/[\w-]+(?:\s|$)/.test(args.text.trimStart())) {
       if (this.link_ !== link) throw new OpFailure("stopped");
-      const result = await this.sendManagedCodex(args, address, deadline);
+      const result = await this.sendManagedCodex(args, address, deadline, { checkQuestion });
       if (result) return result;
     }
     // Never paste free-form multiline team envelopes into a PTY when native inbox/queue delivery is unavailable;
@@ -4087,15 +4472,39 @@ export class CliAgentBridge {
     if (args.ref.startsWith("codex:")) {
       if (this.link_ !== link) throw new OpFailure("stopped");
       const terminalArgs = terminalText === args.text ? args : { ...args, text: terminalText };
-      return this.sendToEmptyCodex(terminalArgs, address, this.terminals.get(address)?.firstCodexInput, deadline, { steer });
+      return this.sendToEmptyCodex(terminalArgs, address, this.terminals.get(address)?.firstCodexInput, deadline, { steer, checkQuestion });
     }
     const hc = await this.requireHc();
+    let writingResumed = false;
     try {
-      const result = await hc.sendGuarded({ terminal: address, text: terminalText });
+      const result = resumedAddress
+        ? await hc.sendGuarded({ terminal: address, text: terminalText, if: "idle" }, { beforeSend: async () => {
+            const readyBy = Math.min(deadline - DRAFT_GIVE_UP_MS, Date.now() + 2000);
+            let ready = false;
+            for (;;) {
+              const [term, frame] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+              const session = this.discovery.get(args.ref);
+              if (this.detached || this.link_ !== link || this.hc !== hc || this.addressFor(args.ref) !== address ||
+                  term.state !== "live" || term.address !== address || terminalInstance(term) !== this.terminals.get(address)?.instance ||
+                  !session || session.state !== "idle" || term.labels["nexbot.native"] !== session.nativeId) throw new OpFailure("stopped");
+              if (Date.now() >= readyBy || this.streams.hasWriter(address) || this.hooks?.pendingFor(args.ref) ||
+                  this.screens.hasPendingFor(args.ref) || parsePromptScreen(frame.text) || terminalStatus(term) === "blocked") throw new OpFailure("read_only");
+              const empty = frame.complete && terminalStatus(term) === "idle" && emptyClaudePrompt(frame.text);
+              if (empty && ready) break;
+              ready = empty;
+              await delay(150);
+            }
+            writingResumed = true;
+          } })
+        : await hc.sendGuarded({ terminal: address, text: terminalText });
       // Local `/model` and `/effort` switches echo in the PTY without opening an LLM turn.
       const started = !isHiddenQueueCommand(terminalText) && result.started === true;
       return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started };
     } catch (error) {
+      if (writingResumed) {
+        if (refusedBeforeTyping(error) || (error instanceof HcError && error.kind === "blocked")) throw new OpFailure("read_only");
+        throw new OpFailure("unknown");
+      }
       if ((error as { kind?: string }).kind === "hc_draft") throw new OpFailure("busy", "电脑上有人正在输入");
       if (hcErrorCode(error) === "stopped") this.scheduleRefresh();
       throw error;
@@ -4105,7 +4514,7 @@ export class CliAgentBridge {
   /** Guidance into a turn that is already running: delegates engine-specific
    * channels (ACP, daemon, inbox, host) to the harness driver, else types into
    * the live managed terminal. */
-  private async opSteer(args: CliOpArgs["steer"], deadline: number): Promise<CliOpResult["steer"]> {
+  private async opSteer(args: CliOpArgs["steer"], deadline: number, checkQuestion?: () => void): Promise<CliOpResult["steer"]> {
     if (args.text.length === 0) throw new OpFailure("invalid");
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
     const row = this.discovery.get(args.ref);
@@ -4114,12 +4523,13 @@ export class CliAgentBridge {
       const localized = await this.localizeCliMedia(args.ref, args.text);
       if (localized !== args.text) args = { ...args, text: localized };
     }
+    checkQuestion?.();
     if (row) {
       const steered = await this.driver(row.engine)?.steer?.(args, row, managedAddress, deadline);
       if (steered) return steered;
     }
     if (managedAddress) {
-      const result = await this.opSend(args, deadline, true);
+      const result = await this.opSend(args, deadline, true, checkQuestion);
       return { accepted: true, started: result.started, ...(result.delivery ? { delivery: result.delivery } : {}) };
     }
     throw new OpFailure(row?.state === "running" || row?.state === "waiting" ? "invalid" : "turn_changed");
@@ -4178,17 +4588,25 @@ export class CliAgentBridge {
 
   /** Writes one file the user attached to a session where the CLI can read it:
    * `<tmp>/nexbot-attachments/<engine>-<nativeId>/<8 hex>-<safe name>`. */
-  private async opAttach(args: CliOpArgs["attach"]): Promise<{ path: string }> {
+  private async opAttach(args: CliOpArgs["attach"], budget: number): Promise<{ path: string }> {
     const parsed = parseCliRef(args.ref);
     if (!parsed) throw new OpFailure("invalid");
     this.session(args.ref);
-    const size = base64DecodedLength(args.data);
-    if (size < 0) throw new OpFailure("invalid");
-    if (size > CLI_ATTACH_MAX_BYTES) throw new OpFailure("too_large", "附件不能超过 8 MB");
+    const link = this.link_;
+    const bytes = args.download
+      ? await downloadCliFile(args.download, CLI_ATTACH_MAX_BYTES, AbortSignal.timeout(Math.max(1, budget - 1000)), this.options.fetch).catch(() => {
+        throw new OpFailure("invalid", "无法下载或校验附件，请重新上传");
+      })
+      : Buffer.from(args.data, "base64");
+    if (bytes.length > CLI_ATTACH_MAX_BYTES) throw new OpFailure("too_large", "附件不能超过 8 MB");
+    if (args.download) {
+      if (link !== this.link_ || this.detached) throw new OpFailure("paused");
+      this.session(args.ref);
+    }
     const dir = path.join(this.options.attachDir ?? path.join(os.tmpdir(), "nexbot-attachments"), `${parsed.engine}-${parsed.nativeId}`);
     await mkdir(dir, { recursive: true });
     const file = path.join(dir, `${randomBytes(4).toString("hex")}-${safeFileName(args.name)}`);
-    await writeFile(file, Buffer.from(args.data, "base64"), { flag: "wx", mode: 0o600 });
+    await writeFile(file, bytes, { flag: "wx", mode: 0o600 });
     return { path: path.resolve(file) };
   }
 
@@ -4230,7 +4648,6 @@ export class CliAgentBridge {
   /** Sends the answer to a Codex question the way the Codex app does: as the person's next message, into the running
    * turn when there is one. Dismissing the card sends nothing. */
   private async answerCodexQuestion(args: CliOpArgs["answer"], deadline: number): Promise<{ outcome: string }> {
-    const cardRef = this.codexQuestions.refOf(args.id);
     let reply: { ref: CliSessionRef; text: string } | null;
     try {
       reply = this.codexQuestions.reply(args.id, args.decision, args.answers);
@@ -4238,27 +4655,44 @@ export class CliAgentBridge {
       if (error instanceof CodexQuestionError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
       throw error;
     }
-    if (!reply) {
-      if (cardRef) this.screens.noteAnswered(cardRef);
-      return { outcome: "ok" };
-    }
+    if (!reply) return { outcome: "ok" };
     const { ref, text } = reply;
-    await this.exclusive(ref, async () => {
+    const link = this.link_, address = this.addressFor(ref);
+    const instance = address ? this.terminals.get(address)?.instance : undefined;
+    const checkQuestion = () => {
+      if (!this.codexQuestions.owns(args.id)) throw new OpFailure("not_found", "request is closed");
+      if (!link || this.link_ !== link || this.detached || this.addressFor(ref) !== address ||
+          (address && this.terminals.get(address)?.instance !== instance)) throw new OpFailure("stopped");
+      if (this.codexDialogPending(ref) || this.discovery.get(ref)?.state === "waiting") throw new CodexInputBlocked("dialog");
+      if (Date.now() >= deadline) throw new CodexInputBlocked("unavailable");
+    };
+    const outcome = await this.exclusive(ref, async () => {
+      checkQuestion();
       const state = this.discovery.get(ref)?.state;
       if (state === "running" || state === "waiting") {
         try {
-          await this.opSteer({ ref, text }, deadline);
-          return;
+          await this.opSteer({ ref, text }, deadline, checkQuestion);
+          return "ok";
         } catch (error) {
-          // the turn ended meanwhile, or the session takes no guidance: the answer goes as the next message
+          // An async answer names its call and can arrive next turn. A steer or a permission
+          // cannot. Never change routes once a paste might have reached the terminal.
+          if (address && error instanceof CodexInputBlocked && canQueueCodexAnswer(error.message)) {
+            checkQuestion();
+            const queued = await this.sendManagedCodex({ ref, text }, address, deadline, { checkQuestion, queueOnly: true });
+            if (queued?.nativeQueued) return "queued";
+            throw error;
+          }
           if (!(error instanceof OpFailure) || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
         }
       }
-      await this.opSend({ ref, text }, deadline);
+      checkQuestion();
+      const sent = await this.opSend({ ref, text }, deadline, false, checkQuestion);
+      if (sent.nativeQueued) return "queued";
+      if (sent.delivery === "unconfirmed") throw new OpFailure("unknown", "回答已提交，收件结果待确认，请勿重复发送。");
+      return "ok";
     });
     this.codexQuestions.settle(args.id);
-    this.screens.noteAnswered(ref);
-    return { outcome: "ok" };
+    return { outcome };
   }
 
   // -- internals: streams ---------------------------------------------------------------------
@@ -4352,6 +4786,102 @@ async function allItems(db: { page(id: string, o?: { before?: string; limit?: nu
   return pages.flat();
 }
 
+/** Resolves the Antigravity account for resuming/sending to a session.
+ * Only `explicitAccountId` and persisted `store` bindings are authoritative; an inferred
+ * `rowAccountId` from discovery never bypasses `matchByConfigDirStrict` ambiguity checks. */
+export function resolveAgyResumeAccount(
+  accounts: Pick<CliAccountManager, "resolveById" | "matchByConfigDirStrict">,
+  store: Pick<CliLocalStore, "getSessionAccount">,
+  platform: NodeJS.Platform,
+  ref: CliSessionRef,
+  configDir: string,
+  explicitAccountId?: string,
+  rowAccountId?: string,
+): ResolvedAccount | null {
+  const matchesDir = (resolved: ResolvedAccount): boolean =>
+    !configDir || normalizeFsKey(resolved.effectiveDir, platform) === normalizeFsKey(configDir, platform);
+
+  if (explicitAccountId) {
+    const chosen = accounts.resolveById(explicitAccountId, "agy");
+    if (!chosen) throw new OpFailure("not_found", "账号不存在");
+    if (!matchesDir(chosen)) {
+      throw new OpFailure("conflict", "目标账号与原会话不共享历史目录，无法直接恢复");
+    }
+    return chosen;
+  }
+  const persistedAccId = store.getSessionAccount(ref) ?? undefined;
+  if (persistedAccId) {
+    const persisted = accounts.resolveById(persistedAccId, "agy");
+    if (!persisted) throw new OpFailure("not_found", "该会话绑定的账号已被移除");
+    if (!matchesDir(persisted)) {
+      throw new OpFailure("conflict", "会话历史目录与已绑定账号不一致，无法确认账号隔离环境");
+    }
+    return persisted;
+  }
+  const strict = accounts.matchByConfigDirStrict("agy", configDir);
+  if (strict.kind === "ambiguous") {
+    throw new OpFailure("conflict", "该目录对应多个账号且无绑定记录，请显式选择账号");
+  }
+  if (strict.kind === "unique") {
+    if (rowAccountId && rowAccountId !== strict.account.row.id) {
+      throw new OpFailure("conflict", "会话账号与目录不匹配，请显式选择账号");
+    }
+    return strict.account;
+  }
+  if (rowAccountId) {
+    throw new OpFailure("not_found", "账号不存在");
+  }
+  return null;
+}
+
+/** Resolves and prepares the Antigravity account target for resuming a session, then
+ * re-verifies existence, version, directory, and strict uniqueness synchronously right
+ * before calling `launch` (with zero `await` between re-check and `launch`). */
+export async function prepareAgyResume<T>(
+  accounts: Pick<CliAccountManager, "resolveById" | "matchByConfigDirStrict" | "accountVersion" | "prepareForUse">,
+  store: Pick<CliLocalStore, "getSessionAccount">,
+  platform: NodeJS.Platform,
+  ref: CliSessionRef,
+  configDir: string,
+  explicitAccountId: string | undefined,
+  rowAccountId: string | undefined,
+  launch: (target: AgyAccountTarget | undefined) => Promise<T>,
+): Promise<T> {
+  const persistedAtStart = explicitAccountId ? undefined : (store.getSessionAccount(ref) ?? undefined);
+  const hasAuthoritativeBinding = Boolean(explicitAccountId || persistedAtStart);
+  const chosen = resolveAgyResumeAccount(accounts, store, platform, ref, configDir, explicitAccountId, rowAccountId);
+  const version = chosen ? accounts.accountVersion(chosen.row.id) : undefined;
+  const pinnedDirKey = chosen ? normalizeFsKey(chosen.effectiveDir, platform) : undefined;
+  if (chosen && !chosen.row.builtIn) {
+    await accounts.prepareForUse(chosen).catch((error) => {
+      throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
+    });
+  }
+  let target: AgyAccountTarget | undefined;
+  if (chosen) {
+    if (!explicitAccountId && (store.getSessionAccount(ref) ?? undefined) !== persistedAtStart) {
+      throw new OpFailure("conflict", "账号配置已变更，请重试");
+    }
+    const current = accounts.resolveById(chosen.row.id, "agy");
+    if (!current) throw new OpFailure("not_found", "账号不存在");
+    if (
+      accounts.accountVersion(chosen.row.id) !== version
+      || normalizeFsKey(current.effectiveDir, platform) !== pinnedDirKey
+      || (configDir && normalizeFsKey(current.effectiveDir, platform) !== normalizeFsKey(configDir, platform))
+    ) {
+      throw new OpFailure("conflict", "账号配置已变更，请重试");
+    }
+    if (!hasAuthoritativeBinding) {
+      const strict = accounts.matchByConfigDirStrict("agy", configDir);
+      if (strict.kind !== "unique" || strict.account.row.id !== chosen.row.id) {
+        throw new OpFailure("conflict", "账号配置已变更，请重试");
+      }
+    }
+    target = { dir: current.effectiveDir, builtIn: current.row.builtIn, accountId: current.row.id };
+  }
+  return launch(target);
+}
+
 /** A file name that is safe on every platform: letters, digits, `.`, `_` and `-`
  * only, no leading dot, at most 100 characters with the extension kept. */
 export function safeFileName(name: string): string {
@@ -4380,5 +4910,71 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
+  });
+}
+
+// oxlint-disable-next-line eslint/no-control-regex
+const HARNESS_ANSI_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
+
+function normalizeHarnessVersion(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /\d+\.\d+\.\d+[\w.-]*/.exec(trimmed);
+  return (match ? match[0] : trimmed).slice(0, 128);
+}
+
+function runCliUpdate(
+  file: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<{ ok: boolean; error?: string; output?: string }> {
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawnCli>;
+    try {
+      child = spawnCli(file, ["update"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      resolve({ ok: false, error: error instanceof Error ? error.message.slice(0, 400) : "无法启动升级进程" });
+      return;
+    }
+    let settled = false;
+    let timedOut = false;
+    let chunks = "";
+    const append = (buf: Buffer | string) => {
+      const text = typeof buf === "string" ? buf : buf.toString("utf8");
+      chunks = (chunks + text).slice(-16_000);
+    };
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+    const finish = (result: { ok: boolean; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const cleaned = chunks.replace(HARNESS_ANSI_RE, "").replace(/\r\n/g, "\n").trim();
+      const output = cleaned.length > 4000 ? cleaned.slice(-4000) : cleaned;
+      resolve({ ...result, ...(output ? { output } : {}) });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void killCliTree(child).catch(() => {});
+      finish({ ok: false, error: "升级超时" });
+    }, timeoutMs);
+    timer.unref?.();
+    child.on("error", (error) => {
+      finish({ ok: false, error: error.message.slice(0, 400) || "升级进程启动失败" });
+    });
+    child.on("close", (code, signal) => {
+      if (timedOut) return;
+      if (code === 0) {
+        finish({ ok: true });
+      } else {
+        const cleaned = chunks.replace(HARNESS_ANSI_RE, "").replace(/\r\n/g, "\n").trim();
+        const lastLine = cleaned.split("\n").map((line) => line.trim()).filter(Boolean).pop();
+        const reason = signal
+          ? `升级进程异常退出 (${signal})`
+          : lastLine
+            ? lastLine.slice(0, 300)
+            : `升级失败 (退出码 ${code ?? "未知"})`;
+        finish({ ok: false, error: reason });
+      }
+    });
   });
 }

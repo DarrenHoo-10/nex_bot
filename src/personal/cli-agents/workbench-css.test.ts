@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 const css = readFileSync(fileURLToPath(new URL("./workbench.css", import.meta.url)), "utf8");
 const themeCss = readFileSync(fileURLToPath(new URL("../theme.css", import.meta.url)), "utf8");
+const plushCss = readFileSync(fileURLToPath(new URL("../plush.css", import.meta.url)), "utf8");
 const cliAgentsCss = readFileSync(fileURLToPath(new URL("./cli-agents.css", import.meta.url)), "utf8");
 const planCss = readFileSync(fileURLToPath(new URL("../plan.css", import.meta.url)), "utf8");
 const requestModalCss = readFileSync(fileURLToPath(new URL("./request-modal.css", import.meta.url)), "utf8");
@@ -19,10 +20,14 @@ function rule(selector: string, source = css): string {
 }
 
 describe("workbench tree styles", () => {
-  it("reserves four characters for titles and lets project context yield to fixed-size status and Bot marks", () => {
+  it("reserves four characters for titles in legacy layer without blocking plush narrow-rail shrinking", () => {
     const title = rule(".na-stage .cli-app .cli-row-title");
-    expect(title).toContain("min-width:4em!important");
+    expect(title).toContain("min-width:4em");
+    expect(title).not.toContain("min-width:4em!important");
     expect(title).toContain("text-overflow:ellipsis");
+    expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row-title\s*\{[^}]*min-width:\s*0;/);
+    expect(plushCss).toMatch(/@container\s+session-row\s*\(max-width:\s*135px\)\s*\{[^}]*\.na-row-time\s*\{\s*display:\s*none;\s*\}/);
+    expect(plushCss).toMatch(/\.harness-mark\[data-harness="zcode"\][^{]*\{[^}]*outline:\s*1px solid/);
     const context = rule(".na-row-context");
     expect(context).toContain("flex-shrink:1");
     expect(context).toContain("min-width:48px");
@@ -66,7 +71,7 @@ describe("workbench tree styles", () => {
     expect(list).toContain("overflow-x:hidden");
   });
 
-  it("hides pixel companions below 1024px and fades them out for bottom pills (U2)", () => {
+  it("hides plush companions below 1024px and fades them out for bottom pills (U2)", () => {
     expect(themeCss).toMatch(/\.na-pets\s*\{[^}]*transition:\s*opacity 160ms ease/);
     expect(themeCss).toMatch(/@media\s*\(max-width:\s*1023px\)\s*\{[\s\S]*?\.na-pets\s*\{[^}]*display:\s*none/);
     expect(themeCss).toMatch(/\.composer-dock:has\(>\s*\.scroll-pill\)\s+\.na-pets[\s\S]*?\.cli-pane:has\(\.na-scroll-pill,\s*\.na-request-minimized-pill\)\s+\.na-pets\s*\{[^}]*opacity:\s*0;[^}]*pointer-events:\s*none/);

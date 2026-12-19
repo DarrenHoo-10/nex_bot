@@ -67,7 +67,9 @@
 
 /* ---------- Mobile bottom tab bar ---------- */
 /* Keep decoded tab artwork mounted without reserving space over a conversation. */
-.workspace-tabs-bottom[hidden] { display: none; }
+.workspace-tabs-bottom[hidden],
+.workspace-tabs-top[hidden],
+.workspace-bottom-dock { display: none; }
 
 .workspace-tabs-bottom {
   flex: 0 0 auto;
@@ -354,14 +356,34 @@
   display: flex;
   align-items: center;
   gap: 14px;
+  width: 100%;
   padding: 18px 20px;
   border-radius: 18px;
   background: var(--card);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-card);
+  text-align: left;
+  color: inherit;
 }
 
-.rk-workspace .me-avatar {
+.me-profile-card .me-edit-avatar,
+.me-profile-card .me-account-details {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.me-profile-card .me-edit-avatar { flex: none; border-radius: 50%; }
+.me-profile-card .me-account-details { flex: 1; min-height: 48px; }
+
+.rk-workspace .me-avatar,
+.me-sheet .me-avatar {
   width: 48px;
   height: 48px;
   flex: 0 0 48px;
@@ -400,13 +422,14 @@
   box-shadow: var(--shadow-card);
 }
 
-.rk-workspace .me-menu-row {
+.rk-workspace .me-menu-row,
+.me-sheet .me-menu-row {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   gap: 12px;
   width: 100%;
-  min-height: 50px;
+  min-height: 48px;
   padding: 10px 12px;
   border: 0;
   border-radius: 12px;
@@ -415,11 +438,21 @@
   font-size: 14px;
   font-weight: 500;
   text-align: left;
+  cursor: pointer;
   transition: background-color 140ms ease;
 }
 
-.rk-workspace .me-menu-row:hover {
+.rk-workspace .me-menu-row:hover,
+.me-sheet .me-menu-row:hover {
   background: var(--wash, var(--secondary));
+}
+
+.me-sheet .me-menu-appearance {
+  cursor: default;
+}
+
+.me-sheet .me-menu-appearance:hover {
+  background: transparent;
 }
 
 .me-menu-icon {
@@ -452,7 +485,8 @@
   background: var(--border);
 }
 
-.rk-workspace .me-menu-danger {
+.rk-workspace .me-menu-danger,
+.me-sheet .me-menu-danger {
   color: var(--destructive, #dc2626);
 }
 
@@ -460,6 +494,194 @@
   color: var(--destructive, #dc2626);
   background: color-mix(in srgb, var(--destructive, #dc2626) 10%, transparent);
 }
+
+/* Mobile bottom sheet variant (Scheme C) */
+.me-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.42);
+  animation: me-sheet-fade 160ms ease-out;
+}
+
+.nex-app-shell[data-dark="1"] .me-sheet-backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.me-sheet {
+  width: 100%;
+  max-width: 520px;
+  max-height: 86dvh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px calc(18px + env(safe-area-inset-bottom, 0px));
+  border-radius: 22px 22px 0 0;
+  background: var(--background, var(--na-bg, #f5f6f5));
+  color: var(--foreground);
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.22);
+  animation: me-sheet-up 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.me-sheet .me-page-inner {
+  gap: 10px;
+  max-width: 100%;
+}
+
+.me-sheet .me-profile-card {
+  padding: 14px 16px;
+}
+
+.me-sheet-grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong, rgba(128, 128, 128, 0.35));
+  flex: none;
+}
+
+@keyframes me-sheet-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes me-sheet-up {
+  from { transform: translateY(28px); opacity: 0.92; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .me-sheet-backdrop,
+  .me-sheet {
+    animation: none;
+  }
+}
+
+/* ---------- Unified directory toolbar (shared by desktop & mobile, Bot & Agent) ---------- */
+.phone-dir-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 2px 0 4px;
+}
+.phone-dir-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 580;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 120ms ease;
+}
+.phone-dir-pill:hover,
+.phone-dir-pill.is-selected {
+  background: color-mix(in srgb, var(--foreground) 11%, transparent);
+}
+.phone-dir-pill .phone-dir-chev {
+  color: var(--muted-foreground);
+  margin-inline-start: -2px;
+  flex: none;
+}
+.phone-dir-pill .todo-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+  color: var(--foreground);
+}
+.phone-dir-spacer { flex: 1; min-width: 4px; }
+.phone-dir-search-btn {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted-foreground);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  flex: none;
+  cursor: pointer;
+}
+.phone-dir-search-btn:hover {
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  color: var(--foreground);
+}
+.phone-inline-search {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px 0 9px;
+  border-radius: 999px;
+  background: var(--card, var(--na-paper));
+  border: 1px solid var(--border, var(--na-line));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+}
+.phone-inline-search input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 12px;
+  padding: 0;
+}
+.phone-inline-search input::placeholder { color: var(--muted-foreground); }
+.phone-inline-search-clear {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+  color: var(--foreground);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  flex: none;
+  cursor: pointer;
+}
+.phone-inline-search-cancel {
+  flex: none;
+  min-height: 28px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.phone-inline-search-cancel:hover { color: var(--foreground); }
+.contact-sidebar .side-switch { gap: 4px; }
+.contact-sidebar .side-switch .mode-switch { flex: 1; min-width: 0; }
+.contact-sidebar .na-new-session { display: none; }
 
 /* ---------- Mobile root adaptations (<= 720px) ---------- */
 @media (max-width: 720px) {
@@ -511,6 +733,196 @@
   }
 
   .rk-workspace .me-page {
-    padding: calc(env(safe-area-inset-top, 0px) + 12px) 14px 24px;
+    padding: 12px 14px 24px;
   }
+
+  /* iOS-style mobile top navigation bar (avatar | Bot/Agent | +) */
+  .workspace-tabs-top[hidden] { display: none; }
+  .workspace-tabs-top {
+    position: relative;
+    z-index: 65;
+    flex: 0 0 auto;
+    width: 100%;
+    min-height: calc(54px + env(safe-area-inset-top, 0px));
+    padding: calc(6px + env(safe-area-inset-top, 0px)) 12px 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--glass, var(--card, #f5f2eb));
+    color: var(--foreground);
+    user-select: none;
+  }
+  .nex-app-shell[data-mode="agent"] > .workspace-tabs-top {
+    background: var(--na-nav, var(--glass, #f5f2eb));
+    color: var(--na-ink, var(--foreground));
+  }
+  .workspace-top-avatar,
+  .workspace-top-action,
+  .workspace-top-spacer {
+    flex: 0 0 auto;
+    width: 42px;
+    height: 42px;
+    display: inline-grid;
+    place-items: center;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+  .workspace-top-spacer { pointer-events: none; cursor: default; }
+  .workspace-top-avatar:hover,
+  .workspace-top-action:hover {
+    background: color-mix(in srgb, currentColor 7%, transparent);
+  }
+  .workspace-top-avatar-disc {
+    width: 38px;
+    height: 38px;
+    font-size: 15px;
+    font-weight: 650;
+  }
+  .workspace-top-heading {
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-inline-end: auto;
+    color: inherit;
+    line-height: 1.2;
+  }
+  .workspace-top-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 16px;
+    font-weight: 680;
+    letter-spacing: -0.02em;
+  }
+  .workspace-top-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 999px;
+    background: color-mix(in srgb, currentColor 7%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 5%, transparent);
+  }
+  .workspace-top-switch .workspace-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 37px;
+    padding: 0 13px 0 10px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: color-mix(in srgb, currentColor 62%, transparent);
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .workspace-top-switch .workspace-tab-label {
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.15;
+  }
+  .workspace-top-switch .workspace-tab.is-active {
+    background: var(--card, #ffffff);
+    color: var(--foreground);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .workspace-top-switch .workspace-tab.is-active .workspace-tab-label {
+    font-weight: 600;
+  }
+  [data-dark="1"] .workspace-top-switch {
+    border-color: rgba(255, 255, 255, 0.05);
+  }
+  [data-dark="1"] .workspace-top-switch .workspace-tab.is-active {
+    background: #2b2d2c;
+    color: #f5f5f3;
+    box-shadow: none;
+  }
+  .workspace-bottom-dock {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 64;
+    display: flex;
+    justify-content: center;
+    padding: 24px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--background, #f6f5f0) 96%, transparent) 0%,
+      color-mix(in srgb, var(--background, #f6f5f0) 65%, transparent) 55%,
+      transparent 100%
+    );
+    pointer-events: none;
+  }
+  .nex-app-shell[data-mode="agent"] .workspace-bottom-dock {
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--na-nav, #0f0f0e) 96%, transparent) 0%,
+      color-mix(in srgb, var(--na-nav, #0f0f0e) 65%, transparent) 55%,
+      transparent 100%
+    );
+  }
+  .nex-app-shell[data-mode="bot"]:has(.contact-sidebar .phone-inline-search) .workspace-bottom-dock,
+  .nex-app-shell[data-mode="agent"]:has(.cli-list .phone-inline-search) .workspace-bottom-dock {
+    display: none;
+  }
+  .workspace-bottom-dock .workspace-top-switch {
+    pointer-events: auto;
+    padding: 4px;
+    background: color-mix(in srgb, var(--card, #ffffff) 82%, transparent);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    backdrop-filter: blur(20px) saturate(160%);
+    border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+    box-shadow: 0 8px 28px rgba(15, 15, 14, 0.14), 0 1px 3px rgba(15, 15, 14, 0.06);
+  }
+  [data-dark="1"] .workspace-bottom-dock .workspace-top-switch {
+    background: rgba(28, 29, 28, 0.8);
+    border-color: rgba(255, 255, 255, 0.09);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  }
+  .workspace-bottom-dock .workspace-top-switch .workspace-tab {
+    min-height: 40px;
+    padding: 0 18px 0 13px;
+    gap: 7px;
+  }
+  .nex-app-shell .contact-sidebar .contact-groups {
+    padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+  }
+  .workspace-top-switch .workspace-tab-badge {
+    position: static;
+    transform: none;
+    margin-inline-start: 2px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  /* Hide redundant per-page mobile headers now that WorkspaceTabs sits on top */
+  .rk-workspace .contact-sidebar > .workspace-brand,
+  .na-stage .cli-app[data-mobile="list"] .cli-main > header.na-workspace-status,
+  .na-stage .cli-app .cli-list .na-new-session,
+  .rk-workspace .contact-sidebar .contact-list-label {
+    display: none;
+  }
+
+  /* Touch-sized overrides for unified toolbar on mobile */
+  .phone-dir-toolbar { gap: 6px; min-height: 44px; padding: 4px 0 6px; }
+  .phone-dir-pill { gap: 6px; min-height: 36px; padding: 6px 12px; font-size: 13.5px; font-weight: 600; }
+  .phone-dir-pill .todo-count { font-size: 11.5px; padding: 1px 6px; }
+  .phone-dir-search-btn { width: 38px; height: 38px; color: var(--foreground); }
+  .phone-inline-search { height: 38px; padding: 0 10px 0 12px; gap: 8px; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); }
+  .phone-inline-search input { font-size: 14px; }
+  .phone-inline-search-clear { width: 24px; height: 24px; }
+  .phone-inline-search-cancel { min-height: 36px; padding: 0 6px; font-size: 14px; }
 }

@@ -41,23 +41,14 @@ struct RootView: View {
     let model: AppModel
 
     var body: some View {
-        ZStack {
-            Theme.canvas.ignoresSafeArea()
-            content
-        }
-    }
-
-    @ViewBuilder private var content: some View {
-        switch model.phase {
-        case .launching:
-            ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .resuming, .loggedOut:
-            LoginView(model: model)
-        case .connected:
-            if let workspace = model.workspace {
+        LaunchSurface(model: model) {
+            if case .loggedOut = model.phase {
+                LoginView(model: model)
+            } else if let workspace = model.workspace {
                 ConnectedView(model: model, workspace: workspace)
             }
         }
+        .background(Theme.canvas.ignoresSafeArea())
     }
 }
 

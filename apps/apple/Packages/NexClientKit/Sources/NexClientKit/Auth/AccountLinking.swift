@@ -18,7 +18,7 @@ public struct AccountMethods: Decodable, Sendable {
     }
 
     public var providers: [AccountProvider] {
-        AccountProvider.allCases.filter { available.contains($0.rawValue) && (canBind || linked($0)) }
+        AccountProvider.allCases.filter { linked($0) || (canBind && available.contains($0.rawValue)) }
     }
 }
 

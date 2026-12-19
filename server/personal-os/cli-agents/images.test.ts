@@ -2,8 +2,10 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreStore } from "../store.ts";
+import { OssAttachmentObjects } from "../attachment-objects.ts";
+import { ChatFiles } from "../chat-files.ts";
 import { CliImages } from "./images.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -29,6 +31,37 @@ describe("CliImages.sweepUnpublished", () => {
     });
     return { store, images, deleted, add };
   }
+
+  it("cleans abandoned grants only after expiry and keeps adopted media out of the deletion queue", async () => {
+    const { store, images } = setup();
+    const deleted: string[] = [];
+    store.attachmentObjects = new OssAttachmentObjects({
+      endpoint: "oss-cn-beijing.aliyuncs.com", bucket: "fixture", accessKeyId: "fixture", accessKeySecret: "synthetic",
+    }, async (url, init) => {
+      if (init?.method === "DELETE") deleted.push(new URL(String(url)).pathname.slice(1));
+      return new Response(null, { status: 200, headers: { etag: '"version1"' } });
+    });
+    const files = new ChatFiles(store);
+    const key = "device:agy:session";
+    const plan = images.direct.prepare("owner", key, { name: "file.bin", kind: "attach", size: 1024 * 1024 + 1 });
+    if (plan.mode !== "oss") throw new Error("Missing direct upload");
+    const receipt = { ticket: plan.ticket, objectUrl: plan.objectUrl };
+    await expect(images.direct.complete("other", key, "device", "https://core.test", receipt)).rejects.toMatchObject({ code: "invalid" });
+    const { path: saved } = await images.upload("device", "https://core.test", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    images.publish("![photo](" + saved + ")", "device");
+    const fileId = saved.split("/").at(-1)!;
+    expect(images.deviceDownload(fileId)?.size).toBe(8);
+    await files.drainPendingDeletions();
+    expect(deleted).toEqual([]);
+    const later = Date.now() + 20 * 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    try {
+      await expect(images.direct.complete("owner", key, "device", "https://core.test", receipt)).rejects.toThrow("上传凭证无效或已过期");
+      await files.drainPendingDeletions();
+      expect(deleted).toEqual([plan.fields.key]);
+      expect(store.all("SELECT * FROM pending_attachment_deletions")).toEqual([]);
+    } finally { clock.mockRestore(); }
+  });
 
   it("removes stale unsent uploads with their stored objects and keeps everything else", async () => {
     const { store, images, deleted, add } = setup();

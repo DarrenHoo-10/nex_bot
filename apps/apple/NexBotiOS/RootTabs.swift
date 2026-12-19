@@ -1,9 +1,56 @@
 import SwiftUI
 import NexClientKit
 
-/// The phone's workspace control lives in the header, leaving the keyboard
-/// and composer side by side with their content. Swipe only inside the switch:
-/// the screen edge, text selection, terminal and row actions own their gestures.
+/// The root list owns this inset. A pushed conversation gets the entire bottom
+/// safe area for its composer, keyboard and terminal controls.
+struct PhoneDirectoryNavigation: ViewModifier {
+    let tab: Navigation.RootTab
+    let nav: Navigation
+    let botSearchOpen: Bool
+    // Keep this with the directory. A recreated Agent stack starts with search closed.
+    @State private var agentSearchOpen = false
+
+    func body(content: Content) -> some View {
+        let searching = tab == .agent ? agentSearchOpen : botSearchOpen
+        content
+            .onPreferenceChange(AgentDirectorySearchOpen.self) { open in
+                if tab == .agent { agentSearchOpen = open }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if tab != .me && !nav.showMenu && !searching {
+                    PhoneWorkspaceDock(active: tab, nav: nav)
+                }
+            }
+    }
+}
+
+private struct PhoneWorkspaceDock: View {
+    let active: Navigation.RootTab
+    let nav: Navigation
+
+    var body: some View {
+        PhoneWorkspaceSwitch(active: active, botUnread: nav.botUnreadCount, agentWaiting: nav.agentWaitingCount) { tab in
+            if tab != active { nav.selectTab(tab) }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background {
+            LinearGradient(colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+struct AgentDirectorySearchOpen: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+/// Restrict horizontal dragging to the switch so that the screen edge and
+/// individual rows retain their own gestures.
 struct PhoneWorkspaceSwitch: View {
     let active: Navigation.RootTab
     var botUnread = 0
@@ -33,7 +80,7 @@ struct PhoneWorkspaceSwitch: View {
                 .overlay(Capsule().strokeBorder(Theme.border.opacity(0.45)))
         }
         .fixedSize(horizontal: false, vertical: true)
-        // Once a drag wins it must not also retap the current tab and pop its stack.
+        // A drag across both segments should only activate its destination.
         .highPriorityGesture(DragGesture(minimumDistance: 16).onEnded { drag in
             guard let target = Self.dragTarget(drag.translation, layoutDirection: layoutDirection),
                   target != active else { return }
@@ -61,7 +108,7 @@ struct PhoneWorkspaceSwitch: View {
             }
             .foregroundStyle(selected ? Theme.ink : Theme.muted)
             .padding(.horizontal, 6)
-            // Both segments keep the same footprint in a list or a navigation bar.
+            // Neither a badge nor the selected state changes the width.
             .frame(minWidth: 74, idealWidth: 92, maxWidth: 92, minHeight: 36)
             .background {
                 if selected {
@@ -112,7 +159,7 @@ struct RootSidebarModeSwitch: View {
         ) { mode, selected in
             let count = badgeCount(for: mode)
             HStack(spacing: 6) {
-                BrandMark(size: 16, agent: mode == .agent)
+                PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
                 Text(mode.rawValue)
                     .font(Theme.font(13, weight: .medium))
                     .foregroundStyle(selected ? Theme.foreground : Theme.muted)
@@ -137,6 +184,23 @@ struct RootSidebarModeSwitch: View {
 private func rootTabAccessibilityLabel(_ tab: Navigation.RootTab, badge: Int) -> String {
     guard badge > 0 else { return tab.rawValue }
     return tab == .bot ? "Bot，\(badge) 条未读" : "Agent，\(badge) 个等你处理"
+}
+
+struct BotChatToolbar: ToolbarContent {
+    let workspace: WorkspaceStore
+    let botID: String
+    let nav: Navigation
+    let isPhone: Bool
+    @Binding var switchingAssistant: Bool
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: isPhone, switchingAssistant: $switchingAssistant)
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            BotDetailButton(workspace: workspace, botID: botID) { nav.openAgentDetail(botID) }
+        }
+    }
 }
 
 /// Shared by ordinary Bot conversations and the standalone topics list.
@@ -174,26 +238,36 @@ struct AssistantTitleButton: View {
     let nav: Navigation
     let isPhone: Bool
     @Binding var switchingAssistant: Bool
+    @State private var openAgentAfterDismissal = false
     private var bot: Bot? { workspace.bot(botID) }
 
     var body: some View {
         let title = Button { switchingAssistant.toggle() } label: {
             HStack(spacing: 6) {
-                if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 24) }
+                if let bot { workspace.avatar(of: bot, size: 24, animated: false) }
                 nameText
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 8).padding(.vertical, 5)
+            .frame(minHeight: isPhone ? 44 : 34)
             .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
         }
         .chatPress(.button)
-        .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
+        .accessibilityLabel("\(bot?.name ?? "会话")，切换助手")
         if isPhone {
             title
-                .sheet(isPresented: $switchingAssistant) {
-                    assistantPicker.modifier(PhoneWorkspaceSheet())
+                .frame(maxWidth: 220)
+                .sheet(isPresented: $switchingAssistant, onDismiss: {
+                    guard openAgentAfterDismissal else { return }
+                    openAgentAfterDismissal = false
+                    guard nav.rootTab == .bot, nav.path.last == .chat(botID) else { return }
+                    nav.selectTab(.agent)
+                }) {
+                    assistantPicker
+                        .safeAreaInset(edge: .bottom, spacing: 0) { agentShortcut }
+                        .modifier(PhoneWorkspaceSheet())
                 }
         } else {
             title.popover(isPresented: $switchingAssistant, arrowEdge: .top) {
@@ -202,6 +276,29 @@ struct AssistantTitleButton: View {
                     .presentationCompactAdaptation(.popover)
             }
         }
+    }
+
+    private var agentShortcut: some View {
+        VStack(spacing: 0) {
+            Divider()
+            Button {
+                openAgentAfterDismissal = true
+                switchingAssistant = false
+            } label: {
+                HStack(spacing: 12) {
+                    PlushTabIcon(agent: true, size: 26)
+                    Text("切换到 Agent").font(Theme.font(15, weight: .medium))
+                    Spacer()
+                    if nav.agentWaitingCount > 0 {
+                        Text("\(nav.agentWaitingCount) 待处理").font(.footnote).foregroundStyle(Theme.muted)
+                    }
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
+                }
+                .padding(.horizontal, 24).frame(minHeight: 52).contentShape(Rectangle())
+            }
+            .chatPress(.row)
+        }
+        .foregroundStyle(Theme.ink).background(Theme.canvas)
     }
 
     private var assistantPicker: some View {

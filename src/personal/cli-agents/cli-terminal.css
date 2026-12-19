@@ -220,6 +220,7 @@
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  contain: strict;
   padding: 8px;
   background: var(--term-bg, #0c0c0e);
   transition: box-shadow 140ms ease;

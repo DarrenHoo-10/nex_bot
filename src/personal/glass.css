@@ -4,7 +4,7 @@
 
 /* ---------- Shell ---------- */
 .app.rk-workspace {
-  --lw: 252px; --rw: 296px; --gap: 14px; --ease: cubic-bezier(.3, .7, .2, 1);
+  --lw: 320px; --rw: 296px; --gap: 14px; --ease: cubic-bezier(.3, .7, .2, 1);
   --me-a: color-mix(in srgb, var(--bot-color, #23756d) 94%, #fff);
   --me-b: var(--bot-color, #23756d);
   display: grid;

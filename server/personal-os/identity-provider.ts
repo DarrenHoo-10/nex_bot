@@ -1,7 +1,7 @@
 // A first-party bridge for the existing nex_user service. It is deliberately
 // separate from Core's identity mapping and from the future native-v1 adapter.
 import { createHmac } from "node:crypto";
-import { isIP } from "node:net";
+import { canonicalIp } from "./net-guard.ts";
 
 export const NEX_USER_ORIGIN = "https://user.nexorai.com.cn";
 const NEXBOT_COOKIE_NAME = "nexbot_session";
@@ -16,11 +16,16 @@ export interface AccountChoice { provider: BrowserProvider | "phone"; ticket: st
 const CHOICE_ROUTE = "/v1/nexbot/login/choice", ACCOUNT_PREFIX = "/v1/nexbot/account/";
 export interface AppleCredential { identityToken: string; nonce: string; authorizationCode?: string; givenName?: string; familyName?: string }
 export class IdentityError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  /** True when upstream or local preflight definitely refused without mutating state. */
+  readonly definiteRefusal: boolean;
+  constructor(readonly status: number, message: string, options?: { definiteRefusal?: boolean }) {
+    super(message);
+    this.definiteRefusal = options?.definiteRefusal ?? (status >= 400 && status < 500);
+  }
 }
 export interface UpstreamSession { cookie: string; csrf: string; subject: string; displayName: string; expiresAt: number }
-/** The client a login request came from, as Core saw it. */
-export interface ClientContext { ip?: string }
+/** The client a login request came from, as Core saw it. `bucket` carries the rate-limit key (including "unknown") when `ip` is missing. */
+export interface ClientContext { ip?: string; bucket?: string }
 export interface IdentityProvider {
   login(account: string, password: string, client?: ClientContext): Promise<UpstreamSession>;
   status(session: UpstreamSession): Promise<{ subject: string; displayName: string }>;
@@ -36,12 +41,7 @@ export function identityBase(value: unknown, allowFixtureHttp = false) {
 }
 /** The canonical text form nex_user expects (Go netip), or undefined when the address is unusable. */
 export function clientAddress(value: string | undefined) {
-  let ip = value?.trim() ?? "";
-  if (/^::ffff:\d{1,3}(?:\.\d{1,3}){3}$/i.test(ip)) ip = ip.slice(7);
-  const family = isIP(ip);
-  if (family === 4) return ip;
-  if (family !== 6 || ip.includes("%")) return undefined;
-  try { return new URL(`http://[${ip}]/`).hostname.slice(1, -1); } catch { return undefined; }
+  return canonicalIp(value);
 }
 /**
  * nex_user sees every NexBot login arrive from this Core. Core vouches for the
@@ -97,14 +97,25 @@ function failure(route: string, status: number, code: string) {
     if (status === 410 || code === "invalid_grant") return new IdentityError(410, code === "authorization_cancelled" ? "已取消授权" : "验证已过期，请重试");
     if (status === 409) return new IdentityError(409, code === "email_in_use" ? "该邮箱已关联其他账号" : "该登录方式已绑定，不能重复绑定或合并账号");
     if (status === 401 && route === CHOICE_ROUTE) return new IdentityError(400, "原邮箱或密码不正确");
+    if (status === 401 && route.startsWith(ACCOUNT_PREFIX)) {
+      if (code === "wrong_password") return new IdentityError(400, "当前账号密码不正确");
+      if (code === "wrong_code") return new IdentityError(400, "验证码错误或已过期");
+      return new IdentityError(401, "登录已失效，请重新登录");
+    }
     if (status === 400) return new IdentityError(400, code === "wrong_password" ? "当前账号密码不正确" : code === "wrong_code" ? "验证码错误或已过期" : code === "unsupported_phone_region" ? "目前仅支持中国大陆手机号" : "请检查填写的信息");
-    if (status === 403 || status === 404) return new IdentityError(503, "账号绑定暂未开放");
+    if (status === 403 || status === 404) {
+      if (route === CHOICE_ROUTE) return new IdentityError(503, "当前暂不支持完成账号注册或绑定，请稍后重试");
+      if (status === 403 && code === "client_attestation_required") return new IdentityError(503, "服务认证配置异常，请稍后重试");
+      return new IdentityError(503, "账号绑定暂未开放");
+    }
   }
   if (route === DELETE_ROUTE) {
-    if (status === 403 && code === "admin_cannot_delete") return new IdentityError(403, "管理员账号不能注销");
-    if (status === 401) return new IdentityError(401, "登录已失效，请重新登录");
-    if (status === 403 || status === 404) return new IdentityError(503, "暂时无法注销账号，请稍后重试");
-    return new IdentityError(503, "用户中心暂时不可用，请稍后重试");
+    if (status === 400) return new IdentityError(400, "注销请求无效", { definiteRefusal: true });
+    if (status === 403 && code === "admin_cannot_delete") return new IdentityError(403, "管理员账号不能注销", { definiteRefusal: true });
+    if (status === 401) return new IdentityError(401, "登录已失效，请重新登录", { definiteRefusal: true });
+    if (status === 429) return new IdentityError(429, "请求过于频繁，请稍后重试", { definiteRefusal: true });
+    if (status === 403 || status === 404) return new IdentityError(503, "暂时无法注销账号，请稍后重试", { definiteRefusal: true });
+    return new IdentityError(503, "用户中心暂时不可用，请稍后重试", { definiteRefusal: false });
   }
   if (status === 404 && route === "/v1/nexbot/login") return new IdentityError(404, "用户中心尚未支持 NexBot 独立登录");
   if (status === 401 || status === 403) return new IdentityError(401, "邮箱或密码不正确，或登录已失效");
@@ -201,8 +212,12 @@ export class NexUserProvider implements IdentityProvider {
     if (action === "link/start") {
       const ticket = bounded(data.ticket), expiresAt = Number(data.expiresAt);
       if (!/^[\w-]{43}$/.test(ticket) || !Number.isSafeInteger(expiresAt)) throw new IdentityError(502, "无效的绑定事务");
-      if (!data.authorizeUrl) return { ticket, expiresAt, resendAfterSeconds: 60 };
-      const url = new URL(bounded(data.authorizeUrl, 4096));
+      if (!data.authorizeUrl) {
+        const resend = Number(data.resendAfterSeconds);
+        return { ticket, expiresAt, resendAfterSeconds: Number.isSafeInteger(resend) && resend > 0 && resend <= 600 ? resend : 60 };
+      }
+      let url: URL;
+      try { url = new URL(bounded(data.authorizeUrl, 4096)); } catch { throw new IdentityError(502, "无效的授权地址"); }
       if (url.origin !== this.base || url.pathname !== "/nexbot/authorize" || url.username || url.password || url.searchParams.get("intent") !== "bind") throw new IdentityError(502, "无效的授权地址");
       return { ticket, expiresAt, authorizeUrl: url.href };
     }
@@ -217,7 +232,10 @@ export class NexUserProvider implements IdentityProvider {
     try {
       const { data } = await this.request(PROVIDERS_ROUTE);
       return { phone: data.phone === true, google: data.google === true, apple: data.apple === true, appleNative: data.appleNative === true };
-    } catch (error) { if (error instanceof IdentityError && error.status === 503) throw error; return none; }
+    } catch (error) {
+      if (error instanceof IdentityError && error.status === 404) return none;
+      throw error;
+    }
   }
   /** The user-center page a browser opens; it returns to redirectUri with a one-time code bound to the PKCE challenge. */
   authorizeUrl(provider: BrowserProvider, state: string, codeChallenge: string, redirectUri: string) {
@@ -235,7 +253,10 @@ export class NexUserProvider implements IdentityProvider {
   }
   /** Deletes the account upstream: it stops working at once, and the user center purges it in the background. */
   async deleteAccount(session: UpstreamSession, client: ClientContext) {
-    await this.request(DELETE_ROUTE, {}, session, client);
+    if (!this.attestationSecret) throw new IdentityError(503, "暂时无法注销账号，请稍后重试", { definiteRefusal: true });
+    if (!isNexBotCookie(session.cookie)) throw new IdentityError(403, "请重新登录后再注销账号", { definiteRefusal: true });
+    const { response } = await this.request(DELETE_ROUTE, {}, session, client);
+    if (response.status !== 202) throw new IdentityError(502, "用户中心未确认注销结果", { definiteRefusal: false });
   }
   async status(session: UpstreamSession) {
     if (session.expiresAt <= Date.now()) throw new IdentityError(401, "登录已过期，请重新登录");

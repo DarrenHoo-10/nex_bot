@@ -32,4 +32,88 @@ final class CliSessionOutlineTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), ["b", "a", "c"])
         XCTAssertEqual(rows.map(\.depth), [0, 1, 0])
     }
+
+    func testSessionReorderDragRejectsExternalPlainTextAfterCancelledDrag() throws {
+        let dragA = CliSessionReorderDrag(deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, key: "d1:claude:a")
+        // Same sibling scope with dedicated reorder item is accepted.
+        XCTAssertTrue(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, hasReorderItem: true))
+        // Cross-project, cross-parent, and self targets are rejected before drop.
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:beta", parent: nil, hasReorderItem: true))
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: "d1:claude:p", hasReorderItem: true))
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:a", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, hasReorderItem: true))
+        // Even if dragA remains active after an Escape-cancelled drag, an external plain-text drag
+        // does not advertise the dedicated reorder type and must neither show an indicator nor reorder.
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, hasReorderItem: false))
+        XCTAssertNil(CliSessionReorderDrag.verifiedDrop(
+            data: Data("plain text from another app".utf8),
+            active: dragA,
+            targetKey: "d1:claude:c",
+            deviceId: "d1",
+            folderNodeId: "proj:d1:alpha",
+            parent: nil
+        ))
+        // A stale drag token from an earlier drag cannot satisfy a newer drag.
+        let staleData = try JSONEncoder().encode(CliSessionReorderDrag(deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, key: "d1:claude:a"))
+        XCTAssertNil(CliSessionReorderDrag.verifiedDrop(
+            data: staleData,
+            active: dragA,
+            targetKey: "d1:claude:c",
+            deviceId: "d1",
+            folderNodeId: "proj:d1:alpha",
+            parent: nil
+        ))
+        // Matching in-process token verifies cleanly.
+        let matchingData = try JSONEncoder().encode(dragA)
+        XCTAssertEqual(CliSessionReorderDrag.verifiedDrop(
+            data: matchingData,
+            active: dragA,
+            targetKey: "d1:claude:c",
+            deviceId: "d1",
+            folderNodeId: "proj:d1:alpha",
+            parent: nil
+        ), dragA)
+    }
+
+    func testOrderChildrenKeepsSiblingOrderStableWhileRootFollowsActivity() {
+        let rows = CliSessionOutline.rows(
+            ranked: ["older", "solo", "newer", "lead"],
+            eligible: ["lead", "older", "newer", "solo"],
+            parent: { ["older": "lead", "newer": "lead"][$0] },
+            closed: { _ in false },
+            orderChildren: { siblings in
+                let rank = ["newer": 0, "older": 1]
+                return siblings.sorted { (rank[$0] ?? 99) < (rank[$1] ?? 99) }
+            }
+        )
+        XCTAssertEqual(rows.map(\.id), ["lead", "newer", "older", "solo"])
+        XCTAssertEqual(rows.map(\.depth), [0, 1, 1, 0])
+        XCTAssertEqual(rows[1].guides, [1])
+        XCTAssertEqual(rows[2].guides, [])
+    }
+
+    func testOrderRecentChildrenIgnoresLastActivityAtOnTiesAndMissingCreatedAt() {
+        let sameA = CliSession(key: "d1:claude:a", deviceId: "d1", nativeId: "a", cwd: "/w", lastActivityAt: 100, createdAt: 1000)
+        let sameB = CliSession(key: "d1:claude:b", deviceId: "d1", nativeId: "b", cwd: "/w", lastActivityAt: 9000, createdAt: 1000)
+        XCTAssertEqual(CliSessions.orderRecentChildren([sameB, sameA]).map(\.key), ["d1:claude:a", "d1:claude:b"])
+
+        let missingA = CliSession(key: "d1:claude:x1", deviceId: "d1", nativeId: "x1", cwd: "/w", lastActivityAt: 100, createdAt: nil)
+        let missingB = CliSession(key: "d1:claude:x2", deviceId: "d1", nativeId: "x2", cwd: "/w", lastActivityAt: 9000, createdAt: nil)
+        XCTAssertEqual(CliSessions.orderRecentChildren([missingB, missingA]).map(\.key), ["d1:claude:x1", "d1:claude:x2"])
+
+        let tiedA = CliSession(key: "d1:claude:t1", deviceId: "d1", nativeId: "t1", cwd: "/w", lastActivityAt: 100, createdAt: 200, sortOrder: 500)
+        let tiedB = CliSession(key: "d1:claude:t2", deviceId: "d1", nativeId: "t2", cwd: "/w", lastActivityAt: 9000, createdAt: 200, sortOrder: 500)
+        XCTAssertEqual(CliSessions.orderRecentChildren([tiedB, tiedA]).map(\.key), ["d1:claude:t1", "d1:claude:t2"])
+    }
+
+    func testNilOrderChildrenPreservesAttentionRankedChildPriority() {
+        // Attention mode (`orderChildren: nil`): earlier-created waiting child stays ahead of newer idle sibling.
+        let rows = CliSessionOutline.rows(
+            ranked: ["waitingOlder", "idleNewer", "lead"],
+            eligible: ["lead", "waitingOlder", "idleNewer"],
+            parent: { ["waitingOlder": "lead", "idleNewer": "lead"][$0] },
+            closed: { _ in false },
+            orderChildren: nil
+        )
+        XCTAssertEqual(rows.map(\.id), ["lead", "waitingOlder", "idleNewer"])
+    }
 }

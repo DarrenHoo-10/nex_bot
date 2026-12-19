@@ -82,6 +82,9 @@ struct CliAccountManagerSheet: View {
     var isCurrentDevice: Bool = false
     var model: CliAgentsModel? = nil
     var initialAuthAccountId: String? = nil
+    var embedded: Bool = false
+    var refreshToken: Int = 0
+    var onSubRouteChange: ((Bool) -> Void)? = nil
     var onAccountsChange: (([CliAccountView]) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -116,50 +119,95 @@ struct CliAccountManagerSheet: View {
     @State private var authInput = ""
     @State private var copied = false
 
+    private var isListRoute: Bool {
+        if case .list = route { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private var routedContent: some View {
+        switch route {
+        case .list:
+            listBody
+        case .form(let engine, let editing):
+            formBody(engine: engine, editing: editing)
+        case .auth(let account):
+            authBody(account: account)
+        }
+    }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                switch route {
-                case .list:
-                    listBody
-                case .form(let engine, let editing):
-                    formBody(engine: engine, editing: editing)
-                case .auth(let account):
-                    authBody(account: account)
-                }
-            }
-            .navigationTitle(navigationTitle)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    if case .list = route {
-                        Button("关闭") { cancelAndDismiss() }
-                    } else {
-                        Button("返回") {
-                            Task { await cancelActiveFlow() }
-                            flow = nil
-                            error = nil
-                            route = .list
+        Group {
+            if embedded {
+                VStack(spacing: 0) {
+                    if !isListRoute {
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await cancelActiveFlow() }
+                                flow = nil
+                                error = nil
+                                route = .list
+                            } label: {
+                                Label("返回账号列表", systemImage: "chevron.left")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .buttonStyle(.plain)
+                            Spacer()
+                            Text(navigationTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        Divider()
                     }
+                    routedContent
                 }
-                if case .list = route {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            Task { await refresh(probe: true) }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
+            } else {
+                NavigationStack {
+                    routedContent
+                        .navigationTitle(navigationTitle)
+                        #if os(iOS)
+                        .navigationBarTitleDisplayMode(.inline)
+                        #endif
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                if isListRoute {
+                                    Button("关闭") { cancelAndDismiss() }
+                                } else {
+                                    Button("返回") {
+                                        Task { await cancelActiveFlow() }
+                                        flow = nil
+                                        error = nil
+                                        route = .list
+                                    }
+                                }
+                            }
+                            if isListRoute {
+                                ToolbarItem(placement: .primaryAction) {
+                                    Button {
+                                        Task { await refresh(probe: true) }
+                                    } label: {
+                                        Image(systemName: "arrow.clockwise")
+                                    }
+                                    .disabled(probing)
+                                }
+                            }
                         }
-                        .disabled(probing)
-                    }
                 }
+                #if os(macOS)
+                .frame(minWidth: 500, minHeight: 460)
+                #endif
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 500, minHeight: 460)
-        #endif
+        .onChange(of: refreshToken) { _, newValue in
+            guard embedded, newValue > 0 else { return }
+            Task { await refresh(probe: true) }
+        }
+        .onChange(of: isListRoute) { _, inList in
+            onSubRouteChange?(!inList)
+        }
         .task {
             await refresh(probe: true)
             if let initialAuthAccountId, let found = accounts.first(where: { $0.id == initialAuthAccountId }) {
@@ -174,6 +222,9 @@ struct CliAccountManagerSheet: View {
         .onDisappear {
             pollTask?.cancel()
             pollTask = nil
+            if embedded {
+                Task { await cancelActiveFlow() }
+            }
         }
         .confirmationDialog(
             removeTarget.map { "移除「\($0.name)」？" } ?? "移除账号？",
@@ -697,6 +748,306 @@ struct AgentInspectorAccountRow: View {
             }
         } catch {
             switchError = error.localizedDescription
+        }
+    }
+}
+
+enum DeviceManageTab: String, CaseIterable, Hashable {
+    case harnesses
+    case accounts
+}
+
+struct DeviceManageTarget: Identifiable {
+    let device: ManagedDevice
+    let tab: DeviceManageTab
+    var id: String { "\(device.id):\(tab.rawValue)" }
+}
+
+private let cliHarnessOrder: [CliEngine] = [.codex, .claude, .agy, .zcode]
+
+struct DeviceManageSheet: View {
+    let client: CoreClient
+    let deviceId: String
+    let deviceName: String
+    var isCurrentDevice: Bool = false
+    let initialTab: DeviceManageTab
+
+    @Environment(\.dismiss) private var dismiss
+
+    private enum HarnessNotice: Equatable {
+        case latest
+        case upgraded(version: String?)
+        case error(message: String, output: String?)
+    }
+
+    @State private var tab: DeviceManageTab
+    @State private var harnesses: [CliHarnessStatus] = []
+    @State private var harnessLoaded = false
+    @State private var harnessLoading = false
+    @State private var harnessError: String?
+    @State private var upgrading: Set<CliEngine> = []
+    @State private var notices: [CliEngine: HarnessNotice] = [:]
+    @State private var expandedLogs: Set<CliEngine> = []
+    @State private var accountInSub = false
+    @State private var accountRefreshToken = 0
+
+    init(
+        client: CoreClient,
+        deviceId: String,
+        deviceName: String,
+        isCurrentDevice: Bool = false,
+        initialTab: DeviceManageTab
+    ) {
+        self.client = client
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.isCurrentDevice = isCurrentDevice
+        self.initialTab = initialTab
+        _tab = State(initialValue: initialTab)
+    }
+
+    private var anyUpgrading: Bool { !upgrading.isEmpty }
+    private var upgradingWithRunning: Bool {
+        harnesses.contains { upgrading.contains($0.engine) && $0.running > 0 }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if !accountInSub {
+                    Picker("", selection: $tab) {
+                        Text("Harness 管理").tag(DeviceManageTab.harnesses)
+                        Text("账号管理").tag(DeviceManageTab.accounts)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    Divider()
+                }
+                if tab == .harnesses {
+                    harnessList
+                } else {
+                    CliAccountManagerSheet(
+                        client: client,
+                        deviceId: deviceId,
+                        deviceName: deviceName,
+                        isCurrentDevice: isCurrentDevice,
+                        embedded: true,
+                        refreshToken: accountRefreshToken,
+                        onSubRouteChange: { accountInSub = $0 }
+                    )
+                }
+            }
+            .navigationTitle(isCurrentDevice ? "\(deviceName)（本机）" : deviceName)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                        .disabled(anyUpgrading)
+                }
+                if !accountInSub {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            if tab == .harnesses {
+                                Task { await loadHarnesses(refresh: true) }
+                            } else {
+                                accountRefreshToken += 1
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .disabled(tab == .harnesses && (harnessLoading || anyUpgrading))
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 480)
+        #endif
+        .interactiveDismissDisabled(anyUpgrading)
+        .task {
+            if tab == .harnesses && !harnessLoaded {
+                await loadHarnesses(refresh: false)
+            }
+        }
+        .onChange(of: tab) { _, next in
+            if next != .accounts { accountInSub = false }
+            if next == .harnesses && !harnessLoaded && !harnessLoading {
+                Task { await loadHarnesses(refresh: false) }
+            }
+        }
+    }
+
+    private var harnessList: some View {
+        List {
+            if let harnessError {
+                Text(harnessError)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.danger)
+            }
+            if upgradingWithRunning {
+                Text("升级过程中不会中断正在运行的会话，新版本将在下次启动会话时生效。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.approval)
+            }
+            if !harnessLoaded && harnessLoading && harnessError == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在检测版本…")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            ForEach(harnesses) { item in
+                harnessRow(item)
+            }
+        }
+    }
+
+    private func harnessRow(_ item: CliHarnessStatus) -> some View {
+        let isUpgrading = upgrading.contains(item.engine)
+        let notice = notices[item.engine]
+        let logExpanded = expandedLogs.contains(item.engine)
+        let versionText: String = {
+            if !item.installed { return "未安装" }
+            guard let v = item.version, !v.isEmpty else { return "已安装" }
+            return v.lowercased().hasPrefix("v") ? v : "v\(v)"
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(cliAccountEngineLabel(item.engine))
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(item.installed ? Theme.foreground : Theme.muted)
+                        if item.running > 0 {
+                            Text("\(item.running) 运行中")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Theme.success)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.successSoft, in: Capsule())
+                        }
+                    }
+                    Text(versionText)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(Theme.muted)
+                }
+                Spacer()
+                if !item.installed {
+                    Text("未安装")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                } else if !item.canUpgrade {
+                    Text("手动更新")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                } else if isUpgrading {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("升级中…")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                    }
+                } else if case .latest = notice {
+                    Label("已是最新", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.success)
+                } else if case .upgraded(let v) = notice {
+                    let label = v.flatMap { $0.isEmpty ? nil : ($0.lowercased().hasPrefix("v") ? $0 : "v\($0)") }
+                    Label(label.map { "已升级至 \($0)" } ?? "已升级", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.success)
+                } else {
+                    let isRetry: Bool = if case .error = notice { true } else { false }
+                    Button(isRetry ? "重试" : "升级") {
+                        Task { await performUpgrade(item.engine) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            if case .error(let message, let output) = notice {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(Theme.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let output, !output.isEmpty {
+                            Button(logExpanded ? "收起日志" : "查看日志") {
+                                if logExpanded { expandedLogs.remove(item.engine) }
+                                else { expandedLogs.insert(item.engine) }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.danger)
+                        }
+                    }
+                    if logExpanded, let output, !output.isEmpty {
+                        Text(output)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Theme.foreground)
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                }
+                .padding(8)
+                .background(Theme.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func loadHarnesses(refresh: Bool) async {
+        harnessLoading = true
+        harnessError = nil
+        defer { harnessLoading = false }
+        do {
+            let list = try await client.cliHarnessStatus(deviceId: deviceId, refresh: refresh)
+            let byEngine = Dictionary(uniqueKeysWithValues: list.map { ($0.engine, $0) })
+            harnesses = cliHarnessOrder.compactMap { byEngine[$0] }
+            harnessLoaded = true
+            if refresh { notices = [:] }
+        } catch let err as CoreError {
+            harnessError = err.message
+        } catch {
+            harnessError = error.localizedDescription
+        }
+    }
+
+    private func performUpgrade(_ engine: CliEngine) async {
+        guard !upgrading.contains(engine) else { return }
+        upgrading.insert(engine)
+        notices.removeValue(forKey: engine)
+        defer { upgrading.remove(engine) }
+        do {
+            let res = try await client.cliUpgradeHarness(deviceId: deviceId, engine: engine)
+            if res.ok {
+                harnesses = harnesses.map { item in
+                    guard item.engine == engine else { return item }
+                    return CliHarnessStatus(
+                        engine: item.engine,
+                        installed: true,
+                        version: res.version ?? item.version,
+                        canUpgrade: item.canUpgrade,
+                        running: item.running
+                    )
+                }
+                notices[engine] = res.upgraded ? .upgraded(version: res.version) : .latest
+            } else {
+                notices[engine] = .error(message: res.error ?? "升级失败", output: res.output)
+            }
+        } catch let err as CoreError {
+            notices[engine] = .error(message: err.message, output: nil)
+        } catch {
+            notices[engine] = .error(message: error.localizedDescription, output: nil)
         }
     }
 }

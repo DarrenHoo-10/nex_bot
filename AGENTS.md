@@ -14,6 +14,20 @@ except for the commit, push, and release rules below.
 - 构建、打包和手动测试只在用户明确要求的发布准备阶段执行，该阶段无需另行审批。
   此规则也适用于在 Mac 上直接执行或通过 SSH 执行的命令。严禁在日常开发或提交推送时自行发起 Mac 构建或测试。
 
+## Local process docs and interactive prototypes
+
+All interactive prototypes, visual/icon drafts, temporary plans, research notes,
+and other working/process documents belong under `docs/local/` (gitignored) and
+must **never** be committed to the repository:
+
+- `docs/local/prototypes/` — 交互稿与 HTML 原型（如 `*-prototype.html`）
+- `docs/local/design/` — 视觉探索、图标草稿、对比图等设计过程产物
+- `docs/local/notes/` — 临时方案、调研笔记、排查记录等过程文档
+
+所有交互稿与过程文档统一放到 `docs/local/` 对应分类子目录下，由 `.gitignore`
+忽略，严禁提交到仓库，也不要再往 `docs/design/`、`docs/plans/` 或仓库根目录新增
+过程文档。只有发版验收记录（`docs/verification/`）等需长期留存的正式文档才入库。
+
 ## Production deploys and releases
 
 Deploy production (Core, web UI) and build published client packages only from

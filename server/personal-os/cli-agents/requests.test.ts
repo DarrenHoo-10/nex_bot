@@ -255,6 +255,31 @@ describe("answering", () => {
     expect(ops[2].args).toEqual(ops[1].args);
   });
 
+  it("queues skipped async Codex guidance only after a definite pre-write layout refusal", async () => {
+    const { f, device } = await ready();
+    device.sessions([wire("async", { engine: "codex", state: "running" })]);
+    device.send({ ...question("async-q"), ref: "codex:async", tool: "request_user_input_async" });
+    await until(() => f.app.cliHub.requests().length === 1);
+    device.onOp = ({ op }) => {
+      if (op === "steer") return { ok: false, error: { code: "read_only", message: "未识别到 Codex 空输入框" } };
+      if (op === "send") return { ok: true, result: { started: false, turn: 0, nativeQueued: true, delivery: "unconfirmed" } };
+      return { ok: true, result: { outcome: "ok" } };
+    };
+    const response = await f.call("cli-agents/answer", { id: "async-q", decision: "skip" });
+    expect(response.status).toBe(200);
+    expect(device.ops("send").map(m => m.args)).toEqual([device.ops("steer")[0].args]);
+  });
+
+  it("does not reopen a Codex approval that expired on the terminal during submission", async () => {
+    const { f, device } = await ready();
+    device.sessions([wire("closed", { engine: "codex", state: "waiting" })]);
+    device.send({ ...permission("stale"), ref: "codex:closed", tool: "shell" });
+    await until(() => f.app.cliHub.requests().length === 1);
+    device.onOp = () => ({ ok: false, error: { code: "not_found", message: "request is closed" } });
+    expect((await f.call("cli-agents/answer", { id: "stale", decision: "allow" })).status).toBe(404);
+    expect(f.app.cliHub.requests()).toHaveLength(0);
+  });
+
   it("uses the terminal fallback even for a Claude permission with a hook-like tool name", async () => {
     const { f, device } = await ready();
     device.send(permission("screen"));

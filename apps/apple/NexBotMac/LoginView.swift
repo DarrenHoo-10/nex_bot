@@ -14,11 +14,19 @@ struct LoginView: View {
 
     private var currentMode: LoginMode { LoginMode.current(mode, model.loginMethods) }
 
+    private var privacyURL: URL { CoreOrigin.privacyPolicyURL(for: model.origin) }
+
     var body: some View {
         ZStack {
             WorkspaceSurface(kind: .login)
             ScrollView {
-                loginCard.frame(maxWidth: .infinity).padding(.vertical, 30)
+                VStack(spacing: 12) {
+                    loginCard
+                    Link("隐私政策", destination: privacyURL)
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.muted)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 30)
             }
             .defaultScrollAnchor(.center)
         }
@@ -34,9 +42,7 @@ struct LoginView: View {
             BrandMark(size: 56)
             Text("登录 NexBot").font(Theme.font(26, weight: .semibold)).padding(.top, 26)
 
-            if model.phase == .resuming {
-                resuming
-            } else if let choice = model.accountChoice {
+            if let choice = model.accountChoice {
                 AccountChoiceView(model: model, choice: choice)
                     .padding(.top, 20)
                     .onAppear { password = ""; code = ""; focus = nil }
@@ -51,7 +57,7 @@ struct LoginView: View {
                     .textSelection(.enabled).padding(.top, 14)
                     .accessibilityIdentifier("login-error")
             }
-            if model.phase != .resuming, model.hasSavedLogin, model.accountChoice == nil {
+            if model.hasSavedLogin, model.accountChoice == nil {
                 Button("使用已保存的登录重新连接") { Task { await model.retryResume() } }
                     .buttonStyle(.link).font(Theme.font(12)).padding(.top, 10)
                     .disabled(model.isLoggingIn || model.isSendingCode)
@@ -60,18 +66,6 @@ struct LoginView: View {
         .padding(36)
         .frame(width: 420)
         .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
-    }
-
-    private var resuming: some View {
-        VStack(spacing: 14) {
-            ProgressView().controlSize(.regular)
-            Text("正在恢复登录…").font(Theme.font(13)).foregroundStyle(Theme.muted)
-            Button("改用其他账号登录") { Task { await model.switchAccount() } }
-                .buttonStyle(.link).font(Theme.font(12))
-        }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .contain)
-        .padding(.top, 26).padding(.bottom, 6)
     }
 
     private func field<C: View>(_ label: String, active: Bool, @ViewBuilder _ content: () -> C) -> some View {

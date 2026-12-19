@@ -257,10 +257,11 @@ struct AccountChoiceView: View {
             do { try await model.completeAccountChoice(decision) }
             catch {
                 let failure = CoreError.wrap(error)
-                switch failure.status {
-                case 400, 401: self.error = step == .link ? "邮箱或密码不正确，请重新输入" : failure.message
-                case 409: self.error = "该登录方式已绑定其他账号，两个账号的数据不会合并。"
-                default: self.error = failure.message
+                if case .link = decision, failure.status == 400 {
+                    let text = failure.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.error = (!text.isEmpty && text != CoreError.statusText(400)) ? text : "原邮箱或密码不正确，请重新输入"
+                } else {
+                    self.error = failure.message
                 }
             }
         }

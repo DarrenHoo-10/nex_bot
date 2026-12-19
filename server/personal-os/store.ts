@@ -9,7 +9,8 @@ import type { AttachmentObjects } from './attachment-objects.ts';
 import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
 import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
-import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, parseAppearance } from "../../shared/personal-appearance.ts";
+import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, defaultUserAppearance, parseAppearance, parseUserAppearance, storedUserAppearance, type UserAvatarPreference } from "../../shared/personal-appearance.ts";
+import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
@@ -25,7 +26,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobArchiveSchema, jobSchema } from "./job-schema.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
@@ -33,6 +34,7 @@ import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
+import { isPrivateHostname } from "./net-guard.ts";
 
 export type Row = Record<string, string | number | null>;
 export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
@@ -45,8 +47,14 @@ export const id = () => randomUUID();
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 export const now = () => Date.now();
 /** A provider's base URL: HTTPS, or HTTP on this machine for local models; no credentials, query or fragment. */
-export function connectionEndpoint(value: unknown) {
+export function connectionEndpoint(value: unknown, options?: { allowPrivate?: boolean }) {
+  const allowPrivate = options?.allowPrivate !== false;
   const endpoint = new URL(text(value, 2048));
+  if (!allowPrivate) {
+    if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.protocol !== "https:") throw new Error("API 地址须为公网 HTTPS 地址");
+    if (isPrivateHostname(endpoint.hostname)) throw new Error("不允许访问本机或私有网络地址");
+    return endpoint.toString().replace(/\/+$/, "");
+  }
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || (endpoint.protocol !== "https:" && !(endpoint.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)))) throw new Error("API 地址须为 HTTPS；本地模型可使用 HTTP localhost");
   return endpoint.toString().replace(/\/+$/, "");
 }
@@ -90,6 +98,10 @@ CREATE TABLE a2a_messages(id TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE REFE
 
 export class CoreStore {
   attachmentObjects?: AttachmentObjects;
+  /** False only for non-admin hosted tenant workspaces (never inherits server-level paid decision keys). */
+  isAdmin = true;
+  /** True only for non-admin production hosted tenant workspaces (blocks outbound private/loopback endpoints). */
+  restrictPrivateNetwork = false;
   readonly attachmentJobs = new Map<string, Promise<void>>();
   private transactionDepth = 0;
   readonly db: DatabaseSync;
@@ -157,7 +169,7 @@ export class CoreStore {
       });
     }
     // Preserve the policy sets and checksums used by historical migrations (tools added later stay out of them).
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "cli.review" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "user.avatar" && action !== "cli.review" && action !== "cli.approve" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -1068,6 +1080,14 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(jobArchiveSchema);
       this.insert("schema_migrations", { version: 107, checksum: hash(jobArchiveSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=108")) this.transaction(() => {
+      this.db.exec(cliNextStepSchema);
+      this.insert("schema_migrations", { version: 108, checksum: hash(cliNextStepSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=109")) this.transaction(() => {
+      this.db.exec(cliNextStepUsageSchema);
+      this.insert("schema_migrations", { version: 109, checksum: hash(cliNextStepUsageSchema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -1165,7 +1185,7 @@ CREATE TABLE personal_connector_deliveries (
   }
   /** The legacy single-connection form: provider, endpoint, key, default model and its limits, for the default provider. */
   saveConfig(value: Record<string, unknown>) {
-    const endpoint = connectionEndpoint(value.endpoint), provider = connectionProvider(value.provider);
+    const endpoint = connectionEndpoint(value.endpoint, { allowPrivate: !this.restrictPrivateNetwork }), provider = connectionProvider(value.provider);
     const model = text(value.model, 200);
     const scope = modelLimitScope({ provider, endpoint, model });
     const previous = this.modelLimitSettings(scope).manual;
@@ -1192,7 +1212,7 @@ CREATE TABLE personal_connector_deliveries (
     const enabled = value.enabled !== false;
     if (existing?.is_default && !enabled) throw new Error("默认供应商不能停用，请先把其他供应商设为默认");
     return this.transaction(() => {
-      const connectionId = this.writeConnection(existing, { name, provider: connectionProvider(value.provider), endpoint: connectionEndpoint(value.endpoint), apiKey: value.apiKey, defaultModel: value.defaultModel, enabled });
+      const connectionId = this.writeConnection(existing, { name, provider: connectionProvider(value.provider), endpoint: connectionEndpoint(value.endpoint, { allowPrivate: !this.restrictPrivateNetwork }), apiKey: value.apiKey, defaultModel: value.defaultModel, enabled });
       this.audit(existing ? "model.connection.update" : "model.connection.create", "connection", connectionId, { provider: value.provider, enabled });
       return connectionId;
     });
@@ -1397,8 +1417,47 @@ CREATE TABLE personal_connector_deliveries (
     const selection=this.resolveInputModel(String(task.bot_id),JSON.parse(String(saved.selection_json)));
     return {...this.modelConfig(String(task.bot_id),{connectionId:selection.connectionId,model:selection.model}),reasoning:selection.reasoning};
   }
+  userAvatar(): UserAvatarPreference {
+    const row = this.get("SELECT version,value_json FROM user_preferences WHERE key='user.avatar'");
+    if (row) {
+      const value = JSON.parse(String(row.value_json));
+      return { appearance: storedUserAppearance(value.appearance), animated: true, version: Number(row.version) };
+    }
+    const coreId = this.get("SELECT core_id FROM workspaces WHERE id=?", this.workspace)!.core_id;
+    return { appearance: defaultUserAppearance(String(coreId)), animated: true, version: 0 };
+  }
+  updateUserAvatar(data: Record<string, unknown>, byBotId?: string): UserAvatarPreference {
+    const appearance = parseUserAppearance(data.appearance);
+    // Older clients sent a motion preference. Playback now follows system accessibility.
+    if (data.animated !== undefined && typeof data.animated !== "boolean") throw new Error("头像动效设置无效");
+    return this.transaction(() => {
+      const current = this.userAvatar();
+      if (current.version !== data.version) throw new Error("头像已在其他设备更改，请重新打开后再试");
+      if (appearance.kind === "custom") {
+        const file = this.customAvatar(appearance.id);
+        if (!file) throw new Error("自定义头像不存在或已过期，请重新上传");
+        const { bytes, mime } = file;
+        const size = mime === "image/gif" && bytes.length >= 26 && bytes.includes(0x2c, 13) && bytes.at(-1) === 0x3b
+          ? { width: bytes.readUInt16LE(6), height: bytes.readUInt16LE(8) }
+          : imageDimensions(bytes, mime);
+        if (!size?.width || !size.height) throw new Error("头像图片无效，请重新选择");
+        if (size.width * size.height > 40_000_000) throw new Error("图片分辨率过高，请缩小后再试");
+      }
+      this.run(`INSERT INTO user_preferences(key,value_json,updated_at) VALUES('user.avatar',?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,version=version+1,updated_at=excluded.updated_at`,
+        JSON.stringify({ appearance }), now());
+      if (current.appearance.kind === "custom" && current.appearance.id !== appearance.id) {
+        this.deleteUnusedCustomAvatar(current.appearance.id);
+      }
+      const version = current.version + 1;
+      this.audit("user.avatar.update", "user", this.owner, { kind: appearance.kind, version, byBotId });
+      return { appearance, animated: true, version };
+    });
+  }
   referencedCustomAvatarIds(): Set<string> {
     const ids = new Set<string>();
+    const { appearance } = this.userAvatar();
+    if (appearance.kind === "custom") ids.add(appearance.id);
     for (const row of this.all("SELECT appearance_json FROM bot_appearance")) {
       try {
         const parsed = parseAppearance(JSON.parse(String(row.appearance_json)));

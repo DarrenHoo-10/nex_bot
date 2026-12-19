@@ -77,8 +77,10 @@ struct AttachmentCards: View {
     @State private var failedMedia: Set<String> = []
 
     var body: some View {
+        let photos = links.filter { $0.isImage && !failedMedia.contains($0.id) }
+        let nonPhotos = links.filter { !$0.isImage || failedMedia.contains($0.id) }
         VStack(alignment: trailing ? .trailing : .leading, spacing: 6) {
-            ForEach(links) { link in
+            ForEach(nonPhotos) { link in
                 if failedMedia.contains(link.id) { card(link) }
                 else if link.isVideo {
                     VideoThumbnail(link: link, workspace: workspace, onOpen: { url, contentType in
@@ -88,18 +90,30 @@ struct AttachmentCards: View {
                     }, onSave: { url, contentType in
                         Task { await saveVideo(url: url, name: link.name, contentType: contentType) }
                     }, onFailure: { failedMedia.insert(link.id) })
-                } else if link.isImage {
-                    ImageThumbnail(link: link, workspace: workspace, onOpen: { image, data in
-                        if let onOpenImage {
-                            onOpenImage(messageID, link, image, data)
-                        } else {
-                            openLocalGallery(clickedLink: link, clickedImage: image, clickedData: data)
-                        }
-                    }, onCopy: { image, data in
-                        Task { await copyLink(link, fallbackImage: image, fallbackData: data) }
-                    }, onSave: { Task { await save(link) } }, onFailure: { failedMedia.insert(link.id) })
                 }
                 else { card(link) }
+            }
+            if !photos.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(photos) { link in
+                            ImageThumbnail(link: link, workspace: workspace, onOpen: { image, data in
+                                if let onOpenImage {
+                                    onOpenImage(messageID, link, image, data)
+                                } else {
+                                    openLocalGallery(clickedLink: link, clickedImage: image, clickedData: data)
+                                }
+                            }, onCopy: { image, data in
+                                Task { await copyLink(link, fallbackImage: image, fallbackData: data) }
+                            }, onSave: { Task { await save(link) } }, onFailure: { failedMedia.insert(link.id) })
+                            .frame(width: 60, height: 60)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .fixedSize(horizontal: photos.count <= 3, vertical: false)
             }
             if let errorText { Text(errorText).font(.caption).foregroundStyle(Theme.danger) }
         }

@@ -70,7 +70,10 @@ extension WorkspaceStore {
         let b = try currentBot(botID)
         try await act { try await client.updateAppearance(id: botID, appearance: choice, version: b.appearanceVersion) }
     }
-    /// Uploads a custom assistant avatar image (up to 10 MiB) and caches its bytes locally.
+    public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
+        try await act { try await client.updateUserAvatar(avatar) }
+    }
+    /// Uploads a custom avatar image (up to 10 MiB) and caches its bytes locally.
     public func uploadBotAvatar(data: Data) async throws -> String {
         let id = try await act(refresh: false) { try await client.uploadBotAvatar(data: data) }
         storeBotAvatar(id, data: data)
@@ -690,6 +693,39 @@ extension WorkspaceStore {
         let settings = try await act(refresh: false) { try await client.saveCliTranslationSettings(selection, version: version) }
         cliTranslationState = settings
         return settings
+    }
+
+    public func cliNextStepSettings() async throws -> CliNextStepSettings {
+        cliNextStepReadGeneration &+= 1
+        let readGen = cliNextStepReadGeneration
+        let writeGen = cliNextStepWriteGeneration
+        let hadInFlightSave = cliNextStepInFlightSaves > 0
+        let settings = try await act(refresh: false) { try await client.cliNextStepSettings() }
+        if !Task.isCancelled &&
+            !hadInFlightSave &&
+            cliNextStepInFlightSaves == 0 &&
+            cliNextStepWriteGeneration == writeGen &&
+            cliNextStepReadGeneration == readGen {
+            cliNextStepState = settings
+            return settings
+        }
+        return cliNextStepState ?? settings
+    }
+
+    public func saveCliNextStepSettings(enabled: Bool) async throws -> CliNextStepSettings {
+        cliNextStepWriteGeneration &+= 1
+        cliNextStepReadGeneration &+= 1
+        let writeGen = cliNextStepWriteGeneration
+        cliNextStepInFlightSaves += 1
+        defer { cliNextStepInFlightSaves = max(0, cliNextStepInFlightSaves - 1) }
+        let settings = try await act(refresh: false) { try await client.saveCliNextStepSettings(enabled: enabled) }
+        if cliNextStepWriteGeneration == writeGen {
+            cliNextStepState = settings
+            cliNextStepWriteGeneration &+= 1
+            cliNextStepReadGeneration &+= 1
+            return settings
+        }
+        return cliNextStepState ?? settings
     }
 
     /// Saves which models a provider offers (`nil` = every model). `version` is the one the edit started from.

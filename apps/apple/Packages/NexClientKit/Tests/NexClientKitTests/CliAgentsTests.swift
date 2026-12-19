@@ -1,4 +1,5 @@
 import XCTest
+import Observation
 @testable import NexClientKit
 
 // Models, frames, helpers and the HTTP client of Agent mode.
@@ -133,15 +134,34 @@ final class CliAgentsTests: XCTestCase {
             ]
         ])
         XCTAssertEqual(page.translationVerdicts["a1"], CliTranslationVerdict(verdict: "chinese", offerManual: false, decidedBy: "jev"))
+        XCTAssertFalse(page.translationAuto)
+        let autoPage: CliItemsPage = try decode(CliItemsPage.self, [
+            "items": [],
+            "more": false,
+            "translationEnabled": true,
+            "translationAuto": true,
+        ])
+        XCTAssertTrue(autoPage.translationAuto)
+        let passiveSettings: CliTranslationSettings = try decode(CliTranslationSettings.self, [
+            "available": true,
+            "version": 1,
+        ])
+        XCTAssertFalse(passiveSettings.auto)
+        let autoSettings: CliTranslationSettings = try decode(CliTranslationSettings.self, [
+            "available": true,
+            "version": 1,
+            "auto": true,
+        ])
+        XCTAssertTrue(autoSettings.auto)
     }
 
     @MainActor
     func testTranslationRevisionChangesWithoutTogglingTheService() async throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "translation-\(UUID().uuidString)"))
         let model = CliAgentsModel(client: { fatalError("unexpected request") }, defaults: defaults)
-        model.applyTranslationEnabled(true, version: 1)
-        model.applyTranslationEnabled(true, version: 2)
-        model.applyTranslationEnabled(false, version: 1)
+        model.applyTranslationEnabled(true, auto: false, version: 1)
+        model.applyTranslationEnabled(true, auto: true, version: 2)
+        model.applyTranslationEnabled(false, auto: false, version: 1)
         XCTAssertEqual(model.translationVersion, 2)
         model.stop()
         XCTAssertEqual(model.translationVersion, 0)
@@ -648,6 +668,117 @@ final class CliAgentsTests: XCTestCase {
         codexApp.sendVia = "inbox"
         XCTAssertEqual(CliSessions.composerMode(codexApp), .send(running: false))
         XCTAssertFalse(CliSessions.canAttach(codexApp))
+        XCTAssertFalse(CliSessions.canAttach(cliSession(terminal: "")))
+        XCTAssertEqual(CliSessions.composerMode(cliSession(terminal: "")), .blocked(hint: "在电脑上运行"))
+    }
+
+    func testSendStrategyAndDirectDeliveryContract() async throws {
+        // Deliverable managed / channel sessions use workbench send or queue.
+        let managed = cliSession(state: .idle)
+        XCTAssertEqual(CliSessions.sendStrategy(for: managed, queued: false, compactBlocks: false), .workbenchSend)
+        XCTAssertEqual(CliSessions.sendStrategy(for: managed, queued: true, compactBlocks: false), .workbenchQueue)
+        XCTAssertEqual(CliSessions.sendStrategy(for: managed, queued: false, compactBlocks: true), .workbenchQueue)
+
+        for (engine, via, liveIn) in [
+            (CliEngine.claude, "inbox", CliLiveIn.desktop),
+            (CliEngine.codex, "inbox", CliLiveIn.desktop),
+            (CliEngine.codex, "daemon", CliLiveIn.terminal),
+            (CliEngine.agy, "acp", CliLiveIn.background),
+            (CliEngine.zcode, "host", CliLiveIn.background),
+        ] {
+            var routed = cliSession(state: .running, liveIn: liveIn, terminal: nil, engine: engine)
+            routed.sendVia = via
+            XCTAssertEqual(CliSessions.sendStrategy(for: routed, queued: false, compactBlocks: false), .workbenchSend)
+            XCTAssertEqual(CliSessions.sendStrategy(for: routed, queued: true, compactBlocks: false), .workbenchQueue)
+        }
+
+        // Stopped sessions auto-continue before sending, so they stay on the workbench path.
+        XCTAssertEqual(CliSessions.sendStrategy(for: cliSession(state: .stopped, terminal: nil), queued: false, compactBlocks: false), .workbenchSend)
+        var stoppedUnknown = cliSession(state: .stopped, terminal: nil); stoppedUnknown.writerUnknown = true
+        XCTAssertEqual(CliSessions.sendStrategy(for: stoppedUnknown, queued: false, compactBlocks: false), .workbenchSend)
+
+        // Blocked non-stopped sessions (offline, external desktop/terminal without channel, empty terminal, launch placeholder)
+        // must send directly without outbox contract even if compactBlocks/queued are set.
+        let blockedCases: [CliSession] = [
+            cliSession(state: .idle, online: false),
+            cliSession(state: .running, online: false),
+            cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .claude),
+            cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .codex),
+            cliSession(state: .running, liveIn: .desktop, terminal: nil, engine: .zcode),
+            cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .agy),
+            cliSession(state: .idle, liveIn: .terminal, terminal: nil, engine: .codex),
+            cliSession(state: .idle, liveIn: .nexbot, terminal: ""),
+            CliLaunches.row(CliLaunches.make(CliLaunchRequest(deviceId: "d1", engine: .codex, cwd: "/work"), now: 1)),
+        ]
+        for blocked in blockedCases {
+            XCTAssertEqual(CliSessions.sendStrategy(for: blocked, queued: false, compactBlocks: false), .direct, blocked.key)
+            XCTAssertEqual(CliSessions.sendStrategy(for: blocked, queued: true, compactBlocks: true), .direct, blocked.key)
+        }
+
+        // Direct cliSend omits delivery/clientMessageId/requestId so Core runs hub.send directly and surfaces rejections.
+        let core = StubCore()
+        var attempt = 0
+        core.handle { req in
+            guard req.method == "POST", req.path == "/api/cli-agents/send" else {
+                return .json(["error": "unhandled"], status: 404)
+            }
+            attempt += 1
+            switch attempt {
+            case 1:
+                return .json(["turn": 1, "started": true])
+            case 2:
+                return .json(["error": "会话正在电脑其他窗口打开，关闭后可继续", "code": "not_in_terminal"], status: 409)
+            default:
+                return .json(["messageId": "m-fail", "status": "failed", "queued": true])
+            }
+        }
+        let client = core.client(token: "tok")
+
+        let ok = try await client.cliSend(key: "d1:codex:s1", text: "直投消息")
+        XCTAssertTrue(ok.dispatched)
+        let firstBody = try XCTUnwrap(core.recorded("/api/cli-agents/send").first?.json)
+        XCTAssertEqual(firstBody["key"] as? String, "d1:codex:s1")
+        XCTAssertEqual(firstBody["text"] as? String, "直投消息")
+        XCTAssertNil(firstBody["delivery"])
+        XCTAssertNil(firstBody["clientMessageId"])
+        XCTAssertNil(firstBody["requestId"])
+
+        do {
+            _ = try await client.cliSend(key: "d1:codex:s1", text: "失败保留")
+            XCTFail("expected direct send rejection")
+        } catch {
+            let err = CoreError.wrap(error)
+            XCTAssertEqual(err.code, "not_in_terminal")
+            XCTAssertEqual(err.status, 409)
+            XCTAssertEqual(CliErrorText.text(for: err), "会话正在电脑其他窗口打开，关闭后可继续")
+        }
+
+        let wb = try await client.cliSend(key: "d1:claude:s1", text: "工作台发送", clientMessageId: "c1", requestId: "r1")
+        XCTAssertFalse(wb.dispatched)
+        XCTAssertFalse(wb.enqueued)
+        XCTAssertEqual(wb.messageId, "m-fail")
+        let thirdBody = try XCTUnwrap(core.recorded("/api/cli-agents/send").last?.json)
+        XCTAssertEqual(thirdBody["delivery"] as? String, "send")
+        XCTAssertEqual(thirdBody["clientMessageId"] as? String, "c1")
+        XCTAssertEqual(thirdBody["requestId"] as? String, "r1")
+    }
+
+    func testLostSendAcknowledgementReadsReceiptWithoutRepeatingThePost() async throws {
+        let core = StubCore()
+        core.handle { req in
+            if req.method == "POST", req.path == "/api/cli-agents/send" {
+                return .json(["error": "timeout"], status: 408)
+            }
+            if req.method == "GET", req.path == "/api/cli-agents/send-receipt" {
+                return .json(["messageId": "m1", "status": "confirmed"])
+            }
+            return .json(["error": "unhandled"], status: 404)
+        }
+        let client = core.client(token: "tok")
+        let receipt = try await client.cliSend(key: "d1:claude:s1", text: "hello", clientMessageId: "c1", requestId: "r1")
+        XCTAssertEqual(receipt.messageId, "m1")
+        XCTAssertTrue(receipt.dispatched)
+        XCTAssertEqual(core.recorded("/api/cli-agents/send").count, 1)
     }
 
     func testDeviceBlockerAndRecentFolders() {
@@ -790,6 +921,16 @@ final class CliAgentsTests: XCTestCase {
     }
 
     // MARK: Requests
+
+    func testCodexAsyncQuestionDoesNotCoverBlockingApproval() {
+        let key = "d1:codex:s1"
+        var store = CliRequestStore()
+        var question = cliRequest("async", key: key)
+        question.kind = .question
+        question.tool = "request_user_input_async"
+        store.setPending(key, [question, cliRequest("approval", key: key)])
+        XCTAssertEqual(store.shown(key, now: 0).map(\.id), ["approval", "async"])
+    }
 
     func testRequestStoreLifecycle() {
         var store = CliRequestStore()
@@ -1104,6 +1245,34 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/cli-agents/sessions/delete").first?.json["key"] as? String, "d1:codex:act")
     }
 
+    @MainActor
+    func testDeletingLeadClearsConfirmedWorkerSelectionAndDraftsOnly() async throws {
+        let suite = "cli-cascade-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let lead = "d1:claude:lead", worker = "d1:claude:worker", other = "d1:claude:other"
+        let core = StubCore()
+        core.handle { request in
+            switch request.path {
+            case "/api/cli-agents/sessions/delete":
+                return .json(["deletedKeys": [worker, lead]])
+            case "/api/cli-agents":
+                return .json(["devices": [], "sessions": [cliSessionJSON(other)], "requests": [],
+                              "workbench": [], "teams": [], "deletedKeys": [lead, worker]])
+            default: return .json(["error": "unhandled"], status: 404)
+            }
+        }
+        let model = CliAgentsModel(client: { core.client() }, defaults: defaults)
+        var discarded: [String] = []
+        model.onSessionDeleted = { discarded.append($0) }
+        model.select(worker)
+        try await model.deleteWorkbenchSession(cliSession(lead))
+        XCTAssertNil(model.selectedKey)
+        XCTAssertEqual(discarded.sorted(), [lead, worker].sorted())
+        XCTAssertEqual(model.sessions.map(\.key), [other])
+        XCTAssertEqual(core.recorded("/api/cli-agents/sessions/delete").count, 1)
+    }
+
     func testParseSentAnnotations() {
         let plain = CliTranscript.parseSentAnnotations("普通消息")
         XCTAssertEqual(plain.text, "普通消息")
@@ -1178,5 +1347,103 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(stateSummary.paused, true)
 
         XCTAssertEqual(CliTeamBriefing.stripFraming("[来自协作 Team，不是用户本人]\n正文内容"), "正文内容")
+    }
+
+    func testCliLaunchEchoEquatableAndTeamStatsStripping() {
+        let img = CliImageUpload(name: "a.png", data: Data([1, 2, 3]))
+        let echoA = CliLaunchEcho(text: "hi", localImages: [img], nativeQueued: false)
+        let echoB = CliLaunchEcho(text: "hi", localImages: [img], nativeQueued: true)
+        XCTAssertEqual(echoA, CliLaunchEcho(text: "hi", localImages: [img], nativeQueued: false))
+        XCTAssertNotEqual(echoA, echoB)
+
+        let worker1 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: "d1:codex:w1",
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 100, window: 1000), createdAt: 100, updatedAt: 200,
+            stats: CliTeamWorkerStats(elapsedMs: 1000, tokens: 500, changes: nil, gitUnavailable: nil)
+        )
+        let worker2 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: "d1:codex:w1",
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 900, window: 1000), createdAt: 100, updatedAt: 5000,
+            stats: CliTeamWorkerStats(elapsedMs: 9900, tokens: 4500, changes: nil, gitUnavailable: nil)
+        )
+        let run1 = CliTeamRunView(id: "r1", leadKey: "d1:claude:lead", status: .active, limitHit: "已满", heldCount: 1, workers: [worker1], createdAt: 100, updatedAt: 200)
+        let run2 = CliTeamRunView(id: "r1", leadKey: "d1:claude:lead", status: .active, limitHit: "已满", heldCount: 1, workers: [worker2], createdAt: 100, updatedAt: 5000)
+        XCTAssertEqual(run1.strippingLiveStats(), run2.strippingLiveStats())
+        XCTAssertEqual(run1.strippingLiveStats().limitHit, "已满")
+        XCTAssertEqual(run1.strippingLiveStats().heldCount, 1)
+        XCTAssertEqual(run1.strippingLiveStats().workers.first?.permissions, .readonly)
+
+        let runAlertChanged = CliTeamRunView(id: "r1", leadKey: "d1:claude:lead", status: .active, limitHit: "已满", heldCount: 2, workers: [worker2], createdAt: 100, updatedAt: 5000)
+        XCTAssertNotEqual(run1.strippingLiveStats(), runAlertChanged.strippingLiveStats())
+    }
+
+    @MainActor
+    func testModelPerKeyObservationIsolatesUnrelatedSessionAndTeamStats() {
+        let core = StubCore()
+        let model = CliAgentsModel(client: { core.client(token: "tok") })
+        let dev = CliDevice(
+            id: "d1", name: "Mac", online: true,
+            cliAgents: CliCapability(engines: [.claude, .codex], terminal: CliTerminalCapability(ready: true), features: ["compact"])
+        )
+        let keyA = "d1:claude:a"
+        let keyB = "d1:claude:b"
+        let sA = cliSession(keyA, state: .idle, at: 1000, title: "A")
+        let sB = cliSession(keyB, state: .running, at: 1000, title: "B")
+        model.handle(.message(.list(devices: [dev], sessions: [sA, sB])))
+
+        let w1 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: keyB,
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 100, window: 1000), createdAt: 100, updatedAt: 200,
+            stats: CliTeamWorkerStats(elapsedMs: 1000, tokens: 500, changes: nil, gitUnavailable: nil)
+        )
+        let run1 = CliTeamRunView(id: "r1", leadKey: keyA, status: .active, workers: [w1], createdAt: 100, updatedAt: 200)
+        model.handle(.message(.team(runs: [run1], run: nil)))
+
+        nonisolated(unsafe) var invalidatedA = false
+        withObservationTracking {
+            _ = model.session(for: keyA)
+            _ = model.displaySession(for: keyA)
+            _ = model.teamPaneRuns(forLead: keyA)
+            _ = model.queueState(for: keyA)
+            _ = model.hasCompact(keyA)
+            _ = model.compactBlocksMessages(keyA)
+            XCTAssertNil(model.compactBlocker(sA, instructions: ""))
+            _ = model.transcript(keyA)
+        } onChange: {
+            invalidatedA = true
+        }
+
+        // Updating unrelated session B + live worker stats on A's run + B's queue revision must not invalidate A's isolated reads.
+        let sB2 = cliSession(keyB, state: .running, at: 3000, title: "B")
+        model.handle(.message(.listDelta(upserts: [sB2], removes: [], devices: nil, summarySettingsChanged: false)))
+        let w2 = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: keyB,
+            title: "审查", permissions: .readonly, status: .running,
+            context: CliContextUsage(used: 900, window: 1000), createdAt: 100, updatedAt: 3000,
+            stats: CliTeamWorkerStats(elapsedMs: 9000, tokens: 4000, changes: nil, gitUnavailable: nil)
+        )
+        let run2 = CliTeamRunView(id: "r1", leadKey: keyA, status: .active, workers: [w2], createdAt: 100, updatedAt: 3000)
+        model.handle(.message(.team(runs: nil, run: run2)))
+        model.openSession(keyB)
+        let qB = CliSessionQueue(sessionKey: keyB, entries: [], paused: false, pauseReason: nil)
+        model.handle(.message(.queue(qB)))
+        model.handle(.message(.queue(qB)))
+
+        XCTAssertFalse(invalidatedA)
+        XCTAssertEqual(model.liveTeamRuns(forLead: keyA).first?.workers.first?.stats?.elapsedMs, 9000)
+
+        // Real status change on A's worker DOES invalidate A's isolated pane runs.
+        let wDone = CliTeamWorkerView(
+            id: "w1", runId: "r1", name: "codex-1", engine: .codex, sessionKey: keyB,
+            title: "审查", permissions: .readonly, status: .reported,
+            context: CliContextUsage(used: 900, window: 1000), createdAt: 100, updatedAt: 4000,
+            stats: CliTeamWorkerStats(elapsedMs: 9000, tokens: 4000, changes: nil, gitUnavailable: nil)
+        )
+        let run3 = CliTeamRunView(id: "r1", leadKey: keyA, status: .active, workers: [wDone], createdAt: 100, updatedAt: 4000)
+        model.handle(.message(.team(runs: nil, run: run3)))
+        XCTAssertTrue(invalidatedA)
     }
 }

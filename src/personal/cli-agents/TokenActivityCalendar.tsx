@@ -250,11 +250,16 @@ export function TokenActivityCalendar({
               aria-pressed={isSelected}
               aria-disabled={!record || undefined}
               aria-label={`${fullDate} · ${record ? (compactLabel ? `${compactLabel} Token` : "0 Token") : "暂无记录"}`}
-              onMouseEnter={() => setHoveredDate(date)}
-              onMouseLeave={() => setHoveredDate((cur) => (cur === date ? null : cur))}
-              onFocus={() => setHoveredDate(date)}
+              onPointerEnter={(e) => {
+                if (e.pointerType === "mouse" && !window.matchMedia?.("(any-hover: none)").matches) setHoveredDate(date);
+              }}
+              onPointerLeave={() => setHoveredDate((cur) => (cur === date ? null : cur))}
+              onFocus={(e) => {
+                if (!window.matchMedia?.("(any-hover: none)").matches && e.currentTarget.matches(":focus-visible")) setHoveredDate(date);
+              }}
               onBlur={() => setHoveredDate((cur) => (cur === date ? null : cur))}
               onClick={() => {
+                setHoveredDate(null);
                 if (!record) return;
                 if (onSelectDate) {
                   onSelectDate(date);

@@ -1,4 +1,18 @@
 @media (max-width: 720px) {
+  .na-stage .cli-app .cli-side,
+  .na-stage .cli-app .cli-list {
+    scrollbar-width: none;
+  }
+  .na-stage .cli-app .cli-side::-webkit-scrollbar,
+  .na-stage .cli-app .cli-list::-webkit-scrollbar {
+    display: none;
+  }
+  .na-stage .cli-app .cli-side {
+    scroll-padding-block-end: calc(92px + env(safe-area-inset-bottom, 0px));
+  }
+  .na-stage .cli-app .cli-list {
+    padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+  }
   .na-stage .cli-app .cli-list .cli-row { min-height: 48px; padding: 0; }
   .na-stage .cli-app .cli-list .na-new-session { margin-block: 0 4px; min-height: 44px; }
   .na-stage .cli-app .cli-list .cli-row.is-worker .cli-row-title { opacity: 1; }
@@ -10,22 +24,22 @@
   .na-stage .cli-app .cli-list .cli-row-main { min-height: 44px; gap: 9px; padding-block: 8px; }
   .na-stage .cli-app .cli-list .cli-row-title { display: block; font-size: .9375rem; line-height: 1.4; font-weight: 550; }
   .na-stage .cli-app .cli-list .na-row-copy { flex: 1; min-width: 4em; overflow: hidden; }
-  .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 3px 0 0; font-size: .8125rem; line-height: 1.45; color: var(--na-muted); }
+  .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: .8125rem; line-height: 1.45; color: var(--na-muted); }
   .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: .8125rem; height: auto; }
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
-    position: static; clip: auto; width: auto; height: auto; margin: 0; flex: none; overflow: visible; font-size: .8125rem;
+    position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 3px 8px; overflow: visible; flex: none; font-size: .8125rem;
   }
-  .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more, .cli-device > header > .icon-button) {
+  .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-folder-new, .na-project-more, .cli-device > header > .icon-button) {
     width: 44px; min-width: 44px; height: 44px; opacity: 1;
   }
   .na-stage .cli-app .cli-list :is(.na-older, .na-attention-filters button) { min-height: 44px; }
-  .na-stage .cli-app .cli-list .na-nav-tools { flex-wrap: wrap; gap: 2px; padding: 0; margin-top: 0; }
-  .na-stage .cli-app .cli-list .na-nav-icons { margin-inline-start: auto; opacity: 1; }
+  .na-stage .cli-app .cli-list .na-nav-icons { margin-inline-start: auto; flex: none; opacity: 1; }
 
-  /* Device → project → session. Only a project's own branch has a gutter.
-     Further generations draw their own lines inside the session row. */
+  /* Device → project → session. Multi-device "全部" keeps device headers and
+     indents each device's project cards beneath them; single-device or
+     device-scoped views render project cards flush. */
   .na-stage .cli-app .cli-list .cli-device {
-    --project-inset: clamp(14px, 4.5vw, 20px);
+    --project-inset: clamp(10px, 3vw, 16px);
     min-width: 0;
   }
   .na-stage .cli-app .cli-list .cli-device > header,
@@ -51,8 +65,10 @@
     color: var(--na-muted);
     opacity: 1;
   }
+  .na-stage .cli-app .cli-list .na-group-toggle > svg { flex: none; }
   .na-stage .cli-app .cli-list .na-group-toggle:enabled:active { background: var(--na-hover); }
   .na-stage .cli-app .cli-list .na-group-toggle strong {
+    flex: 0 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -61,16 +77,10 @@
     font-size: .875rem;
     font-weight: 600;
   }
-  .na-stage .cli-app .cli-list .cli-device > header strong { font-size: .9375rem; }
+  .na-stage .cli-app .cli-list .cli-device > header strong { font-size: .9375rem; font-weight: 640; }
   .na-stage .cli-app .cli-list .cli-device > header small { flex: none; font-size: .75rem; }
   .na-stage .cli-app .cli-list .cli-device:not([data-single]) > .na-project {
     margin-inline-start: var(--project-inset);
-  }
-  .na-stage .cli-app .cli-list .na-project > .na-branch {
-    margin-inline-start: 10px;
-    border-inline-start: 1px solid color-mix(in srgb, var(--na-muted) 30%, transparent);
-    padding-inline-start: 11px;
-    margin-block-end: 6px;
   }
   .na-stage .cli-app .cli-list .na-node > .na-branch {
     margin-inline-start: 0;
@@ -87,14 +97,10 @@
     border-radius: 15px 15px 0 0;
     margin-block: 6px 0;
   }
-  .na-stage .cli-app .cli-list .na-project .cli-row[data-level="0"] {
-    margin-block-start: 2px;
-    min-height: 52px;
-  }
   .na-stage .cli-app .cli-list .cli-row[data-level="0"].is-selected {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--na-ink) 12%, transparent);
   }
-  .na-stage .cli-app .cli-list .cli-row[data-parent]:not(.is-selected) {
+  .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent]:not(.is-selected) {
     background: color-mix(in srgb, var(--na-ink) 5%, transparent);
   }
   .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"]) {
@@ -162,7 +168,7 @@
     text-overflow: ellipsis;
   }
   .na-stage .cli-app .cli-list .na-worker-line [data-tone] { flex: none; font-weight: 550; }
-  .na-stage .cli-app .cli-list .na-worker-line [data-tone="running"] { color: var(--na-ink); }
+  .na-stage .cli-app .cli-list .na-worker-line [data-tone="running"] { color: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-worker-line [data-tone="reported"] { color: #187753; }
   .na-stage .cli-app[data-dark="1"] .cli-list .na-worker-line [data-tone="reported"] { color: #6fd3a7; }
   .na-stage .cli-app .cli-list .na-worker-line .cli-waiting-tag {
@@ -201,8 +207,11 @@
     background: color-mix(in srgb, var(--na-muted) 45%, transparent);
     pointer-events: none;
   }
-  .na-stage .cli-app .cli-list .cli-row .na-more { order: -1; color: var(--na-ink); padding: 0; margin: 0; }
+  .na-stage .cli-app .cli-list .cli-row .na-more { order: -1; width: 44px; min-width: 44px; height: 44px; color: var(--na-ink); padding: 0; margin: 0; }
   .na-stage .cli-app .cli-list .cli-row:not([data-level="0"]) .na-more {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
     align-self: flex-start;
     margin-top: 3px;
   }
@@ -254,26 +263,238 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
-  .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--na-ink); }
+  .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }
+
+  /* Plan A: mobile recent/directory switch, device scope pills, section labels & grouped project cards */
+  .na-stage .cli-app .cli-list .na-nav-icons { gap: 4px; align-items: center; }
+  .na-stage .cli-app .cli-list .na-mode-seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--na-ink) 6%, transparent);
+    border: 0;
+    flex: none;
+  }
+  .na-stage .cli-app .cli-list .na-mode-seg button {
+    min-height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--na-muted);
+    font-size: .8125rem;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .na-stage .cli-app .cli-list .na-mode-seg button[aria-pressed="true"] {
+    background: var(--na-paper);
+    color: var(--na-ink);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(20, 18, 14, 0.08);
+  }
+  .na-stage .cli-app[data-dark="1"] .cli-list .na-mode-seg button[aria-pressed="true"] {
+    background: #2b2d2c;
+    box-shadow: none;
+  }
+  .na-stage .cli-app .cli-list .na-device-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 2px 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .na-stage .cli-app .cli-list .na-device-pills::-webkit-scrollbar { display: none; }
+  .na-stage .cli-app .cli-list .na-device-pills button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+    min-height: 28px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--na-ink) 5%, transparent);
+    color: var(--na-muted);
+    font-size: .78125rem;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .na-stage .cli-app .cli-list .na-device-pills button small { display: none; }
+  .na-stage .cli-app .cli-list .na-device-pills button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--na-ink) 14%, transparent);
+    color: var(--na-ink);
+    font-weight: 600;
+  }
+  .na-stage .cli-app .cli-list .na-section-label {
+    padding: 6px 6px 2px;
+    font-size: .71875rem;
+    font-weight: 550;
+    letter-spacing: 0.015em;
+    color: var(--na-muted);
+    opacity: 0.72;
+  }
+  .na-stage .cli-app .cli-list .na-row-aside {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    align-self: flex-start;
+    justify-content: flex-start;
+    padding-top: 2px;
+    gap: 4px;
+    flex: none;
+    margin-inline-start: auto;
+  }
+  .na-stage .cli-app .cli-list .na-row-aside .cli-waiting-tag { margin-inline-start: 0; }
+  .na-stage .cli-app .cli-list .na-row-time {
+    font-size: .71875rem;
+    line-height: 1.2;
+    color: var(--na-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .na-stage .cli-app .cli-list .na-project { margin-bottom: 10px; min-width: 0; }
+  .na-stage .cli-app .cli-list .na-folder { margin-top: 2px; }
+  .na-stage .cli-app .cli-list .na-folder-count {
+    font-size: .71875rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--na-muted);
+    background: color-mix(in srgb, var(--na-ink) 6%, transparent);
+    padding: 1px 7px;
+    border-radius: 999px;
+    flex: none;
+  }
+  .na-stage .cli-app .cli-list .na-project > .na-branch {
+    margin-inline-start: 0;
+    padding-inline-start: 0;
+    background: var(--na-paper);
+    border: 1px solid var(--na-line);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  .na-stage .cli-app .cli-list .na-project > .na-branch > .na-node + .na-node {
+    border-top: 1px solid var(--na-line);
+  }
+  .na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-level="0"] {
+    margin-block: 0;
+    border-radius: 0;
+    min-height: 56px;
+    padding-inline: 4px 10px;
+  }
+  .na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-level="0"][data-parent]:not(.is-selected) {
+    background: transparent;
+  }
+  .na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-level][data-end] {
+    border-radius: 0;
+  }
+  .na-stage .cli-app .cli-list .na-flat .cli-row[data-level="0"] {
+    min-height: 58px;
+    border-radius: 14px;
+    padding-inline: 4px 10px;
+    margin-block: 2px 0;
+  }
+  .na-stage .cli-app .cli-list .na-nav-tools {
+    min-width: 0;
+    min-height: 40px;
+    padding: 2px 0 4px;
+    flex-wrap: nowrap;
+    gap: 6px;
+    margin-top: 0;
+  }
+  .na-stage .cli-app .cli-list .na-tasks-entry {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 36px;
+    padding: 6px 12px;
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--na-ink) 6.5%, transparent);
+    color: var(--na-ink);
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    flex: 0 1 auto;
+  }
+  .na-stage .cli-app .cli-list .na-nav-icon {
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    opacity: 1;
+  }
+  .na-stage .cli-app .cli-list .na-manage-projects-link {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    width: 100%;
+    min-height: 40px;
+    margin-top: 2px;
+    border: 0;
+    border-radius: 12px;
+    background: transparent;
+    color: var(--na-muted);
+    font-size: .8125rem;
+    cursor: pointer;
+  }
+  .na-stage .cli-app .cli-list .na-manage-projects-link:hover {
+    background: color-mix(in srgb, var(--na-ink) 5%, transparent);
+    color: var(--na-ink);
+  }
 }
 /* Keep the task and search controls in view on long lists. In landscape
    and short keyboard viewports the directory gets the whole scroll area. */
 @media (max-width: 720px) and (min-height: 540px) {
-  .na-stage .cli-app .cli-side { scroll-padding-block-start: 104px; }
+  .na-stage .cli-app .cli-side { scroll-padding-block-start: 64px; }
   .na-stage .cli-app .cli-list .na-nav-sticky {
     display: grid;
     gap: 4px;
     position: sticky;
     inset-block-start: 0;
-    z-index: 2;
+    z-index: 3;
     padding-block: 2px 4px;
     background: var(--na-nav);
     box-shadow: 0 1px var(--na-line), -12px 0 0 var(--na-nav), 12px 0 0 var(--na-nav), -12px 1px 0 var(--na-line), 12px 1px 0 var(--na-line);
   }
-  .na-stage .cli-app .cli-list .na-nav-sticky .na-search {
-    height: 38px;
-    margin: 2px 0 2px;
+  .na-stage .cli-app .cli-list .na-nav-sticky .na-nav-tools {
+    padding-block: 0;
+  }
+}
+
+/* Keep the single-row mobile toolbar from overflowing when unread/mode/search sit beside 任务. */
+@media (max-width: 410px) {
+  .na-stage .cli-app .cli-list .na-nav-tools:has(.na-read-all) .na-tasks-count > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .na-stage .cli-app .cli-list .na-nav-tools:has(.na-read-all) .na-mode-seg button {
+    padding: 0 10px;
+  }
+}
+@media (max-width: 375px) {
+  .na-stage .cli-app .cli-list .na-nav-tools { gap: 4px; }
+  .na-stage .cli-app .cli-list .na-nav-icons { gap: 2px; }
+  .na-stage .cli-app .cli-list .na-mode-seg button { padding: 0 9px; font-size: .78125rem; }
+  .na-stage .cli-app .cli-list .na-nav-icon { width: 34px; min-width: 34px; height: 34px; }
+}
+@media (max-width: 355px) {
+  .na-stage .cli-app .cli-list .na-tasks-count > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 }
 
@@ -348,6 +569,10 @@
     font-size: .75rem;
   }
   .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status::before { display: none; }
+  .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status[data-tone="running"] {
+    color: var(--success, #16a34a);
+    background: color-mix(in srgb, var(--success, #16a34a) 12%, transparent);
+  }
   .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status[data-tone="waiting"] {
     color: var(--na-warn);
     background: color-mix(in srgb, var(--na-warn) 11%, transparent);

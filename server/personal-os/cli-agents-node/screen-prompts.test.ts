@@ -229,6 +229,12 @@ describe("parsePromptScreen", () => {
     for (const screen of cases) expect(parsePromptScreen(screen), JSON.stringify(screen.slice(0, 40))).toBeNull();
   });
 
+  it("does not turn approval text above a live Codex input into a permission grant", () => {
+    expect(parsePromptScreen(`${CODEX_QUESTION_LAST}\n› Ask Codex to do anything\n  ? for shortcuts`)).toBeNull();
+    const dialog = parsePromptScreen("要执行以下命令吗？\n  $ pwd\n› 1. 允许 (y)\n  2. 拒绝 (esc)");
+    expect(dialog).toMatchObject({ mode: "permission", allow: { keys: ["y"] }, deny: { keys: ["esc"] } });
+  });
+
   it("reads the same dialog the same and a different one differently", () => {
     expect(parsePromptScreen(CLAUDE_READ)!.fingerprint).toBe(parsePromptScreen("noise above\n" + CLAUDE_READ)!.fingerprint);
     expect(parsePromptScreen(CLAUDE_READ)!.fingerprint).not.toBe(parsePromptScreen(CLAUDE_READ.replace("x.txt", "y.txt"))!.fingerprint);
@@ -281,6 +287,20 @@ describe("ScreenPrompts", () => {
     await r.prompts.scan();
     await r.prompts.answer({ id: r.requests()[1].id, decision: "allow" });
     expect(r.pressed).toEqual(["3", "1"]);
+  });
+
+  it("ignores a stale Codex frame after pressing the key, not a different approval", async () => {
+    const r = rig();
+    r.state.terminals = [{ ref: "codex:one", engine: "codex", address: "t-1" }];
+    r.state.screen = CODEX;
+    await r.prompts.scan();
+    await r.prompts.answer({ id: r.requests()[0].id, decision: "deny" });
+    await r.prompts.scan();
+    expect(r.requests()).toHaveLength(1);
+    r.state.screen = CODEX.replaceAll("probe2", "other");
+    await r.prompts.scan();
+    expect(r.requests()).toHaveLength(2);
+    expect(r.pressed).toEqual(["esc"]);
   });
 
   it("waits out the grace time so a hook can report the prompt first", async () => {

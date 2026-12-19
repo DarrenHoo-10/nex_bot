@@ -1,4 +1,4 @@
-export const THEME_COLOR_LIGHT = "#FFFFFF";
+export const THEME_COLOR_LIGHT = "#F5F2EB";
 export const THEME_COLOR_DARK = "#161616";
 
 /**

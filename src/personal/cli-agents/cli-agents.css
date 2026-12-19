@@ -187,12 +187,49 @@
 
 /* composer */
 .cli-app .cli-composer { position: relative; display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; margin: 8px 12px 12px; padding: 8px; border: 1px solid var(--input); border-radius: 14px; background: var(--card); }
-.cli-app .cli-composer textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--foreground); padding: 6px 6px; line-height: 1.5; max-height: 140px; }
+.cli-app .cli-composer .na-input-wrap { position: relative; flex: 1 0 100%; width: 100%; min-width: 0; display: flex; }
+.cli-app .cli-composer textarea { flex: 1; width: 100%; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--foreground); padding: 6px 6px; line-height: 1.5; max-height: 140px; overflow-y: auto; overflow-x: hidden; }
+.cli-app .cli-composer .na-suggestion-layer {
+  position: absolute; inset: 0; z-index: 1; display: flex; align-items: flex-start; gap: 8px;
+  padding: 6px 6px; line-height: 1.5; color: var(--muted-foreground);
+  pointer-events: none; overflow: hidden; user-select: none;
+}
+.cli-app .cli-composer .na-suggestion-text {
+  flex: 0 1 auto; min-width: 0; opacity: .78;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden; overflow-wrap: anywhere;
+}
+.cli-app .cli-composer .na-suggestion-tab {
+  flex: none; pointer-events: auto; cursor: pointer; touch-action: manipulation;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px; min-height: 20px; margin-top: 1.5px; padding: 0 6px;
+  border-radius: 5px; border: 1px solid color-mix(in srgb, var(--muted-foreground) 28%, transparent);
+  background: color-mix(in srgb, var(--secondary) 75%, transparent);
+  color: var(--muted-foreground); font-size: 11px; font-weight: 500; line-height: 1;
+  letter-spacing: 0.01em; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.cli-app .cli-composer .na-suggestion-tab:hover {
+  background: var(--secondary); color: var(--foreground);
+  border-color: color-mix(in srgb, var(--foreground) 24%, transparent);
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .cli-app .cli-composer .na-suggestion-layer { justify-content: space-between; }
+  .cli-app .cli-composer .na-suggestion-tab {
+    height: 28px; min-height: 28px; min-width: 44px; margin-top: -1px; padding: 0 10px;
+    border-radius: 8px; font-size: 12px;
+  }
+}
+@supports (field-sizing: content) {
+  .cli-app .cli-composer textarea { field-sizing: content; height: auto; }
+}
 .cli-app .cli-composer-actions { display: flex; align-items: center; gap: 6px; }
 .cli-app .cli-composer-actions button { gap: 5px; padding: 7px 10px; font-size: 12px; border-radius: 9px; }
 .cli-app .cli-composer-actions .primary { padding: 7px 9px; }
 .cli-app .cli-composer-error { flex-basis: 100%; color: var(--destructive, #b3402a); font-size: 11px; }
 .cli-app .cli-composer-note { flex-basis: 100%; color: var(--muted-foreground); font-size: 11px; }
+.cli-app .cli-composer .float-restore { display: flex; flex-wrap: wrap; align-items: center; width: 100%; gap: 6px; font-size: 12px; color: var(--destructive, #b3402a); }
+.cli-app .cli-composer .float-restore span { flex: 1 1 140px; min-width: 0; max-height: 50px; overflow: auto; overflow-wrap: anywhere; }
+.cli-app .cli-composer .float-restore button { flex: none; padding: 4px 8px; border: 1px solid var(--na-line, var(--input)); border-radius: 6px; background: var(--na-inset, var(--secondary)); color: var(--na-ink, var(--foreground)); font-size: 12px; cursor: pointer; }
 
 /* new session dialog */
 .cli-app .cli-dialog { display: grid; gap: 12px; width: min(460px, calc(100vw - 24px)); }
@@ -257,7 +294,7 @@
   .cli-app[data-mobile="list"] .cli-content { display: none; }
   /* Preserve the directory's row layout and scroll container behind the detail. */
   .cli-app .cli-body > .cli-side { position: absolute; inset: 0; }
-  .cli-app[data-mobile="pane"] .cli-side { visibility: hidden; pointer-events: none; }
+  .cli-app[data-mobile="pane"] .cli-side { visibility: hidden; pointer-events: none; contain: strict; content-visibility: hidden; }
   .cli-app .cli-back { display: inline-flex; }
   .cli-app .cli-open-local { padding: 6px 8px; }
   .cli-app .cli-row-hide { opacity: 1; }

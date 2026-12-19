@@ -301,6 +301,11 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
 }
 
 /** Read the exact rollout at send time: discovery may not have polled since Stop. */
+export async function codexTurnClosed(file: string): Promise<boolean> {
+  const meta = await stat(file);
+  return (await parseTail(file, meta.size, meta.mtimeMs)).open === false;
+}
+
 export async function lastCodexTurnAborted(file: string | null): Promise<boolean> {
   if (!file) return false;
   const meta = await stat(file).catch(() => null);

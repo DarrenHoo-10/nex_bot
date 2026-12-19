@@ -27,11 +27,57 @@ export function customAvatarId(pathname: string): string | undefined {
 
 export type Appearance = { kind: "plush"; id: PlushId } | { kind: "custom"; id: string };
 
+export const userPortraits = [
+  { id: "shades", name: "墨镜" },
+  { id: "cap", name: "蓝帽" },
+  { id: "hoops", name: "金环" },
+  { id: "beanie", name: "红帽" },
+  { id: "breeze", name: "晚风" },
+  { id: "beat", name: "节拍" },
+] as const;
+export type UserPreset = typeof userPortraits[number];
+export type UserAppearance = { kind: "preset"; id: UserPreset["id"] } | { kind: "custom"; id: string };
+
+export interface UserAvatarPreference {
+  appearance: UserAppearance;
+  animated: boolean;
+  version: number;
+}
+
+export function parseUserAppearance(value: unknown): UserAppearance {
+  if (value && typeof value === "object" && "kind" in value && value.kind === "preset" && "id" in value) {
+    const preset = userPortraits.find(item => item.id === value.id);
+    if (preset) return { kind: "preset", id: preset.id };
+  }
+  if (value && typeof value === "object" && "kind" in value && value.kind === "custom" && "id" in value &&
+      typeof value.id === "string" && CUSTOM_AVATAR_ID_PATTERN.test(value.id)) return { kind: "custom", id: value.id };
+  throw new Error("请选择有效的头像");
+}
+
+// Only persisted drafts may use retired IDs. Never accept them as a new choice.
+export function storedUserAppearance(value: unknown): UserAppearance {
+  if (value && typeof value === "object" && "kind" in value && "id" in value && typeof value.id === "string") {
+    const previous: readonly string[] = value.kind === "plush" ? plushIds
+      : value.kind === "preset" ? ["star", "knot", "orbit", "bloom", "heart", "chrome", "fox", "frog", "shiba", "cat", "bunny", "bear"] : [];
+    const index = previous.indexOf(value.id);
+    if (index >= 0) return { kind: "preset", id: userPortraits[index % userPortraits.length].id };
+  }
+  return parseUserAppearance(value);
+}
+
+function stableSlot(key: string, count: number) {
+  let seed = 0;
+  for (let i = 0; i < key.length; i++) seed = (seed * 31 + key.charCodeAt(i)) >>> 0;
+  return seed % count;
+}
+
+export function defaultUserAppearance(coreId: string): UserAppearance {
+  return { kind: "preset", id: userPortraits[stableSlot(coreId, userPortraits.length)].id };
+}
+
 export function defaultAppearance(botId = "", firstId = ""): Appearance {
   if (!botId || botId === firstId) return { kind: "plush", id: "blue" };
-  let seed = 0;
-  for (let i = 0; i < botId.length; i++) seed = (seed * 31 + botId.charCodeAt(i)) >>> 0;
-  return { kind: "plush", id: plushIds[seed % plushIds.length] };
+  return { kind: "plush", id: plushIds[stableSlot(botId, plushIds.length)] };
 }
 
 /** Stable default-color anchor: earliest-created Bot, unaffected by main-Bot pinning at the top of the list. */

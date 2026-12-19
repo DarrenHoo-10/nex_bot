@@ -43,6 +43,8 @@ export interface FakeFeishu {
   setChats(chats: Array<{ chatId: string; name: string; mode?: "group" | "topic"; members?: number; avatar?: string }>): void;
   /** Messages served by GET /open-apis/im/v1/messages/:message_id. */
   setMessages(items: Array<Record<string, unknown>>): void;
+  /** Binary resources served by GET /open-apis/im/v1/messages/:message_id/resources/:file_key. */
+  setResource(messageId: string, fileKey: string, bytes: Buffer, mime?: string): void;
   /** App id returned by the next scan registrations, in order. */
   queueAppIds(...ids: string[]): void;
 }
@@ -58,6 +60,7 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
   let userOpenId = "ou_owner";
   let chats: Parameters<FakeFeishu["setChats"]>[0] = [];
   const messages = new Map<string, Record<string, unknown>>();
+  const resources = new Map<string, { bytes: Buffer; mime: string }>();
   const appIds: string[] = [];
   const server: Server = createServer((request, response) => { void (async () => {
     const url = new URL(request.url ?? "/", "http://fixture");
@@ -143,6 +146,17 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
     if (patchMatch) {
       sent.push({ path: "patch", targetId: decodeURIComponent(patchMatch[1]), body: payload }); json({ code: 0, data: {} }); return;
     }
+    const resourceMatch = request.method === "GET" ? /^\/open-apis\/im\/v1\/messages\/([^/]+)\/resources\/([^/]+)$/.exec(url.pathname) : null;
+    if (resourceMatch) {
+      const resourceKey = `${decodeURIComponent(resourceMatch[1])}:${decodeURIComponent(resourceMatch[2])}`;
+      const media = resources.get(resourceKey);
+      if (media) {
+        apiCalls.push({ method: "GET", path: url.pathname, authorization: String(request.headers.authorization ?? ""), body: {} });
+        response.writeHead(200, { "Content-Type": media.mime, "Content-Length": media.bytes.length });
+        response.end(media.bytes);
+        return;
+      }
+    }
     const msgMatch = request.method === "GET" ? /^\/open-apis\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
     if (msgMatch && messages.has(decodeURIComponent(msgMatch[1]))) {
       apiCalls.push({ method: "GET", path: url.pathname, authorization: String(request.headers.authorization ?? ""), body: {} });
@@ -186,6 +200,7 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
     setPendingPolls(count: number) { pendingPolls = count; polls = 0; },
     setChats(next) { chats = next; },
     setMessages(items) { messages.clear(); for (const item of items) if (typeof item.message_id === "string") messages.set(item.message_id, item); },
+    setResource(messageId: string, fileKey: string, bytes: Buffer, mime = "image/png") { resources.set(`${messageId}:${fileKey}`, { bytes, mime }); },
     queueAppIds(...ids) { appIds.push(...ids); },
   };
 }

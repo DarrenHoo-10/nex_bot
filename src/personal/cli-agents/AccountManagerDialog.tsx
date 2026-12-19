@@ -34,6 +34,11 @@ export interface AccountManagerDialogProps {
   stream?: CliStream;
   /** Jump directly into the login screen for this account. */
   initialAuthAccountId?: string;
+  /** Render only the inner body inside a parent dialog (e.g. DeviceManageDialog). */
+  embedded?: boolean;
+  /** Increment to trigger an explicit account probe while embedded. */
+  refreshKey?: number;
+  onSubViewChange?(inSub: boolean): void;
   onAccountsChange?(accounts: CliAccountView[]): void;
   onClose(): void;
 }
@@ -51,6 +56,9 @@ export function AccountManagerDialog({
   initialAccounts,
   stream,
   initialAuthAccountId,
+  embedded = false,
+  refreshKey,
+  onSubViewChange,
   onAccountsChange,
   onClose,
 }: AccountManagerDialogProps) {
@@ -105,6 +113,19 @@ export function AccountManagerDialog({
     void refresh(true);
   }, [refresh]);
 
+  const prevRefreshKeyRef = useRef(refreshKey ?? 0);
+  useEffect(() => {
+    const next = refreshKey ?? 0;
+    if (next > prevRefreshKeyRef.current) {
+      prevRefreshKeyRef.current = next;
+      void refresh(true);
+    }
+  }, [refreshKey, refresh]);
+
+  useEffect(() => {
+    onSubViewChange?.(view.kind !== "list");
+  }, [onSubViewChange, view.kind]);
+
   useEffect(() => {
     const owned = !stream;
     const s = stream ?? new CliStream();
@@ -148,6 +169,13 @@ export function AccountManagerDialog({
     void cancelActiveFlow();
     onClose();
   }, [cancelActiveFlow, onClose]);
+
+  useEffect(() => {
+    if (!embedded) return;
+    return () => {
+      void cancelActiveFlow();
+    };
+  }, [embedded, cancelActiveFlow]);
 
   const openForm = (engine: CliAccountEngine, editing?: CliAccountView) => {
     setError("");
@@ -304,41 +332,24 @@ export function AccountManagerDialog({
         ? `登录 ${view.account.name}`
         : `移除 ${view.account.name}`;
 
-  return (
-    <div
-      className="na-acc-backdrop"
-      onClick={(e) => { if (e.target === e.currentTarget && !busy) handleClose(); }}
-      onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.stopPropagation(); handleClose(); } }}
-    >
-      <div className="na-acc-dialog" role="dialog" aria-modal="true" aria-label={title}>
-        <header className="na-acc-head">
-          <div className="na-acc-head-title">
-            {view.kind !== "list" && (
-              <button
-                type="button"
-                className="na-acc-btn is-icon"
-                aria-label="返回"
-                onClick={() => { void cancelActiveFlow(); setFlow(null); setError(""); setView({ kind: "list" }); }}
-              >
-                <ArrowLeft size={16} />
-              </button>
-            )}
-            <h2>{title}</h2>
-          </div>
-          <div className="na-acc-head-actions">
-            {view.kind === "list" && (
-              <button type="button" className="na-acc-btn is-icon" aria-label="刷新" disabled={probing} onClick={() => void refresh(true)}>
-                <RefreshCw size={15} className={probing ? "na-busy-icon" : undefined} />
-              </button>
-            )}
-            <button type="button" className="na-acc-btn is-icon" aria-label="关闭" onClick={handleClose}>
-              <X size={16} />
-            </button>
-          </div>
-        </header>
+  const backToList = () => {
+    void cancelActiveFlow();
+    setFlow(null);
+    setError("");
+    setView({ kind: "list" });
+  };
 
-        <div className="na-acc-body">
-          {error && <div className="na-acc-error" role="alert">{error}</div>}
+  const bodyContent = (
+    <>
+      {embedded && view.kind !== "list" && (
+        <div className="na-dm-subback">
+          <button type="button" className="na-acc-back-btn" onClick={backToList}>
+            <ArrowLeft size={14} />返回账号列表
+          </button>
+          <span className="na-dm-subback-title">{title}</span>
+        </div>
+      )}
+      {error && <div className="na-acc-error" role="alert">{error}</div>}
 
           {view.kind === "list" && grouped.map(({ engine, label, items }) => (
             <section key={engine} className="na-acc-group">
@@ -552,6 +563,46 @@ export function AccountManagerDialog({
               </div>
             </div>
           )}
+    </>
+  );
+
+  if (embedded) return bodyContent;
+
+  return (
+    <div
+      className="na-acc-backdrop"
+      onClick={(e) => { if (e.target === e.currentTarget && !busy) handleClose(); }}
+      onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.stopPropagation(); handleClose(); } }}
+    >
+      <div className="na-acc-dialog" role="dialog" aria-modal="true" aria-label={title}>
+        <header className="na-acc-head">
+          <div className="na-acc-head-title">
+            {view.kind !== "list" && (
+              <button
+                type="button"
+                className="na-acc-btn is-icon"
+                aria-label="返回"
+                onClick={backToList}
+              >
+                <ArrowLeft size={16} />
+              </button>
+            )}
+            <h2>{title}</h2>
+          </div>
+          <div className="na-acc-head-actions">
+            {view.kind === "list" && (
+              <button type="button" className="na-acc-btn is-icon" aria-label="刷新" disabled={probing} onClick={() => void refresh(true)}>
+                <RefreshCw size={15} className={probing ? "na-busy-icon" : undefined} />
+              </button>
+            )}
+            <button type="button" className="na-acc-btn is-icon" aria-label="关闭" onClick={handleClose}>
+              <X size={16} />
+            </button>
+          </div>
+        </header>
+
+        <div className="na-acc-body">
+          {bodyContent}
         </div>
       </div>
     </div>

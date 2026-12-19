@@ -14,6 +14,7 @@ export function floatLayout(area, anchor, chat, view) {
   const w = Math.min(size.width, width), h = Math.min(size.height, height);
   const left = clamp(anchor.x + (right ? radius - w : -radius), x, x + width - w);
   const top = clamp(anchor.y + (bottom ? radius - h : -radius), y, y + height - h);
+  const edge = view.mode === "orb" && (left === x || left + w === x + width);
   const body = { x: 0, y: 0, width: w, height: h };
   const bounds = { x: left, y: top, width: w, height: h };
   let preview;
@@ -29,7 +30,7 @@ export function floatLayout(area, anchor, chat, view) {
     body.y = top - bounds.y;
     preview = { x: px - bounds.x, y: py - bounds.y, width: pw, height: ph };
   }
-  return { bounds, body, preview, right };
+  return { bounds, body, preview, right, edge };
 }
 
 // Inverse of the layout above. Dock only when released near an edge, so a drag
@@ -39,8 +40,8 @@ export function anchorForBody(area, body, snap) {
   const bottom = body.y + body.height / 2 >= area.y + area.height / 2;
   let x = right ? body.x + body.width - radius : body.x + radius;
   const y = bottom ? body.y + body.height - radius : body.y + radius;
-  if (snap && body.x - area.x < 24) x = area.x + radius;
-  else if (snap && area.x + area.width - body.x - body.width < 24) x = area.x + area.width - radius;
+  if (snap && body.x - area.x < 28) x = area.x + radius;
+  else if (snap && area.x + area.width - body.x - body.width < 28) x = area.x + area.width - radius;
   return {
     x: clamp(x, area.x + radius, area.x + area.width - radius),
     y: clamp(y, area.y + radius, area.y + area.height - radius),

@@ -615,3 +615,129 @@
     transition: none;
   }
 }
+
+/* Inline rename */
+.nb-devices-page .nb-dev-rename-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.nb-dev-card:hover .nb-dev-rename-btn,
+.nb-dev-card:focus-within .nb-dev-rename-btn,
+.nb-client-row:hover .nb-dev-rename-btn,
+.nb-client-row:focus-within .nb-dev-rename-btn {
+  opacity: 1;
+}
+
+.nb-devices-page .nb-dev-rename-btn:hover {
+  background: var(--wash);
+  color: var(--foreground);
+}
+
+.nb-dev-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.nb-dev-rename-input {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 280px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.nb-dev-rename-input:focus {
+  outline: 2px solid color-mix(in srgb, var(--brand) 30%, transparent);
+  border-color: var(--brand);
+}
+
+.nb-devices-page .nb-dev-rename-act {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.nb-devices-page .nb-dev-rename-act.is-primary {
+  border-color: var(--brand);
+  background: var(--brand);
+  color: var(--brand-foreground, #fff);
+}
+
+.nb-devices-page .nb-dev-rename-act:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Explicit card footer manage buttons */
+.nb-devices-page .nb-dev-manage-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.nb-devices-page .nb-dev-manage-btn:hover {
+  background: var(--wash);
+  border-color: color-mix(in srgb, var(--foreground) 22%, var(--border-strong));
+}
+
+.nb-dev-acc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #d97706 16%, transparent);
+  color: #b45309;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (hover: none), (max-width: 720px) {
+  .nb-devices-page .nb-dev-rename-btn {
+    opacity: 0.78;
+  }
+}

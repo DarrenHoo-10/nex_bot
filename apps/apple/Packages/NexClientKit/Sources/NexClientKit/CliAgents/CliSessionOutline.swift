@@ -1,3 +1,5 @@
+import Foundation
+
 /// A ranked list (recent activity, search hits or attention) with the paths to
 /// its visible parents. A descendant raises its entire branch in the ranking.
 public struct CliSessionOutline: Identifiable, Equatable, Sendable {
@@ -9,11 +11,13 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
 
     /// Only follow links within the caller's eligible set. Hidden or missing
     /// parents leave a root, and a malformed cycle cannot lose an entire family.
+    /// Optional `orderChildren` fixes sibling order inside each parent while keeping root branches ranked by `ranked`.
     public static func rows(
         ranked: [CliSessionKey],
         eligible: Set<CliSessionKey>,
         parent: (CliSessionKey) -> CliSessionKey?,
-        closed: (CliSessionKey) -> Bool
+        closed: (CliSessionKey) -> Bool,
+        orderChildren: (([CliSessionKey]) -> [CliSessionKey])? = nil
     ) -> [Self] {
         var roots: [CliSessionKey] = []
         var children: [CliSessionKey: [CliSessionKey]] = [:]
@@ -37,7 +41,8 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
         var rows: [Self] = []
         var stack = roots.reversed().map { ($0, 0, [Int]()) }
         while let (node, depth, guides) = stack.popLast() {
-            let kids = children[node] ?? []
+            let rawKids = children[node] ?? []
+            let kids = rawKids.count > 1 ? (orderChildren?(rawKids) ?? rawKids) : rawKids
             rows.append(Self(id: node, depth: depth, childCount: kids.count, guides: guides))
             if !kids.isEmpty && !closed(node) {
                 for child in kids.reversed() {
@@ -48,5 +53,71 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
             }
         }
         return rows
+    }
+}
+
+/// In-process drag token for reordering sibling sessions within one project folder.
+public struct CliSessionReorderDrag: Equatable, Codable, Sendable {
+    public static let typeIdentifier = "cn.nexorai.nexbot.session-reorder"
+
+    public let token: UUID
+    public let deviceId: String
+    public let folderNodeId: String
+    public let parent: CliSessionKey?
+    public let key: CliSessionKey
+
+    public init(
+        token: UUID = UUID(),
+        deviceId: String,
+        folderNodeId: String,
+        parent: CliSessionKey?,
+        key: CliSessionKey
+    ) {
+        self.token = token
+        self.deviceId = deviceId
+        self.folderNodeId = folderNodeId
+        self.parent = parent
+        self.key = key
+    }
+
+    /// True only when this drag targets a distinct sibling inside the same device/folder/parent scope
+    /// and the incoming drop item actually advertises our dedicated reorder type.
+    public func canDrop(
+        onto targetKey: CliSessionKey,
+        deviceId: String,
+        folderNodeId: String,
+        parent: CliSessionKey?,
+        hasReorderItem: Bool
+    ) -> Bool {
+        hasReorderItem
+            && self.deviceId == deviceId
+            && self.folderNodeId == folderNodeId
+            && self.parent == parent
+            && self.key != targetKey
+    }
+
+    /// Verifies a dropped provider payload against the active drag token and target scope.
+    public static func verifiedDrop(
+        data: Data?,
+        active: Self?,
+        targetKey: CliSessionKey,
+        deviceId: String,
+        folderNodeId: String,
+        parent: CliSessionKey?
+    ) -> Self? {
+        guard let data,
+              let active,
+              let decoded = try? JSONDecoder().decode(Self.self, from: data),
+              decoded == active,
+              decoded.canDrop(
+                  onto: targetKey,
+                  deviceId: deviceId,
+                  folderNodeId: folderNodeId,
+                  parent: parent,
+                  hasReorderItem: true
+              ) else {
+            return nil
+        }
+        return decoded
     }
 }

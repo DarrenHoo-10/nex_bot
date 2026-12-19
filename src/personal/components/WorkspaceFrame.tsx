@@ -18,7 +18,7 @@ function readWidth() {
     const saved = Number(localStorage.getItem(widthKey));
     if (Number.isFinite(saved) && saved >= minimum) return Math.min(maximum, Math.round(saved));
   } catch { /* Storage may be disabled in a webview. */ }
-  return 252;
+  return 320;
 }
 
 interface Props extends ComponentProps<"div"> {

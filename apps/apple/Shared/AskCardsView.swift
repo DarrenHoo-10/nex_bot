@@ -130,6 +130,7 @@ private struct ChoiceAskCard: View {
                         otherOptionRow(option)
                     }
                 }
+                .toneGlideContainer(fill: Theme.wash, cornerRadius: 10)
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("其他方案")
             }
@@ -199,7 +200,11 @@ private struct ChoiceAskCard: View {
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.foreground.opacity(0.16), lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+        #if os(macOS)
+        .buttonStyle(TonePressStyle(.row))
+        #else
         .buttonStyle(.plain)
+        #endif
         .disabled(settled || busy)
         .opacity(settled && !isChosen ? 0.55 : 1)
     }
@@ -238,7 +243,12 @@ private struct ChoiceAskCard: View {
             .background(isChosen ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+        #if os(macOS)
+        .buttonStyle(TonePressStyle(.row))
+        #else
         .buttonStyle(.plain)
+        #endif
+        .toneGlideItem(id: option.label, suppressed: settled || busy || isChosen)
         .disabled(settled || busy)
         .opacity(settled && !isChosen ? 0.55 : 1)
     }

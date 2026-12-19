@@ -139,9 +139,9 @@ export interface HarnessDriver {
   /** Custom transcript page reader (returns null to fall through to file/watchSource). */
   read?(ref: CliSessionRef, row: CliSessionWire, before: string | undefined, limit: number): Promise<{ items: CliItem[]; more: boolean } | null>;
   /** Custom session start after shared worktree/idempotency/cwd checks. */
-  start?(args: CliOpArgs["start"], cwd: string, budget: number): Promise<CliOpResult["start"]>;
+  start?(args: CliOpArgs["start"], cwd: string, budget: number, accountTarget?: { readonly dir: string; readonly builtIn: boolean; readonly accountId?: string }): Promise<CliOpResult["start"]>;
   /** Custom session continue (returns null to fall through to default terminal resume). */
-  continueSession?(args: CliOpArgs["continue"], row: CliSessionWire, budget: number): Promise<CliOpResult["continue"] | null>;
+  continueSession?(args: CliOpArgs["continue"], row: CliSessionWire, budget: number, accountTarget?: { readonly dir: string; readonly builtIn: boolean; readonly accountId?: string }): Promise<CliOpResult["continue"] | null>;
   /** Interrupt and guide on the current transport. Return null only before
    * any write to use the managed terminal. Never retry a missing receipt. */
   regenerate?(request: {
@@ -161,7 +161,7 @@ export interface HarnessDriver {
   /** Interrupt a session running outside nex_bot's managed terminals. */
   interruptOutside?(args: CliOpArgs["interrupt"], row: CliSessionWire): Promise<{ outcome: string } | null>;
   /** Custom model catalog provider (falls back to `cliModels(id, ...)`). */
-  models?(accountId?: string): Promise<CliModelCatalog>;
+  models?(accountId?: string, deadlineAt?: number): Promise<CliModelCatalog>;
   /** Skill catalog provider (returns null when unsupported). */
   skills?(session: CliSessionWire | undefined, cwd: string): Promise<SkillCatalog | null>;
   /** Extra environment variables merged when spawning this harness in a terminal. */

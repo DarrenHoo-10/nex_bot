@@ -3,7 +3,8 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CliApiError } from "./api";
+import { CliApiError, UncertainSendError } from "./api";
+import { localCacheScope } from "../local-content-cache";
 
 const uploadAttachment = vi.hoisted(() => vi.fn(async () => ({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" })));
 const fetchSkills = vi.hoisted(() => vi.fn(async () => [
@@ -284,6 +285,22 @@ describe("composer for a session outside nex_bot's terminals", () => {
     expect(container.querySelector("button[aria-label=中断]")).toBeNull();
   });
 
+  it("keeps both send IDs on an unchanged retry and drops them when the user edits", async () => {
+    const row = session({ nativeId: "retry-timeout", state: "idle" });
+    const retry = { key: row.key, text: "继续", scope: localCacheScope(), options: { delivery: "send" as const, clientMessageId: "c1", requestId: "r1" } };
+    const onSend = vi.fn().mockRejectedValueOnce(new UncertainSendError(408, retry))
+      .mockRejectedValueOnce(new UncertainSendError(408, retry)).mockResolvedValue({ turn: 1 });
+    await show(row, onSend);
+    await type("继续");
+    await submit();
+    expect(area().value).toBe("继续");
+    await submit();
+    expect(onSend).toHaveBeenNthCalledWith(2, "继续", "send", retry);
+    await type("换个任务");
+    await submit();
+    expect(onSend).toHaveBeenNthCalledWith(3, "换个任务");
+  });
+
   it("sends, then reports a delivery it could not confirm", async () => {
     const onSend = vi.fn(async () => ({ turn: 0, started: false, delivery: "unconfirmed" }));
     await show(undefined, onSend);
@@ -377,15 +394,20 @@ describe("composer for a session outside nex_bot's terminals", () => {
 
   it.each([
     session({ nativeId: "agy-desktop", engine: "agy", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "codex-desktop", engine: "codex", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "claude-desktop", engine: "claude", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "codex-term", engine: "codex", state: "running", liveIn: "terminal", terminal: undefined }),
     session({ nativeId: "offline", online: false, state: "running" }),
     session({ nativeId: "unknown", state: "stopped", writerUnknown: true }),
-  ])("attempts to send an editable draft and displays a rejection only afterward ($nativeId)", async row => {
+  ])("renders no fork-takeover prompt, attempts to send an editable draft, and displays a rejection only afterward ($nativeId)", async row => {
     const error = "设备返回的发送失败原因";
     const onSend = vi.fn(async () => ({})).mockRejectedValueOnce(new CliApiError(error, "not_in_terminal", 409, error));
     await show(row, onSend);
     const input = area();
     await type("保留这条草稿");
     expect(input.readOnly).toBe(false);
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
     expect(container.querySelector("[role=alert], .cli-composer-note")).toBeNull();
     expect(sendButton().disabled).toBe(false);
     expect(onSend).not.toHaveBeenCalled();

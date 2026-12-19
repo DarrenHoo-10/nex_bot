@@ -26,7 +26,7 @@ export function ResultDot() {
   return <i className="na-dot" data-tone="done" role="img" aria-label="有新结果"/>;
 }
 
-export function AttentionStatus({ view, asked }: { view: CliAttentionView; asked: number }) {
+export function AttentionStatus({ view, asked }: { view: Pick<CliAttentionView, "phase"> & { dispatch?: { reworkCount?: number } }; asked: number }) {
   const chip = (tone: string, label: string) => <span className="cli-chip cli-waiting-tag" data-tone={tone}>{label}</span>;
   switch (view.phase) {
     case "error": return chip("failed", "出错");

@@ -4,10 +4,12 @@ import NexClientKit
 /// Account popover opened from the bottom of the Mac sidebar (plan §5, `WorkspaceAccount.tsx`).
 struct AccountMenu: View {
     let userName: String
-    let initial: String
+    let workspace: WorkspaceStore
     let connected: Bool
     @Binding var appearanceRaw: String
+    let agents: CliAgentsModel
     let openSettings: () -> Void
+    let editAvatar: () -> Void
     let logout: () -> Void
 
     private var currentAppearance: AppAppearance {
@@ -17,7 +19,16 @@ struct AccountMenu: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 12) {
-                PersonAvatar(initial: initial, size: 38, online: false)
+                if workspace.state?.userAvatar != nil {
+                    Button(action: editAvatar) {
+                        UserAvatar(workspace: workspace, size: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .help("更换头像")
+                    .accessibilityLabel("更换头像")
+                } else {
+                    UserAvatar(workspace: workspace, size: 38)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(userName)
                         .font(Theme.font(14, weight: .semibold))
@@ -64,10 +75,29 @@ struct AccountMenu: View {
             .padding(.trailing, 4)
             .frame(minHeight: 42)
 
+            Toggle(isOn: Binding(
+                get: { agents.notificationsOn },
+                set: { next in
+                    Task {
+                        if !next { agents.setNotifications(false) }
+                        else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
+                    }
+                }
+            )) {
+                HStack(spacing: 10) {
+                    Image(systemName: "bell").font(.system(size: 14)).foregroundStyle(Theme.muted).frame(width: 18)
+                    Text("会话通知").font(Theme.font(13.5)).foregroundStyle(Theme.foreground)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(.horizontal, 10).frame(minHeight: 34)
+
             Hairline().padding(.vertical, 4).padding(.horizontal, 6)
 
             MenuItem(icon: "rectangle.portrait.and.arrow.right", title: "退出登录", danger: true, action: logout)
         }
+        .toneGlideContainer(fill: Theme.wash, cornerRadius: ToneRadius.md)
         .padding(6)
         .frame(width: 312)
         .background(Theme.glassStrong)
@@ -81,7 +111,6 @@ private struct MenuItem: View {
     let title: String
     var danger = false
     let action: () -> Void
-    @State private var hover = false
 
     var body: some View {
         Button(action: action) {
@@ -97,10 +126,9 @@ private struct MenuItem: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 36)
-            .background(hover ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         }
         .buttonStyle(TonePressStyle(.row))
-        .onHover { hover = $0 }
+        .toneGlideItem(id: title)
     }
 }

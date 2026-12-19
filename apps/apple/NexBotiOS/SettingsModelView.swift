@@ -80,6 +80,7 @@ struct SettingsModelView: View {
     let workspace: WorkspaceStore
     @Bindable var form: ModelForm
     @State private var selected: String?
+    @State private var autoPickID: String?
 
     private var connections: [ModelConnection] { workspace.state?.connections ?? [] }
 
@@ -97,10 +98,10 @@ struct SettingsModelView: View {
             Button { self.selected = nil } label: { Label("供应商", systemImage: "chevron.left").font(.subheadline) }
                 .buttonStyle(.plain).foregroundStyle(Theme.muted)
             if selected == "new" {
-                ProviderFormIOS(workspace: workspace, connection: nil, onDone: { self.selected = $0 }).padding(14).cardStyle().id("form-new")
+                ProviderFormIOS(workspace: workspace, connection: nil, onDone: { self.selected = $0; self.autoPickID = $0 }).padding(14).cardStyle().id("form-new")
             } else if let connection = connections.first(where: { $0.id == selected }) {
-                ProviderFormIOS(workspace: workspace, connection: connection, onDone: { _ in }).padding(14).cardStyle().id("form-\(connection.id)")
-                if connection.configured { ProviderModelsIOS(workspace: workspace, connection: connection).padding(14).cardStyle().id("models-\(connection.id)") }
+                ProviderFormIOS(workspace: workspace, connection: connection, onDone: { self.selected = $0; self.autoPickID = $0 }).padding(14).cardStyle().id("form-\(connection.id)")
+                if connection.configured { ProviderModelsIOS(workspace: workspace, connection: connection, autoPickDefault: autoPickID == connection.id, onAutoPicked: { autoPickID = nil }).padding(14).cardStyle().id("models-\(connection.id)") }
             } else {
                 Text("这个供应商已删除").foregroundStyle(Theme.muted)
             }
@@ -534,7 +535,7 @@ private struct ProviderFormIOS: View {
                 withAnimation(IOSToneMotion.animation(reduceMotion: reduceMotion)) {
                     editing = false
                 }
-                if connection == nil { onDone(id) }
+                if connection == nil || connection?.configured != true { onDone(id) }
             } catch {
                 let text = coreMessage(error)
                 if let field = CredentialShapes.providerErrorField(text) {
@@ -559,6 +560,8 @@ private struct ProviderFormIOS: View {
 private struct ProviderModelsIOS: View {
     let workspace: WorkspaceStore
     let connection: ModelConnection
+    var autoPickDefault = false
+    var onAutoPicked: () -> Void = {}
     @State private var fetched: [String] = []
     @State private var fetchedNames: [String: String] = [:]
     @State private var loading = false
@@ -679,6 +682,9 @@ private struct ProviderModelsIOS: View {
         let id = custom.trimmingCharacters(in: .whitespaces)
         guard !id.isEmpty, id.count <= 200 else { return }
         if !enabled.contains(id) { autosave?.set(Array(Set(selection ?? all).union([id])).sorted()) }
+        if connection.defaultModel.isEmpty && connection.enabled {
+            Task { try? await workspace.updateConnection(connection, defaultModel: id) }
+        }
         custom = ""
     }
 
@@ -691,6 +697,15 @@ private struct ProviderModelsIOS: View {
             fetched = result.models
             fetchedNames = result.names
             notice = result.hasMore ? "服务仍有未返回的模型，可手动添加。" : ""
+            if autoPickDefault {
+                onAutoPicked()
+                if connection.defaultModel.isEmpty && connection.enabled {
+                    let allowed = connection.models.map(Set.init)
+                    if let first = result.models.first(where: { !$0.isEmpty && (allowed?.contains($0) ?? true) }) ?? result.models.first(where: { !$0.isEmpty }) {
+                        try? await workspace.updateConnection(connection, defaultModel: first)
+                    }
+                }
+            }
         }
         catch { self.error = (error as? CoreError)?.message ?? error.localizedDescription }
     }

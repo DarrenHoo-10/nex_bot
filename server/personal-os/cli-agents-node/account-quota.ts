@@ -4,8 +4,10 @@
 import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { CliAccountWeeklyWindow } from "../../../shared/cli-agents.ts";
-import { execCli, killCliTree, spawnCli } from "../../procs.ts";
+import { killCliTree, spawnCli } from "../../procs.ts";
 import type { CliAccountManager, ResolvedAccount } from "./accounts.ts";
+import { AGY_USAGE_TIMEOUT_MS, probeAgyUsage, readAgyTokenFile, remainingTimeoutMs, type AgyVerifiedDirIdentity } from "./agy-profile.ts";
+import { systemProxyEnvironment } from "./system-proxy.ts";
 
 const PROBE_TIMEOUT_MS = 12_000;
 
@@ -31,24 +33,35 @@ function clampPercent(raw: unknown): number | null {
   return Math.max(0, Math.min(100, Math.round(raw * 100) / 100));
 }
 
-function clampFraction(raw: unknown): number | null {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
-  return Math.max(0, Math.min(100, Math.round(raw * 10_000) / 100));
-}
-
-export function createAccountQuotaProbe(accounts: CliAccountManager, baseEnv: NodeJS.ProcessEnv = process.env) {
-  return async (resolved: ResolvedAccount, executable: string | null): Promise<CliAccountWeeklyWindow[] | undefined> => {
+export function createAccountQuotaProbe(
+  accounts: CliAccountManager,
+  baseEnv?: NodeJS.ProcessEnv,
+  systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>,
+) {
+  return async (
+    resolved: ResolvedAccount,
+    executable: string | null,
+    deadlineAt?: number,
+  ): Promise<CliAccountWeeklyWindow[] | undefined> => {
+    const ctx = accounts.probeContext();
+    const effectiveEnv = baseEnv ?? ctx.env;
+    const effectiveProxy = systemProxy ?? ctx.systemProxy;
     const engine = resolved.row.engine;
-    const env: NodeJS.ProcessEnv = accounts.buildIsolatedEnv(resolved, baseEnv);
-    if (engine === "codex") return probeCodexWeekly(executable, env);
-    if (engine === "claude") return probeClaudeWeekly(resolved.effectiveDir);
-    if (engine === "agy") return probeAgyWeekly(executable, resolved, env, accounts.extraLaunchArgs(resolved));
+    if (engine === "codex") return probeCodexWeekly(executable, accounts.buildIsolatedEnv(resolved, effectiveEnv), deadlineAt);
+    if (engine === "claude") return probeClaudeWeekly(resolved.effectiveDir, deadlineAt);
+    if (engine === "agy") return probeAgyWeekly(accounts, executable, resolved, effectiveEnv, ctx.platform, effectiveProxy, deadlineAt);
     return undefined;
   };
 }
 
-async function probeCodexWeekly(executable: string | null, env: NodeJS.ProcessEnv): Promise<CliAccountWeeklyWindow[] | undefined> {
+async function probeCodexWeekly(
+  executable: string | null,
+  env: NodeJS.ProcessEnv,
+  deadlineAt?: number,
+): Promise<CliAccountWeeklyWindow[] | undefined> {
   if (!executable) return undefined;
+  const timeout = remainingTimeoutMs(deadlineAt, PROBE_TIMEOUT_MS);
+  if (timeout === null) return undefined;
   const child = spawnCli(executable, ["app-server"], { env, stdio: ["pipe", "pipe", "pipe"] });
   let buf = "";
   const now = Date.now();
@@ -61,7 +74,7 @@ async function probeCodexWeekly(executable: string | null, env: NodeJS.ProcessEn
       void killCliTree(child, 1000).catch(() => {});
       resolve(value);
     };
-    const timer = setTimeout(() => finish(undefined), PROBE_TIMEOUT_MS);
+    const timer = setTimeout(() => finish(undefined), timeout);
     timer.unref?.();
     const send = (payload: Record<string, unknown>) => {
       if (!child.stdin.destroyed) child.stdin.write(`${JSON.stringify(payload)}\n`);
@@ -112,7 +125,10 @@ async function probeCodexWeekly(executable: string | null, env: NodeJS.ProcessEn
   });
 }
 
-async function probeClaudeWeekly(configDir: string): Promise<CliAccountWeeklyWindow[] | undefined> {
+async function probeClaudeWeekly(
+  configDir: string,
+  deadlineAt?: number,
+): Promise<CliAccountWeeklyWindow[] | undefined> {
   // File-backed OAuth credentials (Linux/Windows). macOS Keychain logins may not have this file.
   let token: string | undefined;
   try {
@@ -126,8 +142,10 @@ async function probeClaudeWeekly(configDir: string): Promise<CliAccountWeeklyWin
     return undefined;
   }
   if (!token) return undefined;
+  const timeout = remainingTimeoutMs(deadlineAt, PROBE_TIMEOUT_MS);
+  if (timeout === null) return undefined;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeout);
   timer.unref?.();
   try {
     const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
@@ -152,61 +170,44 @@ async function probeClaudeWeekly(configDir: string): Promise<CliAccountWeeklyWin
 }
 
 async function probeAgyWeekly(
+  accounts: CliAccountManager,
   executable: string | null,
   resolved: ResolvedAccount,
-  env: NodeJS.ProcessEnv,
-  extraArgs: readonly string[] = [],
+  baseEnv: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>,
+  deadlineAt?: number,
 ): Promise<CliAccountWeeklyWindow[] | undefined> {
   if (!executable) return undefined;
-  const args = ["usage", "--json", ...extraArgs];
-  if (resolved.agyGeminiDir) env.GEMINI_HOME = resolved.agyGeminiDir;
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-  const stdout = await new Promise<string | null>((resolve) => {
-    execCli(executable, args, { env, timeout: PROBE_TIMEOUT_MS }, (err, out) => {
-      resolve(err ? null : out);
-    });
-  });
-  if (!stdout) return undefined;
-  try {
-    const data = JSON.parse(stdout) as Record<string, unknown>;
-    const now = Date.now();
-    const out: CliAccountWeeklyWindow[] = [];
-    const seen = new Set<string>();
-    const rawWindows = Array.isArray(data.windows)
-      ? data.windows
-      : Array.isArray(data.quotas)
-        ? data.quotas
-        : Array.isArray(data.buckets)
-          ? data.buckets
-          : [];
-    for (const entry of rawWindows) {
-      if (!entry || typeof entry !== "object") continue;
-      const w = entry as Record<string, unknown>;
-      const label = w.label ?? w.window ?? w.windowKey ?? w.name;
-      const mins = w.windowMinutes ?? w.window_minutes;
-      if (!isWeeklyWindow(label, mins)) continue;
-      const provider = typeof w.provider === "string" && w.provider.trim()
-        ? w.provider.trim()
-        : typeof w.group === "string" && w.group.trim()
-          ? w.group.trim()
-          : undefined;
-      const key = provider ?? "";
-      if (seen.has(key)) continue;
-      seen.add(key);
-      let used = clampPercent(w.usedPercent ?? w.used_percent);
-      if (used === null && typeof (w.remainingFraction ?? w.remaining_fraction) === "number") {
-        used = clampFraction(1 - Number(w.remainingFraction ?? w.remaining_fraction));
-      }
-      if (used === null) continue;
-      out.push({
-        ...(provider ? { provider } : {}),
-        usedPercent: used,
-        resetsAt: toEpochMs(w.resetsAt ?? w.resets_at ?? w.resetTime ?? w.reset_time),
-        observedAt: now,
-      });
+  if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) return undefined;
+  const verifyDir = resolved.row.builtIn ? undefined : () => accounts.verifyAccountDirIdentity(resolved);
+  let targetDir = resolved.effectiveDir;
+  let initialIdentity: AgyVerifiedDirIdentity | undefined;
+  if (verifyDir) {
+    try {
+      const verified = await verifyDir();
+      initialIdentity = verified;
+      targetDir = verified.effectiveReal;
+    } catch {
+      return undefined;
     }
-    return out;
-  } catch {
-    return undefined;
+    if (!(await readAgyTokenFile(targetDir, baseEnv, platform))) {
+      return undefined;
+    }
   }
+  if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) return undefined;
+  const proxyEnv = await (systemProxy ?? systemProxyEnvironment)(platform, baseEnv).catch(() => ({}));
+  if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) return undefined;
+  const res = await probeAgyUsage({
+    executable,
+    appDataDir: resolved.effectiveDir,
+    builtIn: resolved.row.builtIn,
+    baseEnv,
+    platform,
+    proxyEnv,
+    verifyDir,
+    ...(initialIdentity ? { initialIdentity } : {}),
+    deadlineAt,
+  }).catch(() => ({ kind: "failed" as const }));
+  return res.kind === "ok" ? res.weekly : undefined;
 }

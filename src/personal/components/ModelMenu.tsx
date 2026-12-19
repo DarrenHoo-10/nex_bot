@@ -1,5 +1,5 @@
 import { userErrorText } from "../../lib/http-errors";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
 import { defaultReasoningLevels, listConnectionModels, modelName, reasoningLabels, resolveReasoning, type Connection, type ReasoningChoice } from "../api";
 import { useAnchoredPopover } from "./anchored-popover";
@@ -14,10 +14,10 @@ const formatLabel = (connection: Connection) => connection.provider === "anthrop
  * The chat model menu: the provider on top (switch it in a sub-list), that provider's enabled models, and the
  * reasoning choices for the selected model.
  */
-export function ModelMenu({ connections, choice, onChange, disabled, label = "选择模型", open: controlledOpen, onOpenChange, triggerClassName, displayValue, composer = false, selectionOnly = false, allowCustom = false }: {
+export function ModelMenu({ connections, choice, onChange, disabled, label = "选择模型", open: controlledOpen, onOpenChange, triggerClassName, triggerContent, displayValue, composer = false, selectionOnly = false, allowCustom = false, clearAction }: {
   connections: Connection[]; choice: ModelChoice; onChange: (choice: ModelChoice) => void; disabled?: boolean; label?: string;
-  open?: boolean; onOpenChange?: (open: boolean) => void; triggerClassName?: string; displayValue?: string; composer?: boolean; selectionOnly?: boolean;
-  allowCustom?: boolean;
+  open?: boolean; onOpenChange?: (open: boolean) => void; triggerClassName?: string; triggerContent?: ReactNode; displayValue?: string; composer?: boolean; selectionOnly?: boolean;
+  allowCustom?: boolean; clearAction?: { label: string; ariaLabel?: string; onClear: () => void };
 }) {
   const compact = useCompactComposer();
   const [localOpen, setLocalOpen] = useState(false);
@@ -75,7 +75,7 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
   };
 
   return <div className="model-menu-root" ref={root}>
-    <button ref={trigger} type="button" className={triggerClassName ?? "model-picker-trigger"} aria-label={label} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)} title={displayValue}><span>{displayValue || chosenModel || label}</span>{composer && offered.length > 0 && <small className="model-trigger-effort">{reasoningLabels[resolved]}</small>}<ChevronDown size={15}/></button>
+    <button ref={trigger} type="button" className={triggerClassName ?? "model-picker-trigger"} aria-label={label} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)} title={triggerContent ? undefined : displayValue}>{triggerContent ?? <><span>{displayValue || chosenModel || label}</span>{composer && offered.length > 0 && <small className="model-trigger-effort">{reasoningLabels[resolved]}</small>}<ChevronDown size={15}/></>}</button>
     {open && <div ref={panel} popover="manual" className="model-menu" role="dialog" aria-label={label} tabIndex={-1} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus(); } }}>
       {!usable.length ? <p className="model-menu-empty">还没有可用的供应商，请在设置 → 模型中添加。</p> : picking ? <>
         <button type="button" className="model-menu-provider" onClick={() => setPicking(false)}><ChevronLeft size={15}/><span>供应商</span></button>
@@ -98,6 +98,7 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
           <EffortChoices levels={offered} value={resolved === "off" ? undefined : resolved} label={(level) => reasoningLabels[level]} onChange={commitLevel} disabled={disabled}/>}
         {composer || customAllowed || models.length > 8 || query ? <label className="model-menu-search"><Search size={14}/><input aria-label="搜索模型" placeholder={customAllowed ? "搜索或输入模型 ID" : "搜索模型"} value={query} onChange={(event) => setQuery(event.target.value)} autoFocus={!compact && !composer}/></label> : null}
         <div className="model-menu-list" role="listbox" aria-label="可用模型">
+          {clearAction ? <button type="button" className="model-menu-clear" aria-label={clearAction.ariaLabel ?? clearAction.label} disabled={disabled} onClick={() => { clearAction.onClear(); setOpen(false); trigger.current?.focus(); }}>{clearAction.label}</button> : null}
           {models.map((model) => {
             const options = provider?.options[model];
             return <button type="button" role="option" aria-selected={model === effective} key={model} className="model-menu-row" disabled={disabled} onClick={() => pick(model)} title={model}>

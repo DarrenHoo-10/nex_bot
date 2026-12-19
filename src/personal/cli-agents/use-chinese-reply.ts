@@ -182,14 +182,15 @@ async function translateProse(local: LocalTranslator, source: string, signal: Ab
 const READY = new Set(["available", "readily"]);
 const NEVER = new Set(["unavailable", "no"]);
 
-export function useChineseReply(source: string, supplied?: string) {
+export function useChineseReply(source: string, supplied?: string, auto = false) {
   const api = translatorApi();
   const english = useMemo(() => !supplied && !!source && isEnglishReply(source), [source, supplied]);
-  const cached = english ? readCache(source) : undefined;
+  const cached = english && auto ? readCache(source) : undefined;
   const [translated, setTranslated] = useState<{ source: string; text: string }>();
   const [status, setStatus] = useState<"idle" | "ready" | "working" | "failed">("idle");
-  const [requested, setRequested] = useState<{ engine: Promise<LocalTranslator> }>();
+  const [requested, setRequested] = useState<{ source: string; engine: Promise<LocalTranslator>; attempt: number }>();
   const wanted = english && cached === undefined && translated?.source !== source;
+  const activeRequest = requested?.source === source ? requested : undefined;
 
   useEffect(() => {
     if (!api || !wanted) return;
@@ -198,8 +199,15 @@ export function useChineseReply(source: string, supplied?: string) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const settle = () => new Promise<void>(resolve => { timer = setTimeout(resolve, STABLE_MS); });
     async function run() {
-      let engine = requested?.engine;
+      let engine = activeRequest?.engine;
       if (!engine) {
+        if (!auto) {
+          if (instance) { setStatus("ready"); return; }
+          const availability = await api!.availability(pair).catch(() => "unavailable");
+          if (signal.aborted) return;
+          setStatus(NEVER.has(availability) ? "idle" : "ready");
+          return;
+        }
         setStatus("idle");
         await settle();
         if (signal.aborted) return;
@@ -222,7 +230,7 @@ export function useChineseReply(source: string, supplied?: string) {
     }
     void run().catch(() => { if (!signal.aborted) setStatus("failed"); });
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [api, requested, source, wanted]);
+  }, [api, activeRequest, auto, source, wanted]);
 
   const text = supplied || cached || (translated?.source === source ? translated.text : undefined);
   return {
@@ -230,10 +238,16 @@ export function useChineseReply(source: string, supplied?: string) {
     status: wanted ? status : "idle" as const,
     request: () => {
       if (!api) return;
+      const hit = readCache(source);
+      if (hit !== undefined) {
+        setTranslated({ source, text: hit });
+        setStatus("idle");
+        return;
+      }
       const engine = translator(api);
       // Start model creation in the click handler, while user activation is present.
       void engine.catch(() => {});
-      setRequested({ engine });
+      setRequested(prev => ({ source, engine, attempt: (prev?.attempt ?? 0) + 1 }));
     },
   };
 }

@@ -3,7 +3,7 @@ import cmark_gfm
 import cmark_gfm_extensions
 
 /// Value types keep the parser implementation out of the SwiftUI view tree.
-public indirect enum ChatInline: Equatable, Sendable {
+public indirect enum ChatInline: Hashable, Sendable {
     case text(String)
     case code(String)
     case emphasis([ChatInline])
@@ -13,21 +13,21 @@ public indirect enum ChatInline: Equatable, Sendable {
     case image(source: String?, alt: String)
 }
 
-public enum ChatColumnAlignment: Equatable, Sendable { case left, center, right }
+public enum ChatColumnAlignment: Hashable, Sendable { case left, center, right }
 
-public struct ChatTable: Equatable, Sendable {
+public struct ChatTable: Hashable, Sendable {
     public let alignments: [ChatColumnAlignment]
     public let header: [[ChatInline]]
     public let rows: [[[ChatInline]]]
 }
 
-public struct ChatListItem: Equatable, Sendable {
+public struct ChatListItem: Hashable, Sendable {
     /// Nil is a regular list item; true/false is a read-only GFM task checkbox.
     public let checked: Bool?
     public let blocks: [ChatBlock]
 }
 
-public indirect enum ChatBlock: Equatable, Sendable {
+public indirect enum ChatBlock: Hashable, Sendable {
     case paragraph([ChatInline])
     case heading(level: Int, content: [ChatInline])
     case code(language: String?, text: String)
@@ -46,30 +46,58 @@ public struct ChatDocument: Equatable, Sendable {
     public let staticHTML: String?
     private static let registerExtensions: Void = cmark_gfm_core_extensions_ensure_registered()
     private final class CacheStore: @unchecked Sendable {
+        struct Entry {
+            let document: ChatDocument
+            let bytes: Int
+            var tick: UInt64
+        }
+
         let lock = NSLock()
-        var entries: [String: ChatDocument] = [:]
-        var order: [String] = []
+        var entries: [UTF8StringKey: Entry] = [:]
+        var clock: UInt64 = 0
+        var totalBytes = 0
         let limit = 256
+        let maxEntryBytes = 200_000
+        let maxTotalBytes = 4_000_000
 
         func get(_ source: String) -> ChatDocument? {
+            let key = UTF8StringKey(source)
             lock.lock(); defer { lock.unlock() }
-            return entries[source]
+            guard let entry = entries[key] else { return nil }
+            clock &+= 1
+            entries[key]?.tick = clock
+            return entry.document
         }
 
         func set(_ source: String, document: ChatDocument) {
-            guard source.utf8.count <= 200_000 else { return }
+            let bytes = source.utf8.count
+            guard bytes <= maxEntryBytes else { return }
+            let key = UTF8StringKey(source)
             lock.lock(); defer { lock.unlock() }
-            if entries[source] == nil {
-                order.append(source)
-                if order.count > limit {
-                    let evicted = order.removeFirst()
-                    entries.removeValue(forKey: evicted)
-                }
+            clock &+= 1
+            if let existing = entries[key] {
+                totalBytes -= existing.bytes
             }
-            entries[source] = document
+            entries[key] = Entry(document: document, bytes: bytes, tick: clock)
+            totalBytes += bytes
+            while entries.count > limit || (totalBytes > maxTotalBytes && entries.count > 1) {
+                guard let victim = entries.min(by: { $0.value.tick < $1.value.tick })?.key,
+                      let removed = entries.removeValue(forKey: victim) else { break }
+                totalBytes -= removed.bytes
+            }
         }
     }
     private static let cache = CacheStore()
+
+    /// Non-parsing lookup in the bounded document cache.
+    public static func cachedIfPresent(_ source: String) -> ChatDocument? {
+        cache.get(source)
+    }
+
+    /// Publishes a settled document into the bounded cache without reparsing.
+    public static func store(_ document: ChatDocument, for source: String) {
+        cache.set(source, document: document)
+    }
 
     /// Cached CommonMark + GFM parse so SwiftUI body re-evaluations skip redundant C parser runs.
     public static func cached(_ source: String) -> ChatDocument {
@@ -100,8 +128,19 @@ public struct ChatDocument: Equatable, Sendable {
         source.withCString { cmark_parser_feed(parser, $0, source.utf8.count) }
         guard let document = cmark_parser_finish(parser) else { blocks = [.literal(source)]; staticHTML = nil; return }
         defer { cmark_node_free(document) }
-        let lines = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map { Array($0.utf8) }
-        Self.repairQuotedTasks(document, sourceLines: lines)
+        let hasBracket = source.utf8.contains(91)
+        let lines: [[UInt8]]
+        if hasBracket || boundary != nil {
+            let normalized = source.utf8.contains(13)
+                ? source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                : source
+            lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map { Array($0.utf8) }
+        } else {
+            lines = []
+        }
+        if hasBracket {
+            Self.repairQuotedTasks(document, sourceLines: lines)
+        }
         if Self.containsHTML(document), let rendered = cmark_render_html(document, CMARK_OPT_UNSAFE, cmark_parser_get_syntax_extensions(parser)) {
             staticHTML = StaticHTML.sanitize(String(cString: rendered))
             free(rendered)
@@ -272,18 +311,34 @@ public struct ChatDocument: Equatable, Sendable {
         }
     }
 
+    private static func quotedTaskMarker(for paragraph: Node, sourceLines: [[UInt8]]) -> Bool? {
+        let line = Int(cmark_node_get_start_line(paragraph)) - 1
+        let column = Int(cmark_node_get_start_column(paragraph)) - 1
+        guard sourceLines.indices.contains(line) else { return nil }
+        let row = sourceLines[line]
+        guard column >= 0, column + 3 <= row.count else { return nil }
+        let marker = row[column + 1]
+        guard row[column] == 91, (marker == 32 || marker == 120 || marker == 88), row[column + 2] == 93,
+              column + 3 == row.count || row[column + 3] == 32 || row[column + 3] == 9 else { return nil }
+        return marker != 32
+    }
+
     private static func repairQuotedTasks(_ node: Node, sourceLines: [[UInt8]]) {
-        if kind(node) == "item", let paragraph = cmark_node_first_child(node),
-           let text = cmark_node_first_child(paragraph), kind(text) == "text" {
-            let repaired = listItem(node, sourceLines: sourceLines)
-            if let checked = repaired.checked,
-               case .paragraph(let inline) = repaired.blocks.first, case .text(let value) = inline.first {
-                cmark_node_set_syntax_extension(node, cmark_find_syntax_extension("tasklist"))
-                cmark_gfm_extensions_set_tasklist_item_checked(node, checked)
-                cmark_node_set_literal(text, value)
-            }
+        if cmark_node_get_type(node) == CMARK_NODE_ITEM, kind(node) == "item",
+           let paragraph = cmark_node_first_child(node), kind(paragraph) == "paragraph",
+           let text = cmark_node_first_child(paragraph), kind(text) == "text",
+           let checked = quotedTaskMarker(for: paragraph, sourceLines: sourceLines) {
+            let raw = string(cmark_node_get_literal(text))
+            let value = String(raw.dropFirst(3).drop(while: { $0 == " " || $0 == "\t" }))
+            cmark_node_set_syntax_extension(node, cmark_find_syntax_extension("tasklist"))
+            cmark_gfm_extensions_set_tasklist_item_checked(node, checked)
+            cmark_node_set_literal(text, value)
         }
-        for child in children(node) { repairQuotedTasks(child, sourceLines: sourceLines) }
+        var child = cmark_node_first_child(node)
+        while let current = child {
+            repairQuotedTasks(current, sourceLines: sourceLines)
+            child = cmark_node_next(current)
+        }
     }
 
     private static func listItem(_ node: Node, sourceLines: [[UInt8]]) -> ChatListItem {
@@ -294,19 +349,12 @@ public struct ChatDocument: Equatable, Sendable {
         // cmark's task extension can miss markers behind a quote prefix. Check
         // the original first paragraph bytes, not unescaped display text: \[x]
         // and inline code must remain ordinary list content.
-        if let paragraph = cmark_node_first_child(node), kind(paragraph) == "paragraph" {
-            let line = Int(cmark_node_get_start_line(paragraph)) - 1
-            let column = Int(cmark_node_get_start_column(paragraph)) - 1
-            if sourceLines.indices.contains(line), column >= 0, column + 3 <= sourceLines[line].count {
-                let bytes = Array(sourceLines[line].dropFirst(column))
-                if bytes[0] == 91, [32, 120, 88].contains(bytes[1]), bytes[2] == 93,
-                   bytes.count == 3 || bytes[3] == 32 || bytes[3] == 9,
-                   case .paragraph(var inlines) = content.first, case .text(let text) = inlines.first {
-                    inlines[0] = .text(String(text.dropFirst(3).drop(while: { $0 == " " || $0 == "\t" })))
-                    content[0] = .paragraph(inlines)
-                    return ChatListItem(checked: bytes[1] != 32, blocks: content)
-                }
-            }
+        if let paragraph = cmark_node_first_child(node), kind(paragraph) == "paragraph",
+           let checked = quotedTaskMarker(for: paragraph, sourceLines: sourceLines),
+           case .paragraph(var inlines) = content.first, case .text(let text) = inlines.first {
+            inlines[0] = .text(String(text.dropFirst(3).drop(while: { $0 == " " || $0 == "\t" })))
+            content[0] = .paragraph(inlines)
+            return ChatListItem(checked: checked, blocks: content)
         }
         return ChatListItem(checked: nil, blocks: content)
     }

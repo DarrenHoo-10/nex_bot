@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { remoteClipboardWriteAllowed, trustedMicrophoneAllowed } from "./app-permissions.mjs";
 import { ClientDevice } from "./nex-client-device.mjs";
-import { installLocalUi } from "./nex-client-ui.mjs";
+import { cancelCliRequest, forwardSessionRequest, installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
 import { localFileTarget, localMediaResponse, localMediaTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
@@ -195,10 +195,22 @@ async function login(settings) {
         session = await request(address, "/api/auth/respond", { transactionId, bindingToken, stepId, choice, ...(choice === "link" ? { email: email.trim(), password } : {}) });
       } catch (error) {
         if (epoch !== loginEpoch) throw cancelled;
-        // Wrong credentials also return 401. Keep this verified transaction for another attempt.
-        if (pending.expiresAt <= Date.now() || error.status === 410 || /登录事务.*(?:过期|失效)/.test(error.message)) {
+        const raw = typeof error.message === "string" && error.message && error.message !== "无法连接 Core" ? error.message.trim() : "";
+        if (error.status === 409 || error.status === 410 || error.status === 401) {
+          clearChoice();
+          const fallback = error.status === 409
+            ? "此登录方式已绑定其他账号，请重新登录"
+            : error.status === 410
+              ? "验证已过期，请重新登录"
+              : "登录事务无效或已过期，请重新登录";
+          return { status: "ended", error: raw || fallback };
+        }
+        if (pending.expiresAt <= Date.now()) {
           clearChoice();
           return { status: "expired" };
+        }
+        if (choice === "link" && error.status === 400) {
+          throw new Error(raw || "原邮箱或密码不正确，请重新输入");
         }
         throw error;
       }
@@ -305,13 +317,19 @@ else {
       floating = createClientFloat({
         owner: window, getOrigin: floatOrigin, changed: () => tray?.refresh(),
         showMain: () => tray?.show() || activateExistingWindow([window]),
+        hideMain: () => {
+          if (window.isDestroyed()) return;
+          if (!tray?.hide(window)) window.minimize();
+        },
         expired: () => window.webContents.send("nex:session-expired"),
       });
+      const closeFloat = () => floating?.close();
+      for (const event of ["show", "restore", "maximize", "enter-full-screen"]) window.on(event, closeFloat);
       window.once("closed", resetFloat);
       ipcMain.handle("client:open-float", (event, key) => {
         validate(event);
         if (!floatOrigin() || event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
-        floating.open(key);
+        floating.open(key, { hideMain: true });
       });
       // Shell-owned chrome also works with older Core UI and the offline login page.
       const chromeCss = readFileSync(path.join(root, "electron", "client", "window-chrome.css"), "utf8");
@@ -346,7 +364,9 @@ else {
         getWindow: () => window,
         floatMenu: () => floating && floatOrigin() ? {
           open: floating.isOpen(),
-          toggle: () => floating.isOpen() ? floating.close() : floating.open(),
+          toggle: () => floating.isOpen()
+            ? floating.close()
+            : floating.open(undefined, { hideMain: window.isVisible() && (window.isFullScreen() || window.isMaximized()) }),
         } : undefined,
         onQuit: quitApp,
       });
@@ -384,9 +404,16 @@ else {
       if (!entry) return new Response("Not found", { status: 404 });
       return localMediaResponse(req, entry);
     };
+    ipcMain.on("client:cancel-cli-request", (event, id) => {
+      if (!origin || !event.senderFrame || event.senderFrame.url === connectionPage) return;
+      if (!floating?.accepts(event)) {
+        try { validate(event); } catch { return; }
+      }
+      cancelCliRequest(id, origin);
+    });
     const installedLocalUi = installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin, handleLocalMedia);
     if (!installedLocalUi) {
-      const protocolHandler = (req) => handleLocalMedia(req) ?? window.webContents.session.fetch(req, { bypassCustomProtocolHandlers: true });
+      const protocolHandler = (req) => handleLocalMedia(req) ?? forwardSessionRequest(window.webContents.session, req, () => origin);
       window.webContents.session.protocol.handle("https", protocolHandler);
       window.webContents.session.protocol.handle("http", protocolHandler);
     }
@@ -532,6 +559,12 @@ else {
       await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:external", async (event, value) => { validate(event); const url = webUrl(value); if (!url) throw new Error("Invalid URL"); await shell.openExternal(url); });
+    ipcMain.handle("client:focus-window", (event) => {
+      validate(event);
+      if (shuttingDown || !window || window.isDestroyed()) return;
+      if (tray?.isHidden()) tray.show();
+      else activateExistingWindow([window]);
+    });
     ipcMain.handle("client:open-path", async (event, value) => {
       validate(event);
       const file = await localFileTarget(value);

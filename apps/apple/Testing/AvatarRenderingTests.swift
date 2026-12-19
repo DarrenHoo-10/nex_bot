@@ -4,6 +4,22 @@ import NexClientKit
 @testable import NexRenderFixture
 
 final class AvatarRenderingTests: XCTestCase {
+    @MainActor func testUserPortraitsRenderAtAccountAndPreviewSizes() throws {
+        for avatar in UserAvatarPreset.allCases {
+            XCTAssertNotNil(PlushArtwork.image("user-" + avatar.rawValue, small: true))
+            let sheet = try XCTUnwrap(PlushArtwork.image("motion-" + avatar.rawValue, small: false))
+            XCTAssertEqual(sheet.width, 8 * 192)
+            XCTAssertEqual(sheet.height, 6 * 192)
+            let content = HStack {
+                UserAvatar(workspace: nil, size: 30, choice: .preset(avatar), animated: false, connected: true)
+                UserAvatar(workspace: nil, size: 116, choice: .preset(avatar), animated: false)
+            }
+            let image = try XCTUnwrap(ImageRenderer(content: content).cgImage)
+            let pixels = try XCTUnwrap(image.dataProvider?.data) as Data
+            XCTAssertGreaterThan(Set(pixels).count, 100, avatar.rawValue)
+        }
+    }
+
     @MainActor func testPlushArtAndPoses() throws {
         for layer in ["blue-eyes", "green-eyes", "enter-light"] {
             XCTAssertNotNil(PlushArtwork.image(layer, small: false), layer)

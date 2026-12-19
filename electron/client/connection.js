@@ -1,4 +1,4 @@
-const main = document.querySelector("main"), form = document.getElementById("connection"), button = document.getElementById("connect"), error = document.getElementById("error"), retry = document.getElementById("retry"), other = document.getElementById("other");
+const main = document.querySelector("main"), form = document.getElementById("connection"), button = document.getElementById("connect"), error = document.getElementById("error"), retry = document.getElementById("retry");
 const checking = document.getElementById("checking"), tabs = document.getElementById("tabs"), others = document.getElementById("others"), waiting = document.getElementById("waiting"), reopen = document.getElementById("reopen");
 const smsForm = document.getElementById("sms"), phone = document.getElementById("phone"), code = document.getElementById("code"), sendButton = document.getElementById("send-code"), smsButton = document.getElementById("sms-login");
 const PROVIDER_NAMES = { google: "Google", apple: "Apple" };
@@ -74,13 +74,13 @@ function showChoiceStep(step) {
   // Keep focus on the safe alternative when the registration warning opens.
   (step === "link" ? linkEmail : document.getElementById(step === "register" ? "switch-link" : "choose-link")).focus();
 }
-function leaveChoice(expired) {
+function leaveChoice(notice = "") {
   clearTimeout(choiceTimer);
   choice = undefined;
   linkForm.reset();
   verifiedPhone.textContent = "";
   heading.textContent = "登录 NexBot";
-  error.textContent = expired ? "验证已过期，请重新登录" : "";
+  error.textContent = notice === true ? "验证已过期，请重新登录" : (typeof notice === "string" ? notice : "");
   void window.nex.cancelLogin();
   render();
   if (!smsForm.hidden) phone.focus();
@@ -108,11 +108,12 @@ async function submitChoice(action) {
   busy = action; error.textContent = ""; render();
   try {
     const result = await window.nex.connect({ ...target(), method: "choice", choice: action, ...credentials });
-    if (result?.status === "expired") { busy = ""; leaveChoice(true); }
+    if (result?.status === "expired") { busy = ""; leaveChoice(result.error || true); }
+    else if (result?.status === "ended") { busy = ""; leaveChoice(result.error || "登录未完成，请重新登录"); }
   } catch (e) {
     busy = "";
     if (choice.expiresAt <= Date.now()) { leaveChoice(true); return; }
-    error.textContent = message(e, "登录失败，请重试");
+    error.textContent = message(e, action === "link" ? "原邮箱或密码不正确，请重新输入" : "登录失败，请重试");
     render();
     if (action === "link") linkPassword.focus();
   }
@@ -163,8 +164,25 @@ for (const provider of others.querySelectorAll("[data-provider]")) provider.addE
 reopen.addEventListener("click", () => { if (waitingFor) void window.nex.openExternal(waitingFor.url).catch(() => { error.textContent = "无法打开登录页，请稍后重试"; }); });
 document.getElementById("cancel-browser").addEventListener("click", () => { attempt++; waitingFor = undefined; render(); void window.nex.cancelLogin(); });
 retry.addEventListener("click", () => void connect({ resume: true }));
-other.addEventListener("click", () => { setResuming(false); void window.nex.cancelResume(); });
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !main.classList.contains("resuming")) return;
+  setResuming(false);
+  void window.nex.cancelResume();
+});
+function privacyUrl() {
+  try {
+    const value = document.getElementById("origin").value.trim();
+    if (value) {
+      const url = new URL(value);
+      if (url.protocol === "https:" && !url.username && !url.password && !url.hostname.endsWith(".nexbot.invalid")) {
+        return `${url.origin}/privacy.html`;
+      }
+    }
+  } catch { /* fallback */ }
+  return "https://bot.nexorai.com.cn/privacy.html";
+}
 document.getElementById("register").addEventListener("click", () => { void window.nex.openExternal("https://user.nexorai.com.cn/register/nexbot").catch(() => { error.textContent = "无法打开注册页，请稍后重试"; }); });
+document.getElementById("privacy").addEventListener("click", () => { void window.nex.openExternal(privacyUrl()).catch(() => { error.textContent = "无法打开隐私政策，请稍后重试"; }); });
 void window.nex.connection().then((info) => {
   document.getElementById("origin").value = info.origin || "https://bot.nexorai.com.cn"; document.getElementById("name").value = info.name ?? "我的电脑"; canRetry = !!info.saved; error.textContent = info.error ?? "";
   setResuming(!!info.resuming);

@@ -1,6 +1,13 @@
 import { useEffect } from "react";
 import "./tooltip.css";
 
+const TOUCH_GUARD_MS = 1000;
+const NAV_KEYS = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
+
+function isTouchOnly() {
+  return Boolean(window.matchMedia?.("(any-hover: none)").matches);
+}
+
 function titleOwner(target: EventTarget | null) {
   return target instanceof Element ? target.closest("[title], [data-nb-title]") : null;
 }
@@ -23,7 +30,8 @@ export function TooltipLayer() {
 
     let active: Element | null = null;
     let temporaryLabel: string | null = null;
-    let pointerFocus: Element | null = null;
+    let keyboardFocus = false;
+    let lastTouchAt = -Infinity;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let lastHidden = -Infinity;
     const stashed: Element[] = [];
@@ -101,31 +109,40 @@ export function TooltipLayer() {
       else timer = setTimeout(show, 450);
     }
 
+    function markTouch() {
+      lastTouchAt = Date.now();
+      keyboardFocus = false;
+      hide();
+    }
+    function dismiss() {
+      keyboardFocus = false;
+      hide();
+    }
+    function isTouchBlocked() {
+      return isTouchOnly() || Date.now() - lastTouchAt < TOUCH_GUARD_MS;
+    }
     function over(event: PointerEvent) {
-      const owner = titleOwner(event.target);
-      if (event.pointerType === "touch") {
-        pointerFocus = owner;
-        hide();
-        return;
-      }
-      pointerFocus = null;
-      enter(owner);
+      if (event.pointerType === "touch") { markTouch(); return; }
+      keyboardFocus = false;
+      if (event.pointerType !== "mouse" || isTouchBlocked()) { hide(); return; }
+      enter(titleOwner(event.target));
     }
     function focus(event: FocusEvent) {
-      const owner = titleOwner(event.target);
-      if (owner !== pointerFocus) enter(owner, true);
-      pointerFocus = null;
+      const fromKeyboard = keyboardFocus;
+      keyboardFocus = false;
+      if (!fromKeyboard || isTouchBlocked()) { hide(); return; }
+      enter(titleOwner(event.target), true);
     }
     function leave(event: PointerEvent | FocusEvent) {
       if (active && titleOwner(event.target) === active && titleOwner(event.relatedTarget) !== active) hide();
     }
     function down(event: PointerEvent) {
-      pointerFocus = titleOwner(event.target);
-      hide();
+      if (event.pointerType !== "mouse") markTouch();
+      else dismiss();
     }
     function keydown(event: KeyboardEvent) {
-      pointerFocus = null;
-      if (event.key === "Escape") hide();
+      if (event.key === "Escape") { dismiss(); return; }
+      keyboardFocus = !isTouchOnly() && NAV_KEYS.has(event.key);
     }
 
     document.addEventListener("pointerover", over, true);
@@ -133,20 +150,26 @@ export function TooltipLayer() {
     document.addEventListener("focusin", focus, true);
     document.addEventListener("focusout", leave, true);
     document.addEventListener("pointerdown", down, true);
+    document.addEventListener("touchstart", markTouch, { capture: true, passive: true });
+    document.addEventListener("touchend", markTouch, { capture: true, passive: true });
+    document.addEventListener("click", dismiss, true);
     document.addEventListener("keydown", keydown, true);
     window.addEventListener("scroll", hide, true);
     window.addEventListener("resize", hide);
-    window.addEventListener("blur", hide);
+    window.addEventListener("blur", dismiss);
     return () => {
       document.removeEventListener("pointerover", over, true);
       document.removeEventListener("pointerout", leave, true);
       document.removeEventListener("focusin", focus, true);
       document.removeEventListener("focusout", leave, true);
       document.removeEventListener("pointerdown", down, true);
+      document.removeEventListener("touchstart", markTouch, true);
+      document.removeEventListener("touchend", markTouch, true);
+      document.removeEventListener("click", dismiss, true);
       document.removeEventListener("keydown", keydown, true);
       window.removeEventListener("scroll", hide, true);
       window.removeEventListener("resize", hide);
-      window.removeEventListener("blur", hide);
+      window.removeEventListener("blur", dismiss);
       hide();
     };
   }, []);

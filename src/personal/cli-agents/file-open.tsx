@@ -26,12 +26,19 @@ export function useLocalDeviceId(): string | undefined {
   return id;
 }
 
+function hasActiveTextSelection(): boolean {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  return Boolean(selection.getRangeAt(0).toString().trim() || selection.toString().trim());
+}
+
 /** A file path inside a tool row: opens the file without toggling the row. */
 export function FileRefInline({ fileRef, children, className }: { fileRef: FileRef; children: ReactNode; className?: string }) {
   const open = useSessionFileOpener();
   if (!open) return <>{children}</>;
   const label = fileRef.line ? `${fileRef.path}:${fileRef.line}` : fileRef.path;
   const activate = (event: MouseEvent | KeyboardEvent) => {
+    if (event.type === "click" && hasActiveTextSelection()) return;
     event.preventDefault();
     event.stopPropagation();
     open(fileRef, event.ctrlKey || event.metaKey);
@@ -39,7 +46,7 @@ export function FileRefInline({ fileRef, children, className }: { fileRef: FileR
   return <span role="link" tabIndex={0} className={className ? `file-ref ${className}` : "file-ref"} title={`打开 ${fileRef.path}`}
     onClick={activate}
     onContextMenu={(event) => {
-      if (!desktop?.showLinkContextMenu || window.getSelection()?.toString()) return;
+      if (!desktop?.showLinkContextMenu || hasActiveTextSelection()) return;
       event.preventDefault();
       event.stopPropagation();
       void desktop.showLinkContextMenu(label);

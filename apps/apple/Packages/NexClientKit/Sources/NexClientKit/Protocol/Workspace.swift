@@ -192,6 +192,7 @@ public struct WorkspaceState: Codable, Sendable {
     public var apnsTopic: String?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
+    public var userAvatar: UserAvatarPreference?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
     public var wecom: WecomState?
     public var feishu: FeishuState?
@@ -255,6 +256,7 @@ public struct WorkspaceState: Codable, Sendable {
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
+        userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
         wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)

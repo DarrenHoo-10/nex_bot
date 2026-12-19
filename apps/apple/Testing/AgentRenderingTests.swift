@@ -361,6 +361,12 @@ final class AgentRenderingTests: XCTestCase {
             var status = 200
             let payload: Any
             switch url.path {
+            case "/api/state":
+                payload = [
+                    "sync": ["coreId": "nav", "bootId": "fixture"],
+                    "bots": [["id": "fixture-bot", "name": "调度"], ["id": "other", "name": "门店经营数据和每周销售报表助手", "unread_count": 3]],
+                    "cliAgents": ["needsYou": 2, "waiting": 2, "running": 0]
+                ] as [String: Any]
             case "/api/cli-agents":
                 let cap: [String: Any] = ["version": 1, "engines": ["claude", "codex", "agy"], "terminal": ["name": "herdr-core", "version": "0.1.21", "ready": true], "features": ["launchOptions", "models", "dirs", "attach", "gitBranch"]]
                 let nowMs = Int(Date().timeIntervalSince1970 * 1000)
@@ -397,7 +403,7 @@ final class AgentRenderingTests: XCTestCase {
             case "/api/cli-agents/items":
                 payload = ["items": [
                     ["id": "u1", "ts": 1_800_000_000_000, "kind": "user", "text": "检查 iOS 深色导航栏与项目标题层级"],
-                    ["id": "a1", "ts": 1_800_000_001_000, "kind": "assistant", "text": "已统一列表和详情的 Bot / Agent 顶部切换，并将项目会话切换保留在独立标题行。"]
+                    ["id": "a1", "ts": 1_800_000_001_000, "kind": "assistant", "text": "在列表底部切换 Bot 和 Agent。点会话标题可以查看同一项目中的其他会话。"]
                 ], "more": false]
             default:
                 payload = ["requests": [], "items": [], "more": false]
@@ -427,7 +433,7 @@ final class AgentRenderingTests: XCTestCase {
         let session = CoreClient.makeSession(protocolClasses: [PhoneDarkNavFixtureProtocol.self])
         let client = CoreClient(origin: try CoreOrigin("https://nav-fixture.example.test"), token: "synthetic", session: session)
         let defaults = UserDefaults(suiteName: "nav-group-\(UUID().uuidString)")!
-        defaults.set(false, forKey: "nexagent.timeSort")
+        defaults.set(false, forKey: "nexagent.mobileTimeSort")
         let model = CliAgentsModel(client: { client }, defaults: defaults)
         let workspace = WorkspaceStore(client: client)
         let nav = Navigation(workspace: workspace, agents: model)
@@ -436,18 +442,11 @@ final class AgentRenderingTests: XCTestCase {
         XCTAssertEqual(model.sessions.count, 4)
         model.select("mac-mini:claude:s1")
 
-        let groupedList = VStack(spacing: 0) {
-            HStack {
-                Spacer(minLength: 0)
-                PhoneWorkspaceSwitch(active: .agent, botUnread: 2, agentWaiting: 1) { _ in }
-                Spacer(minLength: 0)
-            }
-            .padding(.vertical, 8)
-            AgentSessionList(model: model, selected: model.selectedKey, onSelect: { _ in }, onCreate: {}, onNew: { _, _ in })
-        }
-        .background(Theme.nexAgentCanvas)
-        .environment(nav)
-        .defaultAppStorage(defaults)
+        let groupedList = AgentSessionList(model: model, selected: model.selectedKey, onSelect: { _ in }, onCreate: {}, onNew: { _, _ in })
+            .modifier(PhoneDirectoryNavigation(tab: .agent, nav: nav, botSearchOpen: false))
+            .background(Theme.nexAgentCanvas)
+            .environment(nav)
+            .defaultAppStorage(defaults)
         try await snapshot(groupedList, name: "ios-dark-agent-grouped-hierarchy", size: CGSize(width: 390, height: 844), wait: 800, dark: true)
 
         let detail = NavigationStack(path: .constant([1])) {
@@ -457,16 +456,38 @@ final class AgentRenderingTests: XCTestCase {
                 }
         }
         .environment(nav)
-        try await snapshot(detail, name: "ios-dark-agent-detail-switcher", size: CGSize(width: 390, height: 844), wait: 900, dark: true)
+        try await snapshot(detail, name: "ios-dark-agent-detail-title", size: CGSize(width: 390, height: 844), wait: 900, dark: true)
 
         let previousStack = nav.stackID
         nav.selectTab(.agent)
         XCTAssertNotEqual(nav.stackID, previousStack)
         XCTAssertNil(model.pendingNavigationKey)
         nav.selectTab(.bot)
+        await workspace.refresh()
+        XCTAssertEqual(workspace.bot("fixture-bot")?.name, "调度")
+        XCTAssertEqual(nav.botUnreadCount, 3)
         nav.openChat("fixture-bot")
         XCTAssertEqual(nav.currentBotID, "fixture-bot")
-        nav.selectTab(.bot)
+        let chat = NavigationStack(path: nav.phonePath(.bot)) {
+            Theme.canvas
+                .modifier(PhoneDirectoryNavigation(tab: .bot, nav: nav, botSearchOpen: false))
+                .navigationDestination(for: Navigation.Route.self) { route in
+                    if case .chat(let id) = route {
+                        Theme.canvas
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                BotChatToolbar(workspace: workspace, botID: id, nav: nav, isPhone: true, switchingAssistant: .constant(false))
+                            }
+                    }
+                }
+        }
+        .environment(nav)
+        .environment(ContactPreferences(defaults: defaults))
+        try await snapshot(chat, name: "ios-dark-bot-chat-toolbar", size: CGSize(width: 390, height: 844), wait: 700, dark: true)
+        nav.openChat("other")
+        XCTAssertEqual(nav.path, [.chat("other")])
+        try await snapshot(chat, name: "ios-dark-bot-long-title", size: CGSize(width: 320, height: 640), wait: 700, dark: true)
+        nav.phonePath(.bot).wrappedValue = []
         XCTAssertTrue(nav.path.isEmpty)
     }
     #endif

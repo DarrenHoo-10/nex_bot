@@ -27,18 +27,24 @@ import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
 import java.io.IOException
 import java.net.URI
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,11 +80,29 @@ class Repository(
     /** Opens a URL in the system browser (never a WebView); false when nothing could open it. */
     private val openBrowser: (String) -> Boolean = { false },
     private val onSessionEnd: () -> Unit = {},
+    private val onClearWorkspaceData: suspend (namespaces: List<String>, webOrigins: List<String>) -> Boolean = { _, _ -> true },
+    private val persistDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onStaleExpireIgnored: () -> Unit = {},
 ) {
     enum class Phase { Starting, Login, Ready }
 
     /** A login code sent to [account] through the Core typed as [origin]; another may be asked for at [resendAt]. */
     data class SmsCode(val origin: String, val account: String, val resendAt: Long)
+
+    data class SessionSnapshot(
+        val origin: String,
+        val sessionId: String,
+        val token: String,
+        val persistenceGeneration: Long,
+        val storageEpoch: Long,
+        val streamEpoch: Long,
+    )
+
+    internal enum class BridgeInterruptionAction { RECONNECT_IMMEDIATELY, FORWARD_REVOKED, ERROR_BACKOFF, STOP }
+
+    private enum class ExpireOutcome { IGNORED, COMMITTED, PERSIST_FAILED }
+
+    private enum class UnauthorizedOutcome { EXPIRED, IGNORED_ROTATED, DEFERRED_TRANSIENT }
 
     data class UiState(
         val phase: Phase = Phase.Starting,
@@ -94,6 +118,8 @@ class Repository(
         val busy: Boolean = false,
         val error: String? = null,
         val notice: String? = null,
+        /** True when a prior logout/cleanup failed to persist or clear local workspace data and can be retried. */
+        val hasPendingCleanupRetry: Boolean = false,
         /** Sign-in methods of the Core typed as [loginMethodsFor] (`GET /api/client/identity`); empty until known. */
         val loginMethods: List<String> = emptyList(),
         val loginMethodsFor: String? = null,
@@ -117,17 +143,55 @@ class Repository(
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
-    private var client: CoreClient? = null
+    @Volatile private var client: CoreClient? = null
     private var streamJob: Job? = null
     private var pollJob: Job? = null
     private var reloadJob: Job? = null
+    private var refreshJob: Job? = null
     private var backgroundJob: Job? = null
     private var started = false
-    private var foreground = true
-    private var refreshInFlight = false
+    @Volatile private var foreground = true
+    @Volatile private var refreshInFlight = false
+    private var refreshDeferred: CompletableDeferred<Unit>? = null
+    private val logoutBarrierCounts = mutableMapOf<String, Int>()
+    private val streamResumeDeferredByLogout = mutableSetOf<String>()
+    @Volatile private var streamGeneration = 0L
+    private val _sessionStreamEpoch = MutableStateFlow(0L)
+    val sessionStreamEpoch: StateFlow<Long> = _sessionStreamEpoch.asStateFlow()
     private var refreshCeiling = 0L
     private var cursor: String? = null
-    private var loadedSync: SyncState? = null
+    @Volatile private var loadedSync: SyncState? = null
+    private val syncLock = Any()
+    private val persistenceLock = Any()
+    @Volatile private var persistenceGeneration = 0L
+    private val workspaceStorageGeneration = AtomicLong(0L)
+    private data class PendingStoreCommit(
+        val epoch: Long,
+        val expectedGeneration: Long,
+    )
+    private data class PendingCleanupSpec(
+        val namespaces: List<String>,
+        val webOrigins: List<String>,
+        val teardown: (suspend () -> Boolean)? = null,
+        val pendingStoreCommit: PendingStoreCommit? = null,
+    )
+    private val cleanupLock = Any()
+    private var pendingCleanupJob: Job? = null
+    private var failedCleanupSpec: PendingCleanupSpec? = null
+    private val workspaceLock = Any()
+    private var activeWorkspaceTeardown: (suspend () -> Boolean)? = null
+    private data class BridgeStreamHook(
+        val onBeforeRefresh: () -> Unit,
+        val onAfterRefresh: () -> Unit,
+    )
+    private val bridgeStreamHooks = mutableListOf<BridgeStreamHook>()
+    private var bootstrapJob: Job? = null
+    private val bootstrapWake = Channel<Unit>(Channel.CONFLATED)
+    private data class SessionOwnership(
+        val client: CoreClient,
+        val connection: StoredConnection,
+        val generation: Long,
+    )
     private data class History(val messages: List<MessageRow>, val hasMore: Boolean)
     private val localHistory = LinkedHashMap<String, History>()
 
@@ -141,10 +205,25 @@ class Repository(
     }
 
     private var selectedSeq = 0L
-    private var lastSnapshotAt = 0L
+    private var lastSnapshotAt: Long? = null
     private var lastStreamFrameAt: Long? = null
-    private var nativeChatVisible = false
+    @Volatile private var nativeChatVisible = false
     private var snapshotWanted = false
+    private var snapshotUrgent = false
+    private var snapshotImmediate = false
+    private var snapshotDemandSeq = 0L
+    private var snapshotFailureCount = 0
+    private var snapshotRetryAt = 0L
+    @Volatile private var syncGeneration = 0L
+    private var scheduleToken = 0L
+    private var pendingRevision: Long? = null
+    private var pendingCursor: Long? = null
+    private var reloadInFlight = false
+    private var reloadInFlightImmediate = false
+    private var reloadInFlightGen = 0L
+    private var reloadToken = 0L
+    private var reloadScheduledAt = Long.MAX_VALUE
+    private var reloadScheduledUrgent = false
     private var pendingBotId: String? = null
     private var pendingSend: Pair<Pair<String, String>, String>? = null
 
@@ -170,48 +249,134 @@ class Repository(
         if (started) return
         started = true
         if (background) foreground = false
-        scope.launch { bootstrap() }
+        bootstrapJob = scope.launch { bootstrap() }
     }
 
     // ---- session ---------------------------------------------------------
 
     private suspend fun bootstrap() {
-        val saved = withContext(Dispatchers.IO) { store.load() }
+        val (saved, persistedEpoch, persistedPending) = withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                Triple(store.load(), store.webStorageEpoch(), store.loadPendingCleanupNamespaces())
+            }
+        }
         if (saved == null || saved.origin.isEmpty() || saved.token.isEmpty()) {
-            _state.update { it.copy(phase = Phase.Login) }
+            val cleaned = ensureWorkspaceCleanupComplete()
+            _state.update {
+                it.copy(
+                    phase = Phase.Login,
+                    hasPendingCleanupRetry = !cleaned,
+                    error = if (cleaned) null else CLEANUP_RETRY_ERROR,
+                )
+            }
             return
         }
-        _state.update { it.copy(connection = saved, phase = Phase.Starting) }
+        val savedNamespaces = workspaceCleanupNamespaces(saved)
+        val staleSavedConnection = saved.storageEpoch < persistedEpoch ||
+            savedNamespaces.any { it in persistedPending }
+        if (staleSavedConnection) {
+            // An interrupted prior logout left an obsolete credential alongside a bumped epoch
+            // or pending cleanup set: never resume it; invalidate atomically and finish cleanup.
+            _state.update { it.copy(connection = saved, phase = Phase.Starting, error = null) }
+            expire(
+                connection = saved,
+                message = "登录已过期，请重新登录",
+                endedForCleanup = saved,
+                clearAccount = true,
+                expectedStartingConnection = saved,
+            )
+            val cleaned = ensureWorkspaceCleanupComplete()
+            if (!cleaned) {
+                _state.update {
+                    if (it.phase == Phase.Login) {
+                        it.copy(hasPendingCleanupRetry = true, error = CLEANUP_RETRY_ERROR)
+                    } else it
+                }
+            }
+            return
+        }
+        _state.update { it.copy(connection = saved, phase = Phase.Starting, error = null) }
         if (clock() >= saved.expiresAt) {
-            expire(saved, "登录已过期，请重新登录")
+            expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
             return
         }
         val core = clientFactory(saved.origin).also { it.useToken(saved.token) }
-        // The OS can start the accessibility service before the network is available.
-        // A background startup must not discard the saved login on a transient failure.
         var retry = 1_000L
         var resumed: ResumedSession? = null
+        var definiteInvalidation = false
         while (clock() < saved.expiresAt) {
+            val current = _state.value
+            if (current.phase != Phase.Starting || current.connection != saved) return
             try {
                 resumed = core.resume(saved.token)
                 break
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (foreground || (failure is CoreException && failure.status in listOf(401, 403))) break
-                delay(retry)
+                if (failure is CoreException && failure.status in listOf(401, 403)) {
+                    definiteInvalidation = true
+                    break
+                }
+                // Transient network or 5xx failure: preserve credentials and local workspace data,
+                // keep the starting screen recoverable, and retry with backoff or immediate wake.
+                _state.update {
+                    if (it.phase == Phase.Starting && it.connection == saved) {
+                        it.copy(connected = false, error = failure.message ?: "无法连接 Core，正在重试…")
+                    } else it
+                }
+                val remaining = (saved.expiresAt - clock()).coerceAtLeast(0L)
+                if (remaining == 0L) break
+                withTimeoutOrNull(minOf(retry, remaining)) { bootstrapWake.receive() }
                 retry = (retry * 2).coerceAtMost(15_000)
             }
         }
-        if (resumed == null || !resumed.authenticated || resumed.coreId != saved.publicCoreId) {
-            expire(saved, null)
+        if (definiteInvalidation) {
+            expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
             return
         }
-        client = core
+        if (resumed == null) {
+            if (clock() >= saved.expiresAt) {
+                expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
+            }
+            return
+        }
+        if (!resumed.authenticated || resumed.coreId != saved.publicCoreId) {
+            expire(saved, null, expectedStartingConnection = saved)
+            return
+        }
+        while (!ensureWorkspaceCleanupComplete()) {
+            val current = _state.value
+            if (current.phase != Phase.Starting || current.connection != saved) return
+            _state.update {
+                if (it.phase == Phase.Starting && it.connection == saved) {
+                    it.copy(connected = false, error = "清理本地数据超时，请点击重试")
+                } else it
+            }
+            val remaining = (saved.expiresAt - clock()).coerceAtLeast(0L)
+            if (remaining == 0L) {
+                expire(saved, "登录已过期，请重新登录", expectedStartingConnection = saved)
+                return
+            }
+            withTimeoutOrNull(minOf(retry, remaining)) { bootstrapWake.receive() }
+            retry = (retry * 2).coerceAtMost(15_000)
+        }
         val renewed = saved.copy(sessionId = resumed.sessionId, expiresAt = resumed.expiresAt)
-        withContext(Dispatchers.IO) { store.save(renewed) }
-        _state.update { it.copy(connection = renewed, phase = Phase.Ready) }
-        enterReady()
+        val committed = withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                val current = _state.value
+                if (current.phase != Phase.Starting || current.connection != saved) {
+                    false
+                } else {
+                    persistenceGeneration++
+                    store.save(renewed)
+                    client = core
+                    _state.update { it.copy(connection = renewed, phase = Phase.Ready, error = null) }
+                    true
+                }
+            }
+        }
+        if (!committed) return
+        enterReady(core)
     }
 
     fun login(originInput: String, account: String, password: String) {
@@ -344,21 +509,55 @@ class Repository(
 
     /**
      * Polls every `pollIntervalSeconds`, or at once when woken. 202 keeps
-     * waiting, a session or choice ends it, a 4xx is final and shown as Core worded it;
-     * a 5xx or a dropped network (common while switching apps) is polled again.
+     * waiting, a session or choice ends it, a terminal 4xx is final and shown as Core worded it;
+     * transient 429 and 5xx responses back off for a bounded number of consecutive attempts,
+     * and dropped networks (common while switching apps) keep polling until the deadline.
      */
     private suspend fun pollBrowser(prepared: Prepared, login: BrowserLoginTransaction): LoginResult {
         val interval = login.pollIntervalSeconds.coerceIn(1, 30) * 1_000L
         val window = (login.expiresAt - clock()).takeIf { it in 1L..BROWSER_LOGIN_MAX_MS } ?: BROWSER_LOGIN_MAX_MS
         val deadline = clock() + window
         var left = window
+        var nextDelay = interval
+        var allowWake = true
+        var consecutive429 = 0
+        var consecutive5xx = 0
         while (left > 0) {
-            withTimeoutOrNull(minOf(interval, left)) { browserWake.receive() }
+            val wait = minOf(nextDelay, left)
+            if (allowWake) {
+                withTimeoutOrNull(wait) { browserWake.receive() }
+            } else {
+                delay(wait)
+                browserWake.tryReceive()
+            }
+            if (clock() >= deadline) break
+            allowWake = true
+            nextDelay = interval
             val result = try {
-                prepared.core.pollLogin(login)
+                val polled = prepared.core.pollLogin(login)
+                consecutive429 = 0
+                consecutive5xx = 0
+                polled
             } catch (failure: CoreException) {
-                if (failure.status !in 500..599) throw failure
-                null
+                when {
+                    failure.status == 429 -> {
+                        consecutive429++
+                        consecutive5xx = 0
+                        if (consecutive429 > BROWSER_POLL_MAX_429) throw failure
+                        nextDelay = maxOf(interval, (1_000L + consecutive429 * 1_000L).coerceAtMost(4_000L))
+                        allowWake = false
+                        null
+                    }
+                    failure.status in 500..599 -> {
+                        consecutive5xx++
+                        consecutive429 = 0
+                        if (consecutive5xx > BROWSER_POLL_MAX_5XX) throw failure
+                        nextDelay = maxOf(interval, (consecutive5xx * 2_000L).coerceAtMost(8_000L))
+                        allowWake = false
+                        null
+                    }
+                    else -> throw failure
+                }
             } catch (_: IOException) {
                 null
             }
@@ -395,16 +594,20 @@ class Repository(
     fun linkAccount(email: String, password: String) {
         val account = email.trim()
         if (account.isEmpty() || password.isEmpty()) return
-        submitChoice(account) { it.prepared.core.linkAccount(it.step, account, password) }
+        submitChoice(account, isLinkChoice = true) { it.prepared.core.linkAccount(it.step, account, password) }
     }
 
     fun registerAccount() {
-        submitChoice(null) { it.prepared.core.registerAccount(it.step) }
+        submitChoice(null, isLinkChoice = false) { it.prepared.core.registerAccount(it.step) }
     }
 
-    private fun submitChoice(account: String?, respond: suspend (PendingChoice) -> SessionInfo) {
+    private fun submitChoice(
+        account: String?,
+        isLinkChoice: Boolean,
+        respond: suspend (PendingChoice) -> SessionInfo,
+    ) {
         val pending = pendingChoice ?: return
-        runLogin(choice = pending) {
+        runLogin(choice = pending, isLinkChoice = isLinkChoice) {
             val session = respond(pending)
             finishLogin(pending.prepared, account ?: pending.account, session)
         }
@@ -436,38 +639,69 @@ class Repository(
         check(session.token.isNotBlank() && session.sessionId.isNotBlank() && session.expiresAt > clock()) { "登录凭证无效或已过期，请重新登录" }
         check(session.coreId == prepared.identity.coreId) { "Core 身份在登录期间发生变化" }
         prepared.core.useToken(session.token)
-        val saved = StoredConnection(
-            origin = prepared.origin,
-            publicCoreId = prepared.identity.coreId,
-            name = deviceName(),
-            account = account,
-            token = session.token,
-            sessionId = session.sessionId,
-            expiresAt = session.expiresAt,
-        )
-        withContext(Dispatchers.IO) { store.save(saved) }
-        client = prepared.core
+        val previous = synchronized(persistenceLock) { _state.value.connection }
+        if (previous != null && (previous.token.isNotBlank() || previous.sessionId.isNotBlank())) {
+            val prevNamespaces = workspaceCleanupNamespaces(previous)
+            val (pendingNamespaces, failedCommit) = withContext(persistDispatcher) {
+                synchronized(persistenceLock) {
+                    val merged = linkedSetOf<String>().apply {
+                        addAll(store.loadPendingCleanupNamespaces())
+                        addAll(prevNamespaces)
+                    }
+                    val nextEpoch = maxOf(store.webStorageEpoch(), previous.storageEpoch) + 1L
+                    persistenceGeneration++
+                    val gen = persistenceGeneration
+                    workspaceStorageGeneration.incrementAndGet()
+                    val committed = store.clearConnectionAndRecordCleanup(merged, nextEpoch)
+                    merged.toList() to (if (committed) null else PendingStoreCommit(nextEpoch, gen))
+                }
+            }
+            scheduleWorkspaceCleanup(pendingNamespaces, failedStoreCommit = failedCommit)
+        }
+        if (!ensureWorkspaceCleanupComplete()) {
+            throw IllegalStateException(CLEANUP_TIMEOUT_ERROR)
+        }
+        withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                val epoch = store.webStorageEpoch()
+                val saved = StoredConnection(
+                    origin = prepared.origin,
+                    publicCoreId = prepared.identity.coreId,
+                    name = deviceName(),
+                    account = account,
+                    token = session.token,
+                    sessionId = session.sessionId,
+                    expiresAt = session.expiresAt,
+                    storageEpoch = epoch,
+                )
+                persistenceGeneration++
+                store.save(saved)
+                client = prepared.core
+                _state.update {
+                    it.copy(
+                        phase = Phase.Ready,
+                        connection = saved,
+                        busy = false,
+                        error = null,
+                        notice = null,
+                        hasPendingCleanupRetry = false,
+                        sms = null,
+                        browserLogin = null,
+                        choiceProvider = null,
+                    )
+                }
+            }
+        }
         pendingSms = null
         dropChoice()
-        _state.update {
-            it.copy(
-                phase = Phase.Ready,
-                connection = saved,
-                busy = false,
-                error = null,
-                notice = null,
-                sms = null,
-                browserLogin = null,
-                choiceProvider = null,
-            )
-        }
-        enterReady()
+        enterReady(prepared.core)
     }
 
     /** One login step with the screen busy; a refusal is shown as Core worded it. */
     private fun runLogin(
         isCurrent: () -> Boolean = { true },
         choice: PendingChoice? = null,
+        isLinkChoice: Boolean = false,
         block: suspend () -> Unit,
     ): Job = scope.launch {
         if (choice != null) expireChoiceIfNeeded()
@@ -480,10 +714,18 @@ class Repository(
             throw cancelled
         } catch (failure: CoreException) {
             if (!isCurrent()) return@launch
-            // A bad password can also be 401. Keep the verified step for another attempt.
-            if (choice != null && (failure.status == 410 || failure.message.startsWith("登录事务") ||
-                    failure.message.contains("已过期") || failure.message.contains("已超时"))) {
-                clearChoice(failure.message)
+            val text = failure.message.trim()
+            val hasServerText = text.isNotEmpty() && text != "请求失败（${failure.status}）"
+            if (choice != null && failure.status in setOf(401, 409, 410)) {
+                val fallback = when (failure.status) {
+                    409 -> "此登录方式已绑定其他账号，请重新登录"
+                    410 -> CHOICE_EXPIRED
+                    else -> "登录事务无效或已过期，请重新登录"
+                }
+                clearChoice(if (hasServerText) text else fallback)
+            } else if (choice != null && isLinkChoice && failure.status == 400) {
+                val shown = if (hasServerText) text else "原邮箱或密码不正确，请重新输入"
+                _state.update { it.copy(busy = false, browserLogin = null, error = shown) }
             } else {
                 _state.update { it.copy(busy = false, browserLogin = null, error = failure.message) }
             }
@@ -504,25 +746,597 @@ class Repository(
         return requireNotNull(client).phoneTicket()
     }
 
-    fun logout() {
-        // Drop local authority immediately. The old client's network request must
-        // never clear a new login if it finishes late.
-        val previous = client
-        expire(null, null)
-        if (previous != null) scope.launch { runCatching { previous.logout() } }
+    private fun isLogoutInFlightForLocked(sessionId: String): Boolean =
+        (logoutBarrierCounts[sessionId] ?: 0) > 0 || (logoutBarrierCounts[""] ?: 0) > 0
+
+    private fun enterLogoutBarrierLocked(sessionKey: String) {
+        logoutBarrierCounts[sessionKey] = (logoutBarrierCounts[sessionKey] ?: 0) + 1
     }
 
-    private suspend fun enterReady() {
-        _state.update { it.copy(connected = false, error = null) }
+    private fun exitLogoutBarrierLocked(sessionKey: String) {
+        val remaining = (logoutBarrierCounts[sessionKey] ?: 0) - 1
+        if (remaining > 0) logoutBarrierCounts[sessionKey] = remaining
+        else logoutBarrierCounts.remove(sessionKey)
+    }
+
+    fun isLogoutInFlight(sessionId: String? = null): Boolean = synchronized(persistenceLock) {
+        if (sessionId == null) logoutBarrierCounts.isNotEmpty() else isLogoutInFlightForLocked(sessionId)
+    }
+
+    fun logout() {
+        val (targetClient, targetSessionId, targetStorageEpoch) = synchronized(persistenceLock) {
+            val activeClient = client
+            val active = _state.value.connection
+            if (activeClient != null && active != null && active.sessionId.isNotEmpty()) {
+                enterLogoutBarrierLocked(active.sessionId)
+            }
+            Triple(activeClient, active?.sessionId, active?.storageEpoch)
+        }
+        if (targetClient == null || targetSessionId.isNullOrEmpty()) {
+            expireInternal(connection = null, message = null, clearAccount = true)
+            return
+        }
+        val launched = scope.launch {
+            logoutWithinBarrier(
+                targetClient = targetClient,
+                targetSessionId = targetSessionId,
+                targetStorageEpoch = targetStorageEpoch,
+                barrierAlreadyEntered = true,
+            )
+        }
+        if (launched.isCancelled) {
+            synchronized(persistenceLock) { exitLogoutBarrierLocked(targetSessionId) }
+        }
+    }
+
+    internal suspend fun logoutAndAwait(): Boolean {
+        val (targetClient, targetSessionId, targetStorageEpoch) = synchronized(persistenceLock) {
+            Triple(client, _state.value.connection?.sessionId, _state.value.connection?.storageEpoch)
+        }
+        if (targetClient == null || targetSessionId.isNullOrEmpty()) {
+            return expireInternal(connection = null, message = null, clearAccount = true) == ExpireOutcome.COMMITTED
+        }
+        return logoutWithinBarrier(
+            targetClient = targetClient,
+            targetSessionId = targetSessionId,
+            targetStorageEpoch = targetStorageEpoch,
+            barrierAlreadyEntered = false,
+        )
+    }
+
+    private suspend fun logoutWithinBarrier(
+        targetClient: CoreClient,
+        targetSessionId: String,
+        targetStorageEpoch: Long?,
+        barrierAlreadyEntered: Boolean,
+    ): Boolean = withExplicitLogoutBarrier(
+        expectedSessionId = targetSessionId,
+        barrierAlreadyEntered = barrierAlreadyEntered,
+    ) { entered ->
+        val activeClient = synchronized(persistenceLock) {
+            if (client === targetClient && _state.value.connection?.sessionId == targetSessionId) targetClient else null
+        }
+        if (activeClient != null) {
+            runCatching { activeClient.logout() }
+        }
+        if (entered != null) {
+            revokeIfSessionRotated(entered.sessionId, entered.token)
+        }
+        expireInternal(
+            connection = null,
+            message = null,
+            clearAccount = true,
+            expectedClient = targetClient,
+            expectedSessionId = targetSessionId,
+            expectedStorageEpoch = targetStorageEpoch,
+            fromRefresh = false,
+        ) == ExpireOutcome.COMMITTED
+    }
+
+    private suspend fun enterReady(expectedClient: CoreClient) {
+        if (client !== expectedClient) return
+        synchronized(syncLock) { syncGeneration++ }
+        _state.update {
+            if (client === expectedClient) it.copy(connected = false, error = null) else it
+        }
         if (foreground) {
             reload(forceSnapshot = true)
+            if (client !== expectedClient) return
             startStream()
         }
+        if (client !== expectedClient) return
         startPolling()
         pendingBotId?.let { botId ->
-            pendingBotId = null
-            _state.update { it.copy(selectedBotId = botId) }
+            if (client === expectedClient) {
+                pendingBotId = null
+                _state.update { it.copy(selectedBotId = botId) }
+            }
         }
+    }
+
+    private fun captureOwnership(): SessionOwnership? = synchronized(persistenceLock) {
+        val activeClient = client ?: return@synchronized null
+        val current = _state.value
+        val activeConnection = current.connection ?: return@synchronized null
+        if (current.phase != Phase.Ready) return@synchronized null
+        SessionOwnership(activeClient, activeConnection, persistenceGeneration)
+    }
+
+    fun currentWorkspaceStorageGeneration(): Long = workspaceStorageGeneration.get()
+
+    fun isRefreshInFlight(): Boolean = refreshInFlight
+
+    suspend fun awaitRefreshIfInFlight() {
+        while (true) {
+            val waiter = synchronized(persistenceLock) {
+                if (refreshInFlight) refreshDeferred else null
+            } ?: return
+            waiter.await()
+        }
+    }
+
+    fun currentSessionSnapshot(): SessionSnapshot? = synchronized(persistenceLock) {
+        val current = _state.value
+        val active = current.connection ?: return@synchronized null
+        if (current.phase != Phase.Ready || client == null) return@synchronized null
+        SessionSnapshot(
+            origin = active.origin,
+            sessionId = active.sessionId,
+            token = active.token,
+            persistenceGeneration = persistenceGeneration,
+            storageEpoch = active.storageEpoch,
+            streamEpoch = streamGeneration,
+        )
+    }
+
+    fun isCurrentSession(sessionId: String, token: String, persistenceGeneration: Long): Boolean =
+        synchronized(persistenceLock) {
+            val current = _state.value
+            val active = current.connection
+            current.phase == Phase.Ready &&
+                client != null &&
+                active != null &&
+                active.sessionId == sessionId &&
+                active.token == token &&
+                this.persistenceGeneration == persistenceGeneration
+        }
+
+    fun isSameSession(sessionId: String, storageEpoch: Long): Boolean =
+        synchronized(persistenceLock) {
+            val current = _state.value
+            val active = current.connection
+            current.phase == Phase.Ready &&
+                client != null &&
+                active != null &&
+                active.sessionId == sessionId &&
+                active.storageEpoch == storageEpoch
+        }
+
+    fun registerBridgeStreamHooks(
+        onBeforeRefresh: () -> Unit,
+        onAfterRefresh: () -> Unit,
+    ): () -> Unit {
+        val hook = BridgeStreamHook(onBeforeRefresh, onAfterRefresh)
+        synchronized(workspaceLock) { bridgeStreamHooks.add(hook) }
+        return {
+            synchronized(workspaceLock) { bridgeStreamHooks.remove(hook) }
+        }
+    }
+
+    private fun notifyBridgeBeforeRefresh() {
+        val hooks = synchronized(workspaceLock) { bridgeStreamHooks.toList() }
+        hooks.forEach { runCatching { it.onBeforeRefresh() } }
+    }
+
+    private fun notifyBridgeAfterRefresh() {
+        val hooks = synchronized(workspaceLock) { bridgeStreamHooks.toList() }
+        hooks.forEach { runCatching { it.onAfterRefresh() } }
+    }
+
+    internal fun openBridgeEvents(
+        cursor: String?,
+        query: String,
+        expectedSessionId: String,
+        expectedStorageEpoch: Long,
+    ): Pair<SessionSnapshot, Flow<LiveFrame>>? {
+        val pair = synchronized(persistenceLock) {
+            if (refreshInFlight) return@synchronized null
+            val activeClient = client ?: return@synchronized null
+            val current = _state.value
+            val active = current.connection ?: return@synchronized null
+            if (current.phase != Phase.Ready ||
+                active.sessionId != expectedSessionId ||
+                active.storageEpoch != expectedStorageEpoch
+            ) {
+                return@synchronized null
+            }
+            val snap = SessionSnapshot(
+                origin = active.origin,
+                sessionId = active.sessionId,
+                token = active.token,
+                persistenceGeneration = persistenceGeneration,
+                storageEpoch = active.storageEpoch,
+                streamEpoch = streamGeneration,
+            )
+            snap to activeClient
+        } ?: return null
+        return pair.first to pair.second.events(cursor, query)
+    }
+
+    internal suspend fun resolveBridgeStreamInterruption(
+        snap: SessionSnapshot,
+        revoked: Boolean,
+    ): BridgeInterruptionAction {
+        awaitRefreshIfInFlight()
+        if (!isCurrentSession(snap.sessionId, snap.token, snap.persistenceGeneration)) {
+            return if (isSameSession(snap.sessionId, snap.storageEpoch)) {
+                BridgeInterruptionAction.RECONNECT_IMMEDIATELY
+            } else {
+                BridgeInterruptionAction.STOP
+            }
+        }
+        return if (revoked) BridgeInterruptionAction.FORWARD_REVOKED else BridgeInterruptionAction.ERROR_BACKOFF
+    }
+
+    private fun isSafeReadOnlyMethod(method: String): Boolean =
+        method.equals("GET", ignoreCase = true) ||
+            method.equals("HEAD", ignoreCase = true) ||
+            method.equals("OPTIONS", ignoreCase = true)
+
+    internal suspend fun <T> executeBridgeRequestWithRefreshRetry(
+        method: String,
+        shouldRetry: (T) -> Boolean,
+        execute: suspend () -> T,
+    ): Pair<SessionSnapshot?, T> {
+        awaitRefreshIfInFlight()
+        val before = currentSessionSnapshot()
+        val first = execute()
+        if (before != null && isSafeReadOnlyMethod(method) && shouldRetry(first)) {
+            awaitRefreshIfInFlight()
+            val after = currentSessionSnapshot()
+            if (after != null &&
+                after.sessionId == before.sessionId &&
+                after.storageEpoch == before.storageEpoch &&
+                (after.token != before.token || after.persistenceGeneration != before.persistenceGeneration)
+            ) {
+                return after to execute()
+            }
+        }
+        return before to first
+    }
+
+    private suspend fun revokeIfSessionRotated(sessionId: String, usedToken: String) {
+        val rotatedClient = synchronized(persistenceLock) {
+            val activeClient = client ?: return@synchronized null
+            val active = _state.value.connection ?: return@synchronized null
+            val currentToken = activeClient.token ?: active.token
+            if (active.sessionId == sessionId && currentToken.isNotBlank() && currentToken != usedToken) {
+                activeClient
+            } else {
+                null
+            }
+        } ?: return
+        runCatching { rotatedClient.logout() }
+    }
+
+    /**
+     * Serializes explicit logout/delete requests against token refresh: prevents any new refresh
+     * from starting while logout is active, awaits any already-in-flight refresh first, and issues
+     * a compensatory logout if the same session's token rotated around the call.
+     */
+    internal suspend fun <T> withExplicitLogoutBarrier(
+        expectedSessionId: String? = null,
+        barrierAlreadyEntered: Boolean = false,
+        block: suspend (SessionSnapshot?) -> T,
+    ): T {
+        val sessionKey = expectedSessionId ?: synchronized(persistenceLock) {
+            _state.value.connection?.sessionId.orEmpty()
+        }
+        if (!barrierAlreadyEntered) {
+            synchronized(persistenceLock) { enterLogoutBarrierLocked(sessionKey) }
+        }
+        try {
+            awaitRefreshIfInFlight()
+            val (entered, usedToken) = synchronized(persistenceLock) {
+                val current = _state.value
+                val active = current.connection
+                val activeClient = client
+                if (current.phase == Phase.Ready &&
+                    activeClient != null &&
+                    active != null &&
+                    (expectedSessionId == null || active.sessionId == expectedSessionId)
+                ) {
+                    val snap = SessionSnapshot(
+                        origin = active.origin,
+                        sessionId = active.sessionId,
+                        token = active.token,
+                        persistenceGeneration = persistenceGeneration,
+                        storageEpoch = active.storageEpoch,
+                        streamEpoch = streamGeneration,
+                    )
+                    snap to (activeClient.token ?: active.token)
+                } else {
+                    null to ""
+                }
+            }
+            val result = block(entered)
+            awaitRefreshIfInFlight()
+            if (entered != null) {
+                revokeIfSessionRotated(entered.sessionId, usedToken)
+            }
+            return result
+        } finally {
+            var shouldRestartStream = false
+            var shouldNotifyBridge = false
+            synchronized(persistenceLock) {
+                exitLogoutBarrierLocked(sessionKey)
+                val barrierCleared = !isLogoutInFlightForLocked(sessionKey)
+                if (barrierCleared) {
+                    val active = _state.value.connection
+                    val sameActiveSession = _state.value.phase == Phase.Ready &&
+                        client != null &&
+                        active != null &&
+                        (sessionKey.isEmpty() || active.sessionId == sessionKey)
+                    val activeSessionId = active?.sessionId.orEmpty()
+                    val wasDeferred = streamResumeDeferredByLogout.remove(activeSessionId) ||
+                        (sessionKey.isNotEmpty() && streamResumeDeferredByLogout.remove(sessionKey))
+                    if (sameActiveSession && (wasDeferred || streamJob?.isActive != true)) {
+                        shouldRestartStream = foreground && streamJob?.isActive != true
+                        shouldNotifyBridge = wasDeferred || shouldRestartStream
+                    }
+                }
+            }
+            if (shouldNotifyBridge) notifyBridgeAfterRefresh()
+            if (shouldRestartStream) startStream()
+        }
+    }
+
+    internal fun registerActiveWorkspace(teardown: suspend () -> Boolean): () -> Unit {
+        synchronized(workspaceLock) { activeWorkspaceTeardown = teardown }
+        return {
+            synchronized(workspaceLock) {
+                if (activeWorkspaceTeardown === teardown) activeWorkspaceTeardown = null
+            }
+        }
+    }
+
+    private fun clearedConnection(previous: StoredConnection?): StoredConnection? =
+        previous?.origin?.takeIf { it.isNotBlank() }?.let { StoredConnection(origin = it) }
+
+    private suspend fun markPendingCleanupCompleted(cleanedNamespaces: Collection<String>): Boolean {
+        if (cleanedNamespaces.isEmpty()) return true
+        val cleanedSet = cleanedNamespaces.toSet()
+        return withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                val current = store.loadPendingCleanupNamespaces()
+                val remaining = current - cleanedSet
+                if (remaining.size != current.size) {
+                    store.savePendingCleanupNamespaces(remaining)
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    private suspend fun retryFailedStoreCommitIfNeeded(
+        namespaces: Collection<String>,
+        pendingCommit: PendingStoreCommit?,
+    ): Boolean {
+        if (pendingCommit == null) return true
+        return withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                if (persistenceGeneration != pendingCommit.expectedGeneration) {
+                    false
+                } else {
+                    val merged = linkedSetOf<String>().apply {
+                        addAll(store.loadPendingCleanupNamespaces())
+                        addAll(namespaces)
+                    }
+                    val targetEpoch = maxOf(store.webStorageEpoch(), pendingCommit.epoch)
+                    store.clearConnectionAndRecordCleanup(merged, targetEpoch)
+                }
+            }
+        }
+    }
+
+    private fun scheduleWorkspaceCleanup(
+        namespaces: List<String>,
+        failedStoreCommit: PendingStoreCommit? = null,
+    ) {
+        val teardown = synchronized(workspaceLock) { activeWorkspaceTeardown.also { activeWorkspaceTeardown = null } }
+        if (namespaces.isEmpty() && teardown == null && failedStoreCommit == null) return
+        val job = synchronized(cleanupLock) {
+            val previous = pendingCleanupJob
+            val priorFailed = failedCleanupSpec
+            val mergedNamespaces = linkedSetOf<String>().apply {
+                if (priorFailed != null) addAll(priorFailed.namespaces)
+                addAll(namespaces)
+            }.toList()
+            val mergedOrigins = mergedNamespaces.map(::workspaceWebOrigin)
+            val mergedTeardown = teardown ?: priorFailed?.teardown
+            val mergedFailedCommit = failedStoreCommit ?: priorFailed?.pendingStoreCommit
+            scope.launch(start = CoroutineStart.LAZY) {
+                previous?.join()
+                val storeCommitOk = retryFailedStoreCommitIfNeeded(mergedNamespaces, mergedFailedCommit)
+                val teardownOk = mergedTeardown?.let { runCatching { it() }.getOrDefault(false) } ?: true
+                val dataOk = if (mergedNamespaces.isEmpty()) {
+                    true
+                } else {
+                    runCatching { onClearWorkspaceData(mergedNamespaces, mergedOrigins) }.getOrDefault(false)
+                }
+                val pendingClearedOk = if (storeCommitOk && teardownOk && dataOk) {
+                    markPendingCleanupCompleted(mergedNamespaces)
+                } else {
+                    false
+                }
+                val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
+                val cleanedSet = mergedNamespaces.toSet()
+                val stillPending = synchronized(cleanupLock) {
+                    failedCleanupSpec = if (completed) {
+                        val existing = failedCleanupSpec
+                        if (existing == null) {
+                            null
+                        } else {
+                            val remainingNs = existing.namespaces.filterNot { it in cleanedSet }
+                            val remainingTeardown = if (existing.teardown === mergedTeardown) null else existing.teardown
+                            val remainingCommit = if (existing.pendingStoreCommit == mergedFailedCommit) null else existing.pendingStoreCommit
+                            if (remainingNs.isEmpty() && remainingTeardown == null && remainingCommit == null) null
+                            else PendingCleanupSpec(remainingNs, remainingNs.map(::workspaceWebOrigin), remainingTeardown, remainingCommit)
+                        }
+                    } else {
+                        val existing = failedCleanupSpec
+                        val nextNs = linkedSetOf<String>().apply {
+                            if (existing != null) addAll(existing.namespaces)
+                            addAll(mergedNamespaces)
+                        }.toList()
+                        val nextTeardown = if (teardownOk) {
+                            if (existing?.teardown === mergedTeardown) null else existing?.teardown
+                        } else {
+                            mergedTeardown ?: existing?.teardown
+                        }
+                        val nextCommit = if (storeCommitOk) {
+                            if (existing?.pendingStoreCommit == mergedFailedCommit) null else existing?.pendingStoreCommit
+                        } else {
+                            existing?.pendingStoreCommit ?: mergedFailedCommit
+                        }
+                        PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown, nextCommit)
+                    }
+                    failedCleanupSpec != null
+                }
+                updateCleanupRetryState(stillPending, storeCommitFailed = !storeCommitOk)
+            }.also { pendingCleanupJob = it }
+        }
+        job.start()
+    }
+
+    private suspend fun awaitWorkspaceCleanup() {
+        while (true) {
+            val job = synchronized(cleanupLock) { pendingCleanupJob } ?: return
+            job.join()
+            if (synchronized(cleanupLock) { pendingCleanupJob === job }) return
+        }
+    }
+
+    private suspend fun ensureWorkspaceCleanupComplete(): Boolean {
+        awaitWorkspaceCleanup()
+        val persisted = withContext(persistDispatcher) {
+            synchronized(persistenceLock) { store.loadPendingCleanupNamespaces() }
+        }
+        val retrySpec = synchronized(cleanupLock) {
+            val failed = failedCleanupSpec
+            val mergedNamespaces = linkedSetOf<String>().apply {
+                addAll(persisted)
+                if (failed != null) addAll(failed.namespaces)
+            }.toList()
+            val pendingTeardown = failed?.teardown
+            val pendingCommit = failed?.pendingStoreCommit
+            if (mergedNamespaces.isEmpty() && pendingTeardown == null && pendingCommit == null) {
+                null
+            } else {
+                PendingCleanupSpec(mergedNamespaces, mergedNamespaces.map(::workspaceWebOrigin), pendingTeardown, pendingCommit)
+            }
+        } ?: return true
+        val retryJob = synchronized(cleanupLock) {
+            val previous = pendingCleanupJob
+            scope.launch(start = CoroutineStart.LAZY) {
+                previous?.join()
+                val storeCommitOk = retryFailedStoreCommitIfNeeded(retrySpec.namespaces, retrySpec.pendingStoreCommit)
+                val teardownOk = retrySpec.teardown?.let { runCatching { it() }.getOrDefault(false) } ?: true
+                val dataOk = if (retrySpec.namespaces.isEmpty()) {
+                    true
+                } else {
+                    runCatching { onClearWorkspaceData(retrySpec.namespaces, retrySpec.webOrigins) }.getOrDefault(false)
+                }
+                val pendingClearedOk = if (storeCommitOk && teardownOk && dataOk) {
+                    markPendingCleanupCompleted(retrySpec.namespaces)
+                } else {
+                    false
+                }
+                val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
+                val cleanedSet = retrySpec.namespaces.toSet()
+                val stillPending = synchronized(cleanupLock) {
+                    failedCleanupSpec = if (completed) {
+                        val existing = failedCleanupSpec
+                        if (existing == null) {
+                            null
+                        } else {
+                            val remainingNs = existing.namespaces.filterNot { it in cleanedSet }
+                            val remainingTeardown = if (existing.teardown === retrySpec.teardown) null else existing.teardown
+                            val remainingCommit = if (existing.pendingStoreCommit == retrySpec.pendingStoreCommit) null else existing.pendingStoreCommit
+                            if (remainingNs.isEmpty() && remainingTeardown == null && remainingCommit == null) null
+                            else PendingCleanupSpec(remainingNs, remainingNs.map(::workspaceWebOrigin), remainingTeardown, remainingCommit)
+                        }
+                    } else {
+                        val existing = failedCleanupSpec
+                        val nextNs = linkedSetOf<String>().apply {
+                            if (existing != null) addAll(existing.namespaces)
+                            addAll(retrySpec.namespaces)
+                        }.toList()
+                        val nextTeardown = if (teardownOk) {
+                            if (existing?.teardown === retrySpec.teardown) null else existing?.teardown
+                        } else {
+                            retrySpec.teardown ?: existing?.teardown
+                        }
+                        val nextCommit = if (storeCommitOk) {
+                            if (existing?.pendingStoreCommit == retrySpec.pendingStoreCommit) null else existing?.pendingStoreCommit
+                        } else {
+                            existing?.pendingStoreCommit ?: retrySpec.pendingStoreCommit
+                        }
+                        PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown, nextCommit)
+                    }
+                    failedCleanupSpec != null
+                }
+                updateCleanupRetryState(stillPending, storeCommitFailed = !storeCommitOk)
+            }.also { pendingCleanupJob = it }
+        }
+        retryJob.start()
+        awaitWorkspaceCleanup()
+        val remainingPersisted = withContext(persistDispatcher) {
+            synchronized(persistenceLock) { store.loadPendingCleanupNamespaces() }
+        }
+        val allCleared = remainingPersisted.isEmpty() && synchronized(cleanupLock) { failedCleanupSpec == null }
+        val commitFailed = synchronized(cleanupLock) { failedCleanupSpec?.pendingStoreCommit != null }
+        updateCleanupRetryState(!allCleared, storeCommitFailed = commitFailed)
+        return allCleared
+    }
+
+    private fun updateCleanupRetryState(stillPending: Boolean, storeCommitFailed: Boolean) {
+        _state.update {
+            if (it.phase == Phase.Login) {
+                val nextError = when {
+                    stillPending && !it.busy && it.error.isNullOrBlank() ->
+                        if (storeCommitFailed) PERSIST_CLEAR_ERROR else CLEANUP_RETRY_ERROR
+                    !stillPending && it.error in setOf(PERSIST_CLEAR_ERROR, CLEANUP_RETRY_ERROR, CLEANUP_TIMEOUT_ERROR) -> null
+                    else -> it.error
+                }
+                it.copy(hasPendingCleanupRetry = stillPending, error = nextError)
+            } else {
+                it.copy(hasPendingCleanupRetry = stillPending)
+            }
+        }
+    }
+
+    private fun saveConnectionIfCurrent(
+        updated: StoredConnection,
+        expectedGeneration: Long,
+        expectedOrigin: String = updated.origin,
+        expectedSessionId: String = updated.sessionId,
+        expectedToken: String = updated.token,
+    ): Boolean = synchronized(persistenceLock) {
+        val current = _state.value
+        val active = current.connection
+        if (persistenceGeneration != expectedGeneration ||
+            current.phase != Phase.Ready ||
+            active == null ||
+            active.origin != expectedOrigin ||
+            active.sessionId != expectedSessionId ||
+            active.token != expectedToken
+        ) {
+            return@synchronized false
+        }
+        store.save(updated)
+        true
     }
 
     /**
@@ -531,16 +1345,177 @@ class Repository(
      * running in, so anything that must happen (clear the token, show login)
      * happens before that cancellation can reach a suspension point.
      */
-    private fun expire(connection: StoredConnection?, message: String?) {
-        client = null
-        loadedSync = null
-        localHistory.clear()
-        cursor = null
-        selectedSeq = 0
-        _state.value = UiState(phase = Phase.Login, connection = connection, notice = message)
-        synchronized(store) { store.clear() }
+    private fun expire(
+        connection: StoredConnection?,
+        message: String?,
+        endedForCleanup: StoredConnection? = null,
+        clearAccount: Boolean = false,
+        expectedClient: CoreClient? = null,
+        expectedSessionId: String? = null,
+        expectedToken: String? = null,
+        expectedGeneration: Long? = null,
+        expectedStorageEpoch: Long? = null,
+        expectedStreamGeneration: Long? = null,
+        expectedStartingConnection: StoredConnection? = null,
+        fromRefresh: Boolean = false,
+    ): Boolean = expireInternal(
+        connection = connection,
+        message = message,
+        endedForCleanup = endedForCleanup,
+        clearAccount = clearAccount,
+        expectedClient = expectedClient,
+        expectedSessionId = expectedSessionId,
+        expectedToken = expectedToken,
+        expectedGeneration = expectedGeneration,
+        expectedStorageEpoch = expectedStorageEpoch,
+        expectedStreamGeneration = expectedStreamGeneration,
+        expectedStartingConnection = expectedStartingConnection,
+        fromRefresh = fromRefresh,
+    ) == ExpireOutcome.COMMITTED
+
+    private fun expireInternal(
+        connection: StoredConnection?,
+        message: String?,
+        endedForCleanup: StoredConnection? = null,
+        clearAccount: Boolean = false,
+        expectedClient: CoreClient? = null,
+        expectedSessionId: String? = null,
+        expectedToken: String? = null,
+        expectedGeneration: Long? = null,
+        expectedStorageEpoch: Long? = null,
+        expectedStreamGeneration: Long? = null,
+        expectedStartingConnection: StoredConnection? = null,
+        fromRefresh: Boolean = false,
+    ): ExpireOutcome {
+        var ignored = false
+        var deferredToComplete: CompletableDeferred<Unit>? = null
+        var nextStreamEpoch = 0L
+        var failedStoreCommit: PendingStoreCommit? = null
+        val cleanupNamespaces = synchronized(persistenceLock) {
+            val current = _state.value
+            val active = current.connection
+            val hasTokenBoundExpectation = expectedClient != null ||
+                expectedToken != null ||
+                expectedGeneration != null ||
+                expectedStreamGeneration != null
+            val mismatch = (expectedClient != null && client !== expectedClient) ||
+                (expectedSessionId != null && active?.sessionId != expectedSessionId) ||
+                (expectedToken != null && active?.token != expectedToken) ||
+                (expectedGeneration != null && persistenceGeneration != expectedGeneration) ||
+                (expectedStorageEpoch != null && active?.storageEpoch != expectedStorageEpoch) ||
+                (expectedStreamGeneration != null && (refreshInFlight || streamGeneration != expectedStreamGeneration)) ||
+                (!fromRefresh && hasTokenBoundExpectation && refreshInFlight) ||
+                (expectedStartingConnection != null && (current.phase != Phase.Starting || active != expectedStartingConnection))
+            if (mismatch) {
+                ignored = true
+                return@synchronized emptyList<String>()
+            }
+            val target = endedForCleanup ?: active ?: connection
+            val targetNamespaces = target?.let(::workspaceCleanupNamespaces).orEmpty()
+            val mergedPending = linkedSetOf<String>().apply {
+                addAll(store.loadPendingCleanupNamespaces())
+                addAll(targetNamespaces)
+            }
+            val nextEpoch = maxOf(store.webStorageEpoch(), target?.storageEpoch ?: 0L) + 1L
+            persistenceGeneration++
+            val currentGen = persistenceGeneration
+            nextStreamEpoch = ++streamGeneration
+            refreshInFlight = false
+            deferredToComplete = refreshDeferred.also { refreshDeferred = null }
+            streamResumeDeferredByLogout.clear()
+            workspaceStorageGeneration.incrementAndGet()
+            // Atomically record pending cleanup namespaces, bump webStorageEpoch, and remove stored
+            // credentials in a single SharedPreferences.Editor.commit() before publishing Phase.Login.
+            val committed = store.clearConnectionAndRecordCleanup(mergedPending, nextEpoch)
+            if (!committed) {
+                failedStoreCommit = PendingStoreCommit(nextEpoch, currentGen)
+            }
+            client = null
+            val sanitized = if (clearAccount) clearedConnection(target) else (connection ?: active)?.copy(token = "", sessionId = "")
+            val persistError = if (committed) null else PERSIST_CLEAR_ERROR
+            _state.value = UiState(
+                phase = Phase.Login,
+                connection = sanitized,
+                notice = message,
+                error = persistError,
+                hasPendingCleanupRetry = !committed,
+            )
+            mergedPending.toList()
+        }
+        if (ignored) {
+            onStaleExpireIgnored()
+            return ExpireOutcome.IGNORED
+        }
+        _sessionStreamEpoch.update { maxOf(it, nextStreamEpoch) }
+        deferredToComplete?.complete(Unit)
+        synchronized(syncLock) {
+            loadedSync = null
+            localHistory.clear()
+            cursor = null
+            selectedSeq = 0
+            syncGeneration++
+        }
+        scheduleWorkspaceCleanup(cleanupNamespaces, failedStoreCommit = failedStoreCommit)
         onSessionEnd()
         stopLive()
+        return if (failedStoreCommit == null) ExpireOutcome.COMMITTED else ExpireOutcome.PERSIST_FAILED
+    }
+
+    private suspend fun handleUnauthorized(
+        owner: SessionOwnership,
+        expectedStreamGeneration: Long? = null,
+    ): UnauthorizedOutcome {
+        val sawRefreshInFlight = synchronized(persistenceLock) { refreshInFlight }
+        if (sawRefreshInFlight) {
+            awaitRefreshIfInFlight()
+            val unchangedAfterRefresh = synchronized(persistenceLock) {
+                val current = _state.value
+                val active = current.connection
+                current.phase == Phase.Ready &&
+                    client === owner.client &&
+                    persistenceGeneration == owner.generation &&
+                    active != null &&
+                    active.sessionId == owner.connection.sessionId &&
+                    active.token == owner.connection.token
+            }
+            onStaleExpireIgnored()
+            return if (unchangedAfterRefresh) {
+                UnauthorizedOutcome.DEFERRED_TRANSIENT
+            } else {
+                UnauthorizedOutcome.IGNORED_ROTATED
+            }
+        }
+        val outcome = expireInternal(
+            connection = owner.connection,
+            message = "登录已过期，请重新登录",
+            expectedClient = owner.client,
+            expectedSessionId = owner.connection.sessionId,
+            expectedToken = owner.connection.token,
+            expectedGeneration = owner.generation,
+            expectedStreamGeneration = expectedStreamGeneration,
+            fromRefresh = false,
+        )
+        if (outcome != ExpireOutcome.IGNORED) return UnauthorizedOutcome.EXPIRED
+        val refreshNowInFlight = synchronized(persistenceLock) { refreshInFlight }
+        if (refreshNowInFlight) {
+            awaitRefreshIfInFlight()
+            val unchangedAfterRefresh = synchronized(persistenceLock) {
+                val current = _state.value
+                val active = current.connection
+                current.phase == Phase.Ready &&
+                    client === owner.client &&
+                    persistenceGeneration == owner.generation &&
+                    active != null &&
+                    active.sessionId == owner.connection.sessionId &&
+                    active.token == owner.connection.token
+            }
+            return if (unchangedAfterRefresh) {
+                UnauthorizedOutcome.DEFERRED_TRANSIENT
+            } else {
+                UnauthorizedOutcome.IGNORED_ROTATED
+            }
+        }
+        return UnauthorizedOutcome.IGNORED_ROTATED
     }
 
     // ---- screen actions --------------------------------------------------
@@ -549,14 +1524,22 @@ class Repository(
     private fun workspaceToken(saved: StoredConnection): String? {
         val current = _state.value
         return if (current.phase == Phase.Ready && current.connection?.origin == saved.origin &&
-            current.connection.account == saved.account) client?.token else null
+            current.connection.account == saved.account &&
+            current.connection.sessionId == saved.sessionId &&
+            current.connection.storageEpoch == saved.storageEpoch) client?.token else null
     }
 
     val imagePrivacyEpoch get() = loadedSync?.privacyEpoch
 
     fun workspaceTransport(): com.nexorai.nexbot.core.WorkspaceTransport {
         val saved = requireNotNull(_state.value.connection)
-        return com.nexorai.nexbot.core.WorkspaceTransport(saved.origin, { workspaceToken(saved) })
+        val expectedStorageGen = workspaceStorageGeneration.get()
+        return com.nexorai.nexbot.core.WorkspaceTransport(
+            origin = saved.origin,
+            token = { workspaceToken(saved) },
+            storageGeneration = { workspaceStorageGeneration.get() },
+            expectedStorageGeneration = expectedStorageGen,
+        )
     }
 
     /** Agent mode stream relay with the same bearer rule as [workspaceTransport]. */
@@ -567,7 +1550,45 @@ class Repository(
 
     fun workspaceEvents(cursor: String?, query: String) = requireNotNull(client).events(cursor, query)
 
-    fun forgetWorkspace() { expire(_state.value.connection, null) }
+    fun forgetWorkspace(
+        expectedSessionId: String? = null,
+        expectedStorageEpoch: Long? = null,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        if (expectedGeneration != null) {
+            val deferUntilRefreshDone = synchronized(persistenceLock) {
+                val active = _state.value.connection
+                refreshInFlight &&
+                    (expectedSessionId == null || active?.sessionId == expectedSessionId) &&
+                    (expectedStorageEpoch == null || active?.storageEpoch == expectedStorageEpoch) &&
+                    persistenceGeneration == expectedGeneration
+            }
+            if (deferUntilRefreshDone) {
+                scope.launch {
+                    awaitRefreshIfInFlight()
+                    expire(
+                        connection = null,
+                        message = null,
+                        clearAccount = true,
+                        expectedSessionId = expectedSessionId,
+                        expectedStorageEpoch = expectedStorageEpoch,
+                        expectedGeneration = expectedGeneration,
+                        fromRefresh = false,
+                    )
+                }
+                return false
+            }
+        }
+        return expire(
+            connection = null,
+            message = null,
+            clearAccount = true,
+            expectedSessionId = expectedSessionId,
+            expectedStorageEpoch = expectedStorageEpoch,
+            expectedGeneration = expectedGeneration,
+            fromRefresh = false,
+        )
+    }
 
     fun selectBot(botId: String) {
         nativeChatVisible = true
@@ -745,19 +1766,48 @@ class Repository(
     }
 
     fun retry() {
-        scope.launch { reload(forceSnapshot = true) }
+        when (_state.value.phase) {
+            Phase.Starting -> bootstrapWake.trySend(Unit)
+            Phase.Login -> scope.launch {
+                val cleaned = ensureWorkspaceCleanupComplete()
+                val commitFailed = synchronized(cleanupLock) { failedCleanupSpec?.pendingStoreCommit != null }
+                _state.update {
+                    if (it.phase == Phase.Login) {
+                        it.copy(
+                            hasPendingCleanupRetry = !cleaned,
+                            error = if (cleaned) null else if (commitFailed) PERSIST_CLEAR_ERROR else CLEANUP_RETRY_ERROR,
+                        )
+                    } else it
+                }
+            }
+            Phase.Ready -> requestReload(forceSnapshot = true, immediate = true)
+        }
     }
 
     fun setForeground(value: Boolean) {
         foreground = value
         if (value) {
             backgroundJob?.cancel()
-            if (_state.value.phase == Phase.Ready) {
-                if (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true) startStream()
+            when (_state.value.phase) {
+                Phase.Starting -> bootstrapWake.trySend(Unit)
+                Phase.Ready -> {
+                    if (!refreshInFlight && (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true)) startStream()
+                    val hasPendingSnapshot = synchronized(syncLock) { snapshotWanted }
+                    if (hasPendingSnapshot) requestReload(forceSnapshot = true, immediate = true)
+                }
+                Phase.Login -> resumeLogin()
             }
-            if (_state.value.phase == Phase.Login) resumeLogin()
             return
         }
+        val pendingToPause = synchronized(syncLock) {
+            if (!reloadInFlight && !snapshotUrgent && reloadJob?.isActive == true) {
+                scheduleToken++
+                reloadScheduledAt = Long.MAX_VALUE
+                reloadScheduledUrgent = false
+                reloadJob.also { reloadJob = null }
+            } else null
+        }
+        pendingToPause?.cancel()
         backgroundJob?.cancel()
         backgroundJob = scope.launch {
             delay(backgroundGraceMs)
@@ -769,41 +1819,295 @@ class Repository(
     }
 
     fun close() {
+        bootstrapJob?.cancel()
+        bootstrapJob = null
         stopLive()
     }
 
     // ---- data flow -------------------------------------------------------
 
-    private fun requestReload(forceSnapshot: Boolean = false) {
-        if (forceSnapshot) snapshotWanted = true
-        if (reloadJob?.isActive == true) return
-        reloadJob = scope.launch {
-            delay(tailDelayMs)
-            reload()
-        }
+    private fun hasActiveSnapshotWorkLocked(): Boolean =
+        reloadInFlight || reloadJob?.isActive == true
+
+    private fun isVersionLoadedLocked(cursor: Long?, revision: Long?): Boolean {
+        val current = loadedSync ?: return false
+        val currentCursor = current.cursor
+        if (cursor != null && currentCursor < cursor) return false
+        val currentRevision = current.revision
+        if (revision != null && (currentRevision == null || currentRevision < revision)) return false
+        return true
     }
 
-    private suspend fun reload(forceSnapshot: Boolean = false) {
-        val core = client ?: return
-        val snapshotDue = forceSnapshot || snapshotWanted || lastSnapshotAt == 0L ||
-            clock() - lastSnapshotAt >= snapshotMinIntervalMs
-        if (snapshotDue) {
-            try {
-                val snapshot = core.workspaceStatus()
-                if (client !== core) return
-                applyState(snapshot)
-                lastSnapshotAt = clock()
-                snapshotWanted = false
-            } catch (failure: CoreException) {
-                if (failure.status == 401) {
-                    expire(_state.value.connection, "登录已过期，请重新登录")
+    private fun recordSnapshotFailureLocked(startedDemand: Long): Boolean {
+        snapshotWanted = true
+        if (snapshotDemandSeq == startedDemand) {
+            pendingCursor = null
+            pendingRevision = null
+        }
+        val attempt = snapshotFailureCount++
+        val delayMs = SyncPolicy.backoffMs(attempt)
+        val now = clock()
+        snapshotRetryAt = if (delayMs >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + delayMs
+        return foreground || snapshotUrgent
+    }
+
+    private fun computeReloadDelayLocked(now: Long, urgent: Boolean, immediate: Boolean): Long {
+        if (immediate) return 0L
+        if (urgent) return tailDelayMs
+        val backoffRemaining = if (snapshotRetryAt > 0L) (snapshotRetryAt - now).coerceAtLeast(0L) else 0L
+        if (nativeChatVisible) return maxOf(tailDelayMs, backoffRemaining)
+        val last = lastSnapshotAt ?: return maxOf(tailDelayMs, backoffRemaining)
+        val elapsed = (now - last).coerceAtLeast(0L)
+        val throttleRemaining = (snapshotMinIntervalMs - elapsed).coerceAtLeast(0L)
+        return maxOf(tailDelayMs, throttleRemaining, backoffRemaining)
+    }
+
+    private fun createScheduledReloadLocked(now: Long, delayMs: Long, urgent: Boolean, immediate: Boolean): Job {
+        val expectedToken = ++scheduleToken
+        reloadScheduledAt = if (delayMs >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + delayMs
+        reloadScheduledUrgent = urgent || immediate
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            if (delayMs > 0L) delay(delayMs)
+            reload(
+                forceSnapshot = urgent,
+                forceImmediate = immediate,
+                fromScheduler = true,
+                expectedScheduleToken = expectedToken,
+            )
+        }
+        reloadJob = job
+        return job
+    }
+
+    private fun schedulePendingReload() {
+        var jobToCancel: Job? = null
+        var jobToStart: Job? = null
+        synchronized(syncLock) {
+            if (!snapshotWanted) return
+            val urgent = snapshotUrgent
+            val immediate = snapshotImmediate
+            if (!foreground && !urgent) return
+            if (reloadInFlight) {
+                val active = reloadJob
+                if (immediate && active != null && (!reloadInFlightImmediate || reloadInFlightGen != syncGeneration)) {
+                    scheduleToken++
+                    jobToCancel = active
+                    reloadJob = null
+                    reloadToken++
+                    reloadInFlight = false
+                    reloadInFlightImmediate = false
+                    reloadInFlightGen = 0L
+                    reloadScheduledAt = Long.MAX_VALUE
+                    reloadScheduledUrgent = false
+                } else {
                     return
                 }
-                markLost(failure.message)
-            } catch (failure: Exception) {
-                markLost(failure.message)
+            }
+            val now = clock()
+            val delayMs = computeReloadDelayLocked(now, urgent, immediate)
+            val targetAt = if (delayMs >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + delayMs
+            val active = reloadJob
+            if (active?.isActive == true) {
+                val replaces = (immediate && !reloadScheduledUrgent) || targetAt < reloadScheduledAt
+                if (!replaces) return
+                scheduleToken++
+                jobToCancel = active
+                reloadJob = null
+            }
+            jobToStart = createScheduledReloadLocked(now, delayMs, urgent, immediate)
+        }
+        jobToCancel?.cancel()
+        jobToStart?.start()
+    }
+
+    private fun requestReload(
+        forceSnapshot: Boolean = false,
+        immediate: Boolean = false,
+        changeCursor: Long? = null,
+        changeRevision: Long? = null,
+    ) {
+        val shouldSchedule = synchronized(syncLock) {
+            val isRoutineChange = !forceSnapshot && !immediate && (changeCursor != null || changeRevision != null)
+            val samePending = changeCursor == pendingCursor && changeRevision == pendingRevision
+            if (isRoutineChange && snapshotWanted && samePending &&
+                (hasActiveSnapshotWorkLocked() || isVersionLoadedLocked(changeCursor, changeRevision))
+            ) {
+                false
+            } else {
+                if (forceSnapshot || immediate || isRoutineChange) {
+                    snapshotWanted = true
+                    snapshotDemandSeq++
+                }
+                if (forceSnapshot || immediate) {
+                    snapshotUrgent = true
+                    snapshotFailureCount = 0
+                    snapshotRetryAt = 0L
+                }
+                if (immediate) snapshotImmediate = true
+                if (changeCursor != null) {
+                    pendingCursor = maxOf(pendingCursor ?: Long.MIN_VALUE, changeCursor)
+                }
+                if (changeRevision != null) {
+                    pendingRevision = maxOf(pendingRevision ?: Long.MIN_VALUE, changeRevision)
+                }
+                true
             }
         }
+        if (shouldSchedule) schedulePendingReload()
+    }
+
+    private suspend fun reload(
+        forceSnapshot: Boolean = false,
+        forceImmediate: Boolean = false,
+        fromScheduler: Boolean = false,
+        expectedScheduleToken: Long = 0L,
+    ) {
+        awaitRefreshIfInFlight()
+        val snapshotOwner = captureOwnership() ?: return
+        val core = snapshotOwner.client
+        var jobToCancel: Job? = null
+        var deferJobToStart: Job? = null
+        var shouldFetch = false
+        var startedDemand = 0L
+        var startedGen = 0L
+        var myToken = 0L
+        var staleScheduler = false
+        synchronized(syncLock) {
+            if (fromScheduler && expectedScheduleToken != scheduleToken) {
+                staleScheduler = true
+                return@synchronized
+            }
+            if (fromScheduler) {
+                reloadScheduledAt = Long.MAX_VALUE
+                reloadScheduledUrgent = false
+            }
+            val now = clock()
+            val claimUrgent = forceSnapshot || snapshotUrgent
+            val claimImmediate = forceImmediate || snapshotImmediate
+            val last = lastSnapshotAt
+            val retryRemaining = if (snapshotRetryAt > 0L) (snapshotRetryAt - now).coerceAtLeast(0L) else 0L
+            val throttleRemaining = if (!nativeChatVisible && last != null) {
+                (snapshotMinIntervalMs - (now - last).coerceAtLeast(0L)).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val remaining = maxOf(throttleRemaining, retryRemaining)
+            val intervalElapsed = last == null || throttleRemaining == 0L
+            val wanted = claimUrgent || snapshotWanted || intervalElapsed
+            if (!wanted || (!claimUrgent && !nativeChatVisible && !foreground)) {
+                shouldFetch = false
+            } else if (!claimUrgent && remaining > 0L) {
+                if (fromScheduler) reloadJob = null
+                deferJobToStart = createScheduledReloadLocked(now, remaining, urgent = false, immediate = false)
+                shouldFetch = false
+            } else {
+                if (!fromScheduler && !reloadInFlight) {
+                    scheduleToken++
+                    jobToCancel = reloadJob
+                    reloadJob = null
+                    reloadScheduledAt = Long.MAX_VALUE
+                    reloadScheduledUrgent = false
+                }
+                myToken = ++reloadToken
+                reloadInFlight = true
+                reloadInFlightImmediate = claimImmediate
+                reloadInFlightGen = syncGeneration
+                startedDemand = snapshotDemandSeq
+                startedGen = syncGeneration
+                // Consume urgency for the claimed run so in-flight routine changes stay throttled.
+                snapshotUrgent = false
+                snapshotImmediate = false
+                snapshotRetryAt = 0L
+                shouldFetch = true
+            }
+        }
+        if (staleScheduler) return
+        jobToCancel?.cancel()
+        deferJobToStart?.start()
+        if (shouldFetch) {
+            var forceRescheduleAfter = false
+            try {
+                val snapshot = core.workspaceStatus()
+                val outcome = commitSnapshot(
+                    expectedClient = core,
+                    expectedOrigin = snapshotOwner.connection.origin,
+                    expectedSessionId = snapshotOwner.connection.sessionId,
+                    next = snapshot,
+                    startedGen = startedGen,
+                    startedDemand = startedDemand,
+                )
+                if (outcome.replaced) {
+                    if (client === core) forceRescheduleAfter = true
+                    return
+                }
+                if (outcome.applied) {
+                    outcome.connectionToSave?.let { saved ->
+                        val expectedGeneration = outcome.persistenceGeneration
+                        scope.launch(persistDispatcher) {
+                            saveConnectionIfCurrent(saved, expectedGeneration)
+                        }
+                    }
+                    if (outcome.invalid) {
+                        requestReload(forceSnapshot = true)
+                    }
+                    announce(outcome.previousState, outcome.nextState)
+                } else if (outcome.stale) {
+                    forceRescheduleAfter = synchronized(syncLock) {
+                        if (client === core) recordSnapshotFailureLocked(startedDemand) else false
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: CoreException) {
+                if (failure.status == 401) {
+                    when (handleUnauthorized(snapshotOwner)) {
+                        UnauthorizedOutcome.EXPIRED -> return
+                        UnauthorizedOutcome.IGNORED_ROTATED -> {
+                            forceRescheduleAfter = synchronized(syncLock) {
+                                if (client === core && _state.value.phase == Phase.Ready) {
+                                    snapshotWanted = true
+                                    snapshotUrgent = true
+                                    true
+                                } else false
+                            }
+                            return
+                        }
+                        UnauthorizedOutcome.DEFERRED_TRANSIENT -> {
+                            if (client === core) markLost(failure.message)
+                            forceRescheduleAfter = synchronized(syncLock) {
+                                if (client === core) recordSnapshotFailureLocked(startedDemand) else false
+                            }
+                            return
+                        }
+                    }
+                }
+                if (client === core) markLost(failure.message)
+                forceRescheduleAfter = synchronized(syncLock) {
+                    if (client === core) recordSnapshotFailureLocked(startedDemand) else false
+                }
+            } catch (failure: Exception) {
+                if (client === core) markLost(failure.message)
+                forceRescheduleAfter = synchronized(syncLock) {
+                    if (client === core) recordSnapshotFailureLocked(startedDemand) else false
+                }
+            } finally {
+                val shouldScheduleFollowUp = synchronized(syncLock) {
+                    if (reloadToken == myToken) {
+                        reloadInFlight = false
+                        reloadInFlightImmediate = false
+                        reloadInFlightGen = 0L
+                        if (fromScheduler && expectedScheduleToken == scheduleToken) reloadJob = null
+                        val hasNewDemand = snapshotDemandSeq != startedDemand && (foreground || snapshotUrgent)
+                        (forceRescheduleAfter || hasNewDemand) && client === core && snapshotWanted
+                    } else {
+                        false
+                    }
+                }
+                if (shouldScheduleFollowUp) schedulePendingReload()
+            }
+        }
+        awaitRefreshIfInFlight()
+        val feedOwner = captureOwnership()?.takeIf { it.client === core } ?: return
         val botId = _state.value.selectedBotId ?: return
         if (!nativeChatVisible) return
         val after = selectedSeq
@@ -820,50 +2124,128 @@ class Repository(
             }
             if (after == 0L && selectedSeq != 0L) return
             applyFeed(feed, replace = after == 0L)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: CoreException) {
             if (failure.status == 401) {
-                expire(_state.value.connection, "登录已过期，请重新登录")
-                return
+                when (handleUnauthorized(feedOwner)) {
+                    UnauthorizedOutcome.EXPIRED -> return
+                    UnauthorizedOutcome.IGNORED_ROTATED -> {
+                        if (client === core && _state.value.phase == Phase.Ready) requestReload(forceSnapshot = true)
+                        return
+                    }
+                    UnauthorizedOutcome.DEFERRED_TRANSIENT -> {
+                        if (client === core) markLost(failure.message)
+                        return
+                    }
+                }
             }
-            markLost(failure.message)
+            if (client === core) markLost(failure.message)
         } catch (failure: Exception) {
-            markLost(failure.message)
+            if (client === core) markLost(failure.message)
         }
     }
 
-    private fun applyState(next: CoreState) {
-        val previous = _state.value
-        val previousSync = loadedSync
-        val invalid = previousSync != null && (
-            previousSync.coreId != next.sync.coreId ||
-                previousSync.bootId != next.sync.bootId ||
-                previousSync.privacyEpoch != next.sync.privacyEpoch
-            )
-        loadedSync = next.sync
-        val connection = previous.connection?.let { saved ->
-            if (saved.workspaceCoreId == next.sync.coreId) saved else saved.copy(workspaceCoreId = next.sync.coreId).also {
-                scope.launch(Dispatchers.IO) { store.save(it) }
+    private class SnapshotOutcome(
+        val applied: Boolean,
+        val replaced: Boolean = false,
+        val stale: Boolean = false,
+        val invalid: Boolean = false,
+        val previousState: UiState = UiState(),
+        val nextState: UiState = UiState(),
+        val connectionToSave: StoredConnection? = null,
+        val persistenceGeneration: Long = 0L,
+    )
+
+    private fun isStaleSync(candidate: SyncState, current: SyncState): Boolean {
+        val candidateCursor = candidate.cursor
+        val currentCursor = current.cursor
+        if (candidateCursor < currentCursor) return true
+        val candidateRevision = candidate.revision
+        val currentRevision = current.revision
+        return candidateCursor == currentCursor &&
+            candidateRevision != null &&
+            currentRevision != null &&
+            candidateRevision < currentRevision
+    }
+
+    private fun commitSnapshot(
+        expectedClient: CoreClient,
+        expectedOrigin: String,
+        expectedSessionId: String,
+        next: CoreState,
+        startedGen: Long,
+        startedDemand: Long,
+    ): SnapshotOutcome {
+        val invalid: Boolean
+        synchronized(syncLock) {
+            if (client !== expectedClient || startedGen != syncGeneration) {
+                return SnapshotOutcome(applied = false, replaced = true)
+            }
+            val previousSync = loadedSync
+            invalid = previousSync != null && (
+                previousSync.coreId != next.sync.coreId ||
+                    previousSync.bootId != next.sync.bootId ||
+                    previousSync.privacyEpoch != next.sync.privacyEpoch
+                )
+            if (!invalid && previousSync != null && isStaleSync(next.sync, previousSync)) {
+                return SnapshotOutcome(applied = false, stale = true)
+            }
+            loadedSync = next.sync
+            lastSnapshotAt = clock()
+            snapshotFailureCount = 0
+            snapshotRetryAt = 0L
+            if (invalid) {
+                localHistory.clear()
+                selectedSeq = 0
+            }
+            if (snapshotDemandSeq == startedDemand) {
+                snapshotWanted = false
+                pendingCursor = null
+                pendingRevision = null
             }
         }
-        _state.update {
-            it.copy(
-                connection = connection,
-                bots = next.bots,
-                tasks = next.tasks,
-                approvals = next.approvals,
-                connected = true,
-                error = null,
-                messages = if (invalid) emptyList() else it.messages,
-                streaming = if (invalid) emptyList() else it.streaming,
-                hasMore = if (invalid) false else it.hasMore,
+        return synchronized(persistenceLock) {
+            val previous = _state.value
+            val active = previous.connection
+            if (client !== expectedClient ||
+                startedGen != syncGeneration ||
+                previous.phase != Phase.Ready ||
+                active == null ||
+                active.origin != expectedOrigin ||
+                active.sessionId != expectedSessionId
+            ) {
+                return@synchronized SnapshotOutcome(applied = false, replaced = true)
+            }
+            val expectedPersistenceGen = persistenceGeneration
+            var connectionToSave: StoredConnection? = null
+            val connection = if (active.workspaceCoreId == next.sync.coreId) {
+                active
+            } else {
+                active.copy(workspaceCoreId = next.sync.coreId).also { connectionToSave = it }
+            }
+            _state.update {
+                it.copy(
+                    connection = connection,
+                    bots = next.bots,
+                    tasks = next.tasks,
+                    approvals = next.approvals,
+                    connected = true,
+                    error = null,
+                    messages = if (invalid) emptyList() else it.messages,
+                    streaming = if (invalid) emptyList() else it.streaming,
+                    hasMore = if (invalid) false else it.hasMore,
+                )
+            }
+            SnapshotOutcome(
+                applied = true,
+                invalid = invalid,
+                previousState = previous,
+                nextState = _state.value,
+                connectionToSave = connectionToSave,
+                persistenceGeneration = expectedPersistenceGen,
             )
         }
-        if (invalid) {
-            localHistory.clear()
-            selectedSeq = 0
-            requestReload(forceSnapshot = true)
-        }
-        announce(previous, _state.value)
     }
 
     private fun matchesHistory(feed: MessageFeed): Boolean {
@@ -921,65 +2303,150 @@ class Repository(
 
     private class StreamStopped : Exception()
 
+    internal fun onChangeFrame(frame: LiveFrame.Change) {
+        cursor = frame.cursor.toString()
+        var needsInvalidation = false
+        var needsReset = false
+        var shouldReload = false
+        var shouldMarkConnected = false
+        synchronized(syncLock) {
+            val currentSync = loadedSync
+            needsReset = SyncPolicy.needsSnapshot(frame, currentSync)
+            needsInvalidation = frame.reset || (currentSync != null && needsReset)
+            if (needsReset) {
+                loadedSync = null
+                localHistory.clear()
+                selectedSeq = 0
+                pendingCursor = null
+                pendingRevision = null
+                if (needsInvalidation) {
+                    syncGeneration++
+                    snapshotFailureCount = 0
+                    snapshotRetryAt = 0L
+                }
+                _state.update {
+                    it.copy(messages = emptyList(), streaming = emptyList(), hasMore = false)
+                }
+            }
+            shouldReload = needsInvalidation || needsReset ||
+                frame.revision == null || frame.revision != currentSync?.revision || frame.cursor != currentSync?.cursor
+            shouldMarkConnected = !shouldReload && !_state.value.connected
+        }
+        if (needsInvalidation) {
+            requestReload(forceSnapshot = true, immediate = true)
+        } else if (shouldReload) {
+            val shouldThrottle = !nativeChatVisible && !needsReset
+            requestReload(
+                forceSnapshot = !shouldThrottle,
+                changeCursor = frame.cursor,
+                changeRevision = frame.revision,
+            )
+        } else if (shouldMarkConnected) {
+            _state.update { it.copy(connected = true, error = null) }
+        }
+    }
+
+    internal data class StreamRevocationHandle(
+        val client: CoreClient,
+        val connection: StoredConnection,
+        val persistenceGeneration: Long,
+        val streamGeneration: Long,
+    )
+
+    internal fun captureStreamHandleForTest(): StreamRevocationHandle? = synchronized(persistenceLock) {
+        val activeClient = client ?: return@synchronized null
+        val activeConnection = _state.value.connection ?: return@synchronized null
+        if (_state.value.phase != Phase.Ready) return@synchronized null
+        StreamRevocationHandle(activeClient, activeConnection, persistenceGeneration, streamGeneration)
+    }
+
+    internal fun deliverStreamRevokedForTest(handle: StreamRevocationHandle): Boolean = expire(
+        connection = handle.connection,
+        message = "登录已过期，请重新登录",
+        expectedClient = handle.client,
+        expectedSessionId = handle.connection.sessionId,
+        expectedToken = handle.connection.token,
+        expectedGeneration = handle.persistenceGeneration,
+        expectedStreamGeneration = handle.streamGeneration,
+    )
+
+    private fun stopStream() {
+        val (jobToCancel, nextEpoch) = synchronized(persistenceLock) {
+            val epoch = ++streamGeneration
+            streamJob.also { streamJob = null } to epoch
+        }
+        _sessionStreamEpoch.update { maxOf(it, nextEpoch) }
+        jobToCancel?.cancel()
+    }
+
     private fun startStream() {
-        val core = client ?: return
-        streamJob?.cancel()
+        val (core, myStreamGen, previousJob) = synchronized(persistenceLock) {
+            if (refreshInFlight) return
+            val activeClient = client ?: return
+            if (_state.value.phase != Phase.Ready) return
+            val gen = ++streamGeneration
+            val prev = streamJob
+            streamJob = null
+            Triple(activeClient, gen, prev)
+        }
+        previousJob?.cancel()
         lastStreamFrameAt = null
-        streamJob = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var attempt = 0
             android.util.Log.d("NexBotRepo", "stream starting cursor=$cursor")
             while (isActive && foreground) {
+                val streamOwner = captureOwnership()?.takeIf {
+                    it.client === core && !refreshInFlight && streamGeneration == myStreamGen
+                } ?: break
                 try {
                     core.events(cursor, "?incremental=1").collect { frame ->
+                        if (client !== core || refreshInFlight || streamGeneration != myStreamGen) return@collect
                         lastStreamFrameAt = clock()
                         when (frame) {
                             is LiveFrame.Change -> {
                                 attempt = 0
-                                cursor = frame.cursor.toString()
-                                if (SyncPolicy.needsSnapshot(frame, loadedSync)) {
-                                    loadedSync = null
-                                    localHistory.clear()
-                                    selectedSeq = 0
-                                    _state.update {
-                                        it.copy(messages = emptyList(), streaming = emptyList(), hasMore = false)
-                                    }
-                                }
-                                if (frame.revision == null || frame.revision != loadedSync?.revision || frame.cursor != loadedSync?.cursor) {
-                                    requestReload(forceSnapshot = true)
-                                } else if (!_state.value.connected) {
-                                    _state.update { it.copy(connected = true, error = null) }
-                                }
+                                onChangeFrame(frame)
                             }
 
                             LiveFrame.Revoked -> throw StreamStopped()
                             is LiveFrame.Unknown -> Unit
                         }
                     }
-                    if (!foreground) break
+                    if (!foreground || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     android.util.Log.d("NexBotRepo", "stream ended, reconnecting")
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (stopped: StreamStopped) {
                     android.util.Log.d("NexBotRepo", "stream revoked")
-                    expire(_state.value.connection, "登录已过期，请重新登录")
+                    handleUnauthorized(streamOwner, expectedStreamGeneration = myStreamGen)
                     break
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: CoreException) {
                     android.util.Log.w("NexBotRepo", "stream refused ${failure.status}", failure)
                     if (failure.status == 401) {
-                        expire(_state.value.connection, "登录已过期，请重新登录")
+                        handleUnauthorized(streamOwner, expectedStreamGeneration = myStreamGen)
                         break
                     }
+                    if (client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     markLost(failure.message)
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (failure: Exception) {
                     android.util.Log.w("NexBotRepo", "stream failed", failure)
-                    if (!foreground) break
+                    if (!foreground || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     markLost(null)
                     delay(SyncPolicy.backoffMs(attempt++))
                 }
             }
         }
+        val shouldStart = synchronized(persistenceLock) {
+            if (!refreshInFlight && client === core && streamGeneration == myStreamGen) {
+                streamJob = job
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) job.start() else job.cancel()
     }
 
     private fun startPolling() {
@@ -990,61 +2457,177 @@ class Repository(
                 val current = _state.value
                 if (!foreground || current.phase != Phase.Ready) continue
                 refreshSessionIfNeeded()
+                awaitRefreshIfInFlight()
+                if (_state.value.phase != Phase.Ready) continue
                 if (lastStreamFrameAt?.let { clock() - it >= 25_000L } != false) requestReload(forceSnapshot = true)
             }
         }
     }
 
     private fun refreshSessionIfNeeded() {
-        val connection = _state.value.connection ?: return
-        if (refreshInFlight || connection.expiresAt <= refreshCeiling) return
-        if (!SyncPolicy.shouldRefresh(clock(), connection.expiresAt)) return
-        val refreshing = client ?: return
-        refreshInFlight = true
-        scope.launch {
-            try {
-                val session = refreshing.refresh()
-                if (client !== refreshing) return@launch
-                if (SyncPolicy.shouldRefresh(clock(), session.expiresAt)) {
-                    refreshCeiling = session.expiresAt
-                } else {
-                    refreshCeiling = 0L
-                }
-                if (session.token == connection.token && session.expiresAt == connection.expiresAt) return@launch
-                val updated = connection.copy(
-                    token = session.token,
-                    sessionId = session.sessionId,
-                    expiresAt = session.expiresAt,
-                )
-                withContext(Dispatchers.IO) {
-                    synchronized(store) {
-                        val state = _state.value
-                        if (state.phase == Phase.Ready && state.connection == connection) store.save(updated)
+        val myDeferred = CompletableDeferred<Unit>()
+        var myJob: Job? = null
+        var beforeEpoch = 0L
+        var owner: SessionOwnership? = null
+        var previousStreamJob: Job? = null
+        synchronized(persistenceLock) {
+            if (refreshInFlight) return
+            val activeClient = client ?: return
+            val current = _state.value
+            val activeConnection = current.connection ?: return
+            if (current.phase != Phase.Ready) return
+            if (isLogoutInFlightForLocked(activeConnection.sessionId)) return
+            if (activeConnection.expiresAt <= refreshCeiling) return
+            if (!SyncPolicy.shouldRefresh(clock(), activeConnection.expiresAt)) return
+            refreshInFlight = true
+            refreshDeferred = myDeferred
+            beforeEpoch = ++streamGeneration
+            previousStreamJob = streamJob.also { streamJob = null }
+            val captured = SessionOwnership(activeClient, activeConnection, persistenceGeneration)
+            owner = captured
+            myJob = scope.launch(start = CoroutineStart.LAZY) {
+                val connection = captured.connection
+                val expectedGeneration = captured.generation
+                val refreshing = captured.client
+                try {
+                    val session = refreshing.refresh()
+                    if (client !== refreshing) {
+                        if (session.token.isNotBlank() && session.token != connection.token) {
+                            // Session ended while refresh was in flight; revoke the newly rotated token.
+                            scope.launch { runCatching { refreshing.logout() } }
+                        }
+                        return@launch
                     }
+                    if (SyncPolicy.shouldRefresh(clock(), session.expiresAt)) {
+                        refreshCeiling = session.expiresAt
+                    } else {
+                        refreshCeiling = 0L
+                    }
+                    if (session.token == connection.token &&
+                        session.sessionId == connection.sessionId &&
+                        session.expiresAt == connection.expiresAt
+                    ) {
+                        return@launch
+                    }
+                    val orphanRotatedClient = withContext(persistDispatcher) {
+                        synchronized(persistenceLock) {
+                            val state = _state.value
+                            val active = state.connection
+                            if (client === refreshing &&
+                                persistenceGeneration == expectedGeneration &&
+                                state.phase == Phase.Ready &&
+                                active != null &&
+                                active.origin == connection.origin &&
+                                active.sessionId == connection.sessionId &&
+                                active.token == connection.token
+                            ) {
+                                val updated = active.copy(
+                                    token = session.token,
+                                    sessionId = session.sessionId,
+                                    expiresAt = session.expiresAt,
+                                )
+                                persistenceGeneration++
+                                store.save(updated)
+                                _state.update { it.copy(connection = updated) }
+                                null
+                            } else if (session.token.isNotBlank() && session.token != connection.token) {
+                                refreshing
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                    if (orphanRotatedClient != null) {
+                        scope.launch { runCatching { orphanRotatedClient.logout() } }
+                    }
+                } catch (failure: CoreException) {
+                    if (failure.status == 401) {
+                        expire(
+                            connection = connection,
+                            message = "登录已过期，请重新登录",
+                            expectedClient = refreshing,
+                            expectedSessionId = connection.sessionId,
+                            expectedToken = connection.token,
+                            expectedGeneration = expectedGeneration,
+                            fromRefresh = true,
+                        )
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Transient refresh failure keeps the existing session; reconnect stream below.
+                } finally {
+                    var shouldRestartStream = false
+                    var shouldNotifyBridge = false
+                    var afterEpoch: Long? = null
+                    synchronized(persistenceLock) {
+                        if (refreshJob === myJob) refreshJob = null
+                        if (refreshDeferred === myDeferred) {
+                            refreshInFlight = false
+                            refreshDeferred = null
+                        }
+                        if (client === refreshing) {
+                            val stillReady = _state.value.phase == Phase.Ready
+                            val loggingOut = isLogoutInFlightForLocked(connection.sessionId)
+                            if (stillReady && loggingOut) {
+                                streamResumeDeferredByLogout.add(connection.sessionId)
+                            }
+                            shouldRestartStream = !loggingOut && foreground && stillReady && streamJob?.isActive != true
+                            shouldNotifyBridge = !loggingOut && stillReady
+                            if (stillReady) afterEpoch = ++streamGeneration
+                        }
+                    }
+                    afterEpoch?.let { epoch -> _sessionStreamEpoch.update { maxOf(it, epoch) } }
+                    myDeferred.complete(Unit)
+                    if (shouldNotifyBridge) notifyBridgeAfterRefresh()
+                    if (shouldRestartStream) startStream()
                 }
-                if (client === refreshing) _state.update { it.copy(connection = updated) }
-            } catch (failure: CoreException) {
-                if (client === refreshing && failure.status == 401) expire(connection, "登录已过期，请重新登录")
-            } catch (_: Exception) {
-                // Keep the existing session; the stream will report a real loss.
-            } finally {
-                if (client === refreshing) refreshInFlight = false
             }
+            refreshJob = myJob
         }
+        if (owner == null) return
+        _sessionStreamEpoch.update { maxOf(it, beforeEpoch) }
+        previousStreamJob?.cancel()
+        notifyBridgeBeforeRefresh()
+        myJob?.start()
     }
 
     private fun stopLive() {
-        streamJob?.cancel()
+        val reloadToCancel = synchronized(syncLock) {
+            scheduleToken++
+            reloadToken++
+            reloadInFlight = false
+            reloadInFlightImmediate = false
+            reloadInFlightGen = 0L
+            snapshotWanted = false
+            snapshotUrgent = false
+            snapshotImmediate = false
+            snapshotFailureCount = 0
+            snapshotRetryAt = 0L
+            pendingCursor = null
+            pendingRevision = null
+            lastSnapshotAt = null
+            reloadScheduledAt = Long.MAX_VALUE
+            reloadScheduledUrgent = false
+            reloadJob.also { reloadJob = null }
+        }
+        stopStream()
         pollJob?.cancel()
-        reloadJob?.cancel()
+        reloadToCancel?.cancel()
         backgroundJob?.cancel()
-        streamJob = null
         nativeChatVisible = false
         lastStreamFrameAt = null
-        refreshInFlight = false
+        val (refreshToCancel, deferredToComplete) = synchronized(persistenceLock) {
+            refreshInFlight = false
+            streamResumeDeferredByLogout.clear()
+            val job = refreshJob.also { refreshJob = null }
+            val deferred = refreshDeferred.also { refreshDeferred = null }
+            job to deferred
+        }
+        refreshToCancel?.cancel()
+        deferredToComplete?.complete(Unit)
         refreshCeiling = 0L
         pollJob = null
-        reloadJob = null
         backgroundJob = null
     }
 
@@ -1052,8 +2635,42 @@ class Repository(
         /** Used when Core does not say how long to wait before texting another code. */
         const val DEFAULT_RESEND_SECONDS = 60
         const val CHOICE_EXPIRED = "验证已过期，请重新登录"
+        const val PERSIST_CLEAR_ERROR = "本地登录状态清除失败，请重试"
+        const val CLEANUP_RETRY_ERROR = "清理上一账号本地数据失败，请重试"
+        const val CLEANUP_TIMEOUT_ERROR = "清理上一账号本地数据超时，请重试"
 
         /** The longest a browser login is polled when Core's expiry looks wrong (clock skew, missing). */
         const val BROWSER_LOGIN_MAX_MS = 15 * 60_000L
+
+        /** Consecutive 429 / 5xx poll failures tolerated before failing browser sign-in. */
+        const val BROWSER_POLL_MAX_429 = 3
+        const val BROWSER_POLL_MAX_5XX = 5
     }
 }
+
+private fun hashWorkspaceNamespace(origin: String, scope: String): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest("$origin\n$scope".toByteArray())
+        .take(16)
+        .joinToString("") { "%02x".format(it) }
+
+internal fun workspaceNamespace(connection: StoredConnection): String {
+    val scope = "${connection.account}\n${connection.sessionId}\n${connection.publicCoreId}\n${connection.storageEpoch}"
+    return hashWorkspaceNamespace(connection.origin, scope)
+}
+
+internal fun workspaceCleanupNamespaces(connection: StoredConnection): List<String> {
+    if (connection.origin.isBlank()) return emptyList()
+    return linkedSetOf<String>().apply {
+        add(workspaceNamespace(connection))
+        // Also purge legacy pre-epoch namespace formats (account/sessionId/coreId and blank account).
+        val legacyScope = connection.account.ifBlank { connection.sessionId }.ifBlank { connection.publicCoreId }
+        add(hashWorkspaceNamespace(connection.origin, legacyScope))
+        add(hashWorkspaceNamespace(connection.origin, ""))
+        if (connection.publicCoreId.isNotBlank()) {
+            add(hashWorkspaceNamespace(connection.origin, connection.publicCoreId))
+        }
+    }.toList()
+}
+
+internal fun workspaceWebOrigin(namespace: String): String = "https://$namespace.nexbot.invalid"

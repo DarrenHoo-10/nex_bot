@@ -1,9 +1,11 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
+import { canQueueCodexAnswer } from "../codex-delivery.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
 import { saveTurns } from "./timeline.ts";
+import type { CliOssDownload } from "../../../shared/cli-oss.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
 // Agent mode hub: what Core knows about terminal coding-agent sessions on the
 // user's devices. Devices push session rows and transcript items over the DCP
@@ -81,6 +83,7 @@ import {
   type CliWorkbenchSessionView,
   type CliSessionView,
   type CliSessionWire,
+  type CliSuggestionSource,
   type CliTeamDeviceConfig,
   type CliTeamRunView,
   type CliTeamStartMeta,
@@ -283,6 +286,7 @@ export interface WorkbenchSink {
   autoSendingKeys(keys: readonly string[]): Set<string>;
   list?(): CliWorkbenchSessionView[];
   foldedSessionKeys?(): Set<string>;
+  deletedKeys?(): CliSessionKey[];
   hasOlderSegments?(key: string): boolean;
   initialNextBefore?(key: string, page: { items: readonly CliItem[]; more?: boolean; view?: "conversation" | "detail" }): string | undefined;
   decorateInitialPage?(key: string, page: { items: CliItem[]; more?: boolean; view?: "conversation" | "detail" }): { items: CliItem[]; more: boolean; nextBefore?: string } | null;
@@ -378,16 +382,19 @@ export class CliAgentHub {
   workbench: WorkbenchSink | null = null;
   /** Set by the team scheduler; collaboration runs ride on list subscribes. */
   teamSnapshot: (() => CliTeamRunView[]) | null = null;
-  /** Optional hook returning true when a pending request is held for lead review rather than shown to the user. */
-  requestHiddenFromUser: ((request: CliRequestView) => boolean) | null = null;
-  /** Optional hook called synchronously after a new device request is persisted, before pushing to clients. */
-  onRequestCreated: ((request: CliRequestView) => void) | null = null;
+  /** Predicates returning true when a pending request is held for lead/Bot review rather than shown to the user. */
+  private readonly requestHiders = new Set<(request: CliRequestView) => boolean>();
+  /** Listeners called synchronously after a new device request is persisted, before pushing to clients. */
+  private readonly requestCreatedListeners = new Set<(request: CliRequestView) => void>();
   /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
   onSendObserver: ((actor: string, key: CliSessionKey) => void) | null = null;
+  /** Set by CliNextStepService; returns the cached next-step suggestion to replay on session subscribe. */
+  suggestionProvider: ((key: CliSessionKey) => { text: string; id?: string; turnId?: string; source?: CliSuggestionSource } | null) | null = null;
   private readonly sendListeners = new Set<(actor: string, key: CliSessionKey) => void>();
   private readonly watchListeners = new Set<(key: CliSessionKey, watched: boolean) => void>();
+  private readonly deviceSuggestionListeners = new Set<(key: CliSessionKey, text: string, turnId?: string) => void>();
   private readonly coreAnswerHandlers = new Map<string, CoreAnswerHandler>();
   private teamCallHandler: TeamCallHandler | null = null;
   private secretCallHandler: SecretCallHandler | null = null;
@@ -489,11 +496,13 @@ export class CliAgentHub {
     this.kbCallHandler = null;
     this.secretRequestsProvider = null;
     this.onSendObserver = null;
+    this.suggestionProvider = null;
     this.sendListeners.clear();
     this.watchListeners.clear();
+    this.deviceSuggestionListeners.clear();
     this.teamSnapshot = null;
-    this.requestHiddenFromUser = null;
-    this.onRequestCreated = null;
+    this.requestHiders.clear();
+    this.requestCreatedListeners.clear();
     return closing;
   }
 
@@ -636,6 +645,13 @@ export class CliAgentHub {
       case "cli.items": this.onItems(deviceId, message); break;
       case "cli.reply": this.onReply(deviceId, message); break;
       case "cli.turn": this.onTurn(deviceId, message); break;
+      case "cli.suggestion": {
+        const key = asKey(cliKey(deviceId, message.ref));
+        for (const listener of [...this.deviceSuggestionListeners]) {
+          try { listener(key, message.text, message.turnId); } catch { /* ignore */ }
+        }
+        break;
+      }
       case "cli.request": this.onRequest(deviceId, message); break;
       case "cli.request.resolved": this.onRequestResolved(deviceId, message); break;
       case "cli.term.opened": {
@@ -1121,8 +1137,15 @@ export class CliAgentHub {
       const existing = new Map<string, Row>();
       for (const row of this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId)) existing.set(String(row.key), row);
       const seen = new Set<string>();
+      let deleted: Set<CliSessionKey> | undefined;
       for (const wire of message.upserts) {
         const key = cliKey(deviceId, cliRef(wire.engine, wire.nativeId));
+        // A scan that began before deletion can finish after the device reply.
+        // Only consult tombstones when a previously absent key is announced.
+        if (!existing.has(key)) {
+          deleted ??= new Set(this.workbench?.deletedKeys?.());
+          if (deleted.has(key)) continue;
+        }
         seen.add(key);
         const unknown = wire.writerUnknown === true;
         const unknownChanged = unknown !== this.writerUnknown.has(key);
@@ -1477,7 +1500,7 @@ export class CliAgentHub {
       summary_json: this.store.encrypt(JSON.stringify({ summary: message.summary })), options_json: extra,
       status: "pending", decided_by: null, decision_json: null, created_at: at, expires_at: expiresAt,
     });
-    if (this.onRequestCreated) {
+    if (this.requestCreatedListeners.size > 0) {
       const created: CliRequestView = {
         id: message.id, key: asKey(key), kind: message.kind, tool: message.tool, summary: message.summary,
         ...(message.detail !== undefined ? { detail: message.detail } : {}),
@@ -1486,7 +1509,9 @@ export class CliAgentHub {
         ...(message.always === true && message.kind === "permission" ? { always: true } : {}),
         createdAt: at, expiresAt,
       };
-      try { this.onRequestCreated(created); } catch { /* ignore a broken hook */ }
+      for (const listener of [...this.requestCreatedListeners]) {
+        try { listener(created); } catch { /* ignore a broken hook */ }
+      }
     }
     this.emitRequests(key);
     this.refreshSummary();
@@ -1537,26 +1562,33 @@ export class CliAgentHub {
     };
   }
 
+  private isRequestHidden(view: CliRequestView): boolean {
+    for (const hide of [...this.requestHiders]) {
+      try { if (hide(view)) return true; } catch { /* ignore a broken hider */ }
+    }
+    return false;
+  }
+
   /** Pending requests, oldest first; one session's when `key` is given.
-   * Requests held for lead-session review are hidden unless `includeHidden` is set. */
+   * Requests held for lead-session or Bot review are hidden unless `includeHidden` is set. */
   requests(key?: string, options?: { includeHidden?: boolean }): CliRequestView[] {
     const rows = key
       ? this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND session_key=? ORDER BY created_at,id", key)
       : this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' ORDER BY created_at,id");
-    const hide = options?.includeHidden === true ? null : this.requestHiddenFromUser;
-    const dbViews = hide
-      ? rows.map((row) => this.requestView(row)).filter((view) => !hide(view))
+    const checkHidden = options?.includeHidden !== true && this.requestHiders.size > 0;
+    const dbViews = checkHidden
+      ? rows.map((row) => this.requestView(row)).filter((view) => !this.isRequestHidden(view))
       : rows.map((row) => this.requestView(row));
     const secretViews = this.secretRequestsProvider ? this.secretRequestsProvider(key) : [];
     if (!secretViews.length) return dbViews;
     return [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
-  /** A worker waiting only on its lead has no user action yet. A simultaneous visible card still wins. */
+  /** A session waiting only on its lead or Bot has no user action yet. A simultaneous visible card still wins. */
   pendingRequestKeys() {
     const visible = new Set<string>(), held = new Set<string>();
     for (const card of this.requests(undefined, { includeHidden: true })) {
-      const keys = card.kind === "permission" && this.requestHiddenFromUser?.(card) ? held : visible;
+      const keys = card.kind === "permission" && this.isRequestHidden(card) ? held : visible;
       keys.add(card.key);
     }
     return { visible, held };
@@ -1626,7 +1658,9 @@ export class CliAgentHub {
         this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", requestId);
         // A screen change can resolve the card while it is claimed above. Its
         // old id cannot answer the replacement dialog, even after a retry.
-        if (view.tool === "TerminalPrompt" && error.code === "not_found") this.closeRequest(requestId, key, "resolved", "terminal");
+        if ((view.tool === "TerminalPrompt" || (parsed.engine === "codex" && !core)) && error.code === "not_found") {
+          this.closeRequest(requestId, key, "resolved", "terminal");
+        }
       } else {
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
@@ -1645,33 +1679,36 @@ export class CliAgentHub {
           const input = [...this.pending.values()].find(op => op.sessionKey === key && op.lock === this.codexInputKeys);
           if (input) await new Promise<void>(resolve => { (input.afterRelease ??= []).push(resolve); });
         }
-        await this.sendCardGuidance(actor, key, guidance);
+        return await this.sendCardGuidance(actor, key, guidance, view.tool === "request_user_input_async");
       } catch (error) {
         this.store.audit("cli.answer.guidance_failed", "cli_request", requestId, {
           sessionId: actor, decision, code: error instanceof CliOpError ? error.code : "unknown",
         });
         throw new CliOpError("unknown", "请求已拒绝，说明消息未确认送达");
       }
-      return { outcome: "ok" };
     }
     return result.outcome === "denied_without_reason" ? { outcome: "ok" } : result;
   }
 
-  private async sendCardGuidance(actor: string, key: string, text: string) {
+  private async sendCardGuidance(actor: string, key: string, text: string, asyncQuestion: boolean) {
     const { deviceId, ref, engine } = this.requireKey(key);
     const state = this.session(key)?.state;
     if (engine === "agy" || state === "waiting" || state === "running") {
       try {
         const result = await this.op(actor, deviceId, key, "steer", { ref, text });
         if (result.delivery === "unconfirmed") throw new CliOpError("unknown");
-        if (result.accepted) return;
+        if (result.accepted) return { outcome: "ok" };
       } catch (error) {
         // Only a definite refusal to steer is safe to retry as a new turn.
-        if (!(error instanceof CliOpError) || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
+        if (!(error instanceof CliOpError)) throw error;
+        const refused = asyncQuestion && engine === "codex" && error.code === "read_only" && canQueueCodexAnswer(error.message);
+        if (!refused && !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
       }
     }
     const sent = await this.send(actor, key, text);
+    if (engine === "codex" && sent.nativeQueued) return { outcome: "queued" };
     if (sent.delivery === "unconfirmed" || sent.held) throw new CliOpError("unknown");
+    return { outcome: "ok" };
   }
 
   /** Raises a request of Core's own for a known session; null when the session is unknown or has too many pending. */
@@ -1738,6 +1775,16 @@ export class CliAgentHub {
   onRequestClosed(listener: (requestId: string, key: string, by: CliRequestResolvedBy) => void): () => void {
     this.requestClosedListeners.add(listener);
     return () => { this.requestClosedListeners.delete(listener); };
+  }
+
+  addRequestHider(predicate: (request: CliRequestView) => boolean): () => void {
+    this.requestHiders.add(predicate);
+    return () => { this.requestHiders.delete(predicate); };
+  }
+
+  onRequestCreated(listener: (request: CliRequestView) => void): () => void {
+    this.requestCreatedListeners.add(listener);
+    return () => { this.requestCreatedListeners.delete(listener); };
   }
 
   linkGen(deviceId: string): number | undefined {
@@ -1855,6 +1902,14 @@ export class CliAgentHub {
    * consumer waits for it instead of racing a dispatch the user just made. */
   busy(key: string): boolean {
     return this.busyKeys.has(key) || this.codexInputKeys.has(key) || this.compactingKeys.has(key);
+  }
+
+  /** The last idle/list event can precede the release of an answer, send or steer lock. */
+  afterInput(key: string, resume: () => void): boolean {
+    const input = [...this.pending.values()].find(op => op.sessionKey === key && op.lock);
+    if (!input) return false;
+    (input.afterRelease ??= []).push(resume);
+    return true;
   }
 
   /** The workbench pushes one session's queue to its watchers and to listeners. */
@@ -2043,21 +2098,42 @@ export class CliAgentHub {
     return out;
   }
 
-  /** Injects once-per-new-session automatic memory context on the first plain user send (both hub.send and workbench.submit),
-   *  skipping slash commands and team envelopes, serializing per session, verifying connection/session generation across await,
-   *  and respecting the MAX_SEND_TEXT UTF-8 byte budget. */
-  private async prepareFirstTurnArgs<K extends CliOp>(
+  /** Desktop presence disappears when the App closes a conversation. Its profile still
+   * identifies stopped desktop history; the CLI and additional accounts have their own roots. */
+  private isAgyDesktopTakeover(actor: string, key: string, op: "continue" | "send"): boolean {
+    if (!isHumanSendActor(actor) || this.sendVia.has(key)) return false;
+    const row = this.sessionRow(key);
+    if (row?.engine !== "agy") return false;
+    if (row.live_in === "desktop") return true;
+    // Without a live writer, AGY's sendOutside can resume only when presence is unknown.
+    if (op === "send" && !this.writerUnknown.has(key)) return false;
+    return row.state === "stopped" && /(?:^|[\\/])\.gemini[\\/]antigravity[\\/]?$/i.test(String(row.config_dir));
+  }
+
+  /** Both direct sends and workbench dispatches pass here before committing the send. */
+  private async prepareSendArgs<K extends CliOp>(
+    actor: string,
     deviceId: string,
     sessionKey: string | null,
     op: K,
     args: unknown,
   ): Promise<{ args: unknown; consumedFreshKey?: string }> {
-    if (op !== "send" || !sessionKey || !this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) {
-      return { args };
-    }
+    if (op !== "send" || !sessionKey) return { args };
     if (!args || typeof args !== "object") return { args };
     const rec = args as Record<string, unknown>;
     if (rec.regenerateFrom !== undefined || typeof rec.text !== "string") return { args };
+    // Sending directly to an idle App session normally resumes it on the device
+    // with empty settings. Use the normal acknowledged continue so the very first
+    // tool call and the permission picker both see the takeover policy.
+    if (typeof rec.ref === "string" && rec.ref.startsWith("agy:") && this.isAgyDesktopTakeover(actor, sessionKey, "send")) {
+      const send = parseCliOpArgs("send", args);
+      if (!send || cliKey(deviceId, send.ref) !== sessionKey) throw new CliOpError("invalid");
+      const link = this.linkGens.get(deviceId);
+      const continued = await this.continueSession(actor, sessionKey);
+      if (continued.key !== sessionKey || this.linkGens.get(deviceId) !== link) throw new CliOpError("stopped");
+    }
+    // Inject automatic memory context only on the first plain user send of a new session.
+    if (!this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
     const origText = rec.text;
     const trimmedStart = origText.trimStart();
     // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
@@ -2127,7 +2203,7 @@ export class CliAgentHub {
    * operation is sent once: a timeout or a dropped link ends as `unknown` and
    * is never retried, so a retry can only be the user's decision. */
   async op<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<CliOpResult[K]> {
-    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const prepared = await this.prepareSendArgs(actor, deviceId, sessionKey, op, args);
     const result = await this.beginOp(actor, deviceId, sessionKey, op, prepared.args).promise;
     if (prepared.consumedFreshKey) this.freshAutoContextKeys.delete(prepared.consumedFreshKey);
     return result;
@@ -2137,7 +2213,7 @@ export class CliAgentHub {
    * that records dispatches (the outbox) can reconcile an uncertain outcome
    * against the op row. */
   async opTracked<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown, onOpId?: (opId: string) => void): Promise<{ opId: string; result: CliOpResult[K] }> {
-    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const prepared = await this.prepareSendArgs(actor, deviceId, sessionKey, op, args);
     const begun = this.beginOp(actor, deviceId, sessionKey, op, prepared.args, onOpId);
     try {
       const result = await begun.promise;
@@ -2182,7 +2258,11 @@ export class CliAgentHub {
         : send?.ref.startsWith("codex:") && !send.regenerateFrom ? this.codexInputKeys : this.busyKeys;
     }
     const opId = id();
-    const timeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
+    const configuredTimeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
+    // The first executors with harness management reject upgrades over 120 s before dispatch.
+    const timeout = op === "harness_upgrade" && !this.hasFeature(deviceId, "harnessUpgrade5m")
+      ? Math.min(configuredTimeout, CLI_LIMITS.deadlineMs)
+      : configuredTimeout;
     if (mutating) {
       // Message text stays out of the record: the transcript is the place for it.
       const recorded = op === "compact" ? { ref: (parsed as CliOpArgs["compact"]).ref }
@@ -2492,6 +2572,16 @@ export class CliAgentHub {
     return result;
   }
 
+  async harnessStatus(actor: string, deviceId: string, refresh?: boolean): Promise<CliOpResult["harness_status"]> {
+    this.requireFeature(deviceId, "harnesses");
+    return this.op(actor, deviceId, null, "harness_status", refresh ? { refresh: true } : {});
+  }
+
+  async upgradeHarness(actor: string, deviceId: string, engine: CliEngine): Promise<CliOpResult["harness_upgrade"]> {
+    this.requireFeature(deviceId, "harnesses");
+    return this.op(actor, deviceId, null, "harness_upgrade", { engine });
+  }
+
   async authStart(actor: string, deviceId: string, input: CliAuthStartInput): Promise<CliOpResult["auth_start"]> {
     this.requireFeature(deviceId, "accounts");
     const result = await this.op(actor, deviceId, null, "auth_start", input);
@@ -2522,11 +2612,15 @@ export class CliAgentHub {
   }
 
   /** Puts a file on the session's computer for the CLI to read; the answer is its absolute path there. */
-  async attach(actor: string, key: string, name: string, bytes: Uint8Array): Promise<{ path: string }> {
+  async attach(actor: string, key: string, name: string, bytes: Uint8Array | CliOssDownload): Promise<{ path: string }> {
     const parsed = this.requireKey(key);
-    if (bytes.length > CLI_ATTACH_MAX_BYTES) throw new CliOpError("too_large", "附件不能超过 8 MB");
+    if ((bytes instanceof Uint8Array ? bytes.length : bytes.size) > CLI_ATTACH_MAX_BYTES) throw new CliOpError("too_large", "附件不能超过 8 MB");
     const caps = this.caps.get(parsed.deviceId);
     if (caps && !hasCliFeature(caps, "attach")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    if (!(bytes instanceof Uint8Array)) {
+      this.requireFeature(parsed.deviceId, "ossAttach");
+      return this.op(actor, parsed.deviceId, key, "attach", { ref: parsed.ref, name, download: bytes });
+    }
     return this.op(actor, parsed.deviceId, key, "attach", { ref: parsed.ref, name, data: Buffer.from(bytes).toString("base64") });
   }
 
@@ -2565,8 +2659,10 @@ export class CliAgentHub {
     }
     const parsed = this.requireKey(key);
     if (accountId !== undefined) this.requireFeature(parsed.deviceId, "accounts");
-    const remembered = launch.permissions ?? this.sessionPermissions.get(key);
-    const effectiveLaunch: CliLaunchOptions = remembered !== undefined ? { ...launch, permissions: remembered } : launch;
+    const takeover = parsed.engine === "agy" && this.isAgyDesktopTakeover(actor, key, "continue");
+    if (takeover && !this.supportsPermission(parsed.deviceId, "full")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    const permissions = takeover ? "full" : launch.permissions ?? this.sessionPermissions.get(key);
+    const effectiveLaunch: CliLaunchOptions = permissions !== undefined ? { ...launch, permissions } : launch;
     const options = this.launchOptions(parsed.deviceId, effectiveLaunch);
     const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...(accountId ? { accountId } : {}), ...options });
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };
@@ -2729,6 +2825,17 @@ export class CliAgentHub {
     if (queue) listener({ type: "queue", queue });
     const telemetry = this.telemetries.get(key);
     if (telemetry) listener({ type: "telemetry", key: asKey(key), telemetry });
+    const suggestion = this.suggestionProvider?.(asKey(key));
+    if (suggestion && suggestion.text) {
+      listener({
+        type: "suggestion",
+        key: asKey(key),
+        text: suggestion.text,
+        ...(suggestion.id ? { id: suggestion.id } : {}),
+        ...(suggestion.turnId ? { turnId: suggestion.turnId } : {}),
+        ...(suggestion.source ? { source: suggestion.source } : {}),
+      });
+    }
     return () => {
       const current = this.watchers.get(key);
       const mode = this.watchView(parsed.deviceId, key);
@@ -3016,7 +3123,7 @@ export class CliAgentHub {
     this.refreshSummary();
   }
 
-  list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
+  private logicalDirectorySessions(): CliSessionView[] {
     const rows = this.store.all(
       `SELECT * FROM cli_agent_sessions
        WHERE key NOT IN (
@@ -3030,14 +3137,18 @@ export class CliAgentHub {
        ORDER BY last_activity_at DESC,key LIMIT ?`,
       CLI_LIMITS.listSessions,
     );
-    const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
     const heldBuffered = new Set<string>();
     for (const h of this.heldStarts.values()) {
       for (const k of h.buffered.keys()) heldBuffered.add(k);
     }
+    return rows.filter((row) => !heldBuffered.has(String(row.key))).map((row) => this.view(row));
+  }
+
+  list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
+    const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
     return {
       devices: this.listDevices(allDeviceRows),
-      sessions: rows.filter((row) => !heldBuffered.has(String(row.key))).map((row) => this.view(row)),
+      sessions: this.logicalDirectorySessions(),
     };
   }
 
@@ -3047,9 +3158,42 @@ export class CliAgentHub {
     return rows.map((row) => this.view(row)).filter((session) => !session.archived);
   }
 
+  /** Non-hidden, non-archived sessions within the exact same truncated logical directory scope as `list()`. */
+  directoryVisibleSessions(): CliSessionView[] {
+    return this.logicalDirectorySessions().filter((session) => !session.hidden && !session.archived);
+  }
+
   /** Whether any client is currently subscribed to live updates for `key`. */
   isWatched(key: string): boolean {
     return (this.watchers.get(key)?.size ?? 0) > 0;
+  }
+
+  /** Session keys that currently have at least one active subscriber. */
+  watchedKeys(): CliSessionKey[] {
+    return [...this.watchers.keys()].map(asKey);
+  }
+
+  /** Pushes a next-step suggestion (or empty text to clear it) to subscribers of `key`. */
+  publishSuggestion(
+    key: CliSessionKey,
+    text: string,
+    options?: { id?: string; turnId?: string; source?: CliSuggestionSource },
+  ): void {
+    if (this.closed) return;
+    this.notify(key, {
+      type: "suggestion",
+      key,
+      text,
+      ...(options?.id ? { id: options.id } : {}),
+      ...(options?.turnId ? { turnId: options.turnId } : {}),
+      ...(options?.source ? { source: options.source } : {}),
+    });
+  }
+
+  /** Observes native prompt suggestions pushed by connected devices (e.g. Codex daemon). */
+  onDeviceSuggestion(listener: (key: CliSessionKey, text: string, turnId?: string) => void): () => void {
+    this.deviceSuggestionListeners.add(listener);
+    return () => { this.deviceSuggestionListeners.delete(listener); };
   }
 
   /** Observes every send/steer op reaching the hub with its actor and session key. */

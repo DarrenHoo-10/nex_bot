@@ -1,9 +1,9 @@
 import type { RecordRow } from "./api";
 
 /** Distance (px) scrolled above the bottom before offering the floating "回到底部" pill. */
-export const SCROLL_TO_BOTTOM_THRESHOLD = 220;
+export const SCROLL_TO_BOTTOM_THRESHOLD = 480;
 /** Hysteresis hide distance (px) so the pill does not flicker right at the threshold. */
-export const SCROLL_TO_BOTTOM_HIDE_THRESHOLD = 120;
+export const SCROLL_TO_BOTTOM_HIDE_THRESHOLD = 200;
 
 export interface UnreadJumpTarget {
   kind: "message" | "topic";

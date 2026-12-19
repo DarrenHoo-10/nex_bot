@@ -98,8 +98,10 @@ struct NativeGroupAvatar: View {
                     ForEach(rows[index], id: \.self) { id in
                         if let id, let bot = workspace.bots.first(where: { $0.id == id }) {
                             AgentAvatar(appearance: .of(bot, in: workspace.bots), size: cell)
+                        } else if id == nil {
+                            UserAvatar(workspace: workspace, size: cell, animated: false)
                         } else {
-                            Text(id == nil ? workspace.account?.initial ?? "我" : "助")
+                            Text("助")
                                 .font(Theme.font(max(6, cell * 0.55), weight: .medium))
                                 .foregroundStyle(Theme.brand).frame(width: cell, height: cell)
                                 .background(Theme.brand.opacity(0.12), in: RoundedRectangle(cornerRadius: cell * 0.2))
@@ -142,19 +144,31 @@ struct NativeGroupRows: View {
                             Spacer(minLength: 0)
                             if group.unread > 0 { Text("\(group.unread)").font(.caption).foregroundStyle(Theme.brand) }
                         }
-                    }.padding(.vertical, 4).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(group.name)
+                    }
+                    .padding(.horizontal, collapsed ? 4 : 8)
+                    .padding(.vertical, 5)
+                    .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                }
+                .buttonStyle(TonePressStyle(.row))
+                .toneGlideItem(id: "group:\(group.id)")
+                .accessibilityLabel(group.name)
             }
             ForEach(hits) { hit in
                 Button { select(.init(id: hit.groupId, seq: hit.seq)) } label: {
-                    HStack {
+                    HStack(spacing: 8) {
                         if let group = groups.first(where: { $0.id == hit.groupId }) { NativeGroupAvatar(workspace: workspace, members: group.memberIds) }
-                        VStack(alignment: .leading) {
-                            Text(hit.name)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(hit.name).lineLimit(1)
                             Text(hit.content).font(.caption).lineLimit(2).foregroundStyle(.secondary)
                         }
+                        Spacer(minLength: 0)
                     }
-                }.buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                }
+                .buttonStyle(TonePressStyle(.row))
+                .toneGlideItem(id: "group-hit:\(hit.id)")
             }
         }
     }
@@ -162,7 +176,13 @@ struct NativeGroupRows: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if scrollSearch {
-                if !visible.isEmpty || !hits.isEmpty { ScrollView { rows }.frame(maxHeight: 160) }
+                if !visible.isEmpty || !hits.isEmpty {
+                    ScrollView {
+                        rows
+                            .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
+                    }
+                    .frame(maxHeight: 160)
+                }
             } else { rows }
         }
         .task(id: "\(workspace.sync?.coreId ?? "")|\(query)") {

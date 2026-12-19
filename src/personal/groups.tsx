@@ -5,6 +5,7 @@ import { ArrowLeft, AtSign, Check, Menu, MoreHorizontal, Paperclip, Send, Shield
 import { useTranscriptScroll } from "../lib/bottom-follow";
 import { api, desktop, str, type RecordRow, type State } from "./api";
 import { AgentAvatar } from "./components/AgentAvatar";
+import { UserAvatar } from "./components/UserAvatar";
 import {
   type PersonalGroup,
   type GroupHistory,
@@ -110,12 +111,13 @@ function GroupAvatar({
     <span
       key={member ?? "me"}
       className="group-avatar-cell"
+      title={member ? undefined : initial}
       style={{ width: cell, height: cell, fontSize: cell * 0.6 }}
     >
       {member ? (
         <AgentAvatar bot={bots.find((b) => b.id === member)} allBots={bots} size={cell} />
       ) : (
-        initial.slice(0, 1) || "我"
+        <UserAvatar size={cell} animated={false}/>
       )}
     </span>
   ));

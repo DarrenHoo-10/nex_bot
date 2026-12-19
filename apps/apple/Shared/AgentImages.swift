@@ -44,7 +44,7 @@ struct AgentComposerAdd: View {
     @State private var menuPresented = false
     @State private var menuPage: MenuPage = .root
     @State private var importerPresented = false
-    @State private var hoveredRow: String?
+    @State private var menuGlide = ToneHoverGlideState()
     #if os(iOS)
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
@@ -73,7 +73,7 @@ struct AgentComposerAdd: View {
     var body: some View {
         Button {
             menuPage = .root
-            hoveredRow = nil
+            menuGlide.clearImmediately()
             menuPresented.toggle()
         } label: {
             ComposerAddIcon()
@@ -153,10 +153,12 @@ struct AgentComposerAdd: View {
                 }
             }
         }
+        .toneGlideContainer(fill: Theme.wash, cornerRadius: ToneRadius.md, state: menuGlide)
         .padding(6)
         .frame(width: 240)
         .background(Theme.nexAgentSurface)
         .animation(.easeOut(duration: 0.14), value: menuPage)
+        .onChange(of: menuPage) { _, _ in menuGlide.clearImmediately() }
     }
 
     // Same fixed top-to-bottom order as Web: 添加附件 · (技能) · 目标模式 · (模型) · 权限模式.
@@ -252,7 +254,8 @@ struct AgentComposerAdd: View {
                 .frame(height: 30)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(TonePressStyle(.button))
+            .buttonStyle(TonePressStyle(.row))
+            .toneGlideItem(id: "subpage-back")
             Divider().overlay(Theme.hairline).padding(.horizontal, 4)
         }
         .padding(.bottom, 2)
@@ -300,13 +303,10 @@ struct AgentComposerAdd: View {
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 38)
-            .background(hoveredRow == id ? Theme.wash : .clear, in: shape)
             .contentShape(shape)
         }
-        .buttonStyle(TonePressStyle(.button))
-        #if os(macOS)
-        .onHover { inside in hoveredRow = inside ? id : (hoveredRow == id ? nil : hoveredRow) }
-        #endif
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: id)
     }
 
     private func importAttachments(_ urls: [URL]) {
@@ -721,6 +721,36 @@ struct AgentImageMessage: View {
     }
 
     @ViewBuilder
+    private func photoQueueStrip(for images: [(name: String, path: String)], trailing: Bool = false) -> some View {
+        let localPhotos = localImages.filter { !$0.isVideo }
+        let remotePhotos = images.filter { !ChatAttachment.isVideoFileName($0.name) }
+        if !localPhotos.isEmpty || !remotePhotos.isEmpty {
+            #if os(iOS)
+            let tileSize: CGFloat = 60
+            #else
+            let tileSize: CGFloat = 68
+            #endif
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(localPhotos) { local in
+                        AgentImagePreview(name: local.name, path: local.id.uuidString, load: { _ in local.data }, local: true, squareSize: tileSize) { data, thumbnail in
+                            openGallery(clickedPath: local.id.uuidString, data: data, thumbnail: thumbnail, images: images)
+                        }
+                    }
+                    ForEach(remotePhotos, id: \.path) { item in
+                        AgentImagePreview(name: item.name, path: item.path, load: load, loadOriginal: loadOriginal, squareSize: tileSize) { data, thumbnail in
+                            openGallery(clickedPath: item.path, data: data, thumbnail: thumbnail, images: images)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+                .frame(minWidth: 0, alignment: trailing ? .trailing : .leading)
+            }
+            .fixedSize(horizontal: localPhotos.count + remotePhotos.count <= 3, vertical: false)
+        }
+    }
+
+    @ViewBuilder
     private func mediaTile(name: String, path: String, allImages: [(name: String, path: String)]) -> some View {
         if ChatAttachment.isVideoFileName(name), let loadVideo {
             AgentVideoPreview(name: name, path: path, loadVideo: loadVideo)
@@ -731,11 +761,33 @@ struct AgentImageMessage: View {
         }
     }
 
+    private struct ParsedContents {
+        let caption: String
+        let images: [(name: String, path: String)]
+    }
+
+    private static let contentsCache = BoundedValueCache<UTF8StringKey, ParsedContents>(
+        countLimit: 128,
+        maxEntryCost: 100_000,
+        maxTotalCost: 1_000_000
+    )
+
+    private static func trimmed(_ text: String) -> String {
+        guard let first = text.unicodeScalars.first, let last = text.unicodeScalars.last else { return text }
+        let set = CharacterSet.whitespacesAndNewlines
+        guard set.contains(first) || set.contains(last) else { return text }
+        return text.trimmingCharacters(in: set)
+    }
+
     /// The inline editor reuses the displayed media paths, never expiring delivery tickets.
     static func contents(of text: String) -> (caption: String, images: [(name: String, path: String)]) {
         // Both image syntaxes require this literal path. Avoid four regex passes over plain replies.
         guard text.contains("/api/cli-agents/images/") else {
-            return (text.trimmingCharacters(in: .whitespacesAndNewlines), [])
+            return (trimmed(text), [])
+        }
+        let key = UTF8StringKey(text)
+        if let hit = contentsCache.get(key) {
+            return (hit.caption, hit.images)
         }
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
         let matches = text.matches(of: Self.pattern).map {
@@ -745,35 +797,27 @@ struct AgentImageMessage: View {
         }
         var seen = Set<String>()
         let images = matches.sorted { $0.start < $1.start }.filter { seen.insert($0.path).inserted }
-        let caption = withoutMarkdown.replacing(Self.standalone, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (caption, images.map { ($0.name, $0.path) })
+        let caption = trimmed(withoutMarkdown.replacing(Self.standalone, with: ""))
+        let pairs = images.map { (name: $0.name, path: $0.path) }
+        contentsCache.set(ParsedContents(caption: caption, images: pairs), for: key, cost: text.utf8.count)
+        return (caption, pairs)
     }
 
     var body: some View {
         let (caption, images) = Self.contents(of: text)
         // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
         Group {
+            let videos = images.filter { ChatAttachment.isVideoFileName($0.name) }
             if markdown {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path, allImages: images) }
                     if !caption.isEmpty { AgentReplyCaption(caption: caption, streaming: streaming).equatable() }
+                    ForEach(videos, id: \.path) { item in mediaTile(name: item.name, path: item.path, allImages: images) }
+                    photoQueueStrip(for: images)
                 }
             } else {
                 let parsedAnn = CliTranscript.parseSentAnnotations(caption)
                 let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
                 VStack(alignment: .trailing, spacing: 6) {
-                    if !images.isEmpty || !localImages.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
-                            ForEach(localImages) { image in
-                                AgentImagePreview(name: image.name, path: image.id.uuidString, load: { _ in image.data }, local: true) { data, thumbnail in
-                                    openGallery(clickedPath: image.id.uuidString, data: data, thumbnail: thumbnail, images: images)
-                                }
-                            }
-                            ForEach(images, id: \.path) { item in
-                                mediaTile(name: item.name, path: item.path, allImages: images)
-                            }
-                        }
-                    }
                     if !bodyText.isEmpty {
                         AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
                             .equatable()
@@ -781,6 +825,14 @@ struct AgentImageMessage: View {
                             .background(Theme.nexAgentUserBubble, in: Bubble.user)
                             .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
                     }
+                    if !videos.isEmpty {
+                        OutlineFlow(spacing: 6, trailing: true) {
+                            ForEach(videos, id: \.path) { item in
+                                mediaTile(name: item.name, path: item.path, allImages: images)
+                            }
+                        }
+                    }
+                    photoQueueStrip(for: images, trailing: true)
                     if !parsedAnn.annotations.isEmpty {
                         AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
                     }
@@ -877,15 +929,51 @@ private struct AgentReplyCaption: View, Equatable {
 private struct AgentUserCaptionView: View, Equatable {
     let caption: String
     let linkSentFiles: Bool
+    #if os(macOS)
+    @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.agentAnnotationMessageID) private var annotationMessageID
+    @Environment(\.colorScheme) private var colorScheme
+    #endif
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        UTF8StringKey.equals(lhs.caption, rhs.caption) && lhs.linkSentFiles == rhs.linkSentFiles
+    }
 
     var body: some View {
         let parts = CliTranscript.parseUserMessageParts(caption)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
+            #if os(macOS)
+            if let coordinator = selectionCoordinator, let messageID = annotationMessageID {
+                let attributed = AgentAttributedBuilder.sentFileAttributed(
+                    caption,
+                    fontSize: 15,
+                    lineSpacing: 4,
+                    ink: Theme.nexAgentInk,
+                    linkSentFiles: linkSentFiles
+                )
+                let signature = (linkSentFiles ? 1 : 0) | ((colorScheme == .dark ? 1 : 0) << 1)
+                AgentSelectableText(
+                    messageID: messageID,
+                    blockID: "user:plain",
+                    attributed: attributed,
+                    styleSignature: signature,
+                    hug: true,
+                    coordinator: coordinator
+                )
+            } else {
+                Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
+                    .font(Theme.font(15))
+                    .lineSpacing(4)
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .textSelection(.enabled)
+            }
+            #else
             Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
                 .font(Theme.font(15))
                 .lineSpacing(4)
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
+            #endif
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
@@ -1128,22 +1216,28 @@ private struct AgentImagePreview: View {
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
     var local = false
+    var squareSize: CGFloat? = nil
     var onOpen: ((Data, CGImage) -> Void)? = nil
     @State private var thumbnail: CGImage?
     @State private var data: Data?
+    @State private var loadedPath: String?
     @State private var failed = false
     @State private var open = false
     @State private var saveError = ""
 
     private var bounds: CGSize {
+        if let squareSize { return CGSize(width: squareSize, height: squareSize) }
         #if os(iOS)
-        CGSize(width: 36, height: 36)
+        return CGSize(width: 36, height: 36)
         #else
-        CGSize(width: 240, height: 160)
+        return CGSize(width: 240, height: 160)
         #endif
     }
 
-    private var cornerRadius: CGFloat { bounds.width <= 36 ? 5 : 12 }
+    private var cornerRadius: CGFloat {
+        if squareSize != nil { return 10 }
+        return bounds.width <= 36 ? 5 : 12
+    }
 
     var body: some View {
         Button {
@@ -1154,11 +1248,18 @@ private struct AgentImagePreview: View {
         } label: {
             Group {
                 if let thumbnail {
-                    let width = CGFloat(thumbnail.width)
-                    let height = CGFloat(thumbnail.height)
-                    let scale = min(bounds.width / width, bounds.height / height)
-                    Image(thumbnail, scale: 1, label: Text(name)).resizable()
-                        .frame(width: width * scale, height: height * scale)
+                    if let squareSize {
+                        Image(thumbnail, scale: 1, label: Text(name)).resizable()
+                            .scaledToFill()
+                            .frame(width: squareSize, height: squareSize)
+                            .clipped()
+                    } else {
+                        let width = CGFloat(thumbnail.width)
+                        let height = CGFloat(thumbnail.height)
+                        let scale = min(bounds.width / width, bounds.height / height)
+                        Image(thumbnail, scale: 1, label: Text(name)).resizable()
+                            .frame(width: width * scale, height: height * scale)
+                    }
                 } else {
                     RoundedRectangle(cornerRadius: cornerRadius).fill(Theme.card)
                         .overlay {
@@ -1192,16 +1293,25 @@ private struct AgentImagePreview: View {
         } message: {
             Text(saveError)
         }
-        .task(id: path) {
+        .task(id: UTF8StringKey(path)) {
+            let samePath = loadedPath.map { UTF8StringKey.equals($0, path) } == true
+            if samePath, thumbnail != nil { return }
+            if !samePath {
+                thumbnail = nil
+                data = nil
+                failed = false
+            }
+            let target = path
             do {
-                let bytes = try await load(path)
+                let bytes = try await load(target)
                 let preview = await Task.detached { agentPreview(bytes, pixels: 480) }.value
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, UTF8StringKey.equals(path, target) else { return }
                 thumbnail = preview
                 data = preview == nil ? nil : bytes
+                loadedPath = preview == nil ? nil : target
                 failed = preview == nil
             } catch {
-                if !Task.isCancelled { failed = true }
+                if !Task.isCancelled, UTF8StringKey.equals(path, target) { failed = true }
             }
         }
         .sheet(isPresented: $open) {

@@ -15,6 +15,7 @@ const fixture = vi.hoisted(() => ({
   fetchBoard: vi.fn(),
   fetchTeams: vi.fn(async () => []),
   fetchTranslationEnabled: vi.fn(async () => false),
+  fetchTranslationPolicy: vi.fn(async () => ({ enabled: false, auto: false })),
   fetchItems: vi.fn(),
   fetchTurnDetails: vi.fn(),
   fetchQueue: vi.fn(),
@@ -81,6 +82,7 @@ vi.mock("@xterm/addon-clipboard", () => ({ ClipboardAddon: class {} }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 import { CliAgentsWorkspace, type CliAgentsWorkspaceProps } from "./CliAgentsWorkspace";
+import { WorkingRow } from "./TranscriptView";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -150,6 +152,7 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   HTMLElement.prototype.showPopover ??= function () {}; HTMLElement.prototype.hidePopover ??= function () {};
   localStorage.clear();
+  localStorage.setItem("nexagent.timeSort", "0");
   sessionStorage.clear();
   fixture.fetchModels.mockReset();
   fixture.fetchModels.mockResolvedValue({ models: [] });
@@ -793,7 +796,7 @@ describe("session list", () => {
       ],
     });
     const devices = [...container.querySelectorAll(".cli-device")];
-    expect(devices.map((entry) => entry.querySelector("strong")?.textContent)).toEqual(["办公室电脑", "笔记本"]);
+    expect([...container.querySelectorAll(".na-device-pills button span")].map((entry) => entry.textContent)).toEqual(["全部", "办公室电脑", "笔记本"]);
     expect([...devices[0].querySelectorAll(".na-engine")].map((entry) => entry.getAttribute("title"))).toEqual(["Codex · 运行中", "Claude Code · 等你处理"]);
     // live sessions stay in their projects; nothing is pinned above the computers
     expect(container.querySelector(".na-active")).toBeNull();
@@ -831,6 +834,32 @@ describe("session list", () => {
     });
     expect(text()).toContain("新任务");
     expect(text()).not.toContain("修复登录");
+  });
+
+  it("warns about workers, does nothing on cancel, then removes only the sessions confirmed by Core", async () => {
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
+    const lead = session({ title: "主会话", lastActivityAt: Date.now() });
+    const worker = session({ nativeId: "worker", title: "协作子会话", lastActivityAt: Date.now() });
+    const other = session({ nativeId: "other", title: "独立会话", lastActivityAt: Date.now() });
+    await mount({ devices: [capable], sessions: [lead, worker, other] }, worker.key);
+    const open = async () => {
+      await click(button("主会话的操作"));
+      await click(button("删除会话", document));
+      return document.querySelector(".na-dialog")!;
+    };
+    const dialog = await open();
+    expect(dialog.textContent).toContain("通过协作创建的子会话");
+    await click(button("关闭", dialog));
+    expect(fixture.deleteWorkbenchSession).not.toHaveBeenCalled();
+    expect(button("协作子会话的操作")).not.toBeNull();
+    fixture.deleteWorkbenchSession.mockResolvedValue({ deletedKeys: [worker.key, lead.key] });
+    fixture.fetchSnapshot.mockImplementation(() => new Promise(() => {}));
+    await click(button("删除会话", await open()));
+    await flush();
+    expect(fixture.deleteWorkbenchSession).toHaveBeenCalledTimes(1);
+    expect(button("主会话的操作")).toBeNull();
+    expect(button("协作子会话的操作")).toBeNull();
+    expect(button("独立会话的操作")).not.toBeNull();
   });
 
   it("dismisses deletion immediately, ignores stale list pushes and keeps a newly selected session", async () => {
@@ -1170,6 +1199,19 @@ describe("session pane", () => {
     await act(async () => socket.push({ type: "queue", queue: snapshot([]) }));
     expect(text()).not.toContain("正在压缩上下文…");
     expect(transcript().textContent).not.toContain("/compact");
+  });
+
+  it("keeps manual compact retry available without queueing the next idle send", async () => {
+    const row = session({ state: "idle" });
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
+    const failed = queueEntry({ id: "compact", seq: 0, command: "compact", text: "/compact", status: "failed", errorCode: "busy" });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ sessionKey: row.key, entries: [failed], paused: false }));
+    await mount({ devices: [computer], sessions: [row] }, row.key);
+    expect(button("重试", container.querySelector(".na-compact-status")!)).not.toBeNull();
+    await typeText(container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!, "继续");
+    await click(button("发送"));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "继续", expect.objectContaining({ delivery: "send" }));
+    expect(fixture.compactSession).not.toHaveBeenCalled();
   });
 
   it("retries a failed compact by version and dismisses an uncertain result without resending it", async () => {
@@ -1556,6 +1598,15 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-working]")?.textContent).not.toContain("已送达");
   });
 
+  it.each(["zcode", undefined] as const)("uses the green plush working indicator for %s", async engine => {
+    await act(async () => { root.render(createElement(WorkingRow, { engine, label: "正在思考", byline: false })); });
+    const indicator = container.querySelector('[data-testid="cli-working"] [role="status"]');
+    expect(indicator?.getAttribute("aria-label")).toBe("正在思考");
+    expect(indicator?.querySelector(".plush-body > img")?.getAttribute("src")).toBe("/companions/plush/green.webp");
+    expect(indicator?.querySelector(".plush-gaze img")?.getAttribute("src")).toBe("/companions/plush/green-eyes.webp");
+    expect(indicator?.querySelector(".companion-badge")).toBeNull();
+  });
+
   it.each(["session-first", "projection-first"])("keeps the same Claude animation from send through projected progress (%s)", async order => {
     const row = session(), key = row.key;
     const page = { view: "conversation", epoch: 1, more: false };
@@ -1656,6 +1707,31 @@ describe("session pane", () => {
       expect(footers()).toHaveLength(2);
     }
     expect(indicator()).toBeNull();
+  });
+
+  it("keeps the previous turn's collapsed streaming prose hidden when sending flips session state to running before the new prompt lands", async () => {
+    const row = session({ state: "idle" }), key = row.key;
+    const now = Date.now();
+    fixture.fetchItems.mockResolvedValue({
+      items: [
+        userItem("u1", now - 20_000, "第一轮"),
+        assistantItem("a1", now - 15_000, "之前的流式中间输出"),
+        toolItem("t1", now - 14_000, "ok"),
+        assistantItem("a2", now - 10_000, "第一轮最终结论"),
+      ],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    expect(transcript().textContent).toContain("第一轮最终结论");
+    expect(transcript().textContent).not.toContain("之前的流式中间输出");
+
+    await typeText(container.querySelector("textarea")!, "第二轮问题");
+    await click(container.querySelector('button[type="submit"]'));
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, state: "running" }], removes: [] }));
+    expect(transcript().textContent).toContain("第一轮最终结论");
+    expect(transcript().textContent).toContain("第二轮问题");
+    expect(transcript().textContent).not.toContain("之前的流式中间输出");
   });
 
   it.each(["terminal", "desktop"] as const)("shows Codex working dots from send through the receipt (%s)", async (surface) => {
@@ -3288,9 +3364,7 @@ describe("fork", () => {
     expect([...container.querySelectorAll("[role=alert]")].map((entry) => entry.textContent)).toContain("电脑端版本过旧，无法分支");
   });
 
-  it("offers one-click fork takeover for an externally opened Codex Desktop session and delivers the draft", async () => {
-    fixture.branchSession.mockResolvedValue({ id: "row-takeover", parentId: "row-main", version: 1 });
-    fixture.startSession.mockResolvedValue({ key: "dev1:codex:f9" });
+  it("hides any fork-takeover prompt on externally opened sessions, delivers directly when reachable, and preserves draft on rejection without auto-forking", async () => {
     const desktopCodex = session({
       key: "dev1:codex:s1",
       engine: "codex",
@@ -3298,22 +3372,43 @@ describe("fork", () => {
       liveIn: "desktop",
       terminal: undefined,
     });
+    const rejection = "会话正在电脑其他窗口打开，关闭后可继续";
+    fixture.sendMessage
+      .mockRejectedValueOnce(new CliApiError(rejection, "not_in_terminal", 409, rejection))
+      .mockResolvedValueOnce({ turn: 1, started: true });
     await mount({ devices: [device()], sessions: [desktopCodex] }, desktopCodex.key);
-    expect(container.querySelector(".na-takeover-text")?.textContent).toBe("在 Codex 桌面应用中打开");
-    const input = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
-    await typeText(input, "我想把回读功能独立评估一下");
-    await click(button("分叉接管"));
-    await flush();
-    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "codex", "D:\\work\\alpha", {
-      parentId: "row-takeover",
-      forkFrom: "dev1:codex:s1",
+
+    // No fork/takeover prompt on open or after a live refresh.
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "list.delta", upserts: [desktopCodex], removes: [] });
     });
-    expect(fixture.sendMessage).toHaveBeenCalledWith(
-      "dev1:codex:f9",
-      "我想把回读功能独立评估一下",
-      expect.objectContaining({ delivery: "send" }),
-    );
-    expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:codex:f9");
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
+
+    const input = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
+    await typeText(input, "保留原会话发送");
+    await click(button("发送"));
+    await flush();
+
+    // Rejection surfaces accurate feedback, keeps draft, and never auto-forks.
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(1, desktopCodex.key, "保留原会话发送", undefined);
+    expect(fixture.branchSession).not.toHaveBeenCalled();
+    expect(fixture.startSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")?.textContent).toBe(rejection);
+    expect(input.value).toBe("保留原会话发送");
+
+    // Once the original session accepts delivery, sending delivers straight to it without forking.
+    await click(button("发送"));
+    await flush();
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(2, desktopCodex.key, "保留原会话发送", undefined);
+    expect(fixture.branchSession).not.toHaveBeenCalled();
+    expect(fixture.startSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")).toBeNull();
+    expect(input.value).toBe("");
+    expect(localStorage.getItem("nexbot.cliSelected")).toBe(desktopCodex.key);
   });
 });
 

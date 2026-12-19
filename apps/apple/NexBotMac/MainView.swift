@@ -8,6 +8,7 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
+    @Environment(\.openWindow) private var openWindow
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
@@ -32,15 +33,19 @@ struct MainView: View {
     }
 
     private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+        max(workspace.state?.cliAgents?.waiting ?? 0, agents.publishedWaitingCount)
     }
 
     private var visibleAgentSessionKeys: Set<CliSessionKey> {
-        agents.visiblePinnableSessionKeys
+        Set(pinnedSessions.pinned.filter { key in
+            guard let session = agents.displaySession(for: key) else { return false }
+            return !agents.isArchived(session) && !agents.isSideSession(session)
+        })
     }
 
     private var authoritativeAgentSessionKeys: Set<CliSessionKey> {
-        agents.authoritativePinnableSessionKeys
+        guard pinnedSessions.hasPinsToReconcile else { return [] }
+        return agents.authoritativePinnableSessionKeys
     }
 
     private var pinnedScope: String? {
@@ -272,6 +277,9 @@ struct MainView: View {
             }
         }
         .agentMultiSessionActions(agentMultiActions)
+        .environment(\.agentOpenFloat) { key in
+            FloatingPanelController.shared.open(key: key, hideMain: true)
+        }
     }
 
     var body: some View {
@@ -280,6 +288,8 @@ struct MainView: View {
             // A hidden title bar can still report a safe area. Only add the missing clearance.
             columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
         }
+        // A tab click should not animate the transcript, rail and inspector as they swap.
+        .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
@@ -323,6 +333,7 @@ struct MainView: View {
             if !visible { ui.libraryItemID = nil }
         }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
+            FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
             await device.stop(revoke: true)
             await model.logout()
@@ -335,7 +346,21 @@ struct MainView: View {
             agents.installNotifier()
             let store = pinnedSessions
             agents.onSessionRekey = { [weak store] oldKey, newKey in
+                AgentDrafts.adopt(from: oldKey, to: newKey)
                 store?.rekey(from: oldKey, to: newKey)
+                FloatingPanelController.shared.rekey(from: oldKey, to: newKey)
+            }
+            agents.onWorkspaceCleared = {
+                AgentSendStore.shared.resetWorkspace()
+                AgentDrafts.clearTransientWorkspace()
+            }
+            agents.onSessionDeleted = { key in
+                AgentSendStore.shared.removeSession(key)
+                AgentDrafts.removeSession(key)
+            }
+            FloatingPanelController.shared.attach(workspace: workspace, agents: agents, ui: ui) {
+                openWindow(id: "main")
+                NSApp.activate()
             }
             agents.onUnauthorized = {
                 Task {
@@ -364,6 +389,7 @@ struct MainView: View {
         }
         .onDisappear {
             if model.workspace !== workspace {
+                FloatingPanelController.shared.detachIfMatching(workspace)
                 agents.stop()
                 if ui.page == .library { ui.page = .conversation }
             }
@@ -400,7 +426,11 @@ struct MainView: View {
             }
         }
         .onChange(of: model.credential?.token) { old, new in
-            if new == nil { agents.stop(); return }
+            if new == nil {
+                FloatingPanelController.shared.close()
+                agents.stop()
+                return
+            }
             if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
                 agents.reconnect(force: true)
             }

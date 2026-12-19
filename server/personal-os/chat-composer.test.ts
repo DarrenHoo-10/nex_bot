@@ -138,6 +138,33 @@ it("serves the original GIF frames in compact previews for both new and old chat
   }
 }, 60000);
 
+it("updates only the owner portrait from a private chat and keeps animated attachments independent of chat history", async () => {
+  const f = await fixture();
+  const data = "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBFAABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7";
+  const { body: file } = await f.api("attachments", { botId: f.bot, name: "动图.gif", data });
+  const send = async (clientId: string, input: Record<string, unknown>, args: Record<string, unknown>) => {
+    f.model.scripts.push({ kind: "openai-tool", calls: [
+      { id: clientId, name: "broker", args: JSON.stringify({ action: "user.avatar", ...args }) },
+    ] }, { kind: "openai-text", text: "收到" });
+    const sent = await f.api("agents/input", { botId: f.bot, clientId, ...input });
+    expect(sent.status).toBe(202);
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", sent.body.taskId)?.status === "succeeded");
+  };
+  await send("no-request", { attachments: [file.id] }, { attachmentId: file.id });
+  expect(f.app.store.userAvatar().version).toBe(0);
+  await send("portrait", { text: "把上一张图换成我的头像" }, { attachmentId: file.id });
+  const avatar = f.app.store.userAvatar();
+  expect(avatar).toMatchObject({ appearance: { kind: "custom" }, version: 1, animated: true });
+  f.app.store.pruneUnusedCustomAvatars(0, 0);
+  expect(f.app.store.customAvatar(avatar.appearance.id)?.bytes.toString("base64")).toBe(data);
+  await send("foreign-chat", { text: "用这张图片做头像", newConversation: true }, { attachmentId: file.id });
+  expect(f.app.store.userAvatar()).toEqual(avatar);
+  await send("preset", { text: "把我的头像换成蓝帽" }, { name: "蓝帽" });
+  expect(f.app.store.userAvatar()).toEqual({ appearance: { kind: "preset", id: "cap" }, animated: true, version: 2 });
+  expect(f.app.store.hasCustomAvatar(avatar.appearance.id)).toBe(false);
+  expect(f.app.store.get("SELECT * FROM bot_appearance WHERE bot_id=?", f.bot)).toBeUndefined();
+}, 60000);
+
 it("saves explicitly requested images from the current conversation without ingesting image-only messages", async () => {
   const f = await fixture();
   const gif = "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBFAABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7";

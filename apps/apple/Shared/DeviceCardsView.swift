@@ -84,6 +84,9 @@ enum DevicePresentation {
 
     static func hardwareSubtitle(_ device: ManagedDevice) -> String {
         var parts: [String] = []
+        if let host = device.hostname, !host.isEmpty, host != device.name {
+            parts.append(host)
+        }
         let os = (device.osLabel?.isEmpty == false ? device.osLabel! : platformTag(for: device.platform))
         parts.append(os)
         if let model = device.telemetry?.cpuModel, !model.isEmpty {
@@ -91,6 +94,9 @@ enum DevicePresentation {
         }
         if let cores = device.telemetry?.cpuCores, cores > 0 {
             parts.append("\(cores) 核")
+        }
+        if let uptime = device.telemetry?.uptimeSec {
+            parts.append(formatUptime(uptime))
         }
         return parts.joined(separator: " · ")
     }
@@ -266,7 +272,9 @@ struct DeviceComputerCard: View {
     let isHost: Bool
     let busy: Bool
     let onDelete: () -> Void
+    var onManageHarnesses: (() -> Void)? = nil
     var onManageAccounts: (() -> Void)? = nil
+    var onRename: (() -> Void)? = nil
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -286,7 +294,6 @@ struct DeviceComputerCard: View {
         let cpuPct = telemetry?.cpuPercent ?? 0
         let memPct = telemetry?.memPercent ?? 0
         let highLoad = telemetry != nil && (cpuPct >= 85 || memPct >= 88)
-        let engines = device.engines.map(DevicePresentation.engineLabel)
 
         return VStack(alignment: .leading, spacing: isCompact ? 11 : 13) {
             HStack(alignment: .center, spacing: isCompact ? 10 : 12) {
@@ -303,6 +310,17 @@ struct DeviceComputerCard: View {
                             .foregroundStyle(Theme.foreground)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if let onRename, device.deviceId?.isEmpty == false || device.sessionId?.isEmpty == false {
+                            Button(action: onRename) {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Theme.muted)
+                                    .frame(width: 22, height: 22)
+                            }
+                            .buttonStyle(.plain)
+                            .help("重命名设备")
+                            .accessibilityLabel("重命名 \(device.name)")
+                        }
                         if isCurrent {
                             Text("本机")
                                 .font(Theme.font(10.5, weight: .medium))
@@ -380,7 +398,7 @@ struct DeviceComputerCard: View {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     if device.activeSessions > 0 {
-                        Text("\(device.activeSessions) 个 Agent 运行中")
+                        Text("\(device.activeSessions) 个运行中")
                             .font(Theme.font(11, weight: .medium))
                             .foregroundStyle(Theme.brandInk)
                             .lineLimit(1)
@@ -389,42 +407,41 @@ struct DeviceComputerCard: View {
                             .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .fixedSize(horizontal: true, vertical: false)
                     } else {
-                        Text("Agent 空闲")
+                        Text("空闲")
                             .font(Theme.font(11.5))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    if !engines.isEmpty {
-                        Text("· \(engines.prefix(3).joined(separator: " / "))")
-                            .font(Theme.font(11.5))
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if let onManageAccounts, device.deviceId?.isEmpty == false {
-                    Button(action: onManageAccounts) {
+                if let onManageHarnesses, device.deviceId?.isEmpty == false {
+                    Button(action: onManageHarnesses) {
                         HStack(spacing: 4) {
-                            Image(systemName: "key").font(.system(size: 10.5))
-                            Text("账号").font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: "slider.horizontal.3").font(.system(size: 10.5))
+                            Text("Harness 管理").font(.system(size: 11.5, weight: .medium))
                         }
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
+                        .foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
                         .background(Theme.wash, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .fixedSize(horizontal: true, vertical: false)
                 }
-                if let t = telemetry {
-                    Text(DevicePresentation.formatUptime(t.uptimeSec))
-                        .font(Theme.font(11.5))
-                        .foregroundStyle(Theme.muted)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                if let onManageAccounts, device.deviceId?.isEmpty == false {
+                    Button(action: onManageAccounts) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "key").font(.system(size: 10.5))
+                            Text("账号管理").font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
@@ -550,6 +567,7 @@ struct DeviceClientRow: View {
     let deleting: Bool
     let busy: Bool
     let onDelete: () -> Void
+    var onRename: (() -> Void)? = nil
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -577,6 +595,17 @@ struct DeviceClientRow: View {
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if let onRename, device.deviceId?.isEmpty == false || device.sessionId?.isEmpty == false {
+                        Button(action: onRename) {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(.plain)
+                        .help("重命名设备")
+                        .accessibilityLabel("重命名 \(device.name)")
+                    }
                     if device.isCurrent {
                         Text("当前设备")
                             .font(Theme.font(10.5, weight: .medium))
@@ -632,7 +661,9 @@ struct DevicesUnifiedList: View {
     let hostDeviceID: String?
     let pendingDeleteID: String?
     let onDelete: (ManagedDevice) -> Void
+    var onManageHarnesses: ((ManagedDevice) -> Void)? = nil
     var onManageAccounts: ((ManagedDevice) -> Void)? = nil
+    var onRename: ((ManagedDevice) -> Void)? = nil
 
     private var computers: [ManagedDevice] {
         devices.filter { $0.online && $0.isComputer }
@@ -655,7 +686,9 @@ struct DevicesUnifiedList: View {
                             isHost: isHost,
                             busy: pendingDeleteID != nil,
                             onDelete: { onDelete(device) },
-                            onManageAccounts: onManageAccounts.map { cb in { cb(device) } }
+                            onManageHarnesses: onManageHarnesses.map { cb in { cb(device) } },
+                            onManageAccounts: onManageAccounts.map { cb in { cb(device) } },
+                            onRename: onRename.map { cb in { cb(device) } }
                         )
                     }
                 }
@@ -668,7 +701,8 @@ struct DevicesUnifiedList: View {
                             device: client,
                             deleting: pendingDeleteID == client.id,
                             busy: pendingDeleteID != nil,
-                            onDelete: { onDelete(client) }
+                            onDelete: { onDelete(client) },
+                            onRename: onRename.map { cb in { cb(client) } }
                         )
                         if index < clients.count - 1 {
                             Divider().overlay(Theme.border).padding(.leading, 62)

@@ -40,6 +40,13 @@ struct MenuBarContent: View {
             Text("未连接")
         }
         Divider()
+        if model.workspace != nil {
+            let float = FloatingPanelController.shared
+            Button(float.isOpen ? "关闭悬浮窗" : "显示悬浮球") {
+                if float.isOpen { float.close() }
+                else { float.open(key: nil, hideMain: false) }
+            }
+        }
         Button("打开 NexBot") { show() }
         Button("退出 NexBot") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }

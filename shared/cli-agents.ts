@@ -19,6 +19,7 @@ import {
   type CliDispatchLink,
 } from "./cli-team.ts";
 import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem, type DispatchCheck } from "./cli-dispatch.ts";
+import { parseCliOssDownload, type CliOssDownload } from "./cli-oss.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 import { parseToolEdits, type CliToolEdit } from "./cli-tool-edits.ts";
@@ -106,6 +107,7 @@ export const CLI_LIMITS = {
   devices: 200,
   /** rows in a browser `list` across all of the user's devices */
   listSessions: 5000,
+  /** Default wire limit. Long operations also accept their configured timeout. */
   deadlineMs: 120_000,
   /** pending permission / question requests (cli.request) */
   requestId: 128,
@@ -122,6 +124,8 @@ export const CLI_LIMITS = {
   turnError: 1000,
   answerMessage: 2000,
   requestsPerSession: 50,
+  /** single-line next-step suggestion shown in the composer */
+  suggestion: 240,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -644,6 +648,19 @@ export function canOfferManualCliTranslation(source: string): boolean {
 export type CliTurnReason = "end" | "error" | "interrupted";
 export const CLI_TURN_REASONS: readonly CliTurnReason[] = ["end", "error", "interrupted"];
 
+export type CliSuggestionSource = "native" | "core";
+export const CLI_SUGGESTION_SOURCES: readonly CliSuggestionSource[] = ["native", "core"];
+
+/** Normalizes a next-step suggestion into a single trimmed line capped to `CLI_LIMITS.suggestion` UTF-16 units. */
+export function normalizeCliSuggestion(value: string): string {
+  const singleLine = value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").replace(/\s+/g, " ").trim();
+  if (singleLine.length <= CLI_LIMITS.suggestion) return singleLine;
+  let clipped = singleLine.slice(0, CLI_LIMITS.suggestion);
+  const lastCode = clipped.charCodeAt(clipped.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) clipped = clipped.slice(0, -1);
+  return clipped.trimEnd();
+}
+
 export type CliRequestKind = "permission" | "question" | "secret-fill" | "secret-reveal";
 export const CLI_REQUEST_KINDS: readonly CliRequestKind[] = ["permission", "question", "secret-fill", "secret-reveal"];
 
@@ -837,10 +854,10 @@ export interface CliError {
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -858,6 +875,13 @@ export function canCompactSession(session: CliSessionView, features?: readonly s
   return features?.includes("compact") === true && session.online && session.state !== "stopped" && !session.archived && !session.hidden &&
     session.liveIn === "nexbot" && !!session.terminal && (session.engine === "claude" || session.engine === "codex");
 }
+
+/** Safe to show in the queue. Never forward raw terminal diagnostics. */
+export const CLI_COMPACT_BUSY_HINTS = {
+  blocked: "终端有待处理的提示，未执行压缩",
+  changed: "终端状态已变化，未执行压缩",
+  settling: "终端尚未就绪，未执行压缩",
+} as const;
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
@@ -1164,6 +1188,8 @@ export const CLI_OPS = [
   "auth_submit",
   "auth_cancel",
   "stop_session",
+  "harness_status",
+  "harness_upgrade",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
 
@@ -1215,7 +1241,8 @@ export interface CliOpArgs {
   };
   /** `permissions` absent: the CLI keeps its own settings */
   continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode; accountId?: string };
-  send: { ref: CliSessionRef; text: string; regenerateFrom?: string };
+  /** Core pins recovery of a human message to the managed terminal it was composed for. */
+  send: { ref: CliSessionRef; text: string; regenerateFrom?: string; recoverTerminal?: string };
   compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
    * while the session has an active turn (workbench plan section 3) */
@@ -1232,7 +1259,7 @@ export interface CliOpArgs {
   search: { query: string; limit?: number };
   /** writes a file next to the session's other attachments; `data` is base64 */
   history_image: { ref: CliSessionRef; itemId: string; locator: string };
-  attach: { ref: CliSessionRef; name: string; data: string };
+  attach: { ref: CliSessionRef; name: string } & ({ data: string; download?: never } | { download: CliOssDownload; data?: never });
   /** the model picker rows of one CLI on the computer */
   models: { engine: CliEngine; accountId?: string };
   skills: { engine: CliEngine; cwd: string; ref?: CliSessionRef };
@@ -1257,6 +1284,26 @@ export interface CliOpArgs {
   auth_submit: CliAuthSubmitInput;
   auth_cancel: { flowId: string };
   stop_session: { ref: CliSessionRef; force?: boolean };
+  harness_status: { refresh?: boolean };
+  harness_upgrade: { engine: CliEngine };
+}
+
+export interface CliHarnessStatus {
+  engine: CliEngine;
+  installed: boolean;
+  version?: string;
+  canUpgrade: boolean;
+  running: number;
+}
+
+export interface CliHarnessUpgradeResult {
+  engine: CliEngine;
+  ok: boolean;
+  upgraded: boolean;
+  previousVersion?: string;
+  version?: string;
+  error?: string;
+  output?: string;
 }
 
 export interface CliSearchHit {
@@ -1426,6 +1473,8 @@ export interface CliOpResult {
   auth_submit: { flow: CliAuthFlowView };
   auth_cancel: { ok: true };
   stop_session: { stopped: boolean };
+  harness_status: { harnesses: CliHarnessStatus[] };
+  harness_upgrade: CliHarnessUpgradeResult;
 }
 
 /** A file the device read for `file`: its resolved absolute path, its full size and
@@ -1454,9 +1503,9 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   // the device stops scanning well before this (its own budget is ~8 s)
   search: 10_000,
   history_image: 60_000,
-  attach: 20_000,
-  // zcode app-server cold-start session/create allows 12 s; agy proxy + CLI allows 8 s
-  models: 16_000,
+  attach: 60_000,
+  // zcode app-server cold-start allows 12 s; agy models cold-start + proxy fallback can take 15+ s
+  models: 30_000,
   skills: 15_000,
   dirs: 8000,
   branches: 8000,
@@ -1473,6 +1522,8 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   auth_submit: 20_000,
   auth_cancel: 10_000,
   stop_session: 15_000,
+  harness_status: 20_000,
+  harness_upgrade: 300_000,
 };
 
 /** Operations that change state: never re-sent after a timeout or a drop.
@@ -1496,6 +1547,7 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "auth_submit",
   "auth_cancel",
   "stop_session",
+  "harness_upgrade",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1575,6 +1627,7 @@ export type DeviceCliMessage =
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
   | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean }
   | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string }
+  | { type: "cli.suggestion"; ref: CliSessionRef; text: string; turnId?: string }
   | ({ type: "cli.request" } & CliRequestWire)
   | { type: "cli.request.resolved"; id: string; by: CliRequestResolvedBy }
   | { type: "cli.reply"; opId: string; ok: boolean; result?: Record<string, unknown>; error?: CliError }
@@ -1638,6 +1691,8 @@ export type ServerMessage =
   | { type: "cli.team"; runs?: CliTeamRunView[]; run?: CliTeamRunView }
   /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
+  /** session-scoped next-step prompt suggestion (empty text clears it) */
+  | { type: "suggestion"; key: CliSessionKey; text: string; id?: string; turnId?: string; source?: CliSuggestionSource }
   | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
   | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView }
@@ -2422,6 +2477,8 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   auth_submit: (o) => parseCliAuthSubmitInput(o) ?? fail(),
   auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
   stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
+  harness_status: (o) => pick({ refresh: optBool(o, "refresh") }),
+  harness_upgrade: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   history_image: (o) => {
     const locator = str(o.locator, 90);
     if (!HISTORY_IMAGE_LOCATOR.test(locator)) fail();
@@ -2429,6 +2486,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   },
   attach: (o) => {
     const name = str(o.name, CLI_ATTACH_NAME_MAX, 1);
+    if (present(o, "download")) {
+      const download = parseCliOssDownload(o.download, CLI_ATTACH_MAX_BYTES);
+      if (!download || present(o, "data")) fail();
+      return { ref: ref(o.ref), name, download };
+    }
     const data = str(o.data, ATTACH_BASE64_MAX);
     if (base64DecodedLength(data) < 0) fail();
     return { ref: ref(o.ref), name, data };
@@ -2436,7 +2498,8 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   send: (o) => {
     const text = str(o.text, MAX_SEND_TEXT, 1);
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
-    return pick({ ref: ref(o.ref), text, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1) });
+    return pick({ ref: ref(o.ref), text, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1),
+      recoverTerminal: optStr(o, "recoverTerminal", CLI_LIMITS.terminal, 1) });
   },
   compact: (o) => {
     const session = ref(o.ref);
@@ -2591,7 +2654,44 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_cancel: () => ({ ok: true as const }),
   stop_session: (o) => ({ stopped: bool(o.stopped) }),
+  harness_status: (o) => ({ harnesses: harnessStatusList(o.harnesses) }),
+  harness_upgrade: (o) => harnessUpgradeResult(o),
 };
+
+function harnessStatusRow(value: unknown): CliHarnessStatus {
+  const row = rec(value);
+  return pick({
+    engine: oneOf(row.engine, CLI_ENGINES),
+    installed: bool(row.installed),
+    version: optStr(row, "version", 128),
+    canUpgrade: bool(row.canUpgrade),
+    running: int(row.running, 0, MAX_SESSIONS),
+  });
+}
+
+function harnessStatusList(value: unknown): CliHarnessStatus[] {
+  return arr(value, CLI_ENGINES.length).map(harnessStatusRow);
+}
+
+function harnessUpgradeResult(o: Rec): CliHarnessUpgradeResult {
+  return pick({
+    engine: oneOf(o.engine, CLI_ENGINES),
+    ok: bool(o.ok),
+    upgraded: bool(o.upgraded),
+    previousVersion: optStr(o, "previousVersion", 128),
+    version: optStr(o, "version", 128),
+    error: optStr(o, "error", 512),
+    output: optStr(o, "output", 8192),
+  });
+}
+
+export function parseCliHarnessStatuses(value: unknown): CliHarnessStatus[] | null {
+  return guard(() => harnessStatusList(value));
+}
+
+export function parseCliHarnessUpgradeResult(value: unknown): CliHarnessUpgradeResult | null {
+  return guard(() => harnessUpgradeResult(rec(value)));
+}
 
 export interface SkillOption { name: string; description: string }
 /** Keep commands separate on the wire. Older clients would otherwise send them as skills. */
@@ -2844,6 +2944,13 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           reason: oneOf(o.reason, CLI_TURN_REASONS),
           error: optStr(o, "error", CLI_LIMITS.turnError),
         });
+      case "cli.suggestion":
+        return pick({
+          type: "cli.suggestion" as const,
+          ref: ref(o.ref),
+          text: normalizeCliSuggestion(str(o.text, 4096)),
+          turnId: optStr(o, "turnId", CLI_LIMITS.itemId, 1),
+        });
       case "cli.request": {
         const fields = requestFields(o);
         return pick({ type: "cli.request" as const, ref: ref(o.ref), ...fields });
@@ -2948,7 +3055,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           opId: str(o.opId, CLI_LIMITS.opId, 1),
           op,
           args,
-          deadlineMs: int(o.deadlineMs, 1, op === "compact" ? CLI_OP_TIMEOUT_MS.compact : CLI_LIMITS.deadlineMs),
+          deadlineMs: int(o.deadlineMs, 1, Math.max(CLI_LIMITS.deadlineMs, CLI_OP_TIMEOUT_MS[op])),
         } as CoreCliMessage;
       }
       case "cli.term.open":
@@ -3138,6 +3245,15 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           type: "telemetry" as const,
           key: key(o.key),
           telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
+        });
+      case "suggestion":
+        return pick({
+          type: "suggestion" as const,
+          key: key(o.key),
+          text: normalizeCliSuggestion(str(o.text, 4096)),
+          id: optStr(o, "id", CLI_LIMITS.itemId, 1),
+          turnId: optStr(o, "turnId", CLI_LIMITS.itemId, 1),
+          source: present(o, "source") ? oneOf(o.source, CLI_SUGGESTION_SOURCES) : undefined,
         });
       case "term.opened":
         return {

@@ -52,6 +52,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nexorai.nexbot.core.CoreOrigin
 import com.nexorai.nexbot.sync.Repository
 import kotlinx.coroutines.delay
 
@@ -83,6 +84,7 @@ fun ConnectScreen(
     onLinkAccount: (String, String) -> Unit = { _, _ -> },
     onRegisterAccount: () -> Unit = {},
     onCancelChoice: () -> Unit = {},
+    onRetryCleanup: () -> Unit = {},
 ) {
     val extra = LocalNexExtra.current
     val uriHandler = LocalUriHandler.current
@@ -106,8 +108,15 @@ fun ConnectScreen(
     val hasSms = ModeSms in methods
     // An unknown, empty or unfamiliar list keeps the password form.
     val hasPassword = ModePassword in methods || (!hasSms && providers.isEmpty())
+    val hasTypedEmailOrPassword = account.isNotEmpty() || password.isNotEmpty()
+    val hasTypedPhoneOrCode = phone.isNotEmpty() || code.isNotEmpty()
     val mode = chosenMode?.takeIf { (it == ModeSms && hasSms) || (it == ModePassword && hasPassword) }
-        ?: if (hasSms && !(savedEmail && hasPassword)) ModeSms else ModePassword
+        ?: when {
+            hasTypedEmailOrPassword && hasPassword -> ModePassword
+            hasTypedPhoneOrCode && hasSms -> ModeSms
+            hasSms && !(savedEmail && hasPassword) -> ModeSms
+            else -> ModePassword
+        }
     val showForm = (mode == ModeSms && hasSms) || (mode == ModePassword && hasPassword)
 
     val sms = state.sms
@@ -202,7 +211,10 @@ fun ConnectScreen(
                         if (showForm && mode == ModeSms) {
                             NexField(
                                 value = phone,
-                                onValueChange = { phone = it },
+                                onValueChange = {
+                                    phone = it
+                                    if (chosenMode == null) chosenMode = ModeSms
+                                },
                                 label = "手机号",
                                 placeholder = "输入手机号",
                                 enabled = !state.busy,
@@ -213,7 +225,10 @@ fun ConnectScreen(
                                 Box(Modifier.weight(1f)) {
                                     NexField(
                                         value = code,
-                                        onValueChange = { value -> code = value.filter { it.isDigit() }.take(6) },
+                                        onValueChange = { value ->
+                                            code = value.filter { it.isDigit() }.take(6)
+                                            if (chosenMode == null) chosenMode = ModeSms
+                                        },
                                         label = "验证码",
                                         placeholder = "6 位验证码",
                                         enabled = !state.busy,
@@ -249,7 +264,10 @@ fun ConnectScreen(
                             Spacer(Modifier.height(14.dp))
                             NexField(
                                 value = password,
-                                onValueChange = { password = it },
+                                onValueChange = {
+                                    password = it
+                                    if (chosenMode == null) chosenMode = ModePassword
+                                },
                                 label = "密码",
                                 placeholder = "输入密码",
                                 enabled = !state.busy,
@@ -258,9 +276,19 @@ fun ConnectScreen(
                                 keyboardActions = KeyboardActions(onDone = { if (canSubmit) onLogin(origin, account, password) }),
                             )
                         }
-                        state.error?.let { error ->
+                        val displayError = state.error ?: if (state.hasPendingCleanupRetry) "退出清理未完成，请重试" else null
+                        displayError?.let { error ->
                             Spacer(Modifier.height(12.dp))
                             Text(error, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (state.hasPendingCleanupRetry) {
+                            Spacer(Modifier.height(10.dp))
+                            NexOutlineButton(
+                                text = "重试清理",
+                                onClick = onRetryCleanup,
+                                enabled = !state.busy,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                         if (showForm && mode == ModeSms) {
                             Spacer(Modifier.height(20.dp))
@@ -270,6 +298,22 @@ fun ConnectScreen(
                                 enabled = canVerify,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            if (hasPassword) {
+                                Spacer(Modifier.height(14.dp))
+                                Box(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        "已有邮箱账号？用邮箱登录",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .padding(vertical = 2.dp)
+                                            .clickable(enabled = !state.busy) { chosenMode = ModePassword },
+                                    )
+                                }
+                            }
                         } else if (showForm) {
                             Spacer(Modifier.height(20.dp))
                             NexButton(
@@ -320,19 +364,33 @@ fun ConnectScreen(
                 }
             }
             Spacer(Modifier.height(16.dp))
-            Text(
-                "服务器：${originLabel(origin)}",
-                fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .semantics { contentDescription = "服务器设置" }
-                    .clickable(enabled = !state.busy && state.browserLogin == null && choice == null) {
-                        serverDraft = origin
-                        serverOpen = true
-                    }
-                    .padding(vertical = 4.dp),
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "服务器：${originLabel(origin)}",
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .semantics { contentDescription = "服务器设置" }
+                        .clickable(enabled = !state.busy && state.browserLogin == null && choice == null) {
+                            serverDraft = origin
+                            serverOpen = true
+                        }
+                        .padding(vertical = 4.dp),
+                )
+                Text("·", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    "隐私政策",
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clickable { runCatching { uriHandler.openUri(privacyUrl(origin)) } }
+                        .padding(vertical = 4.dp),
+                )
+            }
         }
     }
 
@@ -530,3 +588,11 @@ private fun browserButtonLabel(provider: String): String = when (provider) {
 
 private fun originLabel(origin: String): String =
     origin.substringAfter("://").trimEnd('/').ifEmpty { origin }
+
+private fun privacyUrl(origin: String): String {
+    val parsed = CoreOrigin.parse(origin)
+    val base = (parsed as? CoreOrigin.Result.Valid)?.origin
+        ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+        ?: DefaultOrigin
+    return "${base.trimEnd('/')}/privacy.html"
+}

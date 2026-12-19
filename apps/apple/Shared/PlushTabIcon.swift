@@ -27,6 +27,8 @@ struct PlushTabIcon: View {
     let variant: Variant
     var size: CGFloat = 26
     var active: Bool = true
+    private var activation: CGFloat?
+    private var gaze: CGSize = .zero
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(variant: Variant, size: CGFloat = 26, active: Bool = true) {
@@ -38,6 +40,15 @@ struct PlushTabIcon: View {
     init(agent: Bool, size: CGFloat = 26, active: Bool = true) {
         self.init(variant: agent ? .agent : .bot, size: size, active: active)
     }
+
+    #if os(macOS)
+    /// The sidebar drives both layers from the same position as its sliding thumb.
+    init(agent: Bool, size: CGFloat, activation: CGFloat, gaze: CGSize) {
+        self.init(agent: agent, size: size)
+        self.activation = activation
+        self.gaze = gaze
+    }
+    #endif
 
     private var bodyName: String {
         switch variant {
@@ -60,6 +71,7 @@ struct PlushTabIcon: View {
     }
 
     var body: some View {
+        let strength = activation ?? (active ? 1 : 0)
         Group {
             if let bodyImage = PlushTabArtwork.image(bodyName),
                let eyesImage = PlushTabArtwork.image(eyesName) {
@@ -73,7 +85,7 @@ struct PlushTabIcon: View {
                         .scaledToFit()
                         .frame(width: size * face.width)
                         .rotationEffect(.degrees(face.tilt))
-                        .position(x: size * face.x, y: size * face.y)
+                        .position(x: size * face.x + gaze.width, y: size * face.y + gaze.height)
                 }
                 .frame(width: size, height: size)
             } else if variant == .me {
@@ -86,9 +98,9 @@ struct PlushTabIcon: View {
                 BrandMark(size: size, agent: variant == .agent)
             }
         }
-        .scaleEffect(active ? 1.06 : 1.0)
-        .saturation(active ? 1.0 : 0.84)
-        .opacity(active ? 1.0 : 0.80)
+        .scaleEffect(1 + 0.06 * strength)
+        .saturation(0.84 + 0.16 * strength)
+        .opacity(0.80 + 0.20 * strength)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: active)
     }
 }

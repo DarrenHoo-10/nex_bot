@@ -36,7 +36,7 @@ struct ChatAnimatedImage: View {
                 guard !Task.isCancelled else { return }
                 frame = nil
                 guard let playback else { return }
-                await ChatGIFDecoder().play(playback.data, maxPixels: playback.maxPixels) { next in
+                await ChatFrameDecoder().play(playback.data, maxPixels: playback.maxPixels) { next in
                     guard !Task.isCancelled else { return }
                     frame = next
                 }
@@ -47,17 +47,28 @@ struct ChatAnimatedImage: View {
 
 /// ImageIO and the frame clock stay on this actor. Awaiting each swap bounds playback
 /// to the displayed frame and one decoding frame, even if the main actor is busy.
-private actor ChatGIFDecoder {
+private actor ChatFrameDecoder {
     func play(_ data: Data, maxPixels: Int, display: @MainActor @Sendable (CGImage) -> Void) async {
         guard !Task.isCancelled else { return }
-        guard data.starts(with: [0x47, 0x49, 0x46]),
-              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              CGImageSourceGetType(source) as String? == UTType.gif.identifier else { return }
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return }
         let count = CGImageSourceGetCount(source)
         guard count > 1 else { return }
+        let keys: (dictionary: CFString, loop: CFString, unclamped: CFString, delay: CFString)
+        guard let format = CGImageSourceGetType(source) as String? else { return }
+        switch format {
+        case UTType.gif.identifier:
+            keys = (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFLoopCount, kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime)
+        case UTType.webP.identifier:
+            keys = (kCGImagePropertyWebPDictionary, kCGImagePropertyWebPLoopCount, kCGImagePropertyWebPUnclampedDelayTime, kCGImagePropertyWebPDelayTime)
+        case UTType.png.identifier:
+            keys = (kCGImagePropertyPNGDictionary, kCGImagePropertyAPNGLoopCount, kCGImagePropertyAPNGUnclampedDelayTime, kCGImagePropertyAPNGDelayTime)
+        default: return
+        }
         let properties = CGImageSourceCopyProperties(source, nil) as? [CFString: Any]
-        let metadata = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
-        let loops = metadata?[kCGImagePropertyGIFLoopCount] as? Int
+        let metadata = properties?[keys.dictionary] as? [CFString: Any]
+        let loops = metadata?[keys.loop] as? Int
+        // GIF counts repeats after the first pass. WebP and APNG count total passes.
+        let passes = (loops ?? 0) + (format == UTType.gif.identifier ? 1 : 0)
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
@@ -70,13 +81,12 @@ private actor ChatGIFDecoder {
                       !Task.isCancelled else { return }
                 await display(next)
                 let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
-                let metadata = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
-                let raw = (metadata?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
-                    ?? (metadata?[kCGImagePropertyGIFDelayTime] as? Double) ?? 0.1
+                let metadata = properties?[keys.dictionary] as? [CFString: Any]
+                let raw = (metadata?[keys.unclamped] as? Double) ?? (metadata?[keys.delay] as? Double) ?? 0.1
                 let delay = raw.isFinite && raw >= 0.02 ? min(raw, 60) : 0.1
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
             pass += 1
-        } while loops == 0 || pass <= (loops ?? 0)
+        } while loops == 0 || pass < passes
     }
 }

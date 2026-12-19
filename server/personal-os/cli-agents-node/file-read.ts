@@ -6,6 +6,7 @@ import { open, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { CliErrorCode, CliFileRead } from "../../../shared/cli-agents.ts";
+import { AGY_CREDENTIAL_FILES } from "./agy-profile.ts";
 
 export class FileReadError extends Error {
   constructor(readonly code: CliErrorCode, message: string) {
@@ -15,7 +16,7 @@ export class FileReadError extends Error {
 
 /** Folders whose contents are credentials or repository internals. */
 const SECRET_DIRS = new Set([".git", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "cli-accounts"]);
-const SECRET_NAMES = new Set([".credentials.json", "credentials.json", "oauth_creds.json", "auth.json", ".npmrc", ".yarnrc.yml", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".pgpass", ".htpasswd"]);
+const SECRET_NAMES = new Set([".credentials.json", "credentials.json", "oauth_creds.json", "auth.json", ".npmrc", ".yarnrc.yml", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".pgpass", ".htpasswd", ...AGY_CREDENTIAL_FILES]);
 const SECRET_EXTENSIONS = /\.(?:key|pem|p12|pfx|keystore|jks|kdbx|ppk|gpg)$/i;
 const SSH_PRIVATE_KEY = /^id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?$/i;
 const ENV_FILE = /^\.env(?:\..+)?$/i;

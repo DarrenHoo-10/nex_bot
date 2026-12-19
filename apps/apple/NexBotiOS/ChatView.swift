@@ -14,6 +14,7 @@ struct ChatView: View {
     @State private var modelForm = ModelForm(config: nil)
     @State private var composerMenu: ComposerMenu?
     @FocusState private var composerFocused: Bool
+    @State private var keyboardDismissGuard = IOSKeyboardDismissBridge()
     @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var showMemory = false
     @State private var switchingAssistant = false
@@ -263,12 +264,13 @@ struct ChatView: View {
             }
     }
 
+    private func focusComposerFromWelcome() {
+        keyboardDismissGuard.suppressBriefly()
+        composerFocused = true
+    }
+
     private func chatShell(_ conv: ConversationStore) -> some View {
-        VStack(spacing: 0) {
-            // Keep assistant selection in the same place when a chat opens a topic.
-            if isPhone {
-                titleView.frame(maxWidth: .infinity, minHeight: 44).padding(.horizontal, 16)
-            }
+        Group {
             if let topicID = openTopicID {
                 FinanceTopicsView(
                     workspace: workspace,
@@ -291,9 +293,16 @@ struct ChatView: View {
                                     welcome
                                         .padding(.horizontal, 18)
                                         .frame(minHeight: area.size.height)
+                                        .contentShape(Rectangle())
                                 }
                                 .scrollBounceBehavior(.basedOnSize)
                                 .scrollDismissesKeyboard(.interactively)
+                                .iosDismissKeyboardOnTapAndSwipeDown(
+                                    bridge: keyboardDismissGuard,
+                                    enabled: composerMenu == nil && messageSelection == nil
+                                ) {
+                                    composerFocused = false
+                                }
                                 .overlay {
                                     if composerMenu != nil {
                                         Color.black.opacity(0.001).onTapGesture { composerMenu = nil }
@@ -304,6 +313,7 @@ struct ChatView: View {
                             transcriptReader(conv)
                         }
                         bottomInsetBar(conv)
+                            .iosKeyboardDismissScope(bridge: keyboardDismissGuard)
                             .background(Theme.canvas.ignoresSafeArea(edges: .bottom))
                     }
                     .chatFileLinks { openFileTarget($0) }
@@ -350,16 +360,7 @@ struct ChatView: View {
             if next == nil { modelChooserOpen = false }
         }
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                BotDetailButton(workspace: workspace, botID: botID) { nav.openAgentDetail(botID) }
-            }
-            ToolbarItem(placement: .principal) {
-                if isPhone {
-                    PhoneWorkspaceSwitch(active: .bot, agentWaiting: nav.agentWaitingCount) {
-                        nav.selectTab($0)
-                    }
-                } else { titleView }
-            }
+            BotChatToolbar(workspace: workspace, botID: botID, nav: nav, isPhone: isPhone, switchingAssistant: $switchingAssistant)
         }
     }
 
@@ -439,8 +440,10 @@ struct ChatView: View {
             if messageSelection != nil {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
             } else {
+                let scrollPillVisible = (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent",
-                             quote: $quote, menu: $composerMenu, composerFocused: $composerFocused)
+                             quote: $quote, menu: $composerMenu, composerFocused: $composerFocused,
+                             hideCompanions: scrollPillVisible || !isTopChat || computerPreviewTarget != nil)
             }
         }
         .animation(.easeOut(duration: 0.2), value: activeComputerBanner?.taskID)
@@ -577,49 +580,61 @@ struct ChatView: View {
     }
 
     private func transcriptScroll(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                transcriptHeader(conv, proxy: proxy)
-                transcriptRows(conv)
-                optimisticRows(conv)
-                ChatStreamingRows(conversation: conv) { part in
-                    StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
-                }
-                ForEach(livePlans) { plan in
-                    if isPhone && plan.status == .waiting {
-                        IOSWaitingPlanSummary(plan: plan) {
-                            sheetError = nil
-                            dismissedPromptIDs.remove(PendingPrompt.plan(plan.id).id)
-                        }
-                        .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
-                    } else {
-                        NexBotPlanCard(
-                            plan: plan,
-                            onDecide: { allow in
-                                guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
-                                try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
-                            },
-                            onStop: {
-                                try await workspace.cancelTask(plan.taskID)
-                            },
-                            onError: { errorText = $0 }
-                        )
-                        .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+        GeometryReader { area in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    transcriptHeader(conv, proxy: proxy)
+                    transcriptRows(conv)
+                    optimisticRows(conv)
+                    ChatStreamingRows(conversation: conv) { part in
+                        StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
                     }
+                    ForEach(livePlans) { plan in
+                        if isPhone && plan.status == .waiting {
+                            IOSWaitingPlanSummary(plan: plan) {
+                                sheetError = nil
+                                dismissedPromptIDs.remove(PendingPrompt.plan(plan.id).id)
+                            }
+                            .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                        } else {
+                            NexBotPlanCard(
+                                plan: plan,
+                                onDecide: { allow in
+                                    guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
+                                    try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
+                                },
+                                onStop: {
+                                    try await workspace.cancelTask(plan.taskID)
+                                },
+                                onError: { errorText = $0 }
+                            )
+                            .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                        }
+                    }
+                    if processing {
+                        let phrase = tasks.first?.phrase ?? "正在发送…"
+                        NexBotThinkingRow(bot: bot, bots: workspace.bots, phrase: phrase.isEmpty ? "正在处理…" : phrase)
+                            .padding(.top, 14)
+                    }
+                    Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
                 }
-                if processing {
-                    ThinkingIndicator(name: bot?.name ?? "Agent", phrase: tasks.first?.phrase ?? "正在发送…", workspace: workspace, bot: bot).padding(.top, 14)
-                }
-                Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
+                .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 16)
+                .transcriptContent(follow, proxy: proxy)
+                .frame(minHeight: area.size.height, alignment: .bottom)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 16)
-            .transcriptContent(follow, proxy: proxy)
+            .scrollDismissesKeyboard(.interactively)
+            .transcriptScroll(
+                follow, proxy: proxy,
+                paused: focusedID != nil || messageSelection != nil
+            )
+            .iosDismissKeyboardOnTapAndSwipeDown(
+                bridge: keyboardDismissGuard,
+                enabled: composerMenu == nil && messageSelection == nil
+            ) {
+                composerFocused = false
+            }
         }
-        .scrollDismissesKeyboard(.interactively)
-        .transcriptScroll(
-            follow, proxy: proxy,
-            paused: focusedID != nil || messageSelection != nil
-        )
         .overlay {
             if composerMenu != nil { Color.black.opacity(0.001).onTapGesture { composerMenu = nil } }
         }
@@ -861,7 +876,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (follow.reading && !conv.timelineIsEmpty) || focusedID != nil {
+        if (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil {
             let showBadge = focusedID == nil && follow.unseen > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }
@@ -908,12 +923,6 @@ struct ChatView: View {
             follow.jump(proxy, to: "msg:\(id)", anchor: .center)
             generation = follow.generation
         }
-    }
-
-    // MARK: Header
-
-    private var titleView: some View {
-        AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: isPhone, switchingAssistant: $switchingAssistant)
     }
 
     // MARK: Banners
@@ -976,13 +985,13 @@ struct ChatView: View {
                     if let peer = firstPeer {
                         Chip(title: "让 \(peer.name) 协作", icon: "person.2") {
                             conversation.draft = "@\(peer.name) " + conversation.draft
-                            composerFocused = true
+                            focusComposerFromWelcome()
                         }
                     }
                 }
                 .frame(maxWidth: .infinity).padding(.top, 12)
             } else {
-                OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }, write: { composerFocused = true })
+                OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }, write: focusComposerFromWelcome)
                     .padding(.top, 16)
             }
         }

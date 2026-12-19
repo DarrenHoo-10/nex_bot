@@ -15,11 +15,15 @@ struct ContactsList: View {
     @Environment(ContactPreferences.self) private var preferences
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @FocusState private var searchFocused: Bool
+    @State private var editingAvatar = false
+    @State private var botSearchOpen = false
     @State private var focusSearchOnOpen = false
     @State private var searchKeyboard = ConversationSearchKeyboard()
     @State private var searchArrows = SearchArrowKeyMonitor()
     @State private var groupTarget: NativeGroupTarget?
     @State private var pendingCreatedGroupID: String?
+    // Retain the last computed directory across mode switches without keeping its UI active.
+    @State private var agentDirectory = AgentSessionList.DirectoryCache()
 
     private var collapsed: Bool { !ui.railOpen }
     private var query: String { ui.contactSearch }
@@ -46,30 +50,26 @@ struct ContactsList: View {
                         timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil,
                         onBoard: { ui.agentComposing = nil; ui.agentTimeline = false; ui.agentBoard = true },
                         boardSelected: ui.agentBoard && ui.agentComposing == nil,
-                        shortcutsEnabled: ui.agentComposing == nil
+                        shortcutsEnabled: ui.agentComposing == nil,
+                        directoryCache: agentDirectory
                     )
                     .transition(.opacity)
                 }
             } else {
-                searchRow
-                VStack(spacing: collapsed ? 2 : 2) {
-                    WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
-                                        summary: workspace.state?.todoSummary) { ui.page = .todos }
-                    WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
-                        ui.page = .library
+                if collapsed {
+                    searchRow
+                    VStack(spacing: 2) {
+                        WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: true,
+                                            summary: workspace.state?.todoSummary) { ui.page = .todos }
+                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: true) {
+                            ui.page = .library
+                        }
                     }
-                }
-                .disabled(workspace.state == nil)
-                if !collapsed {
-                    HStack {
-                        Text("Bot")
-                        Spacer()
-                        Text("\(workspace.bots.count)").monospacedDigit()
-                    }
-                    .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, WorkspaceDirectory.labelInset)
-                    .frame(minHeight: WorkspaceDirectory.labelHeight)
-                    .padding(.top, WorkspaceDirectory.gap)
+                    .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
+                    .disabled(workspace.state == nil)
+                } else {
+                    macBotToolbar
+                        .disabled(workspace.state == nil)
                 }
 
                 if workspace.state == nil {
@@ -99,6 +99,7 @@ struct ContactsList: View {
                                 .frame(maxWidth: .infinity).padding(.top, 28)
                             }
                         }
+                        .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: collapsed ? ToneRadius.lg : ToneRadius.md, border: Theme.hoverLensEdge)
                     }
                     .scrollIndicators(.never)
                     .padding(.horizontal, collapsed ? -8 : 0)
@@ -113,6 +114,9 @@ struct ContactsList: View {
         }
         .padding(.horizontal, collapsed ? 8 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
+        .onChange(of: agents.workspaceGeneration) { _, _ in
+            agentDirectory = AgentSessionList.DirectoryCache()
+        }
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: Bindable(AgentUI.shared).showCreateHub, onDismiss: {
@@ -134,6 +138,7 @@ struct ContactsList: View {
             focusSearchOnOpen = false
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled, !ui.agentsVisible else { return }
+            botSearchOpen = true
             searchFocused = true
         }
         #if DEBUG
@@ -159,15 +164,28 @@ struct ContactsList: View {
             .padding(.top, 10)
             .padding(.bottom, 10)
         } else {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                RailIconButton(symbol: "sidebar.leading", label: "收起左栏") { ui.railOpen = false }
+                    .accessibilityIdentifier("rail-toggle")
                 SidebarModeSwitch(
                     active: ui.rootTab,
                     botUnread: botUnread,
                     agentWaiting: agentWaiting,
                     compact: false
-                ) { ui.selectTab($0) }
-                RailIconButton(symbol: "sidebar.leading", label: "收起左栏") { ui.railOpen = false }
-                    .accessibilityIdentifier("rail-toggle")
+                ) { next in
+                    if next != ui.rootTab { botSearchOpen = false; ui.contactSearch = "" }
+                    ui.selectTab(next)
+                }
+                RailIconButton(symbol: "plus", label: ui.agentsVisible ? "新建会话" : "新建") {
+                    if ui.agentsVisible {
+                        ui.agentTimeline = false
+                        ui.agentBoard = false
+                        ui.agentComposing = AgentNewTarget(deviceId: agents.selected?.deviceId ?? agents.devices.first(where: \.online)?.id ?? agents.devices.first?.id, cwd: agents.selected.flatMap { CliSessions.projectRoot($0) })
+                    } else {
+                        AgentUI.shared.showCreateHub = true
+                    }
+                }
+                .disabled(ui.agentsVisible && agents.devices.isEmpty)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .workspaceHeaderRow(leading: 0, trailing: 0)
@@ -175,6 +193,90 @@ struct ContactsList: View {
     }
 
     // MARK: Search & create
+
+    @ViewBuilder private var macBotToolbar: some View {
+        HStack(spacing: 5) {
+            if botSearchOpen || searching {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                    TextField("搜索会话记录", text: Bindable(ui).contactSearch)
+                        .textFieldStyle(.plain)
+                        .focusEffectDisabled()
+                        .font(Theme.font(12.5))
+                        .accessibilityLabel("搜索会话记录")
+                        .focused($searchFocused)
+                        .onSubmit { if searching { _ = searchKeyboard.handle(.enter) } }
+                        .onChange(of: searchFocused, initial: true) { _, focused in
+                            if focused {
+                                let keyboard = searchKeyboard
+                                searchArrows.install { up in keyboard.handle(up ? .up : .down) }
+                            } else {
+                                searchArrows.remove()
+                            }
+                        }
+                        .onDisappear { searchArrows.remove() }
+                        .onExitCommand { botSearchOpen = false; ui.contactSearch = ""; searchFocused = false }
+                        .onChange(of: query) { if query.count > ConversationSearch.maxLength { ui.contactSearch = String(query.prefix(ConversationSearch.maxLength)) } }
+                    if !query.isEmpty {
+                        Button { ui.contactSearch = ""; searchFocused = true } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 11.5)).foregroundStyle(Theme.muted).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                    }
+                }
+                .padding(.horizontal, 9).frame(height: 28)
+                .background(Theme.nexAgentSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
+
+                Button("取消") {
+                    botSearchOpen = false
+                    ui.contactSearch = ""
+                    searchFocused = false
+                }
+                .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
+                .buttonStyle(.plain)
+            } else {
+                macBotPill(title: "待办", symbol: "checklist", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                    ui.page = .todos
+                }
+                macBotPill(title: "知识库", symbol: "books.vertical", count: 0, attention: false, active: ui.page == .library) {
+                    ui.page = .library
+                }
+                Spacer(minLength: 4)
+                Button {
+                    botSearchOpen = true
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28).contentShape(Circle())
+                }
+                .buttonStyle(TonePressStyle(.icon)).help("搜索会话记录").accessibilityLabel("搜索会话记录")
+            }
+        }
+        .frame(minHeight: 36)
+        .padding(.vertical, 2)
+    }
+
+    private func macBotPill(title: String, symbol: String, count: Int, attention: Bool, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                if count > 0 {
+                    Text(count > 99 ? "99+" : "\(count)")
+                        .font(Theme.font(10.5, weight: .semibold)).monospacedDigit()
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .foregroundStyle(attention ? Theme.approval : Theme.muted)
+                        .background((attention ? Theme.approval.opacity(0.16) : Theme.foreground.opacity(0.08)), in: Capsule())
+                }
+                Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 9).frame(height: 28)
+            .background(active ? Theme.foreground.opacity(0.11) : Theme.foreground.opacity(0.06), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
 
     @ViewBuilder private var searchRow: some View {
         if collapsed {
@@ -247,12 +349,11 @@ struct ContactsList: View {
 
     private var accountRow: some View {
         let userName = workspace.account?.displayName ?? "NexorAI 账号"
-        let initial = workspace.account?.initial ?? "N"
         let connected = workspace.connection == .connected
         return HStack(spacing: 4) {
             WorkspaceAccountTrigger(
                 userName: userName,
-                initial: initial,
+                workspace: workspace,
                 connected: connected,
                 compact: collapsed,
                 expanded: ui.accountMenuOpen
@@ -262,10 +363,12 @@ struct ContactsList: View {
             .popover(isPresented: Bindable(ui).accountMenuOpen, arrowEdge: collapsed ? .trailing : .top) {
                 AccountMenu(
                     userName: userName,
-                    initial: initial,
+                    workspace: workspace,
                     connected: connected,
                     appearanceRaw: $appearanceRaw,
+                    agents: agents,
                     openSettings: { ui.openSettings() },
+                    editAvatar: { ui.accountMenuOpen = false; editingAvatar = true },
                     logout: {
                         ui.accountMenuOpen = false
                         ui.logoutConfirmOpen = true
@@ -278,6 +381,7 @@ struct ContactsList: View {
         }
         .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
         .padding(.top, 8)
+        .sheet(isPresented: $editingAvatar) { UserAvatarPicker(workspace: workspace) }
     }
 
     // MARK: Contacts
@@ -331,71 +435,186 @@ struct ContactsList: View {
 
 // MARK: - Mode Switch
 
+/// The 220 ms glide starts and ends at rest. SwiftUI adds an interrupted
+/// animation's remaining movement to the new one, preserving position and velocity.
+private struct SidebarGlide: CustomAnimation {
+    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+        let t = max(0, time / 0.22)
+        guard t < 1 else { return nil }
+        let u = 1 - t
+        return value.scaled(by: 1 - u * u * u * u * (1 + 4 * t))
+    }
+}
+
 private struct SidebarModeSwitch: View {
     let active: UIState.RootTab
     let botUnread: Int
     let agentWaiting: Int
     let compact: Bool
     let onSelect: (UIState.RootTab) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var direction
+    @GestureState private var dragPosition: CGFloat?
 
-    private func badgeCount(for mode: UIState.RootTab) -> Int {
-        switch mode {
-        case .bot: active != .bot ? botUnread : 0
-        case .agent: active != .agent ? agentWaiting : 0
-        }
-    }
-
-    private func badgeText(_ count: Int) -> String {
-        count > 99 ? "99+" : "\(count)"
-    }
+    private var target: CGFloat { active == .bot ? 0 : 1 }
+    private var reversed: Bool { !compact && direction == .rightToLeft }
 
     var body: some View {
-        ToneSegmentedControl(
-            options: UIState.RootTab.allCases,
-            selection: active,
-            vertical: compact,
-            expandItems: !compact,
-            onSelect: onSelect
-        ) { mode, selected in
-            let count = badgeCount(for: mode)
-            if compact {
-                ZStack {
-                    BrandMark(size: 16, agent: mode == .agent)
+        GeometryReader { proxy in
+            // Each half has 3 pt of outer inset and 1 pt of the centre gap.
+            let step = max(2, ((compact ? proxy.size.height : proxy.size.width) - 4) / 2)
+            let position = dragPosition ?? target
+            let layout = compact ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
+            layout {
+                ForEach(UIState.RootTab.allCases, id: \.self) { mode in
+                    tab(mode, position: position)
                 }
-                .frame(width: 34, height: 34)
-                .overlay(alignment: .topTrailing) {
-                    if count > 0 {
-                        Circle()
-                            .fill(Theme.brand)
-                            .frame(width: 8, height: 8)
-                            .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
-                            .offset(x: -4, y: 4)
-                    }
-                }
-                .help(mode.rawValue)
-                .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
-            } else {
-                HStack(spacing: 6) {
-                    BrandMark(size: 16, agent: mode == .agent)
+            }
+            .padding(3)
+            .background {
+                SidebarModeThumb(position: position, step: step, compact: compact, reversed: reversed)
+            }
+            .recessedSurface(Capsule())
+            .animation(reduceMotion || dragPosition != nil ? nil : Animation(SidebarGlide()), value: position)
+            .contentShape(Capsule())
+            .highPriorityGesture(scrub(step: step))
+            .onKeyPress(compact ? .upArrow : .leftArrow) {
+                onSelect(reversed ? .agent : .bot)
+                return .handled
+            }
+            .onKeyPress(compact ? .downArrow : .rightArrow) {
+                onSelect(reversed ? .bot : .agent)
+                return .handled
+            }
+        }
+        .frame(width: compact ? 40 : nil, height: compact ? 76 : 36)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("切换 Bot 或 Agent")
+    }
+
+    private func scrub(step: CGFloat) -> some Gesture {
+        func position(_ value: DragGesture.Value) -> CGFloat {
+            let start = compact ? value.startLocation.y : value.startLocation.x
+            let distance = compact ? value.translation.height : value.translation.width
+            let startTab: CGFloat = start < step + 2 ? 0 : 1
+            let origin = startTab == (reversed ? 1 - target : target) ? startTab : (start - 2) / step - 0.5
+            let next = origin + distance / step
+            return min(1, max(0, reversed ? 1 - next : next))
+        }
+        return DragGesture(minimumDistance: 4)
+            .updating($dragPosition) { value, state, _ in state = position(value) }
+            .onEnded { value in
+                let velocity = compact ? value.velocity.height : value.velocity.width
+                let lead = min(0.22, max(-0.22, velocity * 0.045 / step))
+                let next: UIState.RootTab = position(value) + (reversed ? -lead : lead) >= 0.5 ? .agent : .bot
+                if next != active { onSelect(next) }
+            }
+    }
+
+    private func tab(_ mode: UIState.RootTab, position: CGFloat) -> some View {
+        let selected = active == mode
+        let count = selected ? 0 : (mode == .bot ? botUnread : agentWaiting)
+        let label = mode == .bot ? "Bot，\(count) 条未读" : "Agent，\(count) 个等你处理"
+        return Button {
+            onSelect(mode)
+        } label: {
+            HStack(spacing: 5) {
+                SidebarModeIcon(position: position, agent: mode == .agent, compact: compact,
+                                reversed: reversed, reduceMotion: reduceMotion)
+                if !compact {
                     Text(mode.rawValue)
                         .font(Theme.font(13, weight: .medium))
                         .foregroundStyle(selected ? Theme.foreground : Theme.muted)
                         .lineLimit(1)
-                    if count > 0 {
-                        Text(badgeText(count))
-                            .font(Theme.font(11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.onInk)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .padding(.horizontal, count > 9 ? 5 : 0)
-                            .background(Theme.brand, in: Capsule())
-                    }
+                        .minimumScaleFactor(0.86)
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 30)
-                .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .frame(height: compact ? 34 : 30)
+            .contentShape(Capsule())
+            .overlay(alignment: .topTrailing) {
+                if count > 0 {
+                    badge(count)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
             }
         }
-        .accessibilityLabel("切换 Bot 或 Agent")
+        .buttonStyle(TonePressStyle(.button))
+        .accessibilityLabel(count > 0 ? label : mode.rawValue)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(mode.rawValue)
+    }
+
+    @ViewBuilder private func badge(_ count: Int) -> some View {
+        if compact {
+            Circle().fill(Theme.brand)
+                .frame(width: 8, height: 8)
+                .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
+                .offset(x: -4, y: 4)
+        } else {
+            Text(count > 99 ? "99+" : "\(count)")
+                .font(Theme.font(9, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Theme.onInk)
+                .padding(.horizontal, 3)
+                .frame(minWidth: 13, minHeight: 13)
+                .fixedSize()
+                .background(Theme.brand, in: Capsule())
+                .overlay(Capsule().stroke(Theme.sidebar, lineWidth: 1))
+                .offset(y: -6)
+        }
+    }
+}
+
+/// A single persistent thumb stretches along its travel axis. Its frame never
+/// participates in label layout, even when a badge changes from 9 to 99+.
+private struct SidebarModeThumb: View, Animatable {
+    nonisolated var position: CGFloat
+    let step: CGFloat
+    let compact: Bool
+    let reversed: Bool
+
+    nonisolated var animatableData: CGFloat {
+        get { position }
+        set { position = newValue }
+    }
+
+    var body: some View {
+        let progress = min(1, max(0, position))
+        let stretch = 0.075 * sin(.pi * progress)
+        let offset = (progress - 0.5) * step * (reversed ? -1 : 1)
+        Capsule()
+            .fill(.clear)
+            .frame(width: compact ? 34 : step - 2, height: compact ? step - 2 : 30)
+            .raisedSurface(Capsule())
+            .scaleEffect(x: compact ? 1 - stretch * 0.38 : 1 + stretch,
+                         y: compact ? 1 + stretch : 1 - stretch * 0.38)
+            .offset(x: compact ? 0 : offset, y: compact ? offset : 0)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct SidebarModeIcon: View, Animatable {
+    nonisolated var position: CGFloat
+    let agent: Bool
+    let compact: Bool
+    let reversed: Bool
+    let reduceMotion: Bool
+
+    nonisolated var animatableData: CGFloat {
+        get { position }
+        set { position = newValue }
+    }
+
+    var body: some View {
+        let progress = min(1, max(0, position))
+        let strength = agent ? progress : 1 - progress
+        let wave = reduceMotion ? 0 : sin(.pi * progress)
+        let lean = wave * (agent ? -1 : 1) * (reversed ? -1 : 1)
+        let gaze = CGSize(width: compact ? 0 : lean * 0.74, height: compact ? lean * 0.74 : 0)
+        PlushTabIcon(agent: agent, size: 16, activation: strength, gaze: gaze)
+            .rotationEffect(.degrees(3 * lean), anchor: .bottom)
+            .offset(y: -1.1 * wave * strength)
     }
 }
 
@@ -403,7 +622,7 @@ private struct SidebarModeSwitch: View {
 
 private struct WorkspaceAccountTrigger: View {
     let userName: String
-    let initial: String
+    let workspace: WorkspaceStore
     let connected: Bool
     let compact: Bool
     let expanded: Bool
@@ -414,7 +633,7 @@ private struct WorkspaceAccountTrigger: View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         Button(action: action) {
             HStack(spacing: 10) {
-                PersonAvatar(initial: initial, size: 28, online: connected)
+                UserAvatar(workspace: workspace, size: 28, connected: connected)
                 if !compact {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(userName)
@@ -479,14 +698,13 @@ private struct WorkspaceRailButton: View {
             .background {
                 if active {
                     shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
-                } else if hovering {
-                    shape.fill(Theme.hoverLens)
                 }
             }
             .contentShape(shape)
         }
         .buttonStyle(TonePressStyle(.row))
         .onHover { hovering = $0 }
+        .toneGlideItem(id: title, suppressed: active)
         .help(collapsed ? title : "")
         .accessibilityLabel(count > 0 ? "\(title)，\(count) 项需要处理" : title)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -556,11 +774,13 @@ struct ContactRow: View {
                                 .foregroundStyle(Theme.muted)
                                 .fixedSize()
                                 .opacity(hovering && hasLifecycleMenu ? 0 : 1)
+                                .animation(.easeOut(duration: 0.14), value: hovering)
                         }
                         if hasLifecycleMenu {
                             AssistantActionsMenu(workspace: workspace, bot: bot)
                                 .frame(height: 18)
                                 .opacity(hovering ? 1 : 0)
+                                .animation(.easeOut(duration: 0.14), value: hovering)
                                 .allowsHitTesting(hovering)
                         }
                     }
@@ -587,13 +807,12 @@ struct ContactRow: View {
         .background {
             if selected {
                 shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
-            } else if hovering {
-                shape.fill(Theme.hoverLens)
             }
         }
-        .padding(.vertical, 1)
         .contentShape(shape)
+        .toneGlideItem(id: "bot:\(bot.id)", suppressed: selected)
         .onHover { hovering = $0 }
+        .padding(.vertical, 1)
     }
 
     /// Port of the web contact preview: last message, else the instructions, else 开始一段对话.
@@ -614,7 +833,6 @@ struct DockRow: View {
     let state: CompanionState
     let selected: Bool
     @Environment(ContactPreferences.self) private var preferences
-    @State private var hovering = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous)
@@ -623,8 +841,6 @@ struct DockRow: View {
             .background {
                 if selected {
                     shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
-                } else if hovering {
-                    shape.fill(Theme.hoverLens)
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -635,10 +851,10 @@ struct DockRow: View {
                         .accessibilityLabel("\(bot.unreadCount) 条未读")
                 }
             }
+            .contentShape(shape)
+            .toneGlideItem(id: "bot:\(bot.id)", suppressed: selected)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
-            .contentShape(shape)
-            .onHover { hovering = $0 }
     }
 }
 

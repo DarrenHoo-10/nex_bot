@@ -2,7 +2,7 @@ import ImageIO
 import SwiftUI
 import NexClientKit
 
-private extension PlushAvatar {
+extension PlushAvatar {
     /// Eye layer coordinates in the square portrait, before body transforms.
     var face: (x: CGFloat, y: CGFloat, width: CGFloat, tilt: Double) {
         switch self {
@@ -14,9 +14,25 @@ private extension PlushAvatar {
         case .slate: (0.54, 0.56, 0.41, -2)
         }
     }
+
+    var eyesAssetName: String {
+        self == .green ? "green-eyes" : "blue-eyes"
+    }
+
+    /// Signature theme colour aligned with `shared/plush-art.ts` (`tint`).
+    var tintColor: Color {
+        switch self {
+        case .blue: Color(hex: 0x4579FF)
+        case .green: Color(hex: 0x23C590)
+        case .apricot: Color(hex: 0xFFA40E)
+        case .iris: Color(hex: 0x9655EB)
+        case .petal: Color(hex: 0xFF7186)
+        case .slate: Color(hex: 0x52698C)
+        }
+    }
 }
 
-/// Only the two eye layers, six coats and key can be loaded. Decode once per size tier.
+/// Bundled assistant layers and account presets, decoded once per size tier.
 @MainActor enum PlushArtwork {
     private static var images: [String: CGImage] = [:]
 
@@ -25,9 +41,11 @@ private extension PlushAvatar {
         if let cached = images[key] { return cached }
         guard let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "companions/plush"),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        // Motion sheets pack eight cels across, so the thumbnail limit applies to the entire row.
+        let maxPixels = name.hasPrefix("motion-") ? (small ? 768 : 1536) : (small ? 144 : 512)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: small ? 144 : 512,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
@@ -39,6 +57,23 @@ private extension PlushAvatar {
 
 struct PlushMotion: Equatable {
     var rotation = 0.0, lift = 0.0, stretch = 1.0, gazeX = 0.0, gazeY = 0.0, blink = 1.0, press = 0.0
+
+    /// Eyes lead the turn. A short blink bridges the two glances.
+    static func launch(elapsed: Double) -> Self {
+        let t = max(0, elapsed).truncatingRemainder(dividingBy: 2.8) / 2.8
+        func ease(_ start: Double, _ end: Double) -> Double {
+            let u = min(1, max(0, (t - start) / (end - start)))
+            return u * u * (3 - 2 * u)
+        }
+        let right = ease(0, 0.13) - ease(0.26, 0.42)
+        let left = ease(0.31, 0.45) - ease(0.58, 0.74)
+        let tilt = ease(0, 0.21) - ease(0.27, 0.53)
+        let turn = ease(0.31, 0.54) - ease(0.59, 0.84)
+        let blink = ease(0.29, 0.32) - ease(0.32, 0.36)
+        return .init(rotation: 10 * tilt - 8 * turn, lift: 0.035 * tilt + 0.015 * turn,
+                     gazeX: 0.24 * right - 0.13 * left, gazeY: -0.24 * right - 0.05 * left,
+                     blink: 1 - 0.9 * blink)
+    }
 
     static func sample(state: CompanionState, elapsed: Double, small: Bool) -> Self {
         let t = max(0, elapsed)
@@ -80,6 +115,7 @@ struct PlushMotion: Equatable {
 struct PlushAvatarBody: View {
     let avatar: PlushAvatar, state: CompanionState, size: CGFloat, animated: Bool
     var onKey = false
+    var launchMotion = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var started = Date()
@@ -93,7 +129,8 @@ struct PlushAvatarBody: View {
         Group {
             if moving && playing {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-                    artwork(.sample(state: state, elapsed: context.date.timeIntervalSince(started), small: small))
+                    let elapsed = context.date.timeIntervalSince(started)
+                    artwork(launchMotion ? .launch(elapsed: elapsed) : .sample(state: state, elapsed: elapsed, small: small))
                 }
             } else {
                 artwork(.sample(state: state, elapsed: state == .done ? 1 : 0, small: small))
@@ -143,7 +180,7 @@ struct PlushAvatarBody: View {
             }
             ZStack {
                 if let coat = PlushArtwork.image(avatar.rawValue, small: small),
-                   let mask = PlushArtwork.image(avatar == .green ? "green-eyes" : "blue-eyes", small: small) {
+                   let mask = PlushArtwork.image(avatar.eyesAssetName, small: small) {
                     Image(decorative: coat, scale: 1).resizable().scaledToFit()
                     Image(decorative: mask, scale: 1).resizable().scaledToFit().frame(width: eyes)
                         .scaleEffect(x: 1, y: CGFloat(pose.blink))
@@ -155,10 +192,42 @@ struct PlushAvatarBody: View {
             }
             .frame(width: width, height: width)
             .scaleEffect(x: 1 + (1 - pose.stretch) * 0.5, y: pose.stretch, anchor: .bottom)
-            .rotationEffect(.degrees(pose.rotation), anchor: .bottom)
+            .rotationEffect(.degrees(pose.rotation), anchor: launchMotion ? .center : .bottom)
             .offset(y: (onKey ? -size * 0.07 : 0) - CGFloat(pose.lift) * width + press)
             .saturation(state == .offline ? 0.18 : 1)
             .opacity(state == .offline ? 0.76 : 1)
+        }
+    }
+}
+
+/// Keep the same mascot on screen while the first workspace snapshot loads.
+/// The workspace mounts behind it so its startup tasks can proceed immediately.
+struct LaunchSurface<Content: View>: View {
+    let model: AppModel
+    @ViewBuilder let content: () -> Content
+
+    private var starting: Bool {
+        switch model.phase {
+        case .launching, .resuming: return true
+        case .loggedOut: return false
+        case .connected:
+            guard let workspace = model.workspace else { return true }
+            return workspace.connection == .connecting && workspace.state == nil && workspace.notice == nil
+        }
+    }
+
+    var body: some View {
+        let showMascot = starting
+        ZStack {
+            content().allowsHitTesting(!showMascot).accessibilityHidden(showMascot)
+            if showMascot {
+                PlushAvatarBody(avatar: .blue, state: .idle, size: 64, animated: true, launchMotion: true)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("NexBot 正在启动")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.canvas)
+                    .ignoresSafeArea()
+            }
         }
     }
 }

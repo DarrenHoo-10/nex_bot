@@ -48,6 +48,8 @@ private struct AgentBranchPicker: View {
     var occupiedBy: ((String) -> String?)? = nil
     var onPick: ((String, Bool) -> Void)? = nil
     @State private var query = ""
+    @State private var triggerHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var ordered: [Option] {
         var out: [Option] = []
@@ -94,7 +96,9 @@ private struct AgentBranchPicker: View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                expanded.toggle()
+                withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                    expanded.toggle()
+                }
                 if !expanded { query = "" }
             } label: {
                 HStack(spacing: 8) {
@@ -117,15 +121,23 @@ private struct AgentBranchPicker: View {
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: expanded)
                 }
                 .padding(.horizontal, 10).frame(height: 36)
                 .background(expanded ? Theme.nexAgentSurface : Theme.nexAgentInset, in: shape)
-                .overlay(shape.strokeBorder(expanded ? Theme.nexAgentAccent : Theme.nexAgentBorder, lineWidth: 1))
+                .overlay(
+                    shape.strokeBorder(expanded ? Theme.nexAgentAccent : (triggerHovered ? Theme.nexAgentBorderStrong : Theme.nexAgentBorder), lineWidth: 1)
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: expanded || triggerHovered)
+                )
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TonePressStyle(.row))
+            #if os(macOS)
+            .onHover { triggerHovered = $0 }
+            #endif
             .accessibilityLabel(label)
 
             if expanded {
@@ -191,8 +203,9 @@ private struct AgentBranchPicker: View {
                                         .opacity(busy == nil ? 1 : 0.56)
                                         .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TonePressStyle(.row))
                                     .disabled(busy != nil)
+                                    .toneGlideItem(id: option.id, suppressed: busy != nil || chosen)
                                 }
                                 if canCreate {
                                     Divider().overlay(Theme.nexAgentBorder).padding(.vertical, 2)
@@ -210,14 +223,17 @@ private struct AgentBranchPicker: View {
                                         .padding(.horizontal, 8).frame(minHeight: 32)
                                         .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TonePressStyle(.row))
+                                    .toneGlideItem(id: "__create__")
                                 }
                             }
+                            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 8)
                         }
+                        .scrollBounceBehavior(.basedOnSize)
                         #if os(iOS)
                         .frame(maxHeight: 240)
                         #else
-                        .frame(maxHeight: 210)
+                        .frame(height: min(210, CGFloat(filtered.count) * 34 + (canCreate ? 40 : 0)))
                         #endif
                     }
                 }
@@ -246,6 +262,13 @@ private struct AgentPickChip<Label: View>: View {
             .background(active ? Theme.nexAgentSoft : Theme.nexAgentSurface, in: shape)
             .overlay(shape.strokeBorder(active ? Theme.nexAgentAccent : Theme.nexAgentBorder, style: StrokeStyle(lineWidth: 1, dash: dashed ? [3, 2] : [])))
     }
+}
+
+enum CliCatalogLoadState: Equatable {
+    case unloaded
+    case loadedEmpty
+    case loadedNonEmpty
+    case failed
 }
 
 private enum NewSessionPicker: Hashable { case directory, options, model, skills }
@@ -296,7 +319,10 @@ struct AgentNewSessionPage: View {
     @State private var message = ""
     @State private var textCards: [PastedTextCard] = []
     @State private var previewingPastedCard: PastedTextCard?
+    @State private var composerInput = ComposerInput()
+    #if os(macOS)
     @State private var suppressPasteDetect = false
+    #endif
     /// Return, the send key and a dictation send can land together; one tap starts one session.
     @State private var lastStartAt: Date?
     @State private var chosenModel = ""
@@ -331,7 +357,15 @@ struct AgentNewSessionPage: View {
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     #endif
+    #if os(iOS)
+    @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
+    #endif
     @State private var catalog = CliModelCatalog()
+    @State private var catalogScope = ""
+    @State private var catalogState: CliCatalogLoadState = .unloaded
+    @State private var chosenModelFromUser = false
+    @State private var lastModelScope = ""
+    @State private var modelLoadGeneration = 0
     @State private var loadingModels = false
     @State private var modelError = ""
     /// the user chose the CLI: a computer that can look for its CLIs again keeps it even when missing
@@ -339,7 +373,11 @@ struct AgentNewSessionPage: View {
     @State private var probing = false
     @State private var probeError = ""
     @State private var picker: NewSessionPicker?
+    #if os(iOS)
+    @State private var focused = false
+    #else
     @FocusState private var focused: Bool
+    #endif
 
     private func presenting(_ target: NewSessionPicker) -> Binding<Bool> {
         Binding(get: { picker == target }, set: { open in
@@ -368,7 +406,9 @@ struct AgentNewSessionPage: View {
     private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
     private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
-    private var reprobable: Bool { status != nil && status == blocker && CliSessions.canReprobe(device, engine: engine) }
+    private func isReprobable(status: String?) -> Bool {
+        status != nil && status == blocker && CliSessions.canReprobe(device, engine: engine)
+    }
     private var permissionModes: [CliPermissionMode] { CliPermissions.modes(engine: engine, features: device?.cliAgents?.features ?? []) }
     private var selectedPermissions: CliPermissionMode {
         let preferred = modeOf[engine] ?? .full
@@ -436,36 +476,159 @@ struct AgentNewSessionPage: View {
         }
         return selectedBranch.isEmpty ? "分支与 Worktree" : "分支 · \(selectedBranch)"
     }
+    private struct NewSessionDraftState {
+        let isCompact: Bool
+        let tooLong: Bool
+    }
+
+    private func evaluateDraftState() -> NewSessionDraftState {
+        let hasDraft = PastedTextCard.hasNonWhitespace(message)
+        let tooLong = PastedTextCard.exceedsUTF8Limit(
+            draft: message,
+            hasDraft: hasDraft,
+            cards: textCards,
+            limit: CoreClient.cliMaxSendBytes
+        )
+        let isCompact = hasDraft && CliCompact.instructions(in: message, engine: engine) != nil
+        return NewSessionDraftState(isCompact: isCompact, tooLong: tooLong)
+    }
+
     private var fullMessage: String {
         textCards.isEmpty ? message.trimmingCharacters(in: .whitespacesAndNewlines) : PastedTextCard.combine(draft: message, cards: textCards)
     }
-    private var tooLong: Bool { fullMessage.utf8.count > CoreClient.cliMaxSendBytes }
     private var canChoose: Bool { device?.cliAgents?.features.contains("launchOptions") == true }
+    private var deviceOnline: Bool { device?.online == true }
+    private var canListModels: Bool { device?.cliAgents?.features.contains("models") == true }
+    private var catalogInvalidationGen: Int {
+        deviceId.isEmpty ? 0 : model.catalogInvalidationGeneration(deviceId: deviceId, engine: engine)
+    }
+    private var modelPickerNote: String {
+        if canChoose { return "" }
+        if device == nil { return "等待电脑连接" }
+        if !deviceOnline { return "电脑当前离线" }
+        if device?.cliAgents == nil { return "正在同步电脑能力…" }
+        return "电脑端版本过旧，升级后可用"
+    }
     private var canChoosePermissions: Bool { !permissionModes.isEmpty }
-    private var fallbackModel: String { catalog.current ?? "" }
-    private var offered: [String] {
-        let m = chosenModel.isEmpty ? fallbackModel : chosenModel
-        let explicit = catalog.models.first { $0.id == m }?.efforts
+    private var currentCatalogScope: String { "\(deviceId)\n\(engine.rawValue)\n\(activeAccount?.id ?? "")" }
+    private var activeCatalog: CliModelCatalog {
+        if catalogScope == currentCatalogScope { return catalog }
+        return deviceId.isEmpty ? CliModelCatalog() : (model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id) ?? CliModelCatalog())
+    }
+    private var activeCatalogState: CliCatalogLoadState {
+        if catalogScope == currentCatalogScope { return catalogState }
+        if !deviceId.isEmpty,
+           let cached = model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id),
+           !cached.models.isEmpty {
+            return .loadedNonEmpty
+        }
+        return .unloaded
+    }
+    private var isDynamicCatalogEngine: Bool { engine == .agy || engine == .zcode }
+    private var isDynamicChosenModelOmitted: Bool {
+        guard isDynamicCatalogEngine, !chosenModel.isEmpty else { return false }
+        switch activeCatalogState {
+        case .loadedNonEmpty:
+            return !activeCatalog.models.contains(where: { $0.id == chosenModel })
+        case .loadedEmpty:
+            return true
+        case .unloaded, .failed:
+            return !chosenModelFromUser
+        }
+    }
+    private var outboundChosenModel: String {
+        isDynamicChosenModelOmitted ? "" : chosenModel
+    }
+    private var outboundEffort: String {
+        guard !effort.isEmpty else { return "" }
+        let targetModel = outboundChosenModel
+        let validEfforts = offeredEfforts(for: targetModel)
+        if isDynamicCatalogEngine {
+            switch activeCatalogState {
+            case .loadedNonEmpty:
+                guard !validEfforts.isEmpty, validEfforts.contains(effort) else { return "" }
+            case .loadedEmpty:
+                return ""
+            case .unloaded, .failed:
+                if !chosenModelFromUser { return "" }
+            }
+        }
+        return CliLaunches.resolveEffort(engine: engine, offered: validEfforts, preferred: effort) ?? ""
+    }
+    private var fallbackModel: String { activeCatalog.current ?? "" }
+    private func offeredEfforts(for modelId: String) -> [String] {
+        let m = modelId.isEmpty ? fallbackModel : modelId
+        let explicit = activeCatalog.models.first { $0.id == m }?.efforts
         if engine == .agy || engine == .zcode {
             return explicit ?? []
         }
         if let explicit, !explicit.isEmpty { return explicit }
         return CliLaunches.efforts[engine] ?? []
     }
+    private var offered: [String] { offeredEfforts(for: chosenModel) }
+    private func selectModel(_ nextModel: String) {
+        chosenModel = nextModel
+        chosenModelFromUser = true
+        let nextOffered = offeredEfforts(for: nextModel)
+        if nextOffered.isEmpty {
+            effort = ""
+        } else if engine == .agy || engine == .zcode {
+            if !nextModel.isEmpty {
+                let preferred = effort.isEmpty ? (activeCatalog.currentEffort ?? "high") : effort
+                effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first ?? ""
+            } else if !effort.isEmpty && !nextOffered.contains(effort) {
+                effort = ""
+            }
+        } else if !effort.isEmpty && !nextOffered.contains(effort) {
+            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high") ?? ""
+        }
+    }
     private var effortLevels: [String] {
         engine == .agy || engine == .zcode ? offered : CliLaunches.reasoningLevels
     }
     private var selectedEffort: String {
-        CliLaunches.reasoningChoice(effort.isEmpty ? catalog.currentEffort : effort)
+        let preferred = effort.isEmpty ? activeCatalog.currentEffort : effort
+        if engine == .agy || engine == .zcode {
+            return CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: preferred ?? "high") ?? ""
+        }
+        return CliLaunches.reasoningChoice(preferred)
     }
     private var resolvedEffort: String? {
         CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: selectedEffort)
     }
-    private var ready: Bool { blocker == nil && !accountUnauth && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
-    private var status: String? {
+    private func isReady(for draftState: NewSessionDraftState) -> Bool {
+        blocker == nil && !accountUnauth && device != nil && engines.contains(engine)
+            && dir != nil && branchError == nil && !draftState.tooLong && !draftState.isCompact
+    }
+
+    private func statusLine(for draftState: NewSessionDraftState) -> String? {
         if deviceId.isEmpty { return "等待电脑连接" }
-        if CliCompact.instructions(in: fullMessage, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
-        return blocker ?? accountError ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
+        if draftState.isCompact { return "仅可在已有会话中压缩上下文" }
+        return blocker ?? accountError ?? branchError ?? (draftState.tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
+    }
+
+    private func markProgrammaticMessageInsert() {
+        composerInput.finishComposing()
+        #if os(macOS)
+        suppressPasteDetect = true
+        #endif
+    }
+
+    private func expandPastedCardToInput(_ card: PastedTextCard) {
+        guard textCards.contains(where: { $0.id == card.id }) else {
+            if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+            return
+        }
+        markProgrammaticMessageInsert()
+        message = PastedTextCard.appendToDraft(message, cardText: card.text)
+        textCards.removeAll { $0.id == card.id }
+        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+        focused = true
+    }
+
+    private func removePastedCard(_ card: PastedTextCard) {
+        textCards.removeAll { $0.id == card.id }
+        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
     }
 
     var body: some View {
@@ -504,13 +667,7 @@ struct AgentNewSessionPage: View {
                 PastedTextPreviewPane(
                     card: card,
                     surface: .nexAgent,
-                    onShowInInput: {
-                        suppressPasteDetect = true
-                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
-                        textCards.removeAll { $0.id == card.id }
-                        previewingPastedCard = nil
-                        focused = true
-                    },
+                    onShowInInput: { expandPastedCardToInput(card) },
                     onClose: { previewingPastedCard = nil }
                 )
                 .frame(width: 360)
@@ -538,30 +695,47 @@ struct AgentNewSessionPage: View {
         }
         #else
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 12) {
-                    brandHeader
-                    if !calendarDays.isEmpty {
-                        AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true) { date in
-                            if let onOpenStatsDate {
-                                onOpenStatsDate(date)
-                            } else {
-                                pushedStatsDate = date
+            GeometryReader { area in
+                ScrollView {
+                    VStack(spacing: 12) {
+                        brandHeader
+                        if !calendarDays.isEmpty {
+                            AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true) { date in
+                                if let onOpenStatsDate {
+                                    onOpenStatsDate(date)
+                                } else {
+                                    pushedStatsDate = date
+                                }
                             }
+                            .frame(maxWidth: 780)
+                            .padding(.horizontal, 12)
                         }
-                        .frame(maxWidth: 780)
-                        .padding(.horizontal, 12)
                     }
+                    .padding(.top, 16)
+                    .padding(.bottom, 14)
+                    .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: .top)
+                    .contentShape(Rectangle())
                 }
-                .padding(.top, 16)
-                .padding(.bottom, 14)
-                .frame(maxWidth: .infinity)
+                .scrollDismissesKeyboard(.interactively)
+                .iosDismissKeyboardOnTapAndSwipeDown(
+                    bridge: keyboardDismissBridge,
+                    enabled: picker == nil && !managingAccounts && previewingPastedCard == nil
+                )
             }
-            .scrollDismissesKeyboard(.interactively)
 
             composerStage
+                .iosKeyboardDismissScope(bridge: keyboardDismissBridge)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
+        }
+        .onAppear {
+            keyboardDismissBridge.register(owner: composerInput, input: composerInput) {
+                composerInput.cancelPendingFocus()
+                focused = false
+            }
+        }
+        .onDisappear {
+            keyboardDismissBridge.unregister(owner: composerInput)
         }
         .navigationDestination(item: $pushedStatsDate) { date in
             if let client {
@@ -615,26 +789,12 @@ struct AgentNewSessionPage: View {
             PastedTextPreviewPane(
                 card: card,
                 surface: .nexAgent,
-                onShowInInput: {
-                    suppressPasteDetect = true
-                    message = PastedTextCard.appendToDraft(message, cardText: card.text)
-                    textCards.removeAll { $0.id == card.id }
-                    previewingPastedCard = nil
-                    focused = true
-                },
+                onShowInInput: { expandPastedCardToInput(card) },
+                onRemove: { removePastedCard(card) },
                 onClose: { previewingPastedCard = nil }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-        }
-        .onChange(of: message) { oldText, newText in
-            if suppressPasteDetect {
-                suppressPasteDetect = false
-            } else if !dictating, let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
-                suppressPasteDetect = true
-                message = oldText
-                textCards.append(PastedTextCard(text: pasted))
-            }
         }
         .modifier(newSessionLifecycle)
         #endif
@@ -651,12 +811,15 @@ struct AgentNewSessionPage: View {
     }
 
     private var composerStage: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let draftState = evaluateDraftState()
+        let currentStatus = statusLine(for: draftState)
+        let canStart = isReady(for: draftState)
+        return VStack(alignment: .leading, spacing: 8) {
             options
-            if let line = probeError.isEmpty ? status : probeError {
+            if let line = probeError.isEmpty ? currentStatus : probeError {
                 HStack(spacing: 8) {
                     Text(line).font(.caption).foregroundStyle(Theme.danger).lineLimit(1)
-                    if reprobable {
+                    if isReprobable(status: currentStatus) {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
                     } else if accountUnauth, let acc = activeAccount, supportsAccounts {
@@ -669,7 +832,7 @@ struct AgentNewSessionPage: View {
                 }
                 .padding(.horizontal, 4)
             }
-            box
+            box(canStart: canStart)
         }
         .sheet(isPresented: $managingAccounts) {
             if let dev = device {
@@ -696,16 +859,19 @@ struct AgentNewSessionPage: View {
             deviceId: deviceId,
             engine: engine,
             accountId: activeAccount?.id ?? "",
+            deviceOnline: deviceOnline,
+            canListModels: canListModels,
+            catalogInvalidationGen: catalogInvalidationGen,
             dir: dir,
             launchCwd: launchCwd,
             canPickBranch: canPickBranch,
             model: model,
             engines: engines,
             picker: picker,
-            onPickSkill: { skill in suppressPasteDetect = true; message = skill.adding(to: message, engine: engine); focused = true },
+            onPickSkill: { skill in markProgrammaticMessageInsert(); message = skill.adding(to: message, engine: engine); focused = true },
             onPickerChange: { next in
-                if next == .model && !loadingModels && (!modelError.isEmpty || catalog.models.isEmpty) {
-                    Task { await reloadModels() }
+                if next == .model {
+                    retryModelsIfNeeded()
                 }
                 if next != .options {
                     branchListExpanded = false
@@ -717,7 +883,17 @@ struct AgentNewSessionPage: View {
             onDevicesChange: { setUp() },
             onEnginesChange: { available in if !available.contains(engine), let first = available.first, !(pickedEngine && missingPickable) { engine = first } },
             onLoadModels: {
-                chosenModel = ""; effort = ""; probeError = ""
+                let scope = deviceId.isEmpty ? "" : currentCatalogScope
+                let scopeChanged = scope != lastModelScope
+                lastModelScope = scope
+                if scopeChanged {
+                    chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
+                    let cached = deviceId.isEmpty ? nil : model.cachedModels(deviceId: deviceId, engine: engine, accountId: activeAccount?.id)
+                    catalog = cached ?? CliModelCatalog()
+                    catalogScope = scope
+                    catalogState = (cached?.models.isEmpty == false) ? .loadedNonEmpty : .unloaded
+                    modelError = ""
+                }
                 await reloadModels()
             },
             onCheckGit: { await checkGit() },
@@ -727,24 +903,66 @@ struct AgentNewSessionPage: View {
     }
 
     private func reloadModels() async {
-        guard !deviceId.isEmpty else { return }
+        modelLoadGeneration &+= 1
+        let generation = modelLoadGeneration
+        guard !deviceId.isEmpty else {
+            loadingModels = false
+            modelError = ""
+            return
+        }
         let targetDevice = deviceId
         let targetEngine = engine
         let targetAccount = activeAccount?.id
+        let scope = "\(targetDevice)\n\(targetEngine.rawValue)\n\(targetAccount ?? "")"
+        if catalogScope != scope {
+            let cached = model.cachedModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
+            catalog = cached ?? CliModelCatalog()
+            catalogScope = scope
+            catalogState = (cached?.models.isEmpty == false) ? .loadedNonEmpty : .unloaded
+        }
+        let previousError = modelError
         loadingModels = true
         modelError = ""
-        defer { if deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount { loadingModels = false } }
+        defer {
+            if modelLoadGeneration == generation && deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount {
+                loadingModels = false
+            }
+        }
         do {
             let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
+            guard !Task.isCancelled, modelLoadGeneration == generation,
+                  deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
             catalog = options
-        } catch is CancellationError {
-            return
+            catalogScope = scope
+            catalogState = options.models.isEmpty ? .loadedEmpty : .loadedNonEmpty
+            modelError = ""
+            if isDynamicCatalogEngine && !chosenModel.isEmpty
+                && (options.models.isEmpty || !options.models.contains(where: { $0.id == chosenModel })) {
+                chosenModelFromUser = false
+            }
         } catch {
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
-            catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
+            if error is CancellationError || CoreError.wrap(error).kind == .cancelled || Task.isCancelled {
+                if modelLoadGeneration == generation && deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount && modelError.isEmpty {
+                    modelError = previousError
+                }
+                return
+            }
+            guard modelLoadGeneration == generation,
+                  deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
+            if catalogScope != scope || catalog.models.isEmpty {
+                catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
+                catalogScope = scope
+            }
+            catalogState = .failed
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
+    }
+
+    private func retryModelsIfNeeded() {
+        guard !loadingModels, !deviceId.isEmpty, canListModels,
+              !modelError.isEmpty || activeCatalog.models.isEmpty || activeCatalogState == .loadedEmpty || activeCatalogState == .failed else { return }
+        loadingModels = true
+        Task { await reloadModels() }
     }
 
     /// The computer looks for its CLIs again; its new row arrives with the device list, and the message, folder and options stay.
@@ -888,6 +1106,9 @@ struct AgentNewSessionPage: View {
                                 let quotaSuffix = cliAccountQuotaSummary(acc.weekly)
                                 let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
                                 Button {
+                                    if engine != e || accountByKey["\(deviceId)\n\(e.rawValue)"] != acc.id {
+                                        chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
+                                    }
                                     engine = e
                                     pickedEngine = true
                                     accountByKey["\(deviceId)\n\(e.rawValue)"] = acc.id
@@ -900,7 +1121,13 @@ struct AgentNewSessionPage: View {
                             Text(resolved.map { "\(agentName(e)) · \($0.name)" } ?? agentName(e))
                         }
                     } else {
-                        Button { engine = e; pickedEngine = true } label: {
+                        Button {
+                            if engine != e {
+                                chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
+                            }
+                            engine = e
+                            pickedEngine = true
+                        } label: {
                             if e == engine && installed { Label(agentName(e), systemImage: "checkmark") }
                             else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : missingPickable ? " · 未安装" : " · 不可用")) }
                         }
@@ -976,12 +1203,10 @@ struct AgentNewSessionPage: View {
             .accessibilityLabel("会话选项")
             #if os(macOS)
             .popover(isPresented: presenting(.options), arrowEdge: .bottom) {
-                ScrollView {
+                AgentFittedPopover(width: 376, estimatedHeight: estimatedOptionsHeight, maxHeight: 540) {
                     sessionOptions
                         .padding(14)
                 }
-                .frame(width: 376)
-                .frame(maxHeight: 540)
             }
             #endif
 
@@ -1025,28 +1250,45 @@ struct AgentNewSessionPage: View {
         let branches = branchInfo?.branches ?? []
         let current = branchInfo?.current
         let showCurrentAlert = branchError != nil && !(worktreeOn && worktreeTab == .named && selectedNamed != nil && worktreeDirtyError != nil)
-        return VStack(alignment: .leading, spacing: 14) {
-            Toggle(isOn: Binding(get: { worktreeOn }, set: { on in
-                branchListExpanded = false
-                worktreeOn = on
-                if on {
-                    if newBranch.isEmpty { newBranch = CliLaunches.randomBranch() }
-                    if !selectedBranch.isEmpty && selectedBranch != branchInfo?.current { baseBranch = selectedBranch }
-                    if !activeNamed.isEmpty {
-                        worktreeTab = .named
-                        let pick = activeNamed.first { $0.id == selectedNamedId } ?? activeNamed[0]
-                        selectNamed(pick)
-                    } else {
-                        worktreeTab = .new
-                    }
+        let worktreeBinding = Binding<Bool>(get: { worktreeOn }, set: { on in
+            branchListExpanded = false
+            worktreeOn = on
+            if on {
+                if newBranch.isEmpty { newBranch = CliLaunches.randomBranch() }
+                if !selectedBranch.isEmpty && selectedBranch != branchInfo?.current { baseBranch = selectedBranch }
+                if !activeNamed.isEmpty {
+                    worktreeTab = .named
+                    let pick = activeNamed.first { $0.id == selectedNamedId } ?? activeNamed[0]
+                    selectNamed(pick)
+                } else {
+                    worktreeTab = .new
                 }
-            })) {
+            }
+        })
+        return VStack(alignment: .leading, spacing: 14) {
+            #if os(macOS)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Worktree").font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    if !git { Text("不是 Git 仓库").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
+                }
+                Spacer(minLength: 8)
+                Toggle("Worktree", isOn: worktreeBinding)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(Theme.nexAgentAccent)
+                    .disabled(!git)
+            }
+            #else
+            Toggle(isOn: worktreeBinding) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Worktree").font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                     if !git { Text("不是 Git 仓库").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
                 }
             }
             .toggleStyle(.switch).tint(Theme.nexAgentAccent).disabled(!git)
+            #endif
 
             if git && !worktreeOn && !branches.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1174,6 +1416,128 @@ struct AgentNewSessionPage: View {
         .buttonStyle(.plain)
     }
 
+    private func namedWorktreeRows(_ visible: [CliNamedWorktree]) -> some View {
+        VStack(spacing: 2) {
+            ForEach(visible) { item in
+                let isSelected = item.id == selectedNamed?.id
+                if editingNamedId == item.id {
+                    HStack(spacing: 6) {
+                        TextField("显示名称", text: $editingNamedText)
+                            .textFieldStyle(.roundedBorder).font(Theme.font(12.5))
+                            .onSubmit { Task { await saveRename(item) } }
+                        Button("保存") { Task { await saveRename(item) } }
+                            .font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentAccent)
+                            .buttonStyle(.plain).disabled(worktreeBusy || editingNamedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("取消") { editingNamedId = nil }
+                            .font(.caption).foregroundStyle(Theme.nexAgentMuted).buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 4)
+                    .background(Theme.nexAgentSoft.opacity(0.4), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    let liveBranch = isSelected ? (worktreeCurrentBranch ?? item.branch) : item.branch
+                    HStack(spacing: 4) {
+                        Button {
+                            worktreeActionError = ""
+                            selectNamed(item)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(item.name)
+                                    .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentInk)
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .layoutPriority(1)
+                                if isSelected && worktreeDirty {
+                                    Circle().fill(Theme.approval).frame(width: 6, height: 6)
+                                }
+                                Spacer(minLength: 4)
+                                Text(liveBranch ?? "分离 HEAD")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+                                    .lineLimit(1).truncationMode(.middle)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .frame(minWidth: 44)
+                                    .background(isSelected ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                Group {
+                                    if isSelected {
+                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                                    }
+                                }
+                                .frame(width: 14)
+                            }
+                            .padding(.vertical, 6).padding(.leading, 8).padding(.trailing, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(item.path)
+
+                        Button {
+                            worktreeActionError = ""
+                            editingNamedId = item.id
+                            editingNamedText = item.name
+                        } label: {
+                            Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("重命名")
+
+                        Button { Task { await removeNamed(item) } } label: {
+                            Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
+                    }
+                    .padding(.trailing, 4)
+                    .background(isSelected ? Theme.nexAgentSoft.opacity(0.6) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+            if visible.isEmpty {
+                Text("没有匹配的常用工作树").font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.vertical, 10)
+            }
+        }
+    }
+
+    #if os(macOS)
+    private var estimatedOptionsHeight: CGFloat {
+        let base: CGFloat = 28 + 24
+        if !git { return base + 14 }
+        if !worktreeOn {
+            let branches = branchInfo?.branches ?? []
+            var h = base
+            if !branches.isEmpty {
+                h += 14 + 58
+                if branchListExpanded {
+                    h += 6 + 12 + 38 + min(210, CGFloat(branches.count) * 34)
+                }
+            }
+            return min(540, h)
+        }
+        var h = base
+        if canUseNamedWorktrees { h += 14 + 36 }
+        if worktreeTab == .named {
+            if activeNamed.isEmpty {
+                h += 14 + 82
+            } else {
+                let search: CGFloat = activeNamed.count >= 4 ? 36 : 0
+                let list: CGFloat = activeNamed.count > 6 ? 214 : CGFloat(activeNamed.count) * 32
+                h += 14 + 10 + search + list
+            }
+            if selectedNamed != nil && !worktreeBranches.isEmpty {
+                h += 10 + 58
+                if branchListExpanded {
+                    h += 6 + 12 + 38 + min(210, CGFloat(worktreeBranches.count) * 34)
+                }
+            }
+        } else {
+            let branches = branchInfo?.branches ?? []
+            h += 14 + 50 + (branches.isEmpty ? 0 : 14 + 58) + 14 + 50
+            if !branches.isEmpty && branchListExpanded {
+                h += 6 + 12 + 38 + min(210, CGFloat(branches.count) * 34)
+            }
+        }
+        return min(540, h)
+    }
+    #endif
+
     private var namedWorktreeSection: some View {
         let q = namedQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let visible = activeNamed.filter { item in
@@ -1218,81 +1582,16 @@ struct AgentNewSessionPage: View {
                         .padding(.horizontal, 8).frame(height: 32)
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    VStack(spacing: 2) {
-                        ForEach(visible) { item in
-                            let isSelected = item.id == selectedNamed?.id
-                            if editingNamedId == item.id {
-                                HStack(spacing: 6) {
-                                    TextField("显示名称", text: $editingNamedText)
-                                        .textFieldStyle(.roundedBorder).font(Theme.font(12.5))
-                                        .onSubmit { Task { await saveRename(item) } }
-                                    Button("保存") { Task { await saveRename(item) } }
-                                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentAccent)
-                                        .buttonStyle(.plain).disabled(worktreeBusy || editingNamedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                    Button("取消") { editingNamedId = nil }
-                                        .font(.caption).foregroundStyle(Theme.nexAgentMuted).buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 6).padding(.vertical, 4)
-                                .background(Theme.nexAgentSoft.opacity(0.4), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            } else {
-                                let liveBranch = isSelected ? (worktreeCurrentBranch ?? item.branch) : item.branch
-                                HStack(spacing: 4) {
-                                    Button {
-                                        worktreeActionError = ""
-                                        selectNamed(item)
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Text(item.name)
-                                                .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
-                                                .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentInk)
-                                                .lineLimit(1).truncationMode(.tail)
-                                            if isSelected && worktreeDirty {
-                                                Circle().fill(Theme.approval).frame(width: 6, height: 6)
-                                            }
-                                            Spacer(minLength: 4)
-                                            Text(liveBranch ?? "分离 HEAD")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                                                .lineLimit(1).truncationMode(.middle)
-                                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                                .background(isSelected ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                            Group {
-                                                if isSelected {
-                                                    Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
-                                                }
-                                            }
-                                            .frame(width: 14)
-                                        }
-                                        .padding(.vertical, 6).padding(.leading, 8).padding(.trailing, 2)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(item.path)
-
-                                    Button {
-                                        worktreeActionError = ""
-                                        editingNamedId = item.id
-                                        editingNamedText = item.name
-                                    } label: {
-                                        Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                            .frame(width: 24, height: 24).contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain).help("重命名")
-
-                                    Button { Task { await removeNamed(item) } } label: {
-                                        Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                            .frame(width: 24, height: 24).contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
-                                }
-                                .padding(.trailing, 4)
-                                .background(isSelected ? Theme.nexAgentSoft.opacity(0.6) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            }
-                        }
-                        if visible.isEmpty {
-                            Text("没有匹配的常用工作树").font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.vertical, 10)
-                        }
+                    #if os(macOS)
+                    if visible.count > 6 {
+                        ScrollView { namedWorktreeRows(visible) }
+                            .frame(height: 214)
+                    } else {
+                        namedWorktreeRows(visible)
                     }
+                    #else
+                    namedWorktreeRows(visible)
+                    #endif
                 }
                 .padding(5)
                 .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -1427,26 +1726,26 @@ struct AgentNewSessionPage: View {
         chosenModel.isEmpty ? (fallbackModel.isEmpty ? "默认模型" : label(fallbackModel)) : label(chosenModel)
     }
 
-    private var box: some View {
-        DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: ready) {
+    private var pastedCardStyle: PastedTextCardStyle {
+        #if os(iOS)
+        .minimal
+        #else
+        .detailed
+        #endif
+    }
+
+    private func box(canStart: Bool) -> some View {
+        DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: canStart) {
             VStack(alignment: .leading, spacing: 10) {
                 PastedTextCardStrip(
                     cards: textCards,
                     surface: .nexAgent,
+                    style: pastedCardStyle,
                     selectedID: previewingPastedCard?.id,
                     disabled: blocker != nil,
                     onPreview: { previewingPastedCard = $0 },
-                    onShowInInput: { card in
-                        suppressPasteDetect = true
-                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
-                        textCards.removeAll { $0.id == card.id }
-                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
-                        focused = true
-                    },
-                    onRemove: { card in
-                        textCards.removeAll { $0.id == card.id }
-                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
-                    }
+                    onShowInInput: expandPastedCardToInput,
+                    onRemove: removePastedCard
                 )
                 // attachments sit above the text, as in every other composer
                 AgentImageDrafts(images: $images)
@@ -1470,6 +1769,41 @@ struct AgentNewSessionPage: View {
                         }
                     }
                 }
+                #if os(iOS)
+                IOSComposerTextView(
+                    prompt: "要做什么？",
+                    text: $message,
+                    isFocused: $focused,
+                    input: composerInput,
+                    fontSize: 15,
+                    lineLimitRange: 3...8,
+                    minimumHeight: 0,
+                    disabled: blocker != nil,
+                    onSubmit: {
+                        if !dictating && !composerInput.composing { start() }
+                    },
+                    onPasteLongText: { longText in
+                        guard blocker == nil else { return false }
+                        textCards.append(PastedTextCard(text: longText))
+                        return true
+                    },
+                    onPasteImage: { data, name in
+                        guard blocker == nil else { return }
+                        AgentComposerAdd.append(name: name, bytes: data, to: &images, error: &imageError)
+                    }
+                )
+                    .dictationHoldField(
+                        controller: dictation,
+                        client: client,
+                        draft: $message,
+                        focused: focused,
+                        disabled: blocker != nil,
+                        onTapToType: { focused = true },
+                        onSend: start,
+                        onInsert: markProgrammaticMessageInsert,
+                        onError: { imageError = $0 }
+                    )
+                #else
                 TextField("要做什么？", text: $message, axis: .vertical)
                     .lineLimit(3...8).textFieldStyle(.plain).font(Theme.font(15))
                     .focused($focused)
@@ -1483,105 +1817,125 @@ struct AgentNewSessionPage: View {
                         disabled: blocker != nil,
                         onTapToType: { focused = true },
                         onSend: start,
-                        onInsert: { suppressPasteDetect = true },
+                        onInsert: markProgrammaticMessageInsert,
                         onError: { imageError = $0 }
                     )
-                    #if os(macOS)
                     .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError) { longText in
                         textCards.append(PastedTextCard(text: longText))
                     }
-                    #endif
+                #endif
                 if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
-                HStack(spacing: 8) {
+                #if os(macOS)
+                let barSpacing: CGFloat = 2
+                #else
+                let barSpacing: CGFloat = 8
+                #endif
+                HStack(spacing: barSpacing) {
                     AgentComposerAdd(images: $images, files: $files, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
                     #if os(macOS)
                     // one menu for model and effort beside the add button, as on the web
                     if canChoose {
-                        Button { picker = picker == .model ? nil : .model } label: {
-                            HStack(spacing: 5) {
-                                Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
-                                if !effortLevels.isEmpty {
-                                    Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
-                                }
-                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                        let effortText = (effortLevels.isEmpty || selectedEffort.isEmpty) ? nil : CliLaunches.effortLabel(selectedEffort)
+                        MaxWidthCap(maxWidth: 320) {
+                            Button { picker = picker == .model ? nil : .model } label: {
+                                ComposerModelTriggerLabel(title: currentModelLabel, effort: effortText, open: picker == .model)
                             }
-                            .font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
-                            .padding(.horizontal, 8).frame(height: 30)
-                            .background(picker == .model ? Theme.nexAgentInset : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
+                                AgentMacModelPopover(catalog: activeCatalog, selection: Binding(get: { chosenModel }, set: { selectModel($0) }), fallback: fallbackModel,
+                                                     levels: effortLevels, selectedEffort: selectedEffort,
+                                                     chooseEffort: { effort = $0 }, onDismiss: { picker = nil },
+                                                     loading: loadingModels, error: modelError,
+                                                     onRetry: { Task { await reloadModels() } })
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: 360, alignment: .leading)
-                        .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
-                            AgentMacModelPopover(catalog: catalog, selection: $chosenModel, fallback: fallbackModel,
-                                                 levels: effortLevels, selectedEffort: selectedEffort,
-                                                 chooseEffort: { effort = $0 }, onDismiss: { picker = nil },
-                                                 loading: loadingModels, error: modelError,
-                                                 onRetry: { Task { await reloadModels() } })
-                        }
-                        .help(currentModelLabel)
+                        .help(effortText.map { "\(currentModelLabel) · \($0)" } ?? currentModelLabel)
                         .accessibilityLabel("模型设置")
-                        .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
+                        .accessibilityValue(effortText.map { "\(currentModelLabel) \($0)" } ?? currentModelLabel)
+                    } else if !deviceId.isEmpty {
+                        MaxWidthCap(maxWidth: 260) {
+                            ComposerModelTriggerLabel(title: currentModelLabel, interactive: false)
+                        }
+                        .help(modelPickerNote)
+                        .accessibilityLabel("模型设置")
+                        .accessibilityValue(modelPickerNote)
                     }
                     #else
                     // model beside the add button, as on Web, Windows and Android; phones show the name only
-                    if canChoose {
-                        Button { picker = .model } label: {
-                            HStack(spacing: 4) {
-                                Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
-                                if horizontalSizeClass == .regular && !effortLevels.isEmpty {
-                                    Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
-                                }
+                    let regular = horizontalSizeClass == .regular
+                    Button { picker = .model } label: {
+                        HStack(spacing: 4) {
+                            Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
+                                .foregroundStyle(canChoose ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.45))
+                            if canChoose && regular && !effortLevels.isEmpty && !selectedEffort.isEmpty {
+                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            }
+                            if canChoose {
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
                             }
-                            .font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
-                            .padding(.horizontal, 8).frame(height: 30)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: horizontalSizeClass == .regular ? 260 : 170, alignment: .leading)
-                        // anchored to the chip like Web's menu: a popover on iPad, a sheet on iPhone
-                        .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
-                            AgentComposerModelOptions(
-                                catalog: catalog,
-                                model: $chosenModel,
-                                levels: effortLevels,
-                                selection: selectedEffort,
-                                chooseEffort: { effort = $0 },
-                                loading: loadingModels,
-                                error: modelError,
-                                onRetry: { Task { await reloadModels() } }
-                            )
-                        }
-                        .accessibilityLabel("模型设置")
-                        .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
+                        .font(Theme.font(13))
+                        .padding(.horizontal, 8).frame(height: 30)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: regular ? 260 : 170, alignment: .leading)
+                    // anchored to the chip like Web's menu: a popover on iPad, a sheet on iPhone
+                    .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
+                        AgentComposerModelOptions(
+                            catalog: activeCatalog,
+                            model: Binding(get: { chosenModel }, set: { selectModel($0) }),
+                            fallback: fallbackModel,
+                            hasRunningModel: false,
+                            dynamicCatalog: isDynamicCatalogEngine,
+                            catalogState: activeCatalogState,
+                            levels: effortLevels,
+                            selection: selectedEffort,
+                            chooseEffort: { effort = $0 },
+                            isPopover: regular,
+                            loading: loadingModels,
+                            error: modelError,
+                            disabled: !canChoose,
+                            note: modelPickerNote,
+                            onRetry: { Task { await reloadModels() } }
+                        )
+                    }
+                    .accessibilityLabel("模型设置")
+                    .accessibilityValue(!canChoose ? modelPickerNote : (effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))"))
                     #endif
                     Spacer(minLength: 0)
                     if let client {
                         DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start,
-                                        onInsert: { suppressPasteDetect = true }) { imageError = $0 }
+                                        onInsert: markProgrammaticMessageInsert) { imageError = $0 }
                     }
                     ComposerSendButton(
-                        mode: ready && !dictating ? .ready : .disabled,
+                        mode: canStart && !dictating ? .ready : .disabled,
                         helpText: "开始会话 (Return)",
                         accessibilityLabelText: "开始会话",
                         action: start
                     )
                     .fixedSize()
+                    #if os(macOS)
+                    .padding(.leading, 4)
+                    #endif
                 }
             }
         }
         .padding(14)
-        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous), fill: Theme.card)
-        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
+        .messageComposerSurface(focused: focused, dictation: dictation)
     }
 
-    private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(catalog.models, id: id) }
+    private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(activeCatalog.models, id: id) }
 
     private func start() {
-        guard !dictating, ready, let dir else { return }
+        let draftState = evaluateDraftState()
+        guard !dictating, isReady(for: draftState), let dir else { return }
         if let last = lastStartAt, Date().timeIntervalSince(last) < 1.5 { return }
+        let payload = fullMessage
+        guard payload.utf8.count <= CoreClient.cliMaxSendBytes else {
+            imageError = "内容太长"
+            return
+        }
         let wtBranch = creatingNewWorktree ? newBranch.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let wtName = wtBranch != nil && !customNewWorktreeName.isEmpty ? customNewWorktreeName : nil
         let targetSwitchBranch: String? = selectedNamed != nil
@@ -1600,16 +1954,20 @@ struct AgentNewSessionPage: View {
         let chosenPermissions = canChoosePermissions ? selectedPermissions : nil
         if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
         lastStartAt = Date()
+        let launchModel = canChoose ? outboundChosenModel : ""
+        let launchEffort = canChoose ? outboundEffort : ""
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
-                                                message: fullMessage, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
+                                                message: payload, model: launchModel, effort: launchEffort, createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
                                                 permissions: chosenPermissions, accountId: activeAccount?.id, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
                                                 worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
                                                 switchDirty: targetSwitchDirty,
                                                 switchCreate: targetSwitchCreate,
-                                                files: files.map { CliLaunchFile(name: $0.name, data: $0.data) }))
+                                                files: files.map { CliLaunchFile(name: $0.name, data: $0.data) },
+                                                preserveWhitespace: !textCards.isEmpty))
+        AgentDrafts.recordLaunch(key: key, model: launchModel, effort: launchEffort)
         if let chosenPermissions {
             AgentDrafts.permissions[key] = (chosenPermissions, false)
         }
@@ -1622,6 +1980,9 @@ private struct NewSessionLifecycleModifier: ViewModifier {
     let deviceId: String
     let engine: CliEngine
     let accountId: String
+    let deviceOnline: Bool
+    let canListModels: Bool
+    let catalogInvalidationGen: Int
     let dir: AgentDirChoice?
     let launchCwd: String
     let canPickBranch: Bool
@@ -1647,14 +2008,44 @@ private struct NewSessionLifecycleModifier: ViewModifier {
             .onAppear(perform: onAppear)
             .onChange(of: model.devices.map(\.id)) { _, _ in onDevicesChange() }
             .onChange(of: engines) { _, available in onEnginesChange(available) }
-            // a CLI found by 重新检测 or a switched account gets its own model list
-            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(accountId)\n\(engines.contains(engine))") { await onLoadModels() }
+            // a CLI found by 重新检测, a switched account, or newly synced device capabilities gets its own model list
+            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(accountId)\n\(engines.contains(engine))\n\(deviceOnline)\n\(canListModels)\n\(catalogInvalidationGen)") { await onLoadModels() }
             .task(id: "\(deviceId)\n\(dir?.path ?? "")\n\(dir?.create ?? false)\n\(canPickBranch)") { await onCheckGit() }
             .task(id: selectedWorktreeKey) { await onCheckWorktreeGit() }
     }
 }
 
 #if os(macOS)
+/// Sizes a macOS popover around its scroll content (clamped to `maxHeight`) so `NSPopover`
+/// does not collapse on a bare `ScrollView` and resizes cleanly when toggling Worktree or tabs.
+private struct AgentFittedPopover<Content: View>: View {
+    let width: CGFloat
+    let estimatedHeight: CGFloat
+    let maxHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+    @State private var measuredHeight: CGFloat?
+
+    private var height: CGFloat {
+        min(maxHeight, max(1, measuredHeight ?? estimatedHeight))
+    }
+
+    var body: some View {
+        ScrollView {
+            content()
+                .frame(width: width, alignment: .topLeading)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { next in
+                    guard next > 0 else { return }
+                    let clamped = min(maxHeight, next)
+                    if let current = measuredHeight, abs(current - clamped) <= 0.5 { return }
+                    measuredHeight = clamped
+                }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: width, height: height)
+    }
+}
+
 /// Model menu content shared by New Session and Session Detail on macOS: cascades by plan/provider when grouped.
 struct AgentMacModelMenuContent: View {
     let catalog: CliModelCatalog
@@ -1719,7 +2110,7 @@ struct AgentMacModelMenuContent: View {
     }
 }
 
-/// Searchable unified model + effort popover for macOS when a CLI exposes many models (> 8).
+/// Unified model + effort popover for macOS (shows search when a CLI exposes > 8 models).
 struct AgentMacModelPopover: View {
     let catalog: CliModelCatalog
     @Binding var selection: String
@@ -1732,8 +2123,18 @@ struct AgentMacModelPopover: View {
     var error: String = ""
     var onRetry: (() -> Void)? = nil
     @State private var query = ""
+    @State private var activeRowID: String?
+    @State private var glide = ToneHoverGlideState()
+    @State private var scrollNonce = 0
+    @State private var resetScrollNonce = 0
+    @FocusState private var searchFocused: Bool
+    @FocusState private var listFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var searchable: Bool { catalog.models.count > 8 }
 
     private var filtered: [CliModelOption] {
+        guard searchable else { return catalog.models }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return catalog.models }
         let terms = q.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -1743,74 +2144,299 @@ struct AgentMacModelPopover: View {
         }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !levels.isEmpty {
-                ChatEffortChoices(levels: levels, selection: selectedEffort, label: CliLaunches.effortLabel, tint: Theme.nexAgentAccent, choose: chooseEffort)
-                Divider().overlay(Theme.nexAgentBorder)
-            }
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                TextField("搜索模型…", text: $query).textFieldStyle(.plain).font(Theme.font(12.5))
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8).frame(height: 30)
-            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        modelRow("", title: fallback.isEmpty ? "默认模型" : "默认（\(CliLaunches.modelDisplayLabel(catalog.models, id: fallback))）", subtitle: nil)
-                    }
-                    ForEach(filtered) { row in
-                        let sub = [row.providerLabel, row.providerBadge, row.description].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
-                        modelRow(row.id, title: row.label, subtitle: sub.isEmpty ? nil : sub)
-                    }
-                    if loading {
-                        Text("正在获取模型…").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 8).padding(.vertical, 6)
-                    } else if !error.isEmpty {
-                        HStack(spacing: 8) {
-                            Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
-                            if let onRetry {
-                                Button("重试") { onRetry() }.font(Theme.font(12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
-                            }
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 6)
-                    } else if filtered.isEmpty && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("暂无可用模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 8).padding(.vertical, 6)
-                    }
-                }
-            }
-            .frame(maxHeight: 260)
+    private func selectableIDs(trimmed: String, filtered: [CliModelOption]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        if trimmed.isEmpty {
+            seen.insert("")
+            out.append("")
         }
-        .padding(12)
-        .frame(width: 320)
-        .background(Theme.nexAgentSurface)
+        for row in filtered where seen.insert(row.id).inserted {
+            out.append(row.id)
+        }
+        return out
     }
 
-    private func modelRow(_ id: String, title: String, subtitle: String?) -> some View {
+    private func navigationActiveID(in ids: [String]) -> String? {
+        if let activeRowID, ids.contains(activeRowID) { return activeRowID }
+        if let hovered = glide.visibleActiveValue(as: String.self), ids.contains(hovered) { return hovered }
+        return nil
+    }
+
+    private func committableActiveID(in ids: [String]) -> String? {
+        if let activeRowID {
+            guard ids.contains(activeRowID), glide.isVisiblyActive(id: activeRowID) else { return nil }
+            return activeRowID
+        }
+        if let hovered = glide.visibleActiveValue(as: String.self), ids.contains(hovered) { return hovered }
+        return nil
+    }
+
+    private func moveActive(_ delta: Int, ids: [String]) {
+        guard !ids.isEmpty else {
+            activeRowID = nil
+            glide.clearImmediately()
+            return
+        }
+        let current = navigationActiveID(in: ids).flatMap { ids.firstIndex(of: $0) }
+            ?? ids.firstIndex(of: selection)
+            ?? (delta > 0 ? -1 : 0)
+        let next = (current + delta + ids.count) % ids.count
+        glide.suppressHoverUntilPointerMoves()
+        activeRowID = ids[next]
+        scrollNonce &+= 1
+    }
+
+    private func commitActive(ids: [String], trimmed: String) -> Bool {
+        if let id = committableActiveID(in: ids) {
+            chooseRow(id)
+            return true
+        }
+        if let target = activeRowID, ids.contains(target) {
+            // Keyboard target scrolled offscreen: reveal and restore its highlight first before committing.
+            glide.suppressHoverUntilPointerMoves()
+            scrollNonce &+= 1
+            return true
+        }
+        if !trimmed.isEmpty, let first = ids.first {
+            // No row is currently highlighted (e.g. hovered row scrolled offscreen): reveal the first match first.
+            glide.suppressHoverUntilPointerMoves()
+            activeRowID = first
+            resetScrollNonce &+= 1
+            return true
+        }
+        return false
+    }
+
+    private func chooseRow(_ id: String) {
+        selection = id
+        onDismiss()
+    }
+
+    var body: some View {
+        let trimmed = searchable ? query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let matches = filtered
+        let ids = selectableIDs(trimmed: trimmed, filtered: matches)
+        let defaultSubtitle = fallback.isEmpty ? nil : CliLaunches.modelDisplayLabel(catalog.models, id: fallback)
+        let hasSubtitle = matches.contains { row in
+            [row.providerLabel, row.providerBadge, row.description].contains { $0?.isEmpty == false }
+        }
+        let defaultHeight: CGFloat = trimmed.isEmpty ? (defaultSubtitle == nil ? 38 : 48) + (matches.isEmpty ? 0 : 13) : 0
+        let statusHeight: CGFloat = (loading || !error.isEmpty || matches.isEmpty) ? 38 : 0
+        let rowHeight: CGFloat = hasSubtitle ? 48 : 38
+        let rowsHeight: CGFloat = matches.isEmpty ? 0 : CGFloat(matches.count) * rowHeight + CGFloat(matches.count - 1) * 2
+        let listHeight = min(300, max(38, defaultHeight + rowsHeight + statusHeight + (statusHeight > 0 && rowsHeight > 0 ? 2 : 0)))
+        VStack(alignment: .leading, spacing: 0) {
+            Text("模型")
+                .font(Theme.font(12, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.horizontal, 10)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+            if !levels.isEmpty {
+                ChatEffortChoices(levels: levels, selection: selectedEffort, label: CliLaunches.effortLabel, tint: Theme.nexAgentAccent, choose: chooseEffort)
+                    .padding(.horizontal, 9)
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
+            }
+            if searchable {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Theme.nexAgentMuted)
+                    TextField("搜索模型", text: $query).textFieldStyle(.plain).font(Theme.font(13)).focused($searchFocused)
+                        .toneFieldArrowMonitor(active: searchFocused) { up in
+                            guard !ids.isEmpty else { return false }
+                            moveActive(up ? -1 : 1, ids: ids)
+                            return true
+                        }
+                        .onSubmit { _ = commitActive(ids: ids, trimmed: trimmed) }
+                        .onKeyPress(.escape) { onDismiss(); return .handled }
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            searchFocused = true
+                        } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 32)
+                .background(searchFocused ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(searchFocused ? Theme.nexAgentBorderStrong : Theme.nexAgentBorder, lineWidth: 1))
+                .padding(.horizontal, 4)
+                .padding(.bottom, 6)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if trimmed.isEmpty {
+                            modelRow("", title: "默认", subtitle: defaultSubtitle, clearsOnLeave: true)
+                                .id("")
+                            if !matches.isEmpty {
+                                Divider()
+                                    .overlay(Theme.nexAgentBorder)
+                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 8)
+                            }
+                        }
+                        ForEach(matches) { row in
+                            let sub = [row.providerLabel, row.providerBadge, row.description].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
+                            modelRow(row.id, title: row.label, subtitle: sub.isEmpty ? nil : sub, clearsOnLeave: trimmed.isEmpty)
+                                .id(row.id)
+                        }
+                        if loading {
+                            Text("正在获取模型…").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                        } else if !error.isEmpty {
+                            HStack(spacing: 8) {
+                                Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
+                                if let onRetry {
+                                    Button("重试") { onRetry() }.font(Theme.font(12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
+                                }
+                            }
+                            .padding(10)
+                        } else if matches.isEmpty && trimmed.isEmpty {
+                            Text("暂无可用模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                        } else if matches.isEmpty {
+                            Text("没有匹配的模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                    .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 9, clearsOnExit: trimmed.isEmpty && activeRowID == nil, state: glide)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: listHeight)
+                .onChange(of: scrollNonce) { _, _ in
+                    guard let id = activeRowID else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                        proxy.scrollTo(id, anchor: nil)
+                    }
+                }
+                .onChange(of: resetScrollNonce) { _, _ in
+                    if let first = ids.first {
+                        proxy.scrollTo(first, anchor: .top)
+                    }
+                }
+            }
+        }
+        .padding(6)
+        .frame(width: 320)
+        .background(Theme.nexAgentSurface)
+        .focusable(!searchable)
+        .focusEffectDisabled()
+        .focused($listFocused)
+        .task(id: searchable) {
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            if searchable {
+                if !searchFocused { searchFocused = true }
+            } else {
+                if !listFocused { listFocused = true }
+            }
+        }
+        .onChange(of: query) { _, _ in
+            glide.suppressHoverUntilPointerMoves()
+            let nextTrimmed = searchable ? query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let nextIDs = selectableIDs(trimmed: nextTrimmed, filtered: filtered)
+            if nextTrimmed.isEmpty {
+                activeRowID = nil
+                glide.clearImmediately()
+            } else {
+                activeRowID = nextIDs.first
+                if activeRowID == nil { glide.clearImmediately() }
+            }
+            resetScrollNonce &+= 1
+        }
+        .onChange(of: ids) { oldIDs, nextIDs in
+            let nextTrimmed = searchable ? query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            var resetToFirst = false
+            if let current = activeRowID {
+                if let newIndex = nextIDs.firstIndex(of: current) {
+                    if oldIDs.firstIndex(of: current) != newIndex {
+                        scrollNonce &+= 1
+                    }
+                } else if nextTrimmed.isEmpty {
+                    activeRowID = nil
+                    glide.clearImmediately()
+                } else {
+                    resetToFirst = true
+                }
+            }
+            if let hovered = glide.activeValue(as: String.self), !nextIDs.contains(hovered) {
+                glide.clearImmediately()
+                if !nextTrimmed.isEmpty && activeRowID == nil {
+                    resetToFirst = true
+                }
+            }
+            if !nextTrimmed.isEmpty && oldIDs.isEmpty && !nextIDs.isEmpty && activeRowID == nil {
+                resetToFirst = true
+            }
+            if resetToFirst {
+                glide.suppressHoverUntilPointerMoves()
+                activeRowID = nextIDs.first
+                if activeRowID == nil {
+                    glide.clearImmediately()
+                } else {
+                    resetScrollNonce &+= 1
+                }
+            }
+        }
+        .onKeyPress(.downArrow) {
+            guard listFocused, !searchFocused else { return .ignored }
+            moveActive(1, ids: ids)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard listFocused, !searchFocused else { return .ignored }
+            moveActive(-1, ids: ids)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            guard listFocused, !searchFocused else { return .ignored }
+            return commitActive(ids: ids, trimmed: trimmed) ? .handled : .ignored
+        }
+        .onKeyPress(.escape) { onDismiss(); return .handled }
+    }
+
+    private func modelRow(_ id: String, title: String, subtitle: String?, clearsOnLeave: Bool) -> some View {
         let on = selection == id
+        let controlled: Bool? = activeRowID.map { $0 == id }
         return Button {
-            selection = id
-            onDismiss()
+            chooseRow(id)
         } label: {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(Theme.font(12.5, weight: on ? .semibold : .regular)).foregroundStyle(on ? Theme.nexAgentAccent : Theme.nexAgentInk).lineLimit(1)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(Theme.font(13, weight: on ? .semibold : .medium))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(1)
                     if let subtitle {
-                        Text(subtitle).font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                        Text(subtitle)
+                            .font(Theme.font(11.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 4)
-                if on { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent) }
+                if on {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                }
             }
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(on ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(minHeight: 38)
+            .background(
+                on ? Theme.nexAgentSoft.opacity(0.55) : .clear,
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: id, isActive: controlled, clearsOnLeave: clearsOnLeave) { inside in
+            if inside && activeRowID != nil {
+                activeRowID = nil
+            }
+        }
     }
 }
 #endif
@@ -1819,34 +2445,78 @@ struct AgentMacModelPopover: View {
 struct AgentComposerModelOptions: View {
     let catalog: CliModelCatalog
     @Binding var model: String
+    var fallback: String = ""
+    var hasRunningModel: Bool = false
+    var dynamicCatalog: Bool = false
+    var catalogState: CliCatalogLoadState = .unloaded
     let levels: [String]
     let selection: String?
     let chooseEffort: (String) -> Void
+    /// Passed from the presenting view because iPadOS overrides `horizontalSizeClass` to `.compact` inside `.popover`.
+    var isPopover: Bool = false
     var loading: Bool = false
     var error: String = ""
     var disabled: Bool = false
     var note: String = ""
     var onRetry: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var pickedProvider = ""
     @State private var pickingProvider = false
     @State private var query = ""
-
-    private var isPopover: Bool { sizeClass == .regular }
     private var groups: [CliModelProviderGroup] { CliLaunches.providerGroups(catalog.models) }
+    private var resolvedFallback: String {
+        let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? (catalog.current ?? "") : trimmed
+    }
+    private var activeModelId: String {
+        model.isEmpty ? resolvedFallback : model
+    }
+    private var hideDefaultRowForRunningDynamic: Bool {
+        dynamicCatalog && hasRunningModel && !resolvedFallback.isEmpty
+    }
     private var defaultProviderId: String {
-        catalog.models.first { $0.id == catalog.current }?.provider ?? groups.first?.id ?? ""
+        let target = resolvedFallback
+        if !target.isEmpty,
+           let found = catalog.models.first(where: { $0.id == target })?.provider?.trimmingCharacters(in: .whitespaces),
+           !found.isEmpty {
+            return found
+        }
+        return groups.first?.id ?? ""
     }
     private var activeProviderId: String {
         if !pickedProvider.isEmpty && groups.contains(where: { $0.id == pickedProvider }) { return pickedProvider }
-        if let found = catalog.models.first(where: { $0.id == model })?.provider, groups.contains(where: { $0.id == found }) { return found }
+        if !activeModelId.isEmpty,
+           let found = catalog.models.first(where: { $0.id == activeModelId })?.provider?.trimmingCharacters(in: .whitespaces),
+           groups.contains(where: { $0.id == found }) {
+            return found
+        }
         return defaultProviderId
     }
     private var activeGroup: CliModelProviderGroup? { groups.first { $0.id == activeProviderId } ?? groups.first }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var showDefaultRow: Bool {
-        trimmedQuery.isEmpty && (activeGroup == nil || activeGroup?.id == defaultProviderId)
+        trimmedQuery.isEmpty && !hideDefaultRowForRunningDynamic && (activeGroup == nil || activeGroup?.id == defaultProviderId)
+    }
+    private struct OutOfCatalogStatus {
+        let title: String
+        let subtitle: String
+    }
+    private var outOfCatalogStatus: OutOfCatalogStatus? {
+        guard trimmedQuery.isEmpty else { return nil }
+        let catalogConfirmed = catalogState == .loadedNonEmpty || catalogState == .loadedEmpty
+        if !model.isEmpty {
+            guard !catalog.models.contains(where: { $0.id == model }) else { return nil }
+            let title = CliLaunches.modelDisplayLabel(catalog.models, id: model)
+            let subtitle = catalogConfirmed ? "已选模型（当前不可用，发送将自动切换）" : "已选模型"
+            return OutOfCatalogStatus(title: title, subtitle: subtitle)
+        }
+        if hideDefaultRowForRunningDynamic && !resolvedFallback.isEmpty {
+            guard !catalog.models.contains(where: { $0.id == resolvedFallback }) else { return nil }
+            let title = CliLaunches.modelDisplayLabel(catalog.models, id: resolvedFallback)
+            let subtitle = catalogConfirmed ? "当前会话模型（当前不可用，发送将自动切换）" : "当前会话模型"
+            return OutOfCatalogStatus(title: title, subtitle: subtitle)
+        }
+        return nil
     }
     private var visibleModels: [CliModelOption] {
         if !trimmedQuery.isEmpty {
@@ -2073,8 +2743,14 @@ struct AgentComposerModelOptions: View {
     }
 
     @ViewBuilder private var modelRows: some View {
+        if let status = outOfCatalogStatus {
+            readOnlyStatusRow(title: status.title, subtitle: status.subtitle)
+            if showDefaultRow || !visibleModels.isEmpty {
+                Divider().overlay(Theme.hairline).padding(.horizontal, 10).padding(.vertical, 3)
+            }
+        }
         if showDefaultRow {
-            row("", title: "默认模型", subtitle: catalog.current.map { CliLaunches.modelDisplayLabel(catalog.models, id: $0) })
+            row("", title: "默认模型", subtitle: resolvedFallback.isEmpty ? nil : CliLaunches.modelDisplayLabel(catalog.models, id: resolvedFallback))
             if !visibleModels.isEmpty {
                 Divider().overlay(Theme.hairline).padding(.horizontal, 10).padding(.vertical, 3)
             }
@@ -2112,11 +2788,37 @@ struct AgentComposerModelOptions: View {
         }
     }
 
+    private func readOnlyStatusRow(title: String, subtitle: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(Theme.font(14, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(Theme.font(11.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "checkmark")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.muted)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(minHeight: 38)
+        .background(Theme.wash.opacity(0.75), in: shape)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isSelected)
+    }
+
     private func row(_ id: String, title: String, subtitle: String? = nil) -> some View {
-        let selected = model == id
+        let selected = hideDefaultRowForRunningDynamic ? (activeModelId == id) : (model == id)
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         return Button {
-            if let provider = catalog.models.first(where: { $0.id == id })?.provider, !provider.isEmpty {
+            if let provider = catalog.models.first(where: { $0.id == id })?.provider?.trimmingCharacters(in: .whitespaces), !provider.isEmpty {
                 pickedProvider = provider
             } else if id.isEmpty {
                 pickedProvider = ""
@@ -2170,7 +2872,6 @@ struct AgentDirectoryBrowser: View {
     @State private var retry = 0
     @State private var query = ""
     @State private var known: [String: Bool] = [:]
-    @State private var hovered: String?
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     #endif
@@ -2341,7 +3042,9 @@ struct AgentDirectoryBrowser: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 10)
             }
+            .scrollBounceBehavior(.basedOnSize)
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #else
@@ -2545,11 +3248,10 @@ struct AgentDirectoryBrowser: View {
             .padding(.horizontal, 8).padding(.vertical, 5)
             #endif
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hovered == row.id ? Theme.nexAgentInset : Color.clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { inside in hovered = inside ? row.id : (hovered == row.id ? nil : hovered) }
+        .buttonStyle(TonePressStyle(.row))
+        .toneGlideItem(id: row.id)
     }
 
     private func act(_ row: Row) {

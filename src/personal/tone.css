@@ -209,8 +209,7 @@
 .rk-workspace .composer-model-trigger:hover { background: var(--wash); }
 
 /* ---------- Floating overlays: the only glass, spring in ---------- */
-.rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .model-menu, .na-menu, .connector-account-menu, .image-context-menu),
-.na-skin-popover {
+.rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .model-menu, .na-menu, .connector-account-menu, .image-context-menu) {
   background: color-mix(in srgb, var(--card) 88%, transparent);
   border-color: transparent;
   border-radius: var(--radius-lg);
@@ -270,7 +269,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .model-menu, .na-menu, .modal, .modal-backdrop),
-  .na-skin-popover, .na-request-modal-overlay { animation-duration: 1ms; }
+  .na-request-modal-overlay { animation-duration: 1ms; }
 }
 
 /* ---------- Main rail (Bot / Agent / 我的): same sand as the sidebar, raised selection ---------- */

@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.2.90"
-    CURRENT_PROJECT_VERSION: "94"
+    MARKETING_VERSION: "0.2.93"
+    CURRENT_PROJECT_VERSION: "97"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
@@ -65,6 +65,11 @@ targets:
         NSMicrophoneUsageDescription: "将你说的话转成聊天草稿"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: cn.nexorai.nexbot.session-reorder
+            UTTypeDescription: NexBot Session Reorder
+            UTTypeConformsTo:
+              - public.data
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(NEXBOT_MAC_BUNDLE_ID)"
@@ -124,6 +129,11 @@ targets:
         NSMicrophoneUsageDescription: "将你说的话转成聊天草稿"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: cn.nexorai.nexbot.session-reorder
+            UTTypeDescription: NexBot Session Reorder
+            UTTypeConformsTo:
+              - public.data
         NSPhotoLibraryAddUsageDescription: "保存对话中的图片和视频到相册"
         NexBotAPNsEnvironment: "$(NEXBOT_APNS_ENVIRONMENT)"
         NexBotDistributionChannel: "$(NEXBOT_DISTRIBUTION_CHANNEL)"

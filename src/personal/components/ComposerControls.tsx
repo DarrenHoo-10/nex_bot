@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
+import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 import { AlarmClock, BookOpen, Check, Download, MessageSquarePlus, Paperclip, Plus, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
 
 import { SkillPicker } from "./SkillPicker";
@@ -28,7 +29,7 @@ export function ComposerControls({ mode, disabled, uploading, canExport, onMode,
   const root = useRef<HTMLDivElement>(null), add = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null), id = useId();
   const full = mode === "full", ModeIcon = full ? ShieldAlert : ShieldCheck;
-  const close = () => { add.current?.focus(); setMenu(null); };
+  const close = () => { if (!shouldPreserveKeyboard()) add.current?.focus(); setMenu(null); };
   useLayoutEffect(() => {
     const panel = menuRef.current;
     if (!popover || !panel) return;
@@ -50,7 +51,12 @@ export function ComposerControls({ mode, disabled, uploading, canExport, onMode,
     if (!popover) return;
     const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setMenu(null); };
     document.addEventListener("pointerdown", outside);
-    const frame = requestAnimationFrame(() => (menuRef.current?.querySelector<HTMLInputElement>("input") ?? menuRef.current?.querySelector<HTMLButtonElement>("[aria-checked=true]") ?? menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus());
+    const frame = requestAnimationFrame(() => {
+      const input = menuRef.current?.querySelector<HTMLInputElement>("input");
+      if (input) { input.focus(); return; }
+      if (shouldPreserveKeyboard()) return;
+      (menuRef.current?.querySelector<HTMLButtonElement>("[aria-checked=true]") ?? menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus();
+    });
     return () => { document.removeEventListener("pointerdown", outside); cancelAnimationFrame(frame); };
   }, [menu, popover]);
   const navigate = (event: KeyboardEvent<HTMLDivElement>) => {

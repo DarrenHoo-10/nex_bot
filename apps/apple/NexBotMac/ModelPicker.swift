@@ -96,8 +96,35 @@ struct ModelListView: View {
 
     @State private var query = ""
     @State private var rows: [ModelRowItem] = []
-    @State private var active = 0
+    @State private var listedCount = 0
+    /// Non-nil during keyboard/initial selection; nil while pure pointer hover drives `glide` without re-rendering the list.
+    @State private var keyboardActiveID: String?
+    /// Tracks whether the user explicitly moved keyboard focus (distinguishes auto-selected custom rows from user choices).
+    @State private var userNavigated = false
+    @State private var glide = ToneHoverGlideState()
+    @State private var scrollNonce = 0
+    @State private var resetScrollNonce = 0
     @FocusState private var searchFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Navigation anchor for ↑ / ↓ stepping (retains offscreen keyboard targets in the lazy list).
+    private var navigationIndex: Int? {
+        if let keyboardActiveID, let idx = rows.firstIndex(where: { $0.id == keyboardActiveID }) { return idx }
+        if let id = glide.visibleActiveValue(as: String.self), let idx = rows.firstIndex(where: { $0.id == id }) { return idx }
+        return nil
+    }
+
+    /// Directly committable row only while its highlight is mounted and visibly active.
+    private var commitIndex: Int? {
+        if let keyboardActiveID {
+            guard glide.isVisiblyActive(id: keyboardActiveID) else { return nil }
+            return rows.firstIndex(where: { $0.id == keyboardActiveID })
+        }
+        if let id = glide.visibleActiveValue(as: String.self) {
+            return rows.firstIndex(where: { $0.id == id })
+        }
+        return nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -106,9 +133,12 @@ struct ModelListView: View {
                 TextField("", text: $query, prompt: Text("搜索模型名称…").foregroundStyle(Theme.muted.opacity(0.7)))
                     .textFieldStyle(.plain).font(Theme.font(13)).autocorrectionDisabled()
                     .focused($searchFocused)
+                    .toneFieldArrowMonitor(active: searchFocused) { up in
+                        guard !rows.isEmpty else { return false }
+                        step(up ? -1 : 1)
+                        return true
+                    }
                     .onSubmit { chooseActive() }
-                    .onKeyPress(.downArrow) { move(active + 1); return .handled }
-                    .onKeyPress(.upArrow) { move(active - 1); return .handled }
                     .onKeyPress(.home) { jump(to: 0) }
                     .onKeyPress(.end) { jump(to: rows.count - 1) }
                     .onKeyPress(.escape) { if let onEscape { onEscape(); return .handled }; return .ignored }
@@ -121,41 +151,62 @@ struct ModelListView: View {
             .padding(.horizontal, 12).frame(height: 38)
             Hairline()
             HStack {
-                let listed = rows.filter { !$0.custom }.count
-                Text("\(listed) 个模型" + (selected.map { " · 已选 \($0.count)" } ?? "")).font(Theme.font(11)).foregroundStyle(Theme.muted)
+                Text("\(listedCount) 个模型" + (selected.map { " · 已选 \($0.count)" } ?? "")).font(Theme.font(11)).foregroundStyle(Theme.muted)
                 Spacer()
             }
             .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in rowView(row, index: index) }
+                        ForEach(rows) { row in
+                            rowView(row).id(row.id)
+                        }
                     }
                     .padding(.horizontal, 6)
+                    .toneGlideContainer(fill: Theme.wash, cornerRadius: 7, clearsOnExit: false, state: glide)
                 }
+                .scrollBounceBehavior(.basedOnSize)
                 .frame(height: listHeight)
                 .overlay { if rows.isEmpty { Text("没有匹配的模型").font(Theme.font(12)).foregroundStyle(Theme.muted) } }
-                .onChange(of: active) { if rows.indices.contains(active) { proxy.scrollTo(rows[active].id) } }
-                .onChange(of: rows.first?.id) { proxy.scrollTo(rows.first?.id, anchor: .top) }
+                .onChange(of: scrollNonce) { _, _ in
+                    if let target = keyboardActiveID, rows.contains(where: { $0.id == target }) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                            proxy.scrollTo(target, anchor: nil)
+                        }
+                    }
+                }
+                .onChange(of: resetScrollNonce) { _, _ in
+                    if let first = rows.first?.id {
+                        proxy.scrollTo(first, anchor: .top)
+                    }
+                }
             }
             .accessibilityLabel("可用模型")
         }
-        .onAppear { refilter(); Task { try? await Task.sleep(for: .milliseconds(60)); searchFocused = true } }
-        .onChange(of: query) { active = 0; refilter() }
-        .onChange(of: models) { refilter() }
-        .onChange(of: emptyLabel) { refilter() }
+        .onAppear { refilter(resetToTop: true) }
+        .task {
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            if !searchFocused { searchFocused = true }
+        }
+        .onChange(of: query) { refilter(resetToTop: true) }
+        .onChange(of: models) { refilter(resetToTop: false) }
+        .onChange(of: emptyLabel) { refilter(resetToTop: false) }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: .mbDebug)) { note in
             guard !debugPrefix.isEmpty, let cmd = note.mbCommand, cmd.prefix == debugPrefix else { return }
             switch cmd.verb {
             case "search": query = cmd.arg
-            case "down": move(active + 1)
-            case "up": move(active - 1)
+            case "down": step(1)
+            case "up": step(-1)
             case "home": _ = jump(to: 0, force: true)
             case "end": _ = jump(to: rows.count - 1, force: true)
             case "return": chooseActive()
             case "pick": onSelect(cmd.arg)
-            case "state": mbLog("\(debugPrefix) rows=\(rows.count) active=\(active)=\(rows.indices.contains(active) ? rows[active].model : "-") query=\(query) selected=\(selected?.sorted().joined(separator: ",") ?? "-")")
+            case "state":
+                let current = navigationIndex
+                let modelText = current.flatMap { rows.indices.contains($0) ? rows[$0].model : nil } ?? "-"
+                mbLog("\(debugPrefix) rows=\(rows.count) active=\(current.map(String.init) ?? "-")=\(modelText) query=\(query) selected=\(selected?.sorted().joined(separator: ",") ?? "-")")
             default: break
             }
         }
@@ -164,7 +215,7 @@ struct ModelListView: View {
 
     private var listHeight: CGFloat { min(maxHeight, max(Self.rowHeight + 10, CGFloat(rows.count) * Self.rowHeight + 8)) }
 
-    private func rowView(_ row: ModelRowItem, index: Int) -> some View {
+    private func rowView(_ row: ModelRowItem) -> some View {
         let checked = selected.map { $0.contains(row.model) } ?? (!row.custom && row.model == value)
         let title = row.custom ? "使用「\(row.model)」" : (row.model.isEmpty ? (emptyLabel ?? "") : names[row.model] ?? row.model)
         return Button { onSelect(row.model) } label: {
@@ -184,16 +235,19 @@ struct ModelListView: View {
                 if selected == nil && checked { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.brand) }
             }
             .padding(.horizontal, 10).frame(height: Self.rowHeight).frame(maxWidth: .infinity, alignment: .leading)
-            .background(active == index ? Theme.secondary : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TonePressStyle(.row))
         .help(title)
-        .onHover { if $0 { active = index } }
+        .toneGlideItem(id: row.id, isActive: keyboardActiveID.map { $0 == row.id }, clearsOnLeave: false) { inside in
+            if inside && keyboardActiveID != nil { keyboardActiveID = nil }
+        }
         .accessibilityLabel(title).accessibilityAddTraits(checked ? .isSelected : [])
     }
 
-    private func refilter() {
+    private func refilter(resetToTop: Bool) {
+        let previousFirstID = rows.first?.id
+        let previousKeyboardIndex = keyboardActiveID.flatMap { id in rows.firstIndex(where: { $0.id == id }) }
         var seen = Set<String>()
         var all = (emptyLabel != nil ? [""] : []) + models
         all = all.filter { seen.insert($0).inserted }
@@ -205,10 +259,88 @@ struct ModelListView: View {
         let typed = query.trimmingCharacters(in: .whitespaces)
         if allowCustom, !typed.isEmpty, typed.count <= 200, !next.contains(where: { $0.model == typed }) { next.append(ModelRowItem(model: typed, custom: true)) }
         rows = next
-        active = min(active, max(0, next.count - 1))
+        listedCount = next.reduce(into: 0) { if !$1.custom { $0 += 1 } }
+        if resetToTop {
+            userNavigated = false
+            glide.suppressHoverUntilPointerMoves()
+            keyboardActiveID = next.first?.id
+            if next.isEmpty { glide.clearImmediately() }
+            resetScrollNonce &+= 1
+            return
+        }
+        if next.isEmpty {
+            userNavigated = false
+            keyboardActiveID = nil
+            glide.clearImmediately()
+            return
+        }
+        // When an auto-selected custom row gets pushed down by real async catalog matches, reset to the first real match.
+        if !userNavigated,
+           let k = keyboardActiveID,
+           let current = next.first(where: { $0.id == k }),
+           current.custom,
+           let first = next.first, !first.custom {
+            glide.suppressHoverUntilPointerMoves()
+            keyboardActiveID = first.id
+            resetScrollNonce &+= 1
+            return
+        }
+        if let k = keyboardActiveID {
+            if let newIndex = next.firstIndex(where: { $0.id == k }) {
+                if previousKeyboardIndex != newIndex {
+                    scrollNonce &+= 1
+                }
+            } else {
+                userNavigated = false
+                glide.suppressHoverUntilPointerMoves()
+                keyboardActiveID = next.first?.id
+                resetScrollNonce &+= 1
+            }
+        } else if let hovered = glide.activeValue(as: String.self) {
+            if !next.contains(where: { $0.id == hovered }) {
+                glide.clearImmediately()
+                userNavigated = false
+                glide.suppressHoverUntilPointerMoves()
+                keyboardActiveID = next.first?.id
+                resetScrollNonce &+= 1
+            }
+        } else if previousFirstID == nil {
+            userNavigated = false
+            glide.suppressHoverUntilPointerMoves()
+            keyboardActiveID = next.first?.id
+            resetScrollNonce &+= 1
+        }
     }
 
-    private func move(_ index: Int) { active = max(0, min(rows.count - 1, index)) }
+    private func step(_ delta: Int) {
+        guard !rows.isEmpty else {
+            userNavigated = false
+            keyboardActiveID = nil
+            glide.clearImmediately()
+            return
+        }
+        let target: Int
+        if let current = navigationIndex {
+            target = current + delta
+        } else {
+            target = delta > 0 ? 0 : rows.count - 1
+        }
+        move(target)
+    }
+
+    private func move(_ index: Int) {
+        guard !rows.isEmpty else {
+            userNavigated = false
+            keyboardActiveID = nil
+            glide.clearImmediately()
+            return
+        }
+        userNavigated = true
+        glide.suppressHoverUntilPointerMoves()
+        let clamped = max(0, min(rows.count - 1, index))
+        keyboardActiveID = rows[clamped].id
+        scrollNonce &+= 1
+    }
 
     private func jump(to index: Int, force: Bool = false) -> KeyPress.Result {
         guard force || query.isEmpty || NSEvent.modifierFlags.contains(.control) else { return .ignored }
@@ -216,8 +348,23 @@ struct ModelListView: View {
     }
 
     private func chooseActive() {
-        if rows.indices.contains(active) { onSelect(rows[active].model) }
-        else if allowCustom, !query.trimmingCharacters(in: .whitespaces).isEmpty { onSelect(query.trimmingCharacters(in: .whitespaces)) }
+        if let index = commitIndex, rows.indices.contains(index) {
+            onSelect(rows[index].model)
+            return
+        }
+        if let target = keyboardActiveID, rows.contains(where: { $0.id == target }) {
+            // Keyboard target scrolled offscreen: reveal and restore its highlight first before committing.
+            glide.suppressHoverUntilPointerMoves()
+            scrollNonce &+= 1
+            return
+        }
+        if let first = rows.first {
+            // No row is currently highlighted (e.g. hovered row scrolled offscreen): reveal the first match first.
+            userNavigated = false
+            glide.suppressHoverUntilPointerMoves()
+            keyboardActiveID = first.id
+            resetScrollNonce &+= 1
+        }
     }
 }
 
@@ -303,28 +450,40 @@ struct ModelPickerField: View {
     @Binding var isOpen: Bool
     let onChange: (String) -> Void
     @FocusState private var triggerFocused: Bool
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var displayValue: String {
         value.isEmpty ? (emptyLabel ?? "选择模型") : (names[value] ?? value)
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        let activeBorder = !disabled && (hovering || isOpen)
         VStack(alignment: .leading, spacing: 8) {
             if let title { Text(title).font(Theme.font(12, weight: .medium)) }
             Button { isOpen.toggle() } label: {
                 HStack(spacing: 8) {
-                    Text(displayValue).font(Theme.font(12)).lineLimit(1).truncationMode(.middle)
+                    Text(displayValue).font(Theme.font(12.5)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(value.isEmpty && emptyLabel == nil ? Theme.muted : Theme.foreground)
                     Spacer(minLength: 6)
-                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .rotationEffect(.degrees(isOpen ? 180 : 0))
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: isOpen)
                 }
                 .padding(.horizontal, 12).frame(height: 38).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+                .background(Theme.card, in: shape)
+                .overlay(
+                    shape.strokeBorder(activeBorder ? Theme.borderStrong : Theme.border, lineWidth: 1)
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: activeBorder)
+                )
                 .opacity(disabled ? 0.5 : 1)
-                .contentShape(Rectangle())
+                .contentShape(shape)
             }
-            .buttonStyle(.plain).disabled(disabled).focused($triggerFocused)
+            .buttonStyle(TonePressStyle(.row)).disabled(disabled).focused($triggerFocused)
+            .onHover { hovering = $0 }
             .help(value.isEmpty ? (emptyLabel ?? label) : displayValue)
             .accessibilityLabel(label).accessibilityValue(displayValue)
             .accessibilityIdentifier(identifier ?? label)

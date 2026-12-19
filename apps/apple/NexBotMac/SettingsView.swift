@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(UIState.self) private var ui
     @Environment(LocalDeviceController.self) private var device
+    @Environment(\.dismissWindow) private var dismissWindow
     @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.account
     @State private var confirmingLogout = false
 
@@ -19,6 +20,7 @@ struct SettingsView: View {
                         SettingsNavItem(item: item, selected: category == item) { category = item }
                     }
                 }
+                .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
                 .frame(width: 192)
                 ZStack(alignment: .topLeading) {
                     pane(.account) { scroll { AccountPane(active: category == .account) { confirmingLogout = true } } }
@@ -50,6 +52,12 @@ struct SettingsView: View {
         .background(Theme.background)
         .onChange(of: category, initial: true) { _, category in
             model.workspace?.setResourceVisible("settings", category == .connectors || category == .devices)
+        }
+        .onAppear {
+            if model.workspace == nil { dismissWindow(id: "settings") }
+        }
+        .onChange(of: model.workspace == nil) { _, loggedOut in
+            if loggedOut { dismissWindow(id: "settings") }
         }
         .onDisappear { model.workspace?.setResourceVisible("settings", false) }
         .logoutConfirmation(isPresented: $confirmingLogout) { AppUpdater.shared.stop(); await device.stop(revoke: true); await model.logout(); return model.workspace == nil }
@@ -112,8 +120,10 @@ private struct SettingsNavItem: View {
     let selected: Bool
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: item.icon).font(.system(size: 13.5, weight: selected ? .semibold : .regular)).frame(width: 18)
@@ -122,11 +132,17 @@ private struct SettingsNavItem: View {
             }
             .foregroundStyle(selected ? Theme.foreground : (hovering ? Theme.foreground : Theme.muted))
             .padding(.horizontal, 12).frame(height: 40)
-            .background(selected ? Theme.wash : (hovering ? Theme.hoverLens : .clear), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-            .contentShape(Rectangle())
+            .background {
+                if selected {
+                    shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+                }
+            }
+            .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: selected)
+            .contentShape(shape)
         }
         .buttonStyle(TonePressStyle(.row))
         .onHover { hovering = $0 }
+        .toneGlideItem(id: item, suppressed: selected)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -165,7 +181,7 @@ private struct AccountPane: View {
             MBCard(padding: 20) {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 14) {
-                        PersonAvatar(initial: model.workspace?.account?.initial ?? "N", size: 46, online: false)
+                        if let workspace = model.workspace { EditUserAvatarButton(workspace: workspace) }
                         VStack(alignment: .leading, spacing: 3) {
                             Text(model.workspace?.account?.displayName ?? "NexorAI 用户").font(Theme.font(15, weight: .semibold))
                             if let credential = model.credential {
@@ -206,7 +222,7 @@ private struct AccountPane: View {
             do {
                 try await model.deleteAccount()
                 AppUpdater.shared.stop()
-                await device.stop(revoke: true)
+                await device.stop(revoke: false)
             } catch { deleteError = message(of: error) }
             deleting = false
         }

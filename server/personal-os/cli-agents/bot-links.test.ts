@@ -139,7 +139,7 @@ async function fixture() {
         : message.op === "start" ? { ref: "claude:fresh-" + (++started), terminal: "term-1" }
           : message.op === "send" ? { turn: 1, started: true }
             : message.op === "git" ? device.git ?? { source: "none" }
-              : message.op === "interrupt" ? { outcome: "ok" } : {};
+              : message.op === "interrupt" || message.op === "answer" ? { outcome: "ok" } : {};
       device.send({ type: "cli.reply", opId: message.opId, ok: true, result });
     });
     const failed = new Promise<never>((_, reject) => ws.on("error", reject));
@@ -2206,5 +2206,100 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     expect(normalStore.get("SELECT attachment_id FROM todo_attachments WHERE todo_id='todo-normal'")?.attachment_id).toBe("att-normal");
     expect(normalStore.get("SELECT prompt_hash,delivery_task_id,delivery_attempts FROM bot_cli_dispatches WHERE id='normal-disp'"))
       .toEqual({ prompt_hash: "abc", delivery_task_id: "t1", delivery_attempts: 1 });
+  }, 60_000);
+
+  it("routes dispatched session permission approvals to the Bot first, allows routine approvals, and escalates high-risk requests to the user", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("审批主机", [wire("s1", "/w/app", "idle")]);
+    const a = f.bot("开发助手");
+    const b = f.bot("其他助手");
+    const k1 = d1.key("s1");
+
+    // 1. Bot dispatches work to s1.
+    f.fake.scripts.push(
+      f.tool("disp-1", { action: "cli.send", key: k1, text: "修一下 lint 问题", title: "修复 lint" }),
+      f.say("已派发给 NexAgent 处理"),
+    );
+    await f.chat(a, "去修一下 lint 问题", "req-approve-dispatch");
+    const dispatchId = String(f.result("disp-1").dispatchId);
+
+    // 2. Routine permission request -> held from user, wakes Bot -> Bot approves with always=true.
+    f.fake.scripts.push(
+      f.tool("approve-routine", { action: "cli.approve", key: k1, requestId: "perm-routine", verdict: "allow", always: true, dispatchId }),
+      f.say("已自动批准常规命令执行"),
+    );
+    d1.send({
+      type: "cli.request",
+      ref: "claude:s1",
+      id: "perm-routine",
+      kind: "permission",
+      tool: "Bash",
+      summary: "pnpm lint",
+      always: true,
+      expiresAt: Date.now() + 90_000,
+    });
+    await until(() => f.app.cliHub.requests(k1, { includeHidden: true }).length === 1, "routine request stored");
+    expect(f.app.cliHub.requests(k1)).toHaveLength(0);
+    await until(() => f.call("approve-routine")?.status === "succeeded", "bot approved routine request");
+    await f.idle(a);
+    expect(d1.ops("answer").at(-1)?.args).toMatchObject({ id: "perm-routine", decision: "allow", always: true });
+    expect(f.app.cliHub.requests(k1, { includeHidden: true })).toHaveLength(0);
+    expect(f.app.store.get("SELECT action FROM audit_records WHERE action='bot.approve' AND entity_id='perm-routine'")?.action).toBe("bot.approve");
+
+    // 3. High-risk permission request -> other Bot refused, owning Bot escalates -> exposed to user immediately.
+    f.fake.scripts.push(
+      f.tool("escalate-risky", { action: "cli.approve", key: k1, requestId: "perm-risky", verdict: "escalate", text: "将执行 git push --force 覆盖远端分支，需本人确认", dispatchId }),
+      f.say("检测到高危操作 git push --force，已转交你审批"),
+    );
+    d1.send({
+      type: "cli.request",
+      ref: "claude:s1",
+      id: "perm-risky",
+      kind: "permission",
+      tool: "Bash",
+      summary: "git push --force origin main",
+      expiresAt: Date.now() + 90_000,
+    });
+    await until(() => f.app.cliHub.requests(k1, { includeHidden: true }).some((r) => r.id === "perm-risky"), "risky request stored");
+    await expect(
+      f.links.approve({ bot_id: b }, { key: k1, requestId: "perm-risky", verdict: "allow" }),
+    ).rejects.toThrow("找不到属于当前助手的待审批请求");
+    await until(() => f.call("escalate-risky")?.status === "succeeded", "bot escalated risky request");
+    await f.idle(a);
+    expect(f.app.cliHub.requests(k1).map((r) => r.id)).toContain("perm-risky");
+    expect(f.app.store.get("SELECT source_key FROM agent_messages WHERE source_key=?", `cli-dispatch-escalated:${dispatchId}:perm-risky`)).toBeTruthy();
+    // Once escalated to user, Bot can no longer silently allow it.
+    await expect(
+      f.links.approve({ bot_id: a }, { key: k1, requestId: "perm-risky", verdict: "allow" }),
+    ).rejects.toThrow("该请求已交给用户本人处理");
+    d1.send({ type: "cli.request.resolved", id: "perm-risky", by: "terminal" });
+
+    // 4. User questions bypass Bot routing and appear directly to the user.
+    d1.send({
+      type: "cli.request",
+      ref: "claude:s1",
+      id: "question-user",
+      kind: "question",
+      tool: "AskUserQuestion",
+      summary: "选择哪个方案",
+      questions: [{ question: "方案？", options: [{ label: "A" }, { label: "B" }] }],
+      expiresAt: Date.now() + 90_000,
+    });
+    await until(() => f.app.cliHub.requests(k1).some((r) => r.id === "question-user"), "question visible directly");
+    d1.send({ type: "cli.request.resolved", id: "question-user", by: "terminal" });
+
+    // 5. If Bot ends its approval turn without calling cli.approve, request fails open immediately to user.
+    f.fake.scripts.push(f.say("我先观察一下"));
+    d1.send({
+      type: "cli.request",
+      ref: "claude:s1",
+      id: "perm-fallback",
+      kind: "permission",
+      tool: "Bash",
+      summary: "npm run deploy",
+      expiresAt: Date.now() + 90_000,
+    });
+    await until(() => f.app.cliHub.requests(k1).some((r) => r.id === "perm-fallback"), "fallback exposed to user");
+    await f.idle(a);
   }, 60_000);
 });

@@ -1,12 +1,18 @@
 package com.nexorai.nexbot.core
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Before
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -305,5 +311,35 @@ class CoreClientTest {
         server.enqueue(MockResponse().setBody(""))
         val frames = withTimeout(10_000) { client.events().toList() }
         assertTrue(frames.isEmpty())
+    }
+
+    @Test
+    fun `cancelling a blocked request invokes call cancel immediately`() = runBlocking {
+        val started = CountDownLatch(1)
+        val canceled = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockingHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                started.countDown()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!chain.call().isCanceled() && System.nanoTime() < deadline && release.count > 0) {
+                    Thread.sleep(10)
+                }
+                if (chain.call().isCanceled()) canceled.countDown()
+                throw IOException("canceled")
+            }
+            .build()
+        val blockingClient = CoreClient(server.url("/").toString().trimEnd('/'), blockingHttp)
+        val job = launch(Dispatchers.Default) {
+            runCatching { blockingClient.identity() }
+        }
+        try {
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            job.cancel()
+            assertTrue(canceled.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            job.join()
+        }
     }
 }

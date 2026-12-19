@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPersonalApp } from "../index.ts";
+import { ChatFiles } from "../chat-files.ts";
 import { CoreStore } from "../store.ts";
 import { evaluateTool, ownerMayCall, policyTools } from "../policy.ts";
 import { dangerousEffect } from "../risk.ts";
@@ -16,6 +17,7 @@ import { approvalRuleLabel, approvalRuleScope } from "../approval-rules.ts";
 import { toolCatalog } from "../tool-catalog.ts";
 import type { CliItem } from "../../../shared/cli-agents.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
+import { dispatchPromptHash } from "./bot-links.ts";
 import { cliToolExecutor, cliWorktreeRequestId, READ_TEXT_MAX, READ_TOTAL_MAX, readView } from "./tools.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
@@ -49,7 +51,14 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/home/me/proj", worktree: true, branch: "feat/demo", baseBranch: "release/1.0" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", title: "任务" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", attachmentIds: ["att-1", "/api/attachments/att-2?preview=1"] })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", attachmentIds: [] })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.review", { key: KEY, verdict: "rework", text: "再改一下", attachmentIds: ["att-1"] })).not.toThrow();
     expect(() => validateCliToolArgs("cli.interrupt", { key: KEY })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "allow" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "allow", always: true, dispatchId: "d1" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "deny", text: "不安全" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "escalate", text: "高危操作，请用户确认" })).not.toThrow();
   });
 
   it("refuses bad keys, engines, directories and text", () => {
@@ -57,6 +66,10 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.read", { key: KEY, before: 5 })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "   " })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "x".repeat(40_000) })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "hi", attachmentIds: "att-1" })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "hi", attachmentIds: ["a1", "a2", "a3", "a4", "a5", "a6"] })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "hi", attachmentIds: ["bad/id"] })).toThrow();
+    expect(() => validateCliToolArgs("cli.review", { key: KEY, verdict: "accepted", attachmentIds: ["att-1"] })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: "dev-1:other:s1", text: "hi" })).toThrow();
     expect(() => validateCliToolArgs("cli.interrupt", {})).toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "gemini", cwd: "/x" })).toThrow();
@@ -73,6 +86,12 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, branch: "foo.lock" })).toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, baseBranch: "bad branch" })).toThrow();
     expect(() => validateCliToolArgs("cli.list", { deviceId: "" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "", verdict: "allow" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "maybe" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "escalate" })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "escalate", text: "   " })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "deny", always: true })).toThrow();
+    expect(() => validateCliToolArgs("cli.approve", { key: KEY, requestId: "req-1", verdict: "allow", always: "yes" })).toThrow();
   });
 
   it("derives deterministic valid worktree requestIds for any tool call id", () => {
@@ -412,5 +431,200 @@ describe("the main chat", () => {
       ref: "claude:s1",
       text: "[来自 Bot「合成助手」，不是用户本人]\n恢复后的任务",
     });
+  }, 60_000);
+
+  it("bridges chat and todo image attachments into NexAgent dispatches, reworks, and enforces access/format rules", async () => {
+    const f = await ready();
+    const files = new ChatFiles(f.app.store);
+    const png1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
+    const png2 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+    const uploadBound = (botId: string, name: string, bytes: Buffer) => {
+      const file = files.upload({ botId, name, data: bytes.toString("base64") }, f.app.store.session);
+      const msgId = f.app.agents.publish(botId, "user", "message", `![${name}](/api/attachments/${file.id})`, `fixture-att:${file.id}`)!;
+      f.app.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", msgId, file.id);
+      return file;
+    };
+
+    const shot1 = uploadBound(f.bot, "shot1.png", png1);
+    const shot2 = uploadBound(f.bot, "shot2.png", png2);
+    const doc = uploadBound(f.bot, "notes.txt", Buffer.from("plain text note"));
+    const otherBot = f.app.store.createBot("其他助手");
+    const foreignShot = uploadBound(otherBot, "secret.png", png1);
+
+    // 1. Explicit attachmentIds on titled cli.send + stable prompt_hash with localized media hints
+    f.fake.scripts.push(
+      f.tool("send-img", { action: "cli.send", key: f.key, title: "按截图修复按钮", text: "请对照截图调整按钮间距", attachmentIds: [shot1.id] }),
+      f.say("已派发带截图任务"),
+    );
+    const job1 = f.app.jobs.start({ botId: f.bot, title: "派发截图修复", prompt: "把截图发给 NexAgent 修复", sourceKey: "cli-job-img-1" });
+    await until(() => f.call("send-img")?.status === "succeeded", "send-img succeeded");
+    await until(() => f.app.store.get("SELECT id FROM agent_job_reports WHERE job_id=?", job1.jobId), "job1 report");
+
+    const sendResult = f.result("send-img");
+    expect(sendResult).toMatchObject({ sent: true, key: f.key, attachedImages: 1, dispatchId: expect.any(String) });
+    const sentOp1 = f.ops().filter((op) => op.op === "send").at(-1)!;
+    const sentText1 = String(sentOp1.args.text);
+    expect(sentText1).toContain("[来自 Bot「合成助手」，不是用户本人]\n请对照截图调整按钮间距");
+    const signedMatch1 = /!\[shot1\.png\]\((https?:\/\/[^)]+\/api\/cli-agents\/images\/([0-9a-f-]+)\?ticket=[^)]+)\)/.exec(sentText1);
+    expect(signedMatch1).not.toBeNull();
+    expect(signedMatch1![1]).toContain(f.app.origin + "/api/cli-agents/images/");
+    const downloaded1 = await fetch(signedMatch1![1]);
+    expect(downloaded1.status).toBe(200);
+    expect(Buffer.from(await downloaded1.arrayBuffer())).toEqual(png1);
+
+    // Audit record keeps imageCount without leaking signed tickets or prompt body.
+    const audit1 = f.app.store.all("SELECT details_json FROM audit_records WHERE action='cli.send'").at(-1)!;
+    expect(String(audit1.details_json)).toContain('"imageCount":1');
+    expect(String(audit1.details_json)).not.toContain("ticket=");
+
+    // Dispatch prompt_hash matches transcript user text whether ticketed, stripped, or localized with 本地图片 hint.
+    const dispatchRow = f.app.store.get("SELECT prompt_hash FROM bot_cli_dispatches WHERE id=?", sendResult.dispatchId)!;
+    const localizedTranscript = `[来自 Bot「合成助手」，不是用户本人]\n请对照截图调整按钮间距\n\n![shot1.png](/api/cli-agents/images/${signedMatch1![2]})\n本地图片：/tmp/nexbot-attachments/claude-s1/${signedMatch1![2]}.png`;
+    expect(dispatchPromptHash(localizedTranscript)).toBe(dispatchRow.prompt_hash);
+    expect(dispatchPromptHash(sentText1)).toBe(dispatchRow.prompt_hash);
+
+    // 2. Rework via cli.review carries explicit attachmentIds as well
+    f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing' WHERE id=?", sendResult.dispatchId);
+    const reviewExec = f.app.runtime.cliExecutor!;
+    const reviewRes = await reviewExec(
+      { id: "call-review-rework-img", bot_id: f.bot, tool_name: "cli.review", task_id: null, conversation_id: null },
+      { key: f.key, dispatchId: sendResult.dispatchId, verdict: "rework", text: "看第二张截图，底部还有多余边框", attachmentIds: [shot2.id] },
+    ) as Record<string, unknown>;
+    expect(reviewRes).toMatchObject({ reviewed: true, status: "running", attachedImages: 1 });
+    const reworkText = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
+    const signedMatch2 = /!\[shot2\.png\]\((https?:\/\/[^)]+\?ticket=[^)]+)\)/.exec(reworkText);
+    expect(signedMatch2).not.toBeNull();
+    expect(Buffer.from(await (await fetch(signedMatch2![1])).arrayBuffer())).toEqual(png2);
+
+    // Cancel active dispatch before testing next cases.
+    f.app.botLinks.cancelDispatch({ id: sendResult.dispatchId });
+
+    // 3. Inline /api/attachments/<id> link is upgraded in-place and deduplicated with attachmentIds
+    const inlineRes = await reviewExec(
+      { id: "call-inline-img", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: null },
+      { key: f.key, text: `参考原图：![ui.png](/api/attachments/${shot1.id})`, attachmentIds: [`/api/attachments/${shot1.id}`] },
+    ) as Record<string, unknown>;
+    expect(inlineRes).toMatchObject({ sent: true, key: f.key, attachedImages: 1 });
+    const inlineText = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
+    expect(inlineText.match(/\/api\/cli-agents\/images\//g)).toHaveLength(1);
+    expect(inlineText).not.toContain("/api/attachments/");
+
+    // 4. Rejects unauthorized foreign attachment and unsupported text file before sending anything
+    const sendCountBeforeErrors = f.ops().filter((op) => op.op === "send").length;
+    await expect(reviewExec(
+      { id: "call-foreign-att", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: null },
+      { key: f.key, text: "看图", attachmentIds: [foreignShot.id] },
+    )).rejects.toThrow("附件不存在或不可访问");
+    await expect(reviewExec(
+      { id: "call-non-media-att", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: null },
+      { key: f.key, text: "看文档", attachmentIds: [doc.id] },
+    )).rejects.toThrow("不是 NexAgent 支持的图片或视频格式");
+    expect(f.ops().filter((op) => op.op === "send")).toHaveLength(sendCountBeforeErrors);
+
+    // 5. Todo with PNG + TXT started as background job automatically inherits PNG screenshot on titled cli.send,
+    //    skips non-media TXT, and respects explicit attachmentIds: [] opt-out.
+    const todo = f.app.todos.save({
+      id: "todo-img-1",
+      version: 0,
+      title: "修复待办里的截图问题",
+      description: "详见附件截图",
+      owner: f.bot,
+      date: null,
+      priority: "高",
+      steps: [],
+      attachmentIds: [shot1.id, doc.id],
+    });
+    f.fake.scripts.push(
+      f.tool("todo-dispatch", { action: "cli.send", key: f.key, title: "修复待办UI", text: "按待办要求修复" }),
+      f.say("已按待办派发"),
+    );
+    f.app.todos.action({ id: todo.id, version: todo.version, action: "start", clientId: "todo-start-img-1" }, f.app.store.session);
+    await until(() => f.call("todo-dispatch")?.status === "succeeded", "todo-dispatch succeeded");
+    expect(f.result("todo-dispatch")).toMatchObject({ sent: true, key: f.key, attachedImages: 1 });
+    const todoSentText = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
+    expect(todoSentText).toContain("![shot1.png](");
+    expect(todoSentText).not.toContain("notes.txt");
+
+    // Verify todo start prompt itself instructs passing attachmentIds to cli.send.
+    const todoJob = f.app.store.get("SELECT conversation_id FROM agent_jobs WHERE todo_id=?", todo.id)!;
+    const todoPrompt = String(f.app.store.get("SELECT content FROM transcript WHERE conversation_id=? AND role='user' ORDER BY created_at ASC, rowid ASC LIMIT 1", todoJob.conversation_id)?.content ?? "");
+    expect(todoPrompt).toContain("cli.send");
+    expect(todoPrompt).toContain(shot1.id);
+
+    // Explicit attachmentIds: [] inside the same todo job opts out of auto-inheritance.
+    f.app.botLinks.cancelDispatch({ key: f.key });
+    const optOutRes = await reviewExec(
+      { id: "call-todo-opt-out", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: String(todoJob.conversation_id) },
+      { key: f.key, title: "纯文字派发", text: "这次不需要图片", attachmentIds: [] },
+    ) as Record<string, unknown>;
+    expect(optOutRes.attachedImages).toBeUndefined();
+    expect(String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text)).not.toContain("/api/cli-agents/images/");
+
+    // 6. Native channel context (e.g. Feishu group chat_id, sender, approximate time range, message_id)
+    //    flows from originating Feishu message -> todo -> todo job -> titled cli.send without duplicating if already in text.
+    f.app.botLinks.cancelDispatch({ key: f.key });
+    const feishuConv = f.app.store.createConversation(f.bot, "飞书反馈群");
+    const feishuTaskId = f.app.store.accept(feishuConv, "这个弹窗样式歪了", "feishu-origin-1");
+    const feishuTs = Date.UTC(2026, 11, 19, 6, 30, 0); // 2026-12-19 14:30 CST
+    f.app.store.run(
+      "INSERT INTO personal_feishu_messages(message_id,app_id,chat_id,chat_type,sender_open_id,task_id,conversation_id,state,created_at) VALUES(?,?,?,?,?,?,?,'routed',?)",
+      "om_fb_ui_1", "cli_app_1", "oc_feedback_group", "group", "ou_zhangsan", feishuTaskId, feishuConv, feishuTs,
+    );
+    f.app.store.run(
+      "INSERT OR REPLACE INTO feishu_group_settings(app_id,chat_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_app_1", "oc_feedback_group", "产品反馈群", feishuTs,
+    );
+    f.app.store.run(
+      "INSERT OR REPLACE INTO feishu_users(app_id,open_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_app_1", "ou_zhangsan", "张三", feishuTs,
+    );
+    const feishuMsgId = f.app.agents.publish(
+      f.bot, "user", "message", `![shot1.png](/api/attachments/${shot1.id})`, "feishu-origin-msg-1", feishuTaskId, null, feishuTs, feishuConv,
+    )!;
+    f.app.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", feishuMsgId, shot1.id);
+
+    const withChannelRes = await reviewExec(
+      { id: "call-todo-channel-hint", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: String(todoJob.conversation_id) },
+      { key: f.key, title: "带来源通道派发", text: "按待办修复弹窗样式", attachmentIds: [] },
+    ) as Record<string, unknown>;
+    const sentWithChannel = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
+    expect(sentWithChannel).toContain("来源通道：飞书群「产品反馈群」");
+    expect(sentWithChannel).toContain("chat_id: oc_feedback_group");
+    expect(sentWithChannel).toContain("发送人: 张三 (ou_zhangsan)");
+    expect(sentWithChannel).toContain("时间约 2026-12-19 14:15–14:45 CST");
+    expect(sentWithChannel).toContain("message_id: om_fb_ui_1");
+    const channelDispatch = f.app.store.get("SELECT prompt_hash FROM bot_cli_dispatches WHERE id=?", String(withChannelRes.dispatchId))!;
+    expect(dispatchPromptHash(sentWithChannel)).toBe(channelDispatch.prompt_hash);
+
+    // If the prompt already mentions the chat_id, do not duplicate the channel hint.
+    f.app.botLinks.cancelDispatch({ key: f.key });
+    await reviewExec(
+      { id: "call-todo-channel-dedup", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: String(todoJob.conversation_id) },
+      { key: f.key, title: "已有群ID不重复", text: "参考飞书群 oc_feedback_group 中的反馈修复", attachmentIds: [] },
+    );
+    const sentDedup = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
+    expect(sentDedup).not.toContain("来源通道：");
+  }, 60_000);
+
+  it("defaults Bot cli.start (direct and worktree, including agy) to full permissions when supported", async () => {
+    const f = await ready([], {}, { engines: ["claude", "codex", "agy"], features: ["permissions", "gitBranch"] });
+    const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks);
+
+    const startedAgy = await exec(
+      { id: "call-full-agy", bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: f.deviceId, engine: "agy", cwd: "/work/repo" },
+    );
+    expect(startedAgy).toMatchObject({ started: true, engine: "agy" });
+
+    const startedWt = await exec(
+      { id: "call-full-wt", bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true, branch: "bot/full-test" },
+    );
+    expect(startedWt).toMatchObject({ started: true, engine: "claude", branch: "bot/full-test" });
+
+    const startOps = f.ops().filter((op) => op.op === "start");
+    expect(startOps).toHaveLength(2);
+    expect(startOps[0]?.args).toMatchObject({ engine: "agy", cwd: "/work/repo", permissions: "full" });
+    expect(startOps[1]?.args).toMatchObject({ engine: "claude", cwd: "/work/repo", permissions: "full" });
   }, 60_000);
 });

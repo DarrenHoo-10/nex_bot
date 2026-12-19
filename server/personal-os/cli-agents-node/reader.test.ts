@@ -399,6 +399,64 @@ describe("device-local conversation index", () => {
     expect((await index.read(detail)).items.at(-1)?.id).toBe("s3199:0");
     index.close();
   });
+
+  it("does not re-expand a settled turn's streaming/thinking output when state flips active before the next prompt arrives", async () => {
+    const raw: CliItem[] = [
+      { kind: "user", id: "u1", ts: 1, seq: 1, text: "first question" },
+      { kind: "thinking", id: "th1", ts: 2, seq: 2, text: "internal reasoning step" },
+      { kind: "assistant", id: "a1", ts: 3, seq: 3, text: "Checking files first..." },
+      { kind: "tool", id: "t1", ts: 4, seq: 4, name: "Read", input: "a.ts", status: "ok", output: "ok" },
+      { kind: "assistant", id: "a2", ts: 5, seq: 5, text: "Final answer for turn 1." },
+    ];
+    const index = new ConversationIndex({ page: async () => ({ items: [...raw], more: false }) }, true);
+    await index.load();
+    // While turn 1 runs, thinking and intermediate assistant prose are visible.
+    expect(index.snapshot().items.map(item => item.id)).toEqual(["u1", "th1", "a1", "a2"]);
+    // When turn 1 ends, thinking and intermediate prose collapse into details.
+    const ended = index.state(false);
+    expect(ended.removeIds).toEqual(["th1", "a1"]);
+    expect(index.snapshot().items.map(item => item.id)).toEqual(["u1", "a2"]);
+    expect(index.snapshot().items[0].turnInfo?.state).toBe("ended");
+
+    // Sending a follow-up flips session state to running before the new user prompt hits the transcript:
+    // turn 1 must stay settled without flashing its collapsed thinking/streaming blocks back in.
+    expect(index.state(true)).toEqual({ items: [] });
+    expect(index.snapshot().items.map(item => item.id)).toEqual(["u1", "a2"]);
+
+    // A slash-command bookkeeping record before the next prompt also must not re-open turn 1.
+    const cmd: CliItem = { kind: "user", id: "cmd1", ts: 6, seq: 6, text: "<command-name>/model</command-name>" };
+    raw.push(cmd);
+    expect(await index.refresh({ items: [...raw], more: false })).toEqual({ items: [] });
+    expect(index.snapshot().items.map(item => item.id)).toEqual(["u1", "a2"]);
+
+    // Once the follow-up prompt lands, only the new turn is emitted as running; turn 1 stays ended.
+    const u2: CliItem = { kind: "user", id: "u2", ts: 7, seq: 7, text: "follow-up question" };
+    raw.push(u2);
+    const nextTurn = await index.refresh({ items: [...raw], more: false });
+    expect(nextTurn.removeIds).toBeUndefined();
+    expect(nextTurn.items).toMatchObject([{ id: "u2", turnId: "u2", turnInfo: { state: "running" } }]);
+    expect(index.snapshot().items.map(item => item.id)).toEqual(["u1", "a2", "u2"]);
+
+    // Reverse order: if a new prompt lands while still inactive, flipping active marks that prompt-only turn running.
+    expect(index.state(false).items[0]).toMatchObject({ id: "u2", turnInfo: { state: "ended" } });
+    const u3: CliItem = { kind: "user", id: "u3", ts: 8, seq: 8, text: "third question" };
+    raw.push(u3);
+    await index.refresh({ items: [...raw], more: false });
+    const activated = index.state(true);
+    expect(activated.items).toMatchObject([{ id: "u3", turnId: "u3", turnInfo: { state: "running" } }]);
+
+    // False-idle recovery: if a settled turn genuinely receives new agent work after turning active, it resumes streaming.
+    const a3: CliItem = { kind: "assistant", id: "a3", ts: 9, seq: 9, text: "partial reply" };
+    raw.push(a3);
+    await index.refresh({ items: [...raw], more: false });
+    index.state(false);
+    expect(index.state(true)).toEqual({ items: [] });
+    const t3: CliItem = { kind: "tool", id: "t3", ts: 10, seq: 10, name: "Read", input: "b.ts", status: "running" };
+    raw.push(t3);
+    const resumed = await index.refresh({ items: [...raw], more: false });
+    expect(resumed.items.some(item => item.id === "u3" && item.turnInfo?.state === "running")).toBe(true);
+    index.close();
+  });
 });
 
 describe("TranscriptReader Codex", () => {

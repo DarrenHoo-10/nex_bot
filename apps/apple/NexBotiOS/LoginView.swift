@@ -24,12 +24,14 @@ struct LoginView: View {
         return trimmed.isEmpty ? CoreOrigin.defaultString : trimmed
     }
 
+    private var privacyURL: URL { CoreOrigin.privacyPolicyURL(for: originLabel) }
+
     private var currentMode: LoginMode { LoginMode.current(mode, model.loginMethods) }
 
     var body: some View {
         ZStack {
             Theme.canvas.ignoresSafeArea()
-            if model.phase == .resuming { resuming } else { form }
+            form
         }
         .foregroundStyle(Theme.foreground)
         .task(id: model.origin) {
@@ -63,17 +65,6 @@ struct LoginView: View {
         }
     }
 
-    private var resuming: some View {
-        VStack(spacing: 20) {
-            BrandMark(size: 44)
-            ProgressView().controlSize(.large)
-            Text("正在恢复登录…").font(.headline)
-            Button("改用其他账号登录") { Task { await model.switchAccount() } }
-                .buttonStyle(PillButtonStyle())
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
     private var form: some View {
         ScrollView {
             VStack(spacing: 14) {
@@ -91,21 +82,30 @@ struct LoginView: View {
                 .cardStyle(radius: IOSToneRadius.xl)
                 .frame(maxWidth: 420)
 
-                Button {
-                    originDraft = originLabel
-                    editingOrigin = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("服务器：\(originLabel)")
-                        Image(systemName: "pencil").font(.caption2)
+                HStack(spacing: 10) {
+                    Button {
+                        originDraft = originLabel
+                        editingOrigin = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("服务器：\(originLabel)")
+                            Image(systemName: "pencil").font(.caption2)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .contentShape(Rectangle())
                     }
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .disabled(model.accountChoice != nil || model.isLoggingIn || model.isSendingCode)
+
+                    Text("·").font(.caption).foregroundStyle(Theme.muted)
+
+                    Link("隐私政策", destination: privacyURL)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 4).padding(.vertical, 6)
                 }
-                .buttonStyle(.plain)
-                .disabled(model.accountChoice != nil || model.isLoggingIn || model.isSendingCode)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 20).padding(.vertical, 40)

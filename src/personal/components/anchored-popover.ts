@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
+import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 
 const activePopover = new WeakMap<Document, () => void>();
 
@@ -43,7 +44,7 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       el.style.width = ""; el.style.maxHeight = ""; el.style.left = ""; el.style.top = "";
     };
     el.showPopover();
-    if (focusPanel) el.focus({ preventScroll: true });
+    if (focusPanel && !shouldPreserveKeyboard(doc)) el.focus({ preventScroll: true });
     let observer: ResizeObserver | null = null;
     let onResize: (() => void) | null = null;
     if (layout === "sheet") {

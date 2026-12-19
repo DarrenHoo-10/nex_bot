@@ -33,6 +33,7 @@ struct ComposerMenu: View {
     let width: CGFloat
     let close: () -> Void
     @State private var highlighted: String?
+    @State private var glide = ToneHoverGlideState()
     @FocusState private var focused: Bool
 
     private var rows: [ComposerMenuRow] { entries.compactMap { if case .row(let r) = $0 { r } else { nil } }.filter(\.enabled) }
@@ -49,13 +50,14 @@ struct ComposerMenu: View {
                 }
             }
         }
+        .toneGlideContainer(fill: Theme.wash, cornerRadius: ToneRadius.md, clearsOnExit: false, state: glide)
         .padding(8).frame(width: width)
         .focusable().focusEffectDisabled().focused($focused)
         .onAppear { highlighted = initialID ?? rows.first?.id; focused = true }
         .onKeyPress(.downArrow) { move(1); return .handled }
         .onKeyPress(.upArrow) { move(-1); return .handled }
-        .onKeyPress(.home) { highlighted = rows.first?.id; return .handled }
-        .onKeyPress(.end) { highlighted = rows.last?.id; return .handled }
+        .onKeyPress(.home) { glide.suppressHoverUntilPointerMoves(); highlighted = rows.first?.id; return .handled }
+        .onKeyPress(.end) { glide.suppressHoverUntilPointerMoves(); highlighted = rows.last?.id; return .handled }
         .onKeyPress(.escape) { close(); return .handled }
         .onKeyPress(.return) { activate(); return .handled }
         .onKeyPress(.space) { activate(); return .handled }
@@ -73,12 +75,13 @@ struct ComposerMenu: View {
                 if row.checked { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.foreground) }
             }
             .padding(.horizontal, 12).frame(height: 38).frame(maxWidth: .infinity, alignment: .leading)
-            .background(highlighted == row.id ? Theme.secondary : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .opacity(row.enabled ? 1 : 0.4)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(!row.enabled)
-        .onHover { if $0, row.enabled { highlighted = row.id } }
+        .buttonStyle(TonePressStyle(.row)).disabled(!row.enabled)
+        .toneGlideItem(id: row.id, isActive: highlighted == row.id, suppressed: !row.enabled) { inside in
+            if inside && row.enabled && highlighted != row.id { highlighted = row.id }
+        }
         .accessibilityLabel(row.title + (row.value.isEmpty ? "" : "，\(row.value)"))
         .accessibilityAddTraits(row.checked ? .isSelected : [])
     }
@@ -86,6 +89,7 @@ struct ComposerMenu: View {
     private func move(_ delta: Int) {
         let list = rows
         guard !list.isEmpty else { return }
+        glide.suppressHoverUntilPointerMoves()
         let current = list.firstIndex { $0.id == highlighted } ?? (delta > 0 ? -1 : 0)
         highlighted = list[(current + delta + list.count) % list.count].id
     }

@@ -189,11 +189,12 @@ private struct AccountLinkSheet: View {
     private func start() {
         guard !busy, !password.isEmpty else { return }
         let secret = password, target = number
-        password = ""; busy = true; errorText = nil
+        busy = true; errorText = nil
         Task {
             defer { busy = false }
             do {
                 let link = try await workspace.client.startAccountLink(provider, password: secret, phone: target)
+                password = ""
                 step = provider == .phone ? .sms(link) : .browser(link)
             } catch { report(error) }
         }
@@ -222,7 +223,10 @@ private struct AccountLinkSheet: View {
                     if Task.isCancelled { return }
                     let failure = CoreError.wrap(error)
                     if failure.kind != .network && (failure.status ?? 0) < 500 {
-                        if failure.status == 400 { restart("授权未完成，请重试") }
+                        if failure.status == 400 {
+                            let raw = failure.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                            restart((!raw.isEmpty && raw != CoreError.statusText(400)) ? raw : "授权未完成，请重试")
+                        }
                         else { restart(); report(failure) }
                         return
                     }
@@ -251,12 +255,18 @@ private struct AccountLinkSheet: View {
 
     private func report(_ error: Error) {
         let failure = CoreError.wrap(error)
+        let raw = failure.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasServerMessage = !raw.isEmpty && (failure.status.map { raw != CoreError.statusText($0) } ?? true)
         switch failure.status {
-        case 409: restart("\(provider.title)已绑定其他账号，两个账号的数据不会合并。")
-        case 410: restart("验证已过期，请重试")
+        case 409: restart(hasServerMessage ? raw : "\(provider.title)已绑定其他账号，两个账号的数据不会合并。")
+        case 410: restart(hasServerMessage ? raw : "验证已过期，请重试")
         case 400:
-            if case .sms = step { errorText = "验证码不正确，请重新输入" }
-            else if case .verify = step { errorText = "当前账号密码不正确，请重新输入" }
+            if case .sms = step { errorText = hasServerMessage ? raw : "验证码不正确，请重新输入" }
+            else if case .verify = step {
+                let shown = hasServerMessage ? raw : "当前账号密码不正确，请重新输入"
+                errorText = shown
+                if failure.code == "wrong_password" || shown.contains("密码") { password = "" }
+            }
             else { restart(failure.message) }
         default: errorText = failure.message
         }

@@ -150,6 +150,8 @@
 .na-snippet{margin:-2px 6px 3px 40px;font-size:11.5px;line-height:16px;color:var(--na-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-nav-sticky{display:contents}
 .na-flat{padding:0 2px}
+.na-stage .cli-app .na-flat[data-flat-only="1"] .cli-row{padding-left:6px}
+.na-stage .cli-app .na-flat[data-flat-only="1"] .na-snippet{margin-left:29px}
 .na-branch{margin-left:8px;border-left:1px solid var(--na-line);padding-left:4px}
 .na-node>.na-branch{margin-left:8px;padding-left:3px}
 .na-stage .cli-app .cli-row{border-radius:6px;min-height:32px;gap:1px;margin:1px 0}
@@ -159,8 +161,8 @@
 .na-stage .cli-app .na-editing-name input{flex:1;min-width:0;width:0;border:1px solid var(--na-accent);border-radius:5px;padding:2px 4px;font:inherit;color:var(--na-ink);background:var(--na-paper);outline:none}
 /* the app-wide `button` rule centres its content: rows start at the left edge whatever the title length */
 .na-stage .cli-app .cli-row .cli-row-main{flex:1;display:flex;align-items:center;justify-content:flex-start;gap:6px;padding:4px 0;min-width:0;text-align:left;container:session-row / inline-size}
-/* The components layer resets the title minimum and context cap after this legacy sheet. */
-.na-stage .cli-app .cli-row-title{font-size:13px;flex:1 1 4em;min-width:4em!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* The components/plush layers reset the title minimum and context cap after this legacy sheet. */
+.na-stage .cli-app .cli-row-title{font-size:13px;flex:1 1 4em;min-width:4em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-twist,.na-more{width:16px;min-width:16px;height:24px;display:inline-grid;place-items:center;padding:0!important;border:0;background:transparent;color:var(--na-muted)}
 .na-stage .cli-app .na-more{width:22px;min-width:22px;height:26px}.na-more{opacity:0}.cli-row:hover .na-more,.cli-row:focus-within .na-more,.cli-row.is-selected .na-more{opacity:1}
 .na-harness-samples{margin:10px 4px 0;padding-top:8px;border-top:1px solid var(--na-line)}
@@ -206,11 +208,6 @@
 .na-compose-pop{position:absolute;left:8px;bottom:calc(100% + 4px);z-index:15;min-width:180px;max-width:90%;max-height:240px;overflow:auto}
 .na-compose-pop label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;padding:4px}
 .na-skill-chip,.na-pin{font-size:11px!important;background:var(--na-soft);color:var(--na-ink);border:1px solid var(--na-line);border-radius:5px;padding:3px 6px}
-.na-takeover-bar{box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;min-height:34px;margin:0 0 6px;padding:4px 6px 4px 10px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-inset);color:var(--na-muted);font-size:12.5px}
-.na-takeover-bar>svg{flex:none;color:var(--na-accent)}
-.na-takeover-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--na-ink)}
-.na-stage .cli-app .na-takeover-bar .na-takeover-action{display:inline-flex;flex:none;align-items:center;height:26px;min-height:26px;padding:0 10px;border:0;border-radius:7px;background:var(--na-accent);color:#fff;font-size:12px;font-weight:500;white-space:nowrap;cursor:pointer}
-.na-stage .cli-app .na-takeover-bar .na-takeover-action:disabled{opacity:.55;cursor:default}
 .na-archive-toggle{display:flex;align-items:center;gap:8px;justify-self:start;color:var(--na-muted);font-size:12px;margin:15px 6px 0}
 .na-stage .cli-app .cli-body[data-side="open"]{grid-template-columns:minmax(0,1fr) minmax(285px,30%)}
 .na-side{border-left:1px solid var(--na-line);background:var(--na-inset);display:flex;min-height:0;min-width:0;flex-direction:column}
@@ -274,7 +271,11 @@
   box-shadow:0 3px 16px #17271b08,0 1px 3px #17271b05;
 }
 .na-stage .cli-app form.na-message-box:focus-within{border-color:var(--na-line);box-shadow:0 3px 16px #17271b08,0 1px 3px #17271b05}
+.na-stage .cli-app .na-message-box .na-input-wrap{flex:1 0 100%;width:100%;min-width:0}
 .na-stage .cli-app .na-message-box textarea{box-sizing:border-box;min-height:60px;line-height:1.55;padding:2px 4px 7px;font-size:15px}
+.na-stage .cli-app .na-message-box .na-suggestion-layer{padding:2px 4px 7px;font-size:15px;line-height:1.55;color:var(--na-muted)}
+.na-stage .cli-app .na-message-box .na-suggestion-tab{border-color:var(--na-line);background:var(--na-inset);color:var(--na-muted)}
+.na-stage .cli-app .na-message-box .na-suggestion-tab:hover{background:var(--na-hover);color:var(--na-ink)}
 .na-stage .cli-app form.na-message-box textarea:focus,.na-stage .cli-app form.na-message-box textarea:focus-visible{outline:none;box-shadow:none;border:0}
 .na-message-box textarea::placeholder{color:var(--na-muted)}
 .na-stage .cli-app .na-message-box .cli-composer-actions{gap:4px;min-height:32px}
@@ -397,26 +398,13 @@
 @keyframes na-agy-halo{0%,100%{transform:scale(.76);opacity:.26}55%{transform:scale(1.22);opacity:.86}}
 @keyframes na-agy-step{0%{transform:rotate(0deg) scale(.95);opacity:.9}15%{transform:rotate(90deg) scale(1.06);opacity:1}25%{transform:rotate(90deg) scale(.95);opacity:.9}40%{transform:rotate(180deg) scale(1.06);opacity:1}50%{transform:rotate(180deg) scale(.95);opacity:.9}65%{transform:rotate(270deg) scale(1.06);opacity:1}75%{transform:rotate(270deg) scale(.95);opacity:.9}90%{transform:rotate(360deg) scale(1.06);opacity:1}100%{transform:rotate(360deg) scale(.95);opacity:.9}}
 
-/* NexAgent default / ZCode companion with attentive blink & thinking glance (Option A) */
-.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]{position:relative;display:block;width:23px;height:23px}
-.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
-.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo{inset:-4px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(14,122,95,.20) 0%,transparent 72%);animation:na-companion-halo 2.6s ease-in-out infinite;animation-delay:0s}
-:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo,
-.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo{background:radial-gradient(circle,rgba(74,222,128,.22) 0%,transparent 72%)}
-.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(56,186,114,.14) 0%,transparent 65%);animation:na-companion-halo 2.6s ease-in-out infinite;animation-delay:.22s}
-.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-mark{animation:na-companion-body 2.6s ease-in-out infinite;animation-delay:0s}
-.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-mark>svg{display:block;width:100%;height:100%}
-.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"] .na-companion-eyes{transform-box:fill-box;transform-origin:center;animation:na-companion-eyes 3.2s ease-in-out infinite;will-change:transform}
-@keyframes na-companion-halo{0%,100%{transform:scale(.78);opacity:.24}50%{transform:scale(1.22);opacity:.82}}
-@keyframes na-companion-body{0%,100%{transform:translate3d(0,.8px,0) scale(.96)}50%{transform:translate3d(0,-1.6px,0) scale(1.03)}}
-@keyframes na-companion-eyes{0%,28%{transform:translateX(0) scaleY(1)}33%{transform:translateX(0) scaleY(.12)}38%,55%{transform:translateX(0) scaleY(1)}68%{transform:translateX(18px) scaleY(1)}82%{transform:translateX(-14px) scaleY(1)}94%,100%{transform:translateX(0) scaleY(1)}}
 
 /* Live running command text beside harness thinking indicator (Style 1: soft luminance shimmer + two-phase non-overlapping swap) */
 .na-stage .cli-app .na-working-cmd-viewport{position:relative;flex:0 1 auto;min-width:0;max-width:min(460px,calc(100vw - 110px));padding-right:18px;box-sizing:border-box;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,#000 0%,#000 calc(100% - 20px),transparent 100%);mask-image:linear-gradient(90deg,#000 0%,#000 calc(100% - 20px),transparent 100%)}
 .na-stage .cli-app .na-working-cmd{display:block;white-space:nowrap;overflow:hidden;font-size:13px;font-weight:450;line-height:1.45;letter-spacing:.005em;color:transparent;background:linear-gradient(105deg,color-mix(in srgb,var(--na-muted) 88%,transparent) 0%,color-mix(in srgb,var(--na-muted) 88%,transparent) 38%,var(--na-ink) 50%,color-mix(in srgb,var(--na-muted) 88%,transparent) 62%,color-mix(in srgb,var(--na-muted) 88%,transparent) 100%);background-size:260% 100%;background-position:130% 0;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:na-cmd-shimmer 2.4s linear infinite,na-cmd-enter 180ms cubic-bezier(.22,1,.36,1) both;will-change:opacity,transform,background-position}
 @keyframes na-cmd-shimmer{0%{background-position:130% 0}100%{background-position:-130% 0}}
 @keyframes na-cmd-enter{from{opacity:0;transform:translate3d(0,5px,0)}to{opacity:1;transform:translate3d(0,0,0)}}
-@media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"] .na-companion-eyes{animation:none!important;transform:none!important;opacity:.88}.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo,.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo-inner{opacity:.35}.na-stage .cli-app .na-working-cmd{animation:none!important;background:none!important;-webkit-background-clip:initial!important;background-clip:initial!important;-webkit-text-fill-color:initial!important;color:var(--na-muted)!important;transition:none!important;transform:none!important;opacity:1!important}}
+@media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span{animation:none!important;transform:none!important;opacity:.88}.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo,.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner{opacity:.35}.na-stage .cli-app .na-working-cmd{animation:none!important;background:none!important;-webkit-background-clip:initial!important;background-clip:initial!important;-webkit-text-fill-color:initial!important;color:var(--na-muted)!important;transition:none!important;transform:none!important;opacity:1!important}}
 
 /* Status filters share the search area; there is only one copy of each row. */
 .na-attention-filters{display:flex;gap:4px;flex-wrap:wrap;margin:0 2px 8px}
@@ -448,7 +436,7 @@
 
 /* the dot on the CLI mark carries the state */
 .na-engine{position:relative}
-.na-engine[data-tone="running"]::after,.na-engine[data-tone="waiting"]::after{content:"";position:absolute;right:-3px;bottom:-2px;width:8px;height:8px;border-radius:50%;background:#2f9e5f;box-shadow:0 0 0 2px var(--na-nav)}
+.na-engine[data-tone="running"]::after,.na-engine[data-tone="waiting"]::after{content:"";position:absolute;right:-3px;bottom:-2px;width:8px;height:8px;border-radius:50%;background:var(--success,#16a34a);box-shadow:0 0 0 2px var(--na-nav)}
 .na-engine[data-tone="waiting"]::after{background:#d68a12}
 @media(prefers-reduced-motion:no-preference){.na-engine[data-tone="running"]::after{animation:na-breathe 1.8s ease-in-out infinite;will-change:transform,opacity}}
 @keyframes na-breathe{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.18);opacity:.68}}
@@ -463,7 +451,7 @@
 .na-folder>svg{flex:none}
 .na-project>.na-branch{margin-left:10px;padding-left:4px;border-left:1px solid var(--na-line)}
 
-.na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2f9e5f}.na-dot[data-tone="waiting"]{background:#d68a12}
+.na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--success,#16a34a)}.na-dot[data-tone="waiting"]{background:#d68a12}
 .na-dot[data-tone="done"]{flex:none;background:#2f6fdb}
 .cli-app[data-dark="1"] .na-dot[data-tone="done"]{background:#6b9cff}
 .cli-app .cli-chip[data-tone="muted"]{color:var(--na-muted);background:var(--na-inset)}
@@ -499,3 +487,27 @@
 .na-context-detail[data-level="high"] .na-context-bar span{background:#d68a12}
 .na-context-detail[data-level="full"] .na-context-bar span{background:#c2410c}
 .na-context-detail small{color:var(--na-muted);font-size:11.5px;font-variant-numeric:tabular-nums}
+
+/* Unified desktop/mobile Plan A session list controls */
+.na-stage .cli-app .cli-list .na-nav-tools{min-height:36px;padding:2px 0 4px;gap:5px;flex-wrap:nowrap}
+.na-stage .cli-app .cli-list .na-nav-icons{gap:3px;align-items:center}
+.na-stage .cli-app .cli-list .na-tasks-entry{display:inline-flex;align-items:center;gap:5px;width:auto;min-height:28px;padding:0 9px;border:0;border-radius:999px;background:color-mix(in srgb,var(--na-ink) 6.5%,transparent);color:var(--na-ink);font-size:12px;font-weight:580;white-space:nowrap;flex:none;cursor:pointer}
+.na-stage .cli-app .cli-list .na-tasks-entry:hover{background:var(--na-hover)}
+.na-stage .cli-app .cli-list .na-mode-seg{display:inline-flex;align-items:center;padding:2px;border-radius:8px;background:color-mix(in srgb,var(--na-ink) 6%,transparent);border:1px solid var(--na-line);flex:none}
+.na-stage .cli-app .cli-list .na-mode-seg button{min-height:22px;padding:2px 7px;border:0;border-radius:6px;background:transparent;color:var(--na-muted);font-size:11px;font-weight:550;line-height:1.2;white-space:nowrap;cursor:pointer}
+.na-stage .cli-app .cli-list .na-mode-seg button[aria-pressed="true"]{background:var(--na-paper);color:var(--na-ink);box-shadow:0 1px 2px rgba(20,18,14,.1)}
+.na-stage .cli-app .cli-list .na-device-pills{display:flex;align-items:center;gap:5px;padding:1px 0 5px;overflow-x:auto;scrollbar-width:none;cursor:grab;user-select:none}
+.na-stage .cli-app .cli-list .na-device-pills.is-dragging,.na-stage .cli-app .cli-list .na-device-pills.is-dragging button{cursor:grabbing}
+.na-stage .cli-app .cli-list .na-device-pills::-webkit-scrollbar{display:none}
+.na-stage .cli-app .cli-list .na-device-pills button{display:inline-flex;align-items:center;gap:4px;flex:none;min-height:24px;padding:0 8px;border:0;border-radius:999px;background:color-mix(in srgb,var(--na-ink) 6%,transparent);color:var(--na-muted);font-size:11px;font-weight:550;white-space:nowrap;cursor:pointer}
+.na-stage .cli-app .cli-list .na-device-pills button:hover{background:var(--na-hover);color:var(--na-ink)}
+.na-stage .cli-app .cli-list .na-device-pills button small{font-size:10px;font-variant-numeric:tabular-nums;opacity:.72}
+.na-stage .cli-app .cli-list .na-device-pills button[aria-pressed="true"]{background:var(--na-ink);color:var(--na-paper)}
+.na-device-dot{display:inline-block;width:5.5px;height:5.5px;border-radius:50%;flex:none;background:var(--na-muted);opacity:.55}
+.na-device-dot[data-online="1"]{background:#259560;opacity:1}
+.na-stage .cli-app .cli-list .na-folder strong{flex:0 1 auto}
+.na-stage .cli-app .cli-list .na-folder .na-folder-new{margin-inline-start:auto}
+.na-stage .cli-app .cli-list .na-folder:not(:has(.na-folder-new)) .na-project-more{margin-inline-start:auto}
+.na-stage .cli-app .cli-list .na-folder-count{font-size:10.5px;font-variant-numeric:tabular-nums;color:var(--na-muted);background:color-mix(in srgb,var(--na-ink) 6%,transparent);padding:1px 6px;border-radius:999px;flex:none}
+.na-stage .cli-app .cli-list .na-manage-projects-link{display:flex;align-items:center;justify-content:center;gap:4px;width:100%;min-height:30px;margin-top:4px;border:0;border-radius:8px;background:transparent;color:var(--na-muted);font-size:11.5px;cursor:pointer}
+.na-stage .cli-app .cli-list .na-manage-projects-link:hover{background:var(--na-hover);color:var(--na-ink)}

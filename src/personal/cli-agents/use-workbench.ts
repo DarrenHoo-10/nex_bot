@@ -4,7 +4,7 @@ import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSna
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
 import { localCacheScope } from "../local-content-cache";
-import { dropMissingTranscripts, forgetTranscript, persistDirectory, readDirectory, recordSessionActivity, updateProtectedSessions } from "./transcript-cache";
+import { dropMissingTranscripts, flushDirectoryCache, flushQueuedDirectoryCache, forgetTranscript, persistDirectory, readDirectory, recordSessionActivity, updateProtectedSessions } from "./transcript-cache";
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
 import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
@@ -78,16 +78,70 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
   }, [stream]);
 
   // A deletion during a disconnect arrives as an omission in the next snapshot, not a delta.
+  const directorySaveRef = useRef<{
+    dirty: boolean;
+    scope?: string;
+    devices: CliDeviceView[];
+    sessions: CliSessionView[];
+    timer: ReturnType<typeof setTimeout> | null;
+  }>({ dirty: false, devices: [], sessions: [], timer: null });
+
+  const flushPendingDirectory = useCallback((urgent: boolean) => {
+    const state = directorySaveRef.current;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    if (!state.scope) return;
+    if (!state.dirty) {
+      // Even after the 3s timer handed off to the idle queue, pagehide/hide should promote any still-queued cli-dir entry.
+      if (urgent) flushQueuedDirectoryCache(state.scope);
+      return;
+    }
+    state.dirty = false;
+    if (urgent) flushDirectoryCache(state.scope, state.devices, state.sessions);
+    else persistDirectory(state.scope, state.devices, state.sessions);
+  }, []);
+
   useEffect(() => {
     recordSessionActivity(sessions);
     const scope = localCacheScope();
     updateProtectedSessions(scope, sessions);
     if (!serverLoaded) return;
     if (!error) dropMissingTranscripts(stream, sessions);
+    const state = directorySaveRef.current;
+    if (state.dirty && state.scope && state.scope !== scope) {
+      flushPendingDirectory(true);
+    }
     if (!scope) return;
-    const timer = setTimeout(() => persistDirectory(scope, devices, sessions), 500);
-    return () => clearTimeout(timer);
-  }, [serverLoaded, error, stream, devices, sessions]);
+    state.dirty = true;
+    state.scope = scope;
+    state.devices = devices;
+    state.sessions = sessions;
+    // Fixed 3s throttle window so periodic 2s list updates do not starve persistence forever.
+    if (state.timer === null) {
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        if (!state.dirty || !state.scope) return;
+        state.dirty = false;
+        persistDirectory(state.scope, state.devices, state.sessions);
+      }, 3000);
+    }
+  }, [serverLoaded, error, stream, devices, sessions, flushPendingDirectory]);
+
+  useEffect(() => {
+    const onPageHide = () => flushPendingDirectory(true);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flushPendingDirectory(true);
+    };
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      flushPendingDirectory(true);
+    };
+  }, [flushPendingDirectory]);
 
   const reload = useCallback(async () => {
     currentRead.current?.abort();
@@ -127,7 +181,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
   // the underlying sessions, and a rejected deletion must not evict a cached transcript.
   const removeFromDirectory = useCallback(async (action: "archive" | "delete", key: CliSessionKey, ref: WorkbenchRef, title: string) => {
     const pending = changing.current;
-    const workers = action === "archive" ? teams.index.workerKeysByLead.get(key) ?? [] : [];
+    const workers = teams.index.workerKeysByLead.get(key) ?? [];
     const keys = [key, ...workers];
     if (keys.some(k => pending.has(k))) {
       setActionError(`「${title}」有会话操作正在处理`);
@@ -136,18 +190,23 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     for (const k of keys) pending.add(k);
     setPendingRemoval(new Set(pending));
     try {
-      // Core cascades a lead archive to its workers; only the lead needs a request.
+      // The local team index can be stale. Only remove cached transcripts
+      // for keys confirmed by Core, falling back to the lead on older Cores.
+      const removed = new Set([key]);
       if (action === "archive") await archiveWorkbenchSession(ref, true);
-      else await deleteWorkbenchSession(ref);
+      else {
+        const result = await deleteWorkbenchSession(ref);
+        for (const deleted of result.deletedKeys ?? []) removed.add(deleted);
+      }
       if (pending !== changing.current) return false;
       versions.current.list++;
       if (action === "delete") {
-        forgetTranscript(stream, key);
-        setSessions(rows => rows.filter(row => row.key !== key));
+        for (const deleted of removed) forgetTranscript(stream, deleted);
+        setSessions(rows => rows.filter(row => !removed.has(row.key)));
       } else {
         setSessions(rows => rows.map(row => row.key === key ? { ...row, archived: true } : row));
       }
-      return true;
+      return removed;
     } catch (cause) {
       if (pending === changing.current) setActionError(`${action === "archive" ? "归档" : "删除"}「${title}」：${cliErrorText(cause)}`);
       return false;

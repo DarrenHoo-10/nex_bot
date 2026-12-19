@@ -37,5 +37,18 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>NexBot Session Reorder</string>
+			<key>UTTypeIdentifier</key>
+			<string>cn.nexorai.nexbot.session-reorder</string>
+		</dict>
+	</array>
 </dict>
 </plist>

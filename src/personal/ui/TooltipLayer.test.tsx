@@ -57,15 +57,17 @@ it("temporarily moves the nearest title and supplies a name only to an unlabelle
   expect(text.title).toBe("保存更改");
 });
 
-it("restores on blur, scroll and Escape without removing an existing accessible name", () => {
+it("restores on blur, scroll, click and Escape without removing an existing accessible name", () => {
   icon.setAttribute("aria-label", "新建");
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
   icon.focus();
   expect(tip()?.textContent).toBe("添加");
   icon.blur();
   expect(tip()).toBeNull();
   expect(icon.title).toBe("添加");
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
   icon.focus();
-  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   expect(tip()).toBeNull();
   expect(icon.title).toBe("添加");
   expect(icon.getAttribute("aria-label")).toBe("新建");
@@ -73,9 +75,12 @@ it("restores on blur, scroll and Escape without removing an existing accessible 
   host.dispatchEvent(new Event("scroll"));
   expect(tip()).toBeNull();
   expect(text.title).toBe("保存更改");
+  pointer(text, "pointerover");
+  text.click();
+  expect(tip()).toBeNull();
 });
 
-it("ignores touch and the focus it generates, empty titles and cancelled hovers", () => {
+it("ignores touch, emulated mouse events, non-keyboard focus, and touch-only devices", () => {
   pointer(icon, "pointerover", "touch");
   pointer(icon, "pointerdown", "touch");
   icon.focus();
@@ -83,6 +88,33 @@ it("ignores touch and the focus it generates, empty titles and cancelled hovers"
   expect(icon.title).toBe("添加");
   expect(icon.hasAttribute("data-nb-title")).toBe(false);
   expect(tip()).toBeNull();
+
+  // Emulated mouse pointerover shortly after touch is blocked.
+  pointer(text, "pointerover", "mouse");
+  vi.advanceTimersByTime(450);
+  expect(tip()).toBeNull();
+
+  // Programmatic focus or typing does not open tooltips.
+  vi.advanceTimersByTime(1000);
+  text.focus();
+  expect(tip()).toBeNull();
+  text.blur();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+  text.focus();
+  expect(tip()).toBeNull();
+  text.blur();
+
+  // Touch-only devices never show tooltips even for mouse events or Tab focus.
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(any-hover: none)" }));
+  pointer(text, "pointerover", "mouse");
+  vi.advanceTimersByTime(500);
+  expect(tip()).toBeNull();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+  icon.focus();
+  expect(tip()).toBeNull();
+  vi.unstubAllGlobals();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
   pointer(text, "pointerover");
   pointer(text, "pointerout");
   pointer(host.querySelector('[title=""]')!, "pointerover");

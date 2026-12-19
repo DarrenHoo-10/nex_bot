@@ -12,6 +12,7 @@ import {
   type CliTranslationVerdictRecord,
 } from "../../../shared/cli-agents.ts";
 import { openAiBase } from "../../../shared/model-catalog.mjs";
+import { createPublicFetch } from "../net-guard.ts";
 import { decisionStatus } from "../decisions.ts";
 import { judgeTranslation } from "./translation-jev.ts";
 import { readTranslationTag, translationTag, writeTranslationTag, type TranslationTag } from "./translation-tags.ts";
@@ -28,6 +29,13 @@ const MAX_CACHED = 150;
 const MAX_PERSISTED = 4000;
 const MAX_PENDING = 64;
 const CONCURRENCY = 3;
+
+/** Auto-translation is off by default while model resources are tight.
+ * Set `NEX_CLI_AUTO_TRANSLATION=1` (or `true`) on Core to re-enable it without rebuilding clients. */
+export function isAutoTranslationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.NEX_CLI_AUTO_TRANSLATION?.trim().toLowerCase();
+  return value === "1" || value === "true";
+}
 
 export interface TranslateOptions {
   sessionKey?: string;
@@ -185,7 +193,12 @@ export class CliTranslation {
 
   settings() {
     const { selection, version } = this.readSettings();
-    return { selection, version, available: !!(selection && selectedConnection(this.store, selection)) };
+    return {
+      selection,
+      version,
+      available: !!(selection && selectedConnection(this.store, selection)),
+      auto: isAutoTranslationEnabled(),
+    };
   }
 
   saveSettings(data: Record<string, unknown>) {
@@ -388,7 +401,8 @@ export class CliTranslation {
       path = new URL(endpoint).pathname.endsWith("/v1") ? "/messages" : "/v1/messages";
       headers = { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" };
     }
-    const response = await fetch((provider === "anthropic" ? endpoint : openAiBase(endpoint)) + path, {
+    const requestFetch = this.store.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const response = await requestFetch((provider === "anthropic" ? endpoint : openAiBase(endpoint)) + path, {
       method: "POST", signal, redirect: "error", headers, body: JSON.stringify(body),
     });
     if (!response.ok) {

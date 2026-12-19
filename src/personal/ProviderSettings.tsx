@@ -1,6 +1,6 @@
 import { userErrorText } from "../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
-import { Box, Check, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
+import { Box, Check, ChevronLeft, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
 import { api, listConnectionModels, modelName, type Connection, type State } from "./api";
 import { useModelSelection } from "./useModelSelection";
 import { ConfirmDialog } from "./ui/Dialog";
@@ -23,20 +23,28 @@ const errorText = (error: unknown) => userErrorText(error, "操作失败");
 export function ProviderSettings({ state, refresh, active }: { state: State; refresh: () => Promise<void>; active: boolean }) {
   const connections = state.connections ?? [];
   const [selected, setSelected] = useState<string>(() => connections.find(item => item.isDefault)?.id ?? connections[0]?.id ?? "new");
+  const [autoPickId, setAutoPickId] = useState<string | null>(null);
+  const [mobileDetail, setMobileDetail] = useState(() => connections.length === 0);
   const connection = connections.find((item) => item.id === selected);
-  useEffect(() => { if (selected !== "new" && !connection) setSelected(connections[0]?.id ?? "new"); }, [selected, connection, connections]);
+  useEffect(() => {
+    if (selected !== "new" && !connection) {
+      setSelected(connections[0]?.id ?? "new");
+      if (connections.length === 0) setMobileDetail(true);
+    }
+  }, [selected, connection, connections]);
   return <section className="preferences-section provider-settings" data-provider-settings>
-    <div className="provider-layout">
+    <div className="provider-layout" data-mobile-view={mobileDetail ? "detail" : "list"}>
       <nav className="provider-list" aria-label="供应商">
-        {connections.map((item) => <button type="button" key={item.id} aria-current={item.id === selected ? "true" : undefined} onClick={() => setSelected(item.id)}>
+        {connections.map((item) => <button type="button" key={item.id} aria-current={item.id === selected ? "true" : undefined} onClick={() => { setSelected(item.id); setMobileDetail(true); }}>
           <Box size={16} aria-hidden="true"/><span className="provider-list-name">{item.name}</span>{item.isDefault ? <small>默认</small> : null}
           <span className={`provider-dot ${item.enabled && item.configured ? "on" : "off"}`} aria-label={item.enabled ? item.configured ? "已启用" : "未配置 Key" : "已停用"}/>
         </button>)}
-        <button type="button" className="provider-add" aria-current={selected === "new" ? "true" : undefined} onClick={() => setSelected("new")}><Plus size={16}/>添加供应商</button>
+        <button type="button" className="provider-add" aria-current={selected === "new" ? "true" : undefined} onClick={() => { setSelected("new"); setMobileDetail(true); }}><Plus size={16}/>添加供应商</button>
       </nav>
       <div className="provider-detail">
-        {connection ? <ProviderDetail key={connection.id} connection={connection} refresh={refresh} active={active}/>
-          : <ProviderForm key="new" refresh={refresh} onCreated={(id) => setSelected(id)}/>}
+        {connections.length > 0 ? <button type="button" className="provider-mobile-back" onClick={() => setMobileDetail(false)}><ChevronLeft size={16} aria-hidden="true"/><span>供应商列表</span></button> : null}
+        {connection ? <ProviderDetail key={connection.id} connection={connection} refresh={refresh} active={active} autoPickDefault={autoPickId === connection.id} onAutoPicked={() => setAutoPickId(null)} onConfigured={(id) => { setSelected(id); setAutoPickId(id); setMobileDetail(true); }}/>
+          : <ProviderForm key="new" refresh={refresh} onCreated={(id) => { setSelected(id); setAutoPickId(id); setMobileDetail(true); }}/>}
       </div>
     </div>
   </section>;
@@ -112,7 +120,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
         const result = await api<{ id: string }>("connections/save", { ...(connection ? { id: connection.id, version: connection.version, enabled: connection.enabled } : {}), name, provider: tidy.provider, endpoint: tidy.endpoint, ...(apiKey.trim() ? { apiKey } : {}) });
         await refresh();
         setApiKey(""); setShowKey(false); setSaved(true); setEditing(false);
-        if (!connection) onCreated?.(result.id);
+        if (!connection || !connection.configured) onCreated?.(result.id);
       } catch (failure) {
         const text = errorText(failure), field = providerErrorField(text);
         if (field) { setNotes({ [field]: { text, error: true } }); inputs[field].current?.focus({ preventScroll: true }); } else setError(text);
@@ -213,15 +221,15 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
   </form>;
 }
 
-function ProviderDetail({ connection, refresh, active }: { connection: Connection; refresh: () => Promise<void>; active: boolean }) {
+function ProviderDetail({ connection, refresh, active, autoPickDefault, onAutoPicked, onConfigured }: { connection: Connection; refresh: () => Promise<void>; active: boolean; autoPickDefault?: boolean; onAutoPicked?: () => void; onConfigured?: (id: string) => void }) {
   return <>
-    <ProviderForm connection={connection} refresh={refresh}/>
-    {connection.configured ? <ProviderModels connection={connection} refresh={refresh} active={active}/> : null}
+    <ProviderForm connection={connection} refresh={refresh} onCreated={onConfigured}/>
+    {connection.configured ? <ProviderModels connection={connection} refresh={refresh} active={active} autoPickDefault={autoPickDefault} onAutoPicked={onAutoPicked}/> : null}
   </>;
 }
 
 /** The provider's models: 启用 toggles (全选 / 全不选), the default model, and per-model settings. */
-function ProviderModels({ connection, refresh, active }: { connection: Connection; refresh: () => Promise<void>; active: boolean }) {
+function ProviderModels({ connection, refresh, active, autoPickDefault, onAutoPicked }: { connection: Connection; refresh: () => Promise<void>; active: boolean; autoPickDefault?: boolean; onAutoPicked?: () => void }) {
   const [fetchedNames, setFetchedNames] = useState<Record<string, string>>({});
   const [fetched, setFetched] = useState<string[]>([]), [loading, setLoading] = useState(false), [notice, setNotice] = useState(""), [error, setError] = useState("");
   const [query, setQuery] = useState(""), [custom, setCustom] = useState(""), [adding, setAdding] = useState(false), [editing, setEditing] = useState(""), [defaultError, setDefaultError] = useState("");
@@ -230,7 +238,22 @@ function ProviderModels({ connection, refresh, active }: { connection: Connectio
   const autosave = useModelSelection("models/visibility", { connectionId: connection.id }, { models: connection.models, version: connection.modelsVersion }, refresh);
   const load = async () => {
     setLoading(true); setError("");
-    try { const result = await listConnectionModels(connection.id); if (alive.current) { setFetched(result.models); setFetchedNames(result.names ?? {}); setNotice(result.hasMore ? "服务仍有未返回的模型，可手动添加。" : ""); } }
+    try {
+      const result = await listConnectionModels(connection.id);
+      if (alive.current) {
+        setFetched(result.models);
+        setFetchedNames(result.names ?? {});
+        setNotice(result.hasMore ? "服务仍有未返回的模型，可手动添加。" : "");
+        if (autoPickDefault && !connection.defaultModel && connection.enabled && result.models.length) {
+          const allowed = connection.models ? new Set(connection.models) : null;
+          const first = result.models.find((model) => model && (!allowed || allowed.has(model))) ?? result.models.find(Boolean);
+          onAutoPicked?.();
+          if (first) void setDefault(first);
+        } else if (autoPickDefault) {
+          onAutoPicked?.();
+        }
+      }
+    }
     catch (failure) { if (alive.current) setError(errorText(failure)); }
     finally { if (alive.current) setLoading(false); }
   };
@@ -256,6 +279,7 @@ function ProviderModels({ connection, refresh, active }: { connection: Connectio
     event.preventDefault();
     const model = custom.trim(); if (!model || model.length > 200) return;
     if (!enabled.has(model)) autosave.replace([...new Set([...(selection ?? all), model])].sort());
+    if (!connection.defaultModel && connection.enabled) void setDefault(model);
     setCustom(""); setAdding(false);
   };
   return <div className="provider-models">

@@ -22,7 +22,7 @@ import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchBranches, probeDevice } from "./api";
 import type { LaunchChoice } from "./CliModelMenu";
-import { Composer } from "./Composer";
+import { Composer, type ComposerStarter } from "./Composer";
 import { getNewSessionPermissions, saveNewSessionPermission } from "./composer-additions";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
 import { HarnessPicker, STARTABLE } from "./HarnessPicker";
@@ -36,6 +36,9 @@ import { BranchPickerField, NamedWorktreePanel, occupiedBranchLabel, sortNamedWo
 import type { PastedTextCard } from "../paste-cards";
 
 export type NewSessionRequest = LaunchRequest;
+
+const EMPTY_FEATURES: readonly string[] = [];
+const NOOP_ASYNC = async () => undefined;
 
 export interface NewSessionComposerProps {
   devices: readonly CliDeviceView[];
@@ -53,7 +56,7 @@ export interface NewSessionComposerProps {
   /** Opens the usage statistics detail view filtered to the chosen calendar date (YYYY-MM-DD). */
   onOpenStatsDate?(date: string): void;
   /** Opens a pasted long-text card in the right-side preview window. */
-  onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
+  onInspectPaste?(card: PastedTextCard, onExpand: () => void, onRemove: () => void): void;
   /** Opens the per-device account manager dialog (optionally straight into login for one account). */
   onManageAccounts?(deviceId: string, authAccountId?: string): void;
 }
@@ -107,7 +110,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   // a dirty tree refuses the switch until the user says what happens to the changes
   const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
 
-  const features = device?.cliAgents?.features ?? [];
+  const features = device?.cliAgents?.features ?? EMPTY_FEATURES;
   const canPickBranch = features.includes("gitBranch");
 
   useEffect(() => {
@@ -244,14 +247,14 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     ...(activeAccount ? { accountId: activeAccount.id } : {}),
   }), [draftKey, deviceId, engine, launchCwd, device?.online, activeAccount]);
 
-  const start = (message: string, files: File[]) => {
+  const start = (message: string, files: File[], preserveWhitespace?: boolean) => {
     if (!dir || !ready) return;
     if (canChoosePermissions && selectedPermissions) saveNewSessionPermission(engine, selectedPermissions);
     const trimmedWorktreeName = newWorktreeName.trim();
     onLaunch({
       deviceId, engine, cwd: launchCwd, repoRoot: selectedNamed?.repoRoot ?? gitRoot,
       ...(activeAccount ? { accountId: activeAccount.id } : {}),
-      message, files, attach: features.includes("attach"),
+      message, ...(preserveWhitespace ? { preserveWhitespace: true } : {}), files, attach: features.includes("attach"),
       ...(dir.create && !selectedNamed && !creatingNewWorktree ? { createDir: true } : {}),
       ...(creatingNewWorktree
         ? {
@@ -272,6 +275,13 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       ...(canChoosePermissions ? { permissions: selectedPermissions } : {}),
     });
   };
+
+  const startRef = useRef(start);
+  startRef.current = start;
+  const starter = useMemo<ComposerStarter>(
+    () => ({ ready, onStart: (message, files, preserveWhitespace) => startRef.current(message, files, preserveWhitespace) }),
+    [ready],
+  );
 
   const toggleWorktree = (nextOn: boolean) => {
     setWorktreeOn(nextOn);
@@ -424,7 +434,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
             ) : null}
           </div> : null}
           <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
-            starter={{ ready, onStart: start }} onSend={async () => undefined} onInterrupt={async () => undefined} onInspectPaste={onInspectPaste}/>
+            starter={starter} onSend={NOOP_ASYNC} onInterrupt={NOOP_ASYNC} onInspectPaste={onInspectPaste}/>
         </div>
       </div>
     </section>

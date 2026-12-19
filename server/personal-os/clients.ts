@@ -36,4 +36,11 @@ export class ClientIdentity {
     if (!this.store.get("SELECT session_id FROM client_sessions WHERE session_id=?", sessionId)) throw new Error("客户端会话不存在");
     this.store.run("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE id=? AND revoked_at IS NULL", now(), sessionId);
   }
+  rename(sessionId: string, rawName: unknown): string {
+    if (!this.store.get("SELECT session_id FROM client_sessions WHERE session_id=?", sessionId)) throw new Error("客户端会话不存在");
+    const next = typeof rawName === "string" ? rawName.replace(/[\r\n\t\p{Cc}]/gu, " ").trim().slice(0, 80) : "";
+    if (!next) throw new Error("请输入设备名称");
+    this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", next, sessionId);
+    return next;
+  }
 }

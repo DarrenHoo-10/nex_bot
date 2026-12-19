@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NexBot · 头像美术探索存档</title>
+<link rel="stylesheet" href="../../src/personal/components/user-avatar.css">
+<style>
+  * { box-sizing: border-box; }
+  :root { color-scheme: light; --paper: #fcfdff; --ink: #101625; --line: #dfe5ef; --accent: #2355d8; --muted: #5c6881; }
+  :root.dark { color-scheme: dark; --paper: #10131b; --ink: #f4f7ff; --line: #323b4d; --accent: #a2bdff; --muted: #a5b4cf; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.5 system-ui, "Microsoft YaHei UI", sans-serif; }
+  main { width: min(980px, 92%); margin: auto; padding: 4vh 0; }
+  header, h1, footer, label { display: flex; align-items: center; gap: 12px; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 20px; }
+  h1 { margin: 0 auto 0 0; font-size: 23px; letter-spacing: -.025em; }
+  h1 img { width: 38px; }
+  h1 span { padding-left: 16px; border-left: 1px solid var(--line); font-size: 16px; font-weight: 500; }
+  label, #theme { font-size: 14px; cursor: pointer; color: var(--muted); gap: 6px; }
+  #upload { font-size: 14px; font-weight: 600; text-decoration: none; color: var(--accent); padding: 8px 12px; background: color-mix(in srgb, var(--accent) 9%, var(--paper)); border-radius: 10px; }
+  #upload:hover { background: color-mix(in srgb, var(--accent) 16%, var(--paper)); }
+  @media(max-width: 480px) { header { flex-wrap: wrap; } #upload { padding: 7px; font-size: 13px; } h1 span { display:none; } }
+  input { accent-color: var(--accent); width: 16px; height: 16px; }
+  button { font: inherit; color: inherit; border: none; background: none; cursor: pointer; }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  section { display: grid; grid-template-columns: 1fr 1.1fr; gap: 4%; margin: 32px 0; }
+  #large, #choices button { background: color-mix(in srgb, var(--tint) 9%, var(--paper)); display: grid; justify-items: center; align-content: center; }
+  #large { padding: 28px 0; border-radius: 28px; gap: 18px; font-size: 20px; font-weight: 650; }
+  #large .user-portrait { width: min(65%, 260px); filter: drop-shadow(0 13px 12px color-mix(in srgb, var(--tint) 22%, transparent)); }
+  #large .portrait-replay { width: min(65%, 260px); position: relative; border-radius: 50%; padding: 0; line-height: 0; }
+  #large .portrait-replay .user-portrait { width: 100%; }
+  .portrait-replay svg { position: absolute; bottom: 1%; right: 1%; width: 34px; height: 34px; border-radius: 50%; padding: 7px; background: var(--paper); box-shadow: 0 2px 8px #08173722; }
+  #series { display: flex; border-radius: 14px; background: color-mix(in srgb, var(--line) 52%, var(--paper)); padding: 4px; gap: 4px; margin-bottom: 14px; }
+  #series button { flex: 1; padding: 8px; color: var(--muted); border-radius: 11px; font-weight: 550; }
+  #series button[aria-pressed=true] { background: var(--paper); box-shadow: 0 1px 5px #17245718; color: var(--ink); }
+  #choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  #choices button { border-radius: 18px; padding: 18px 0 12px; gap: 8px; font-weight: 550; }
+  #choices button[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
+  #choices button:hover { background: color-mix(in srgb, var(--tint) 16%, var(--paper)); }
+  .user-portrait { width: 72%; aspect-ratio: 1; }
+  footer { justify-content: center; gap: 6%; align-items: end; border-top: 1px solid var(--line); padding-top: 24px; }
+  figure { display: grid; justify-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 0; }
+  @media (max-width: 700px) {
+    main { max-width: 460px; padding: 16px 0; }
+    header { gap: 6px; padding-bottom: 12px; }
+    h1 { font-size: 18px; gap: 5px; }
+    h1 img { width: 28px; }
+    h1 span { padding-left: 8px; font-size: 14px; }
+    section { grid-template-columns: 1fr; gap: 14px; margin: 16px 0; }
+    #large { padding: 16px 0; gap: 8px; }
+    #large .user-portrait, #large .portrait-replay { width: min(42%, 20vh); }
+    #choices { gap: 8px; }
+    #choices button { padding: 10px 0; gap: 4px; font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1><img src="../../src/personal/assets/nexbot-mark.svg" alt="">NexBot<span>头像美术探索存档</span></h1>
+    <a id="upload" href="nexbot-avatar-upload.html">当前交互稿</a>
+    <label><input id="motion" type="checkbox" checked>动效</label>
+    <button id="theme">深色模式</button>
+  </header>
+  <section><div id="large" aria-live="polite"></div><div><div id="series" role="group" aria-label="头像系列"></div><div id="choices"></div></div></section>
+  <footer aria-label="头像尺寸"></footer>
+</main>
+<script>
+  const collections = [
+    { id: "portrait", name: "人物", items: [
+      ["shades","墨镜","#2050ed"],
+      ["cap","蓝帽","#fb6a29"],
+      ["hoops","金环","#bada38"],
+      ["beanie","红帽","#b080ec"],
+      ["breeze","晚风","#fa7cb2"],
+      ["beat","节拍","#ffbb28"],
+    ] },
+    { id: "glass", name: "流光", items: [
+      ["star","蓝星","#396aff"],
+      ["knot","青结","#08c691"],
+      ["orbit","日环","#ff8f21"],
+      ["bloom","水晶花","#9655eb"],
+      ["heart","桃心","#ff4f8f"],
+      ["chrome","银弧","#6983ac"],
+    ] },
+    { id: "animal", name: "动物", items: [
+      ["fox","雪狐","#4579ff"],
+      ["frog","芽蛙","#23c590"],
+      ["shiba","柴犬","#ffa40e"],
+      ["cat","紫猫","#9655eb"],
+      ["bunny","垂耳兔","#ff7186"],
+      ["bear","黑熊","#52698c"],
+    ] },
+  ];
+  const large = document.querySelector("#large"), choices = document.querySelector("#choices");
+  const motion = document.querySelector("#motion"), theme = document.querySelector("#theme");
+  const series = document.querySelector("#series"), sizes = document.querySelector("footer");
+  let current = collections[0], selected = current.items[0];
+  function portrait([id], playing, size) {
+    const element = document.createElement("span"), image = new Image();
+    image.alt = "";
+    image.src = (current.id === "portrait" ? "../../public/companions/plush/" : "./avatar-studies/") + "user-" + id + ".webp";
+    element.className = "user-portrait";
+    element.style.setProperty("--portrait", 'url("' + image.src + '")');
+    element.dataset.series = current.id;
+    element.dataset.playing = playing && motion.checked;
+    if (size) element.style.width = size + "px";
+    element.append(image);
+    if (playing && motion.checked && current.id === "portrait") {
+      const overlay = document.createElement("span");
+      overlay.className = "portrait-motion";
+      overlay.style.backgroundImage = 'url("../../public/companions/plush/motion-' + id + '.webp")';
+      element.append(overlay);
+    }
+    return element;
+  }
+  function preview(item) {
+    if (current.id !== "portrait" || !motion.checked) return portrait(item, true);
+    const replay = document.createElement("button");
+    replay.className = "portrait-replay";
+    replay.title = "重播头像动效";
+    replay.setAttribute("aria-label", replay.title);
+    replay.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-6v6h6"/></svg>';
+    replay.prepend(portrait(item, true));
+    replay.onclick = () => replay.firstElementChild.replaceWith(portrait(item, true));
+    return replay;
+  }
+  function select(item) {
+    selected = item;
+    for (const [index, button] of [...choices.children].entries()) button.setAttribute("aria-pressed", current.items[index] === item);
+    large.style.setProperty("--tint", item[2]);
+    large.replaceChildren(preview(item), item[1]);
+    sizes.replaceChildren(...[18, 24, 30, 46, 72].map(size => {
+      const figure = document.createElement("figure");
+      figure.append(portrait(item, size >= 30, size), size + " px");
+      return figure;
+    }));
+  }
+  function show(collection) {
+    current = collection;
+    for (const [i, button] of [...series.children].entries()) button.setAttribute("aria-pressed", collections[i] === current);
+    choices.replaceChildren(...current.items.map(item => {
+      const button = document.createElement("button");
+      button.style.setProperty("--tint", item[2]);
+      button.append(portrait(item, false), item[1]);
+      button.onclick = () => select(item);
+      return button;
+    }));
+    select(current.items[0]);
+  }
+  for (const collection of collections) {
+    const button = document.createElement("button");
+    button.textContent = collection.name;
+    button.onclick = () => show(collection);
+    series.append(button);
+  }
+  motion.onchange = () => select(selected);
+  theme.onclick = () => { theme.textContent = document.documentElement.classList.toggle("dark") ? "浅色模式" : "深色模式"; };
+  if (matchMedia("(prefers-color-scheme: dark)").matches) theme.click();
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) { motion.checked = false; motion.disabled = true; }
+  show(current);
+</script>
+</body>
+</html>

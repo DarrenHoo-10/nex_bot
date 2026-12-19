@@ -32,6 +32,8 @@ export interface WorkerConfig {
   history?: Array<{ref:string;role:string;content:string}>;
   /** Explicit Pi extension paths (files or directories) managed by NexBot. */
   extensionPaths?: string[];
+  /** When true, outbound model requests in the Pi worker must use HTTPS with DNS-pinned public IP enforcement. */
+  restrictPrivateNetwork?: boolean;
 }
 export interface WorkerEvent {
   type: "request" | "tool" | "extension_tool" | "snapshot" | "delta" | "done" | "error" | "compact";

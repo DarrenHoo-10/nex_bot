@@ -762,11 +762,12 @@ public struct CliItemsPage: Sendable, Decodable {
     public var epoch: Int?
     public var view: String?
     public var translationEnabled: Bool
+    public var translationAuto: Bool
     public var translationVerdicts: [String: CliTranslationVerdict]
-    public init(items: [CliItem], more: Bool, nextBefore: String? = nil, epoch: Int? = nil, view: String? = nil, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
-        self.items = items; self.more = more; self.nextBefore = nextBefore; self.epoch = epoch; self.view = view; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
+    public init(items: [CliItem], more: Bool, nextBefore: String? = nil, epoch: Int? = nil, view: String? = nil, translationEnabled: Bool = false, translationAuto: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
+        self.items = items; self.more = more; self.nextBefore = nextBefore; self.epoch = epoch; self.view = view; self.translationEnabled = translationEnabled; self.translationAuto = translationAuto; self.translationVerdicts = translationVerdicts
     }
-    enum CodingKeys: String, CodingKey { case items, more, nextBefore, epoch, view, translationEnabled, translationVerdicts }
+    enum CodingKeys: String, CodingKey { case items, more, nextBefore, epoch, view, translationEnabled, translationAuto, translationVerdicts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         view = try c.decodeIfPresent(String.self, forKey: .view)
@@ -775,6 +776,7 @@ public struct CliItemsPage: Sendable, Decodable {
         nextBefore = try? c.decodeIfPresent(String.self, forKey: .nextBefore)
         epoch = try? c.decodeIfPresent(Int.self, forKey: .epoch)
         translationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .translationEnabled)) == true
+        translationAuto = (try? c.decodeIfPresent(Bool.self, forKey: .translationAuto)) == true
         translationVerdicts = (try? c.decodeIfPresent([String: CliTranslationVerdict].self, forKey: .translationVerdicts)) ?? [:]
     }
 }
@@ -827,7 +829,7 @@ public struct CliForkResult: Sendable, Hashable, Decodable {
     public var conversationId: String
 }
 
-public struct CliLaunchEcho: Sendable {
+public struct CliLaunchEcho: Sendable, Equatable {
     public let text: String
     public var localImages: [CliImageUpload] = []
     public var nativeQueued = false
@@ -893,6 +895,33 @@ public struct CliSessionQueue: Decodable, Equatable, Sendable {
 
 // MARK: WebSocket messages
 
+public enum CliSuggestionSource: String, Codable, Sendable, Equatable {
+    case native
+    case core
+}
+
+public struct CliSuggestion: Sendable, Equatable {
+    public let text: String
+    public let id: String?
+    public let turnId: String?
+    public let source: CliSuggestionSource?
+
+    public init(text: String, id: String? = nil, turnId: String? = nil, source: CliSuggestionSource? = nil) {
+        self.text = text
+        self.id = id
+        self.turnId = turnId
+        self.source = source
+    }
+}
+
+public struct CliNextStepSettings: Codable, Sendable, Equatable {
+    public let enabled: Bool
+
+    public init(enabled: Bool) {
+        self.enabled = enabled
+    }
+}
+
 public enum CliServerMessage: Sendable {
     case queue(CliSessionQueue)
     case workbench([CliWorkbenchSession])
@@ -913,6 +942,7 @@ public enum CliServerMessage: Sendable {
     case requests(key: CliSessionKey, requests: [CliRequest])
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
     case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
+    case suggestion(key: CliSessionKey, suggestion: CliSuggestion)
     case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int)
     case pong
 
@@ -928,6 +958,7 @@ public enum CliServerMessage: Sendable {
     private struct RequestsBody: Decodable { let key: String; let requests: LossyList<CliRequest> }
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
+    private struct SuggestionBody: Decodable { let key: String; let text: String; let id: String?; let turnId: String?; let source: String? }
     private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
     private struct AccountsBody: Decodable { let deviceId: String; let accounts: LossyList<CliAccountView> }
@@ -975,12 +1006,51 @@ public enum CliServerMessage: Sendable {
         case "requests": return body(RequestsBody.self).map { b in .requests(key: b.key, requests: b.requests.values.filter { $0.key == b.key }) }
         case "request.resolved": return body(ResolvedBody.self).map { .requestResolved(key: $0.key, id: $0.id, by: $0.by) }
         case "telemetry": return body(TelemetryBody.self).map { .telemetry(key: $0.key, telemetry: $0.telemetry) }
+        case "suggestion": return body(SuggestionBody.self).map { b in
+            let text = Self.normalizeSuggestionText(b.text)
+            let source = b.source.flatMap(CliSuggestionSource.init(rawValue:))
+            let trimmedId = b.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (trimmedId?.isEmpty == false) ? trimmedId : nil
+            return .suggestion(key: b.key, suggestion: CliSuggestion(text: text, id: id, turnId: b.turnId, source: source))
+        }
         case "attention":
             guard let b = body(AttentionBody.self), b.needsYou >= 0, b.unread >= 0 else { return nil }
             return .attention(sessions: b.sessions.values, needsYou: b.needsYou, unread: b.unread)
         case "pong": return .pong
         default: return nil
         }
+    }
+
+    private static func normalizeSuggestionText(_ raw: String) -> String {
+        var collapsed = ""
+        collapsed.reserveCapacity(min(raw.count, 240))
+        var lastWasSpace = true
+        for scalar in raw.unicodeScalars {
+            let cat = scalar.properties.generalCategory
+            let isControlOrBreak = cat == .control || cat == .lineSeparator || cat == .paragraphSeparator
+            let isSpace = isControlOrBreak || scalar.properties.isWhitespace
+            if isSpace {
+                if !lastWasSpace {
+                    collapsed.append(" ")
+                    lastWasSpace = true
+                }
+            } else {
+                collapsed.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            }
+        }
+        if collapsed.last == " " { collapsed.removeLast() }
+        let maxUTF16 = 240
+        if collapsed.utf16.count <= maxUTF16 { return collapsed }
+        var out = ""
+        var units = 0
+        for ch in collapsed {
+            let count = ch.utf16.count
+            if units + count > maxUTF16 { break }
+            out.append(ch)
+            units += count
+        }
+        return out.trimmingCharacters(in: .whitespaces)
     }
 }
 
