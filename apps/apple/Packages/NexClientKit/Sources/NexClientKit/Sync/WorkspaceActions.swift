@@ -696,10 +696,16 @@ extension WorkspaceStore {
     }
 
     public func cliNextStepSettings() async throws -> CliNextStepSettings {
+        cliNextStepReadGeneration &+= 1
+        let readGen = cliNextStepReadGeneration
         let writeGen = cliNextStepWriteGeneration
         let hadInFlightSave = cliNextStepInFlightSaves > 0
         let settings = try await act(refresh: false) { try await client.cliNextStepSettings() }
-        if !hadInFlightSave && cliNextStepInFlightSaves == 0 && cliNextStepWriteGeneration == writeGen {
+        if !Task.isCancelled &&
+            !hadInFlightSave &&
+            cliNextStepInFlightSaves == 0 &&
+            cliNextStepWriteGeneration == writeGen &&
+            cliNextStepReadGeneration == readGen {
             cliNextStepState = settings
             return settings
         }
@@ -708,6 +714,7 @@ extension WorkspaceStore {
 
     public func saveCliNextStepSettings(enabled: Bool) async throws -> CliNextStepSettings {
         cliNextStepWriteGeneration &+= 1
+        cliNextStepReadGeneration &+= 1
         let writeGen = cliNextStepWriteGeneration
         cliNextStepInFlightSaves += 1
         defer { cliNextStepInFlightSaves = max(0, cliNextStepInFlightSaves - 1) }
@@ -715,6 +722,7 @@ extension WorkspaceStore {
         if cliNextStepWriteGeneration == writeGen {
             cliNextStepState = settings
             cliNextStepWriteGeneration &+= 1
+            cliNextStepReadGeneration &+= 1
             return settings
         }
         return cliNextStepState ?? settings

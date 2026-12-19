@@ -900,15 +900,15 @@ public enum CliSuggestionSource: String, Codable, Sendable, Equatable {
 
 public struct CliSuggestion: Sendable, Equatable {
     public let text: String
+    public let id: String?
     public let turnId: String?
     public let source: CliSuggestionSource?
-    public let nonce: Int
 
-    public init(text: String, turnId: String? = nil, source: CliSuggestionSource? = nil, nonce: Int = 0) {
+    public init(text: String, id: String? = nil, turnId: String? = nil, source: CliSuggestionSource? = nil) {
         self.text = text
+        self.id = id
         self.turnId = turnId
         self.source = source
-        self.nonce = nonce
     }
 }
 
@@ -956,7 +956,7 @@ public enum CliServerMessage: Sendable {
     private struct RequestsBody: Decodable { let key: String; let requests: LossyList<CliRequest> }
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
-    private struct SuggestionBody: Decodable { let key: String; let text: String; let turnId: String?; let source: String? }
+    private struct SuggestionBody: Decodable { let key: String; let text: String; let id: String?; let turnId: String?; let source: String? }
     private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
     private struct AccountsBody: Decodable { let deviceId: String; let accounts: LossyList<CliAccountView> }
@@ -1007,7 +1007,9 @@ public enum CliServerMessage: Sendable {
         case "suggestion": return body(SuggestionBody.self).map { b in
             let text = Self.normalizeSuggestionText(b.text)
             let source = b.source.flatMap(CliSuggestionSource.init(rawValue:))
-            return .suggestion(key: b.key, suggestion: CliSuggestion(text: text, turnId: b.turnId, source: source))
+            let trimmedId = b.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (trimmedId?.isEmpty == false) ? trimmedId : nil
+            return .suggestion(key: b.key, suggestion: CliSuggestion(text: text, id: id, turnId: b.turnId, source: source))
         }
         case "attention":
             guard let b = body(AttentionBody.self), b.needsYou >= 0, b.unread >= 0 else { return nil }

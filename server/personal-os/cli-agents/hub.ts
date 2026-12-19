@@ -389,7 +389,7 @@ export class CliAgentHub {
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
   onSendObserver: ((actor: string, key: CliSessionKey) => void) | null = null;
   /** Set by CliNextStepService; returns the cached next-step suggestion to replay on session subscribe. */
-  suggestionProvider: ((key: CliSessionKey) => { text: string; turnId?: string; source?: CliSuggestionSource } | null) | null = null;
+  suggestionProvider: ((key: CliSessionKey) => { text: string; id?: string; turnId?: string; source?: CliSuggestionSource } | null) | null = null;
   private readonly sendListeners = new Set<(actor: string, key: CliSessionKey) => void>();
   private readonly watchListeners = new Set<(key: CliSessionKey, watched: boolean) => void>();
   private readonly deviceSuggestionListeners = new Set<(key: CliSessionKey, text: string, turnId?: string) => void>();
@@ -2772,6 +2772,7 @@ export class CliAgentHub {
         type: "suggestion",
         key: asKey(key),
         text: suggestion.text,
+        ...(suggestion.id ? { id: suggestion.id } : {}),
         ...(suggestion.turnId ? { turnId: suggestion.turnId } : {}),
         ...(suggestion.source ? { source: suggestion.source } : {}),
       });
@@ -3108,13 +3109,14 @@ export class CliAgentHub {
   publishSuggestion(
     key: CliSessionKey,
     text: string,
-    options?: { turnId?: string; source?: CliSuggestionSource },
+    options?: { id?: string; turnId?: string; source?: CliSuggestionSource },
   ): void {
     if (this.closed) return;
     this.notify(key, {
       type: "suggestion",
       key,
       text,
+      ...(options?.id ? { id: options.id } : {}),
       ...(options?.turnId ? { turnId: options.turnId } : {}),
       ...(options?.source ? { source: options.source } : {}),
     });

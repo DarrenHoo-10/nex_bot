@@ -600,13 +600,17 @@ export class CodexDaemons {
     if (this.now() < state.retryAt) return Promise.resolve(null);
     state.connecting = (async () => {
       let rpc: Rpc | null = null;
+      const openRpc = (peer: DaemonPeer): Rpc => {
+        const conn: Rpc = new Rpc(peer, {
+          notification: (method, params) => this.onNotification(home, method, params),
+          request: (id, method, params) => this.onRequest(home, conn, id, method, params),
+          closed: () => this.onClosed(home, conn),
+        });
+        return conn;
+      };
       try {
         const peer = await this.options.connect(home);
-        rpc = new Rpc(peer, {
-          notification: (method, params) => this.onNotification(home, method, params),
-          request: (id, method, params) => this.onRequest(home, rpc as Rpc, id, method, params),
-          closed: () => this.onClosed(home, rpc),
-        });
+        rpc = openRpc(peer);
         const clientInfo = { name: "nexbot", title: "NexBot", version: "1" };
         const initWith = async (conn: Rpc, capabilities: { experimentalApi: true } | null) => {
           await conn.request("initialize", { clientInfo, capabilities }, this.options.rpcTimeoutMs);
@@ -616,15 +620,14 @@ export class CodexDaemons {
         } catch (error) {
           const timedOut = error instanceof DaemonError && error.message === "会话没有响应";
           if (timedOut || this.closed) throw error;
-          // Older Codex daemons may reject `experimentalApi` in `initialize`; fall back once to `capabilities: null`.
-          if (!rpc.open) {
-            const fallbackPeer = await this.options.connect(home);
-            rpc = new Rpc(fallbackPeer, {
-              notification: (method, params) => this.onNotification(home, method, params),
-              request: (id, method, params) => this.onRequest(home, rpc as Rpc, id, method, params),
-              closed: () => this.onClosed(home, rpc),
-            });
-          }
+          // Older Codex daemons may reject `experimentalApi` and asynchronously drop the peer;
+          // close the rejected connection and fall back once on a fresh connection with `capabilities: null`.
+          const rejected = rpc;
+          rpc = null;
+          rejected.close();
+          if (this.closed) throw error;
+          const fallbackPeer = await this.options.connect(home);
+          rpc = openRpc(fallbackPeer);
           await initWith(rpc, null);
         }
         rpc.notify("initialized");
@@ -633,6 +636,7 @@ export class CodexDaemons {
           return null;
         }
         state.rpc = rpc;
+        state.retryAt = 0;
         state.threads = undefined;
         state.listedAt = Number.NEGATIVE_INFINITY;
         return rpc;

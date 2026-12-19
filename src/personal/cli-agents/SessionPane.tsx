@@ -216,8 +216,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   paneVisibleRef.current = paneVisible;
   const pendingStreamTelemetryRef = useRef<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
   const [streamTelemetry, setStreamTelemetry] = useState<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
-  const suggestionNonceRef = useRef(0);
-  const [streamSuggestion, setStreamSuggestion] = useState<{ key: CliSessionKey; text: string; turnId?: string; nonce: number } | null>(null);
+  const [streamSuggestion, setStreamSuggestion] = useState<{ key: CliSessionKey; text: string; id?: string; turnId?: string } | null>(null);
   useEffect(() => {
     pendingStreamTelemetryRef.current = null;
     setStreamTelemetry(prev => (prev === null ? prev : null));
@@ -231,15 +230,22 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       if (event.message.type === "suggestion" && event.message.key === session.key) {
         const nextText = event.message.text;
         if (!nextText) {
-          setStreamSuggestion(null);
+          setStreamSuggestion(prev => (prev === null ? prev : null));
         } else {
-          suggestionNonceRef.current += 1;
-          setStreamSuggestion({
+          const next = {
             key: session.key,
             text: nextText,
+            ...(event.message.id ? { id: event.message.id } : {}),
             ...(event.message.turnId ? { turnId: event.message.turnId } : {}),
-            nonce: suggestionNonceRef.current,
-          });
+          };
+          setStreamSuggestion(prev => (
+            prev?.key === next.key &&
+            prev.text === next.text &&
+            prev.id === next.id &&
+            prev.turnId === next.turnId
+              ? prev
+              : next
+          ));
         }
         return;
       }
@@ -752,7 +758,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       !startFailure &&
       pendingRequests.length === 0 &&
       !activeModalCard
-        ? { text: streamSuggestion.text, turnId: streamSuggestion.turnId, nonce: streamSuggestion.nonce }
+        ? { text: streamSuggestion.text, id: streamSuggestion.id, turnId: streamSuggestion.turnId }
         : undefined,
     [
       streamSuggestion,

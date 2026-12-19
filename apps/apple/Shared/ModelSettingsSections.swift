@@ -69,8 +69,10 @@ struct ModelSettingsSections<Providers: View>: View {
         }
         .onChange(of: workspace.cliNextStepState) { _, settings in
             if let settings {
-                nextStepEnabled = settings.enabled
-                nextStepLoaded = true
+                if !savingNextStep {
+                    nextStepEnabled = settings.enabled
+                    nextStepLoaded = true
+                }
             } else {
                 nextStepEnabled = false
                 nextStepLoaded = false

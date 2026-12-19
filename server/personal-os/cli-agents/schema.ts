@@ -514,13 +514,18 @@ CREATE TABLE IF NOT EXISTS cli_dispatch_defaults (
 ) STRICT;
 `;
 
-/** Workspace toggle and workspace-level usage tracking for automatic next-step prompt suggestions (migration 108). */
+/** Workspace toggle for automatic next-step prompt suggestions in Agent sessions (migration 108). */
 export const cliNextStepSchema = `
 CREATE TABLE IF NOT EXISTS cli_next_step_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
   updated_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX IF NOT EXISTS assistant_usage_next_step_day ON assistant_usage(created_at) WHERE purpose='cli-next-step';
+`;
+
+/** Workspace-level usage tracking for automatic next-step prompt suggestions (migration 109). */
+export const cliNextStepUsageSchema = `
 CREATE TABLE IF NOT EXISTS cli_next_step_usage (
   id TEXT PRIMARY KEY,
   purpose TEXT NOT NULL DEFAULT 'cli-next-step',
@@ -535,5 +540,4 @@ CREATE TABLE IF NOT EXISTS cli_next_step_usage (
   finished_at INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS cli_next_step_usage_day ON cli_next_step_usage(created_at);
-CREATE INDEX IF NOT EXISTS assistant_usage_next_step_day ON assistant_usage(created_at) WHERE purpose='cli-next-step';
 `;

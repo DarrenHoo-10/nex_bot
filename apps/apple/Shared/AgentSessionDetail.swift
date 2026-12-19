@@ -6419,7 +6419,7 @@ private struct AgentComposer: View {
 
     private var suggestionToken: String {
         guard !rawSuggestion.isEmpty, let current = currentSuggestion else { return "" }
-        return "\(session.key)\u{0}\(current.turnId ?? "")\u{0}\(current.nonce)\u{0}\(rawSuggestion)"
+        return "\(session.key)\u{0}\(current.id ?? current.turnId ?? "")\u{0}\(rawSuggestion)"
     }
 
     private var activeSuggestion: String? {
@@ -7200,7 +7200,7 @@ private struct AgentComposer: View {
                             return .handled
                         }
                         .agentMacSuggestionKeys(
-                            active: activeSuggestion != nil && composerFocused && composerVisible && draft.isEmpty && !showingSkills && !composerInput.composing,
+                            active: activeSuggestion != nil && composerFocused && draft.isEmpty && !showingSkills && !composerInput.composing,
                             onTab: {
                                 guard !showingSkills && !composerInput.composing else { return false }
                                 return acceptSuggestion()
@@ -7999,7 +7999,7 @@ private final class AgentSuggestionKeyMonitorBox {
                         self.removeWindowObservers()
                         self.uninstall(clearCallbacks: true)
                     } else if name == NSWindow.didResignKeyNotification || name == NSWindow.willBeginSheetNotification {
-                        self.uninstall(clearCallbacks: true)
+                        self.uninstall(clearCallbacks: false)
                     } else {
                         self.syncMonitor()
                     }
@@ -8017,15 +8017,18 @@ private final class AgentSuggestionKeyMonitorBox {
     }
 
     private func syncMonitor() {
-        guard active,
-              onTab != nil,
+        guard active else {
+            uninstall(clearCallbacks: true)
+            return
+        }
+        guard onTab != nil,
               onEscape != nil,
               let hostView,
               let window = hostView.window,
               window.isKeyWindow,
               window.attachedSheet == nil,
               !hostView.isHiddenOrHasHiddenAncestor else {
-            uninstall(clearCallbacks: !active || observedWindow != nil)
+            uninstall(clearCallbacks: false)
             return
         }
         install()

@@ -18,16 +18,17 @@ export const effectiveDailyBudget = (setting: number) => setting > 0 ? Math.min(
 /** Tokens (actual when known, else reserved) a day of background context maintenance may use per conversation. */
 export const MAINTAIN_DAILY_TOKENS = 500_000;
 const spent = "COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN input_tokens+output_tokens ELSE reserved_tokens END),0)";
-/** Usage purposes excluded from per-assistant daily memory budgets. */
-export const NON_MEMORY_USAGE_PURPOSES = ['maintain', 'embed', 'rerank', 'cli-session-summary', 'cli-next-step'] as const;
-const NON_MEMORY_USAGE_SQL = NON_MEMORY_USAGE_PURPOSES.map((purpose) => `'${purpose}'`).join(',');
-/** Usage purposes excluded from the workspace memory settings panel totals. */
-export const MEMORY_SUMMARY_EXCLUDED_PURPOSES = ['compact', ...NON_MEMORY_USAGE_PURPOSES] as const;
+/** Usage purposes excluded from both per-assistant memory budgets and workspace memory panel totals. */
+export const SHARED_NON_MEMORY_PURPOSES = ['maintain', 'cli-session-summary', 'cli-next-step'] as const;
+/** Daily per-assistant memory budget also excludes retrieval calls (which have their own separate cap). */
+const MEMORY_BUDGET_EXCLUDED_SQL = [...SHARED_NON_MEMORY_PURPOSES, 'embed', 'rerank'].map((purpose) => `'${purpose}'`).join(',');
+/** Workspace memory settings panel preserves existing embed/rerank accounting while excluding compact & shared non-memory purposes. */
+export const MEMORY_SUMMARY_EXCLUDED_PURPOSES = ['compact', ...SHARED_NON_MEMORY_PURPOSES] as const;
 export const MEMORY_SUMMARY_EXCLUDED_SQL = MEMORY_SUMMARY_EXCLUDED_PURPOSES.map((purpose) => `'${purpose}'`).join(',');
 /** Tokens an assistant's background memory work has used since local midnight (what its daily budget is counted against). */
 export function memoryUsage(store: CoreStore, botId: string): number {
   const start = new Date(); start.setHours(0, 0, 0, 0);
-  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${NON_MEMORY_USAGE_SQL}) AND created_at>=?`, botId, start.getTime())!.n);
+  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${MEMORY_BUDGET_EXCLUDED_SQL}) AND created_at>=?`, botId, start.getTime())!.n);
 }
 export function checkSummaryBudget(store: CoreStore, reserve: number) {
   const usage = store.get(`SELECT count(*) calls, ${spent} n FROM assistant_usage
@@ -76,27 +77,110 @@ type CompletionArgs = {
   | { purpose: 'cli-next-step'; botId?: string }
   | { purpose: string; botId: string }
 );
-const MAX_UNSUPPORTED_REASONING_CACHE = 500;
-const unsupportedLowReasoning = new Set<string>();
-function reasoningCacheKey(model: { connectionId: string; endpoint: string; model: string }): string {
-  return `${model.connectionId}\0${model.endpoint}\0${model.model}`;
+const MAX_PARAM_CACHE = 500;
+const PARAM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_ERROR_BODY_BYTES = 4096;
+const unsupportedLowReasoning = new Map<string, number>();
+const completionTokenPreference = new Map<string, { useCompletionTokens: boolean; expiresAt: number }>();
+
+function paramCacheKey(workspace: string, model: { provider: string; endpoint: string; model: string }): string {
+  return `${workspace}\0${model.provider}\0${model.endpoint}\0${model.model}`;
 }
-function rememberUnsupportedLowReasoning(model: { connectionId: string; endpoint: string; model: string }): void {
-  const key = reasoningCacheKey(model);
-  if (unsupportedLowReasoning.has(key)) return;
-  if (unsupportedLowReasoning.size >= MAX_UNSUPPORTED_REASONING_CACHE) {
-    const oldest = unsupportedLowReasoning.values().next().value;
+function isCachedUnsupportedReasoning(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean {
+  const key = paramCacheKey(workspace, model);
+  const expiresAt = unsupportedLowReasoning.get(key);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= now()) {
+    unsupportedLowReasoning.delete(key);
+    return false;
+  }
+  return true;
+}
+function rememberUnsupportedLowReasoning(workspace: string, model: { provider: string; endpoint: string; model: string }): void {
+  const key = paramCacheKey(workspace, model);
+  unsupportedLowReasoning.delete(key);
+  if (unsupportedLowReasoning.size >= MAX_PARAM_CACHE) {
+    const oldest = unsupportedLowReasoning.keys().next().value;
     if (oldest !== undefined) unsupportedLowReasoning.delete(oldest);
   }
-  unsupportedLowReasoning.add(key);
+  unsupportedLowReasoning.set(key, now() + PARAM_CACHE_TTL_MS);
 }
-function supportsConfirmedLowReasoning(model: { provider: string; connectionId: string; endpoint: string; model: string }): boolean {
-  if (unsupportedLowReasoning.has(reasoningCacheKey(model))) return false;
+function cachedCompletionTokenPreference(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean | undefined {
+  const key = paramCacheKey(workspace, model);
+  const entry = completionTokenPreference.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= now()) {
+    completionTokenPreference.delete(key);
+    return undefined;
+  }
+  return entry.useCompletionTokens;
+}
+function rememberCompletionTokenPreference(workspace: string, model: { provider: string; endpoint: string; model: string }, useCompletionTokens: boolean): void {
+  const key = paramCacheKey(workspace, model);
+  completionTokenPreference.delete(key);
+  if (completionTokenPreference.size >= MAX_PARAM_CACHE) {
+    const oldest = completionTokenPreference.keys().next().value;
+    if (oldest !== undefined) completionTokenPreference.delete(oldest);
+  }
+  completionTokenPreference.set(key, { useCompletionTokens, expiresAt: now() + PARAM_CACHE_TTL_MS });
+}
+function prefersMaxCompletionTokens(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean {
+  if (model.provider === 'anthropic') return false;
+  const cached = cachedCompletionTokenPreference(workspace, model);
+  if (cached !== undefined) return cached;
+  return /(?:^|[/])o(?:1|3|4)(?:[-.]|$)/i.test(model.model);
+}
+function supportsConfirmedLowReasoning(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean {
+  if (isCachedUnsupportedReasoning(workspace, model)) return false;
   if (/(?:^|[/])MiniMax-M3\.1-Flash$/i.test(model.model)) return true;
   if (model.provider === 'anthropic') {
     return /(?:^|[/])claude-(?:3-7|sonnet-4|opus-4|haiku-4|4)/i.test(model.model);
   }
   return /(?:^|[/])(?:o1|o3|o4|gpt-5|gpt-6)(?:[-.]|$)/i.test(model.model);
+}
+async function readBoundedErrorText(response: Response): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  try {
+    while (bytes < MAX_ERROR_BODY_BYTES) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const slice = value.byteLength + bytes > MAX_ERROR_BODY_BYTES
+        ? value.subarray(0, MAX_ERROR_BODY_BYTES - bytes)
+        : value;
+      bytes += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
+      if (bytes >= MAX_ERROR_BODY_BYTES) break;
+    }
+    text += decoder.decode();
+  } catch {
+    // Ignore read errors on error body.
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return text;
+}
+const NON_PARAM_ERROR_RE = /context_length|context length|maximum context|too many tokens|model_not_found|model does not exist|invalid_api_key|incorrect api key|authentication|unauthorized|rate_limit|insufficient_quota|quota/i;
+const PARAM_REJECT_HINT_RE = /unsupported|unrecognized|unknown|not allowed|not supported|extra_forbidden|extra inputs are not permitted|invalid_request|invalid parameter|does not support/i;
+function isReasoningParamRejected(errorText: string, provider: string): boolean {
+  if (!errorText || NON_PARAM_ERROR_RE.test(errorText)) return false;
+  if (provider === 'anthropic') {
+    if (/output_config/i.test(errorText)) return true;
+    return /\beffort\b/i.test(errorText) && PARAM_REJECT_HINT_RE.test(errorText);
+  }
+  if (/reasoning_effort/i.test(errorText)) return true;
+  return /\breasoning\b/i.test(errorText) && PARAM_REJECT_HINT_RE.test(errorText);
+}
+function isMaxTokensRejected(errorText: string): boolean {
+  if (!errorText || NON_PARAM_ERROR_RE.test(errorText)) return false;
+  return /\bmax_tokens\b/i.test(errorText) && (/max_completion_tokens/i.test(errorText) || PARAM_REJECT_HINT_RE.test(errorText));
+}
+function isMaxCompletionTokensRejected(errorText: string): boolean {
+  if (!errorText || NON_PARAM_ERROR_RE.test(errorText)) return false;
+  return /\bmax_completion_tokens\b/i.test(errorText) && (/\bmax_tokens\b/i.test(errorText) || PARAM_REJECT_HINT_RE.test(errorText));
 }
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated: true }): Promise<{ text: string; truncated: boolean }>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: false }): Promise<string>;
@@ -146,7 +230,7 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     // either but has its own per-conversation cap, so it neither consumes nor is blocked by the memory budget.
     // Embedding and rerank calls (retrieval.ts) are tracked in the same table but have their own, separate cap.
     if (!workspaceUsage && args.botId) {
-      const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${NON_MEMORY_USAGE_SQL}) AND created_at>=?`, args.botId, start.getTime())!.n);
+      const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${MEMORY_BUDGET_EXCLUDED_SQL}) AND created_at>=?`, args.botId, start.getTime())!.n);
       if (args.dailyBudget !== undefined && used + reserved > effectiveDailyBudget(args.dailyBudget)) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
     }
     if (args.maintainBudget !== undefined && maintainUsage(store, args.conversationId ?? '') + reserved > args.maintainBudget) throw new BudgetSpent('今日后台整理预算已用完');
@@ -168,11 +252,11 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     const headers: Record<string, string> = model.provider === 'anthropic'
       ? { 'Content-Type': 'application/json', 'x-api-key': model.apiKey, 'anthropic-version': '2023-06-01' }
       : { 'Content-Type': 'application/json', Authorization: `Bearer ${model.apiKey}` };
-    const buildPayload = (withLowEffort: boolean): Record<string, unknown> => {
+    const buildPayload = (withLowEffort: boolean, useCompletionTokens: boolean): Record<string, unknown> => {
       const base: Record<string, unknown> = {
         model: model.model,
         messages: [{ role: 'system', content: args.instruction }, { role: 'user', content: args.content }],
-        max_tokens: maximum,
+        ...(model.provider !== 'anthropic' && useCompletionTokens ? { max_completion_tokens: maximum } : { max_tokens: maximum }),
         stream: false,
         ...(withLowEffort && model.provider !== 'anthropic' ? { reasoning_effort: 'low' } : {}),
       };
@@ -183,25 +267,40 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
       }
       return base;
     };
-    const sendRequest = (withLowEffort: boolean) => {
-      const payload = buildPayload(withLowEffort);
-      return {
-        payload,
-        response: fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal }),
-      };
-    };
-    const wantLowEffort = Boolean(args.lowReasoningEffort && supportsConfirmedLowReasoning(model));
-    let attempt = sendRequest(wantLowEffort);
-    let response = await attempt.response;
-    if (wantLowEffort && (response.status === 400 || response.status === 422)) {
-      await response.body?.cancel();
-      rememberUnsupportedLowReasoning(model);
+    let withLowEffort = Boolean(args.lowReasoningEffort && supportsConfirmedLowReasoning(store.workspace, model));
+    let useCompletionTokens = prefersMaxCompletionTokens(store.workspace, model);
+    let payload = buildPayload(withLowEffort, useCompletionTokens);
+    let response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal });
+    const tried = new Set<string>([`${withLowEffort ? 1 : 0}:${useCompletionTokens ? 1 : 0}`]);
+    for (let retries = 0; retries < 2 && (response.status === 400 || response.status === 422); retries++) {
+      const errorBody = await readBoundedErrorText(response);
+      let nextLowEffort = withLowEffort;
+      let nextCompletionTokens = useCompletionTokens;
+      if (withLowEffort && isReasoningParamRejected(errorBody, model.provider)) {
+        rememberUnsupportedLowReasoning(store.workspace, model);
+        nextLowEffort = false;
+      }
+      if (model.provider !== 'anthropic') {
+        if (!useCompletionTokens && isMaxTokensRejected(errorBody)) {
+          rememberCompletionTokenPreference(store.workspace, model, true);
+          nextCompletionTokens = true;
+        } else if (useCompletionTokens && isMaxCompletionTokensRejected(errorBody)) {
+          rememberCompletionTokenPreference(store.workspace, model, false);
+          nextCompletionTokens = false;
+        }
+      }
+      const nextKey = `${nextLowEffort ? 1 : 0}:${nextCompletionTokens ? 1 : 0}`;
+      if (tried.has(nextKey)) {
+        throw new Error(`模型服务返回 ${response.status}`);
+      }
+      tried.add(nextKey);
+      withLowEffort = nextLowEffort;
+      useCompletionTokens = nextCompletionTokens;
       requestSignal.throwIfAborted();
-      attempt = sendRequest(false);
-      response = await attempt.response;
+      payload = buildPayload(withLowEffort, useCompletionTokens);
+      response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal });
     }
     if (!response.ok) { await response.body?.cancel(); throw new Error(`模型服务返回 ${response.status}`); }
-    const payload = attempt.payload;
     const body = await response.text(); if (body.length > 2_000_000) throw new Error('模型响应过大');
     const raw = JSON.parse(body);
     const value = model.provider === 'anthropic' ? fromAnthropic(raw, payload) : raw;

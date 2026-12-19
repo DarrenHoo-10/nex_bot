@@ -4,6 +4,7 @@ import path from "node:path";
 import { isInterruptRecord, truncateUtf8, type CliEngine, type CliItem, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timeline.ts";
 import { requestText } from "../../../shared/cli-turn-text.ts";
+import { redactSecretsInText } from "../../../shared/redact.ts";
 import { harnessFor } from "./harness.ts";
 import type { LedgerToolInputs } from "./items.ts";
 import type { CodexAppDb } from "./codex-app-db.ts";
@@ -74,9 +75,9 @@ function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, c
         finish(state, completed, state.lastTs, "end");
         start(state, item.id, item.ts, offset ?? item.ts);
       }
-      if (state.open && !state.open.prompt) state.open.prompt = clip(requestText(item.text), 200);
+      if (state.open && !state.open.prompt) state.open.prompt = clip(redactSecretsInText(requestText(item.text)), 200);
     } else if (item.kind === "assistant" && state.open && item.replyPhase !== "commentary") {
-      state.open.reply = [...item.text].slice(-400).join("");
+      state.open.reply = [...redactSecretsInText(item.text)].slice(-400).join("");
     }
     if (state.open) state.lastTs = Math.max(state.lastTs, item.ts);
   }
@@ -104,16 +105,16 @@ function call(state: LedgerState, id: string, name: string, args: RecordValue) {
   const plan = name === "TodoWrite" ? args.todos : name === "update_plan" ? args.plan : null;
   if (Array.isArray(plan)) {
     updateSteps(state, plan.slice(0,128).map(object).map(entry => {
-      const text = clip(entry.step ?? entry.content, 200);
+      const text = clip(redactSecretsInText(string(entry.step ?? entry.content)), 200);
       return { key: text, text, status: string(entry.status) };
     }).filter(s => s.text));
   } else if (name === "TaskUpdate") {
     const key = string(args.taskId);
     const old = state.steps.find(s => s.key === key);
-    const text = clip(args.subject || old?.text, 200);
+    const text = clip(redactSecretsInText(string(args.subject || old?.text)), 200);
     if (text) updateSteps(state, [...state.steps.filter(s => s.key !== key), { key, text, status: string(args.status || old?.status) }].slice(-128));
   } else if (name === "TaskCreate") {
-    state.calls.push({ id, kind: "create", label: clip(args.subject, 200) });
+    state.calls.push({ id, kind: "create", label: clip(redactSecretsInText(string(args.subject)), 200) });
   } else if (/^(bash|exec_command|shell_command|shell|run_command)$/i.test(name)) {
     const command = args.cmd ?? args.command ?? args.CommandLine;
     const cmd = Array.isArray(command) ? command.map(string).join(" ") : string(command);
@@ -160,9 +161,9 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
   const items = adapter?.mapRecord(row, ctx).items ?? [];
   const payload = object(row.payload);
   if (engine === "codex" && state.open && row.type === "event_msg") {
-    if (payload.type === "user_message" && !state.open.prompt) state.open.prompt = clip(requestText(string(payload.message)),200);
+    if (payload.type === "user_message" && !state.open.prompt) state.open.prompt = clip(redactSecretsInText(requestText(string(payload.message))), 200);
     const final = payload.type === "task_complete" ? payload.last_agent_message : payload.type === "agent_message" ? payload.message : undefined;
-    if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(final.slice(-800)).slice(-400).join("");
+    if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(redactSecretsInText(final).slice(-800)).slice(-400).join("");
   }
   consumeItems(state, items, engine, completed, offset);
   if (engine === "codex" && row.type === "response_item") {
@@ -195,7 +196,7 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
     const raw = engine === "claude" ? message.content : engine === "agy" ? row.content
       : payload.type === "item_completed" ? object(payload.item).text : payload.content;
     const text = Array.isArray(raw) ? raw.map(object).map(block => string(block.text)).filter(Boolean).join("\n") : string(raw);
-    if (text) state.open.reply = Array.from(text.slice(-800)).slice(-400).join("");
+    if (text) state.open.reply = Array.from(redactSecretsInText(text).slice(-800)).slice(-400).join("");
   }
   if (Array.isArray(message.content)) for (const entry of message.content.map(object)) {
     if (entry.type === "tool_use") call(state, string(entry.id), string(entry.name), object(entry.input));

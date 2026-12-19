@@ -216,8 +216,8 @@ export const ATTACH_MAX = 8 * 1024 * 1024;
 
 export interface ComposerSuggestion {
   text: string;
+  id?: string;
   turnId?: string;
-  nonce?: number;
 }
 
 export interface ComposerProps {
@@ -639,7 +639,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   }, [expandPasteCard, removePasteCard]);
   const normalizedSuggestion = suggestion?.text.trim() ?? "";
   const suggestionToken = normalizedSuggestion
-    ? `${key}\0${suggestion?.turnId ?? ""}\0${suggestion?.nonce ?? ""}\0${normalizedSuggestion}`
+    ? `${key}\0${suggestion?.id ?? suggestion?.turnId ?? ""}\0${normalizedSuggestion}`
     : "";
   const showSuggestion = Boolean(
     normalizedSuggestion &&

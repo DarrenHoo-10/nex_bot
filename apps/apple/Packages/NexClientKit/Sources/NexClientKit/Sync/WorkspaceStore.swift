@@ -60,6 +60,7 @@ public final class WorkspaceStore {
     public internal(set) var cliTranslationState: CliTranslationSettings?
     public var cliTranslationEnabled: Bool? { cliTranslationState.map { $0.version > 0 && $0.available } }
     public internal(set) var cliNextStepState: CliNextStepSettings?
+    @ObservationIgnored internal var cliNextStepReadGeneration = 0
     @ObservationIgnored internal var cliNextStepWriteGeneration = 0
     @ObservationIgnored internal var cliNextStepInFlightSaves = 0
     var pendingAgentModels: [String: AgentModelChoice] = [:]
@@ -693,6 +694,7 @@ public final class WorkspaceStore {
         state = nil; sync = nil; sessions = []; managedDevices = []
         cliTranslationState = nil
         cliNextStepState = nil
+        cliNextStepReadGeneration &+= 1
         cliNextStepWriteGeneration &+= 1
         cliNextStepInFlightSaves = 0
         clearLocalAssets()

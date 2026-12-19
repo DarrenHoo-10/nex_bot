@@ -1690,7 +1690,7 @@ export type ServerMessage =
   /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
   /** session-scoped next-step prompt suggestion (empty text clears it) */
-  | { type: "suggestion"; key: CliSessionKey; text: string; turnId?: string; source?: CliSuggestionSource }
+  | { type: "suggestion"; key: CliSessionKey; text: string; id?: string; turnId?: string; source?: CliSuggestionSource }
   | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
   | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView }
@@ -3244,6 +3244,7 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           type: "suggestion" as const,
           key: key(o.key),
           text: normalizeCliSuggestion(str(o.text, 4096)),
+          id: optStr(o, "id", CLI_LIMITS.itemId, 1),
           turnId: optStr(o, "turnId", CLI_LIMITS.itemId, 1),
           source: present(o, "source") ? oneOf(o.source, CLI_SUGGESTION_SOURCES) : undefined,
         });

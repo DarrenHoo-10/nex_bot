@@ -162,24 +162,32 @@ describe("joining the daemon", () => {
     expect([...(daemons.threads(HOME) ?? [])]).toEqual([THREAD]);
   });
 
-  it("falls back to capabilities: null when an older daemon rejects experimentalApi", async () => {
-    const { server, daemons } = track(
-      setup((s) => {
-        s.events.on("initialize", (message: Rec) => {
-          const params = (message.params ?? {}) as Rec;
-          if (params.capabilities) {
-            s.push({ id: message.id, error: { code: -32602, message: "unsupported capabilities" } });
-          } else {
-            s.push({ id: message.id, result: { userAgent: "legacy" } });
-          }
-        });
-      }),
-    );
+  it("falls back to capabilities: null on a fresh connection when an older daemon rejects experimentalApi and disconnects asynchronously", async () => {
+    const servers: FakeServer[] = [];
+    const connect = vi.fn(async () => {
+      const s = new FakeServer();
+      servers.push(s);
+      s.events.on("initialize", (message: Rec) => {
+        const params = (message.params ?? {}) as Rec;
+        if (params.capabilities) {
+          s.push({ id: message.id, error: { code: -32602, message: "unsupported capabilities" } });
+          // Simulate an older daemon that returns an error first and drops the peer on the next tick.
+          setTimeout(() => s.drop(), 0);
+        } else {
+          s.push({ id: message.id, result: { userAgent: "legacy" } });
+        }
+      });
+      return s.peer;
+    });
+    const { daemons } = track(setup(undefined, { connect }));
     await daemons.refresh(HOME);
-    const inits = server.received.filter((m) => m.method === "initialize");
-    expect(inits).toHaveLength(2);
-    expect((inits[0]?.params as Rec | undefined)?.capabilities).toEqual({ experimentalApi: true });
-    expect((inits[1]?.params as Rec | undefined)?.capabilities).toBeNull();
+    await tick();
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(servers).toHaveLength(2);
+    expect(servers[0]!.closed).toBe(true);
+    expect(servers[1]!.closed).toBe(false);
+    expect((servers[0]!.find("initialize")?.params as Rec | undefined)?.capabilities).toEqual({ experimentalApi: true });
+    expect((servers[1]!.find("initialize")?.params as Rec | undefined)?.capabilities).toBeNull();
     expect([...(daemons.threads(HOME) ?? [])]).toEqual([THREAD]);
   });
 

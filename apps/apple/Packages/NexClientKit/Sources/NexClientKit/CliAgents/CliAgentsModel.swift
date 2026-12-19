@@ -107,7 +107,6 @@ public final class CliAgentsModel {
     public private(set) var queueAnchors: [CliSessionKey: [String: QueueAnchor]] = [:]
     public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:]
     public private(set) var suggestions: [CliSessionKey: CliSuggestion] = [:]
-    @ObservationIgnored private var nextSuggestionNonce = 0
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     @ObservationIgnored private var nextCloseToken = 0
@@ -2277,14 +2276,8 @@ public final class CliAgentsModel {
             guard subscribed[key] != nil else { return }
             if suggestion.text.isEmpty {
                 if suggestions[key] != nil { suggestions[key] = nil }
-            } else {
-                nextSuggestionNonce &+= 1
-                suggestions[key] = CliSuggestion(
-                    text: suggestion.text,
-                    turnId: suggestion.turnId,
-                    source: suggestion.source,
-                    nonce: nextSuggestionNonce
-                )
+            } else if suggestions[key] != suggestion {
+                suggestions[key] = suggestion
             }
         case .workbench(let rows):
             workbenchGeneration += 1
