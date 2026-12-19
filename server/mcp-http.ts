@@ -250,6 +250,7 @@ export class RemoteMcpClient {
       response = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(frame), signal });
     } catch (error) {
       if (signal.aborted) throw error;
+      if (error instanceof Error && error.name === "PublicNetGuardError") throw error;
       throw new McpHttpError("network", "request failed");
     }
     if (!response.ok) {
@@ -347,6 +348,10 @@ export class RemoteMcpClient {
           fail(new McpHttpError("network", "event stream ended"));
         })
         .catch((error: unknown) => {
+          if (error instanceof Error && error.name === "PublicNetGuardError") {
+            fail(error);
+            return;
+          }
           fail(error instanceof McpHttpError ? error : new McpHttpError("network", "event stream failed"));
         });
     });

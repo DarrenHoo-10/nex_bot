@@ -40,6 +40,7 @@ export class CoreIdentity {
   private readonly pendingByClient = new Map<string, Set<string>>();
   private readonly clientByTransaction = new Map<string, string>();
   private deletingAccount = false;
+  private accountDeleted = false;
   onSessionLost?: (sessionId: string, temporary?: boolean) => void;
   /** Server-owned routing after successful upstream password/session verification. */
   routeVerified?: (session: UpstreamSession, client: LoginClient) => Promise<ReturnType<CoreIdentity["acceptVerified"]>>;
@@ -153,11 +154,16 @@ export class CoreIdentity {
       if (set.size === 0) this.pendingByClient.delete(key);
     }
   }
+  private clientBucketKey(client?: ClientContext): string | undefined {
+    if (!client) return undefined;
+    if (client.bucket) return client.bucket;
+    return client.ip ? rateLimitIpKey(client.ip) : undefined;
+  }
   private prunePending(client?: ClientContext) {
     this.prune();
     if (Number(this.store.get("SELECT COUNT(*) n FROM login_transactions WHERE status='pending'")?.n) >= 1000) throw new IdentityError(429, "登录事务过多，请稍后重试");
-    if (client?.ip) {
-      const key = rateLimitIpKey(client.ip);
+    const key = this.clientBucketKey(client);
+    if (key) {
       const tracked = this.pendingByClient.get(key);
       if (tracked) {
         for (const txnId of tracked) {
@@ -182,12 +188,12 @@ export class CoreIdentity {
       // A browser sign-in is found again by its state when the user center returns.
       this.store.insert("login_transactions", { id: transactionId, provider_id: "1", protocol: stateHash ? "oidc" : "native-v1", client_binding_hash: hash(bindingToken), nonce_hash: hash(nonce), status: "pending", state_hash: stateHash ?? null, secret_ref: secretRef, challenge_json: JSON.stringify({ type: challenge, stepId }), created_at: now(), expires_at: expiresAt });
     });
-    if (client?.ip) {
-      const key = rateLimitIpKey(client.ip);
-      let set = this.pendingByClient.get(key);
-      if (!set) { set = new Set(); this.pendingByClient.set(key, set); }
+    const bucketKey = this.clientBucketKey(client);
+    if (bucketKey) {
+      let set = this.pendingByClient.get(bucketKey);
+      if (!set) { set = new Set(); this.pendingByClient.set(bucketKey, set); }
       set.add(transactionId);
-      this.clientByTransaction.set(transactionId, key);
+      this.clientByTransaction.set(transactionId, bucketKey);
     }
     return { transactionId, bindingToken, stepId, challenge, expiresAt };
   }
@@ -283,9 +289,29 @@ export class CoreIdentity {
     if (Number(transaction.expires_at) <= now()) { this.prune(); throw new IdentityError(410, "登录已过期，请重新登录"); }
     const secret = this.loginSecret(transaction);
     if (!secret) throw new IdentityError(401, "登录事务已失效，请重新登录");
+    const failClosedTransaction = (error: unknown): never => {
+      // Once closeTransaction() consumed/closed the OAuth transaction it cannot be retried.
+      // Persist and return a terminal 4xx (never 5xx/429) so polling clients stop immediately and show the real reason.
+      const terminalStatus = error instanceof IdentityError && [400, 401, 403, 409, 410].includes(error.status)
+        ? error.status
+        : error instanceof IdentityError && (error.status === 503 || error.status === 429)
+          ? 409
+          : 400;
+      const message = error instanceof IdentityError && error.message ? error.message : "登录未能完成，请重试";
+      try {
+        const row = this.store.get("SELECT challenge_json FROM login_transactions WHERE id=?", transactionId);
+        const parsed = row?.challenge_json ? JSON.parse(String(row.challenge_json)) as Record<string, unknown> : {};
+        this.store.run("UPDATE login_transactions SET challenge_json=? WHERE id=?", JSON.stringify({ ...parsed, errorStatus: terminalStatus, errorMessage: message }), transactionId);
+      } catch { /* best effort persistence */ }
+      throw new IdentityError(terminalStatus, message);
+    };
     if (secret.choice) {
       if (!this.closeTransaction(transactionId)) throw new IdentityError(401, "登录事务已使用，请重新登录");
-      return { login: this.offerChoice(secret, secret.choice, transaction, client) };
+      try {
+        return { login: this.offerChoice(secret, secret.choice, transaction, client) };
+      } catch (error) {
+        return failClosedTransaction(error);
+      }
     }
     if (!secret.upstream) return { pending: true as const };
     const config = this.configuration(), provider = this.provider(config);
@@ -294,7 +320,11 @@ export class CoreIdentity {
       throw new IdentityError(409, "用户中心配置已变化，请重新登录");
     }
     if (!this.closeTransaction(transactionId)) throw new IdentityError(401, "登录事务已使用，请重新登录");
-    return { login: await this.finishVerified(secret.upstream, provider, secret, transaction) };
+    try {
+      return { login: await this.finishVerified(secret.upstream, provider, secret, transaction) };
+    } catch (error) {
+      return failClosedTransaction(error);
+    }
   }
   /** Native Sign in with Apple: the client hashes `nonce` into its request; the token must carry that hash. */
   async startApple(data: Record<string, unknown>, client?: ClientContext) {
@@ -436,6 +466,7 @@ export class CoreIdentity {
    * hands the workspace to `onAccountDeleted`. The owner's workspace cannot be deleted here.
    */
   async deleteAccount(token: string, client: ClientContext) {
+    if (this.accountDeleted) throw new IdentityError(410, "该账号正在注销，请稍后重试");
     const session = await this.authenticate(token, true);
     if (!session || session.protocol !== "native-v1") throw new IdentityError(401, "登录已失效，请重新登录");
     if (!this.onAccountDeleted) throw new IdentityError(403, "这是这台 NexBot 的主账号，不能在这里注销");
@@ -446,34 +477,43 @@ export class CoreIdentity {
     this.deletingAccount = true;
     let prepared = false;
     try {
-      await this.prepareAccountDelete?.(upstream.subject);
-      prepared = true;
-      await this.provider().deleteAccount(upstream, client);
-    } catch (error) {
-      if (prepared) {
-        const definiteRefusal = error instanceof IdentityError && error.definiteRefusal;
-        if (definiteRefusal) {
-          try { this.cancelAccountDelete?.(); } catch { /* best effort cleanup */ }
-        } else {
-          await Promise.resolve(this.markAccountDeleteUnknown?.(upstream.subject)).catch(() => {});
+      try {
+        await this.prepareAccountDelete?.(upstream.subject);
+        prepared = true;
+        await this.provider().deleteAccount(upstream, client);
+      } catch (error) {
+        if (prepared) {
+          const definiteRefusal = error instanceof IdentityError && error.definiteRefusal;
+          if (definiteRefusal) {
+            try { this.cancelAccountDelete?.(); } catch { /* best effort cleanup */ }
+          } else {
+            await Promise.resolve(this.markAccountDeleteUnknown?.(upstream.subject)).catch(() => {});
+          }
         }
+        throw error;
       }
+      // Upstream explicitly accepted deletion (202): freeze/detach the live workspace FIRST, then confirm intent & revoke local sessions.
+      this.accountDeleted = true;
+      try {
+        await this.confirmAccountDelete?.(upstream.subject);
+      } catch (error) {
+        console.error("Failed to confirm account deletion intent after upstream 202", error instanceof Error ? error.message : String(error));
+      }
+      try {
+        const sessions = this.store.all("SELECT id FROM user_sessions WHERE revoked_at IS NULL AND id<>?", this.store.session);
+        this.store.transaction(() => {
+          this.store.run("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE revoked_at IS NULL AND id<>?", now(), this.store.session);
+          this.store.run("UPDATE external_identities SET status='revoked',revoked_at=? WHERE status='active'", now());
+          this.store.audit("identity.delete", "session", String(session.id), {});
+        });
+        for (const row of sessions) this.sessionLost(String(row.id));
+      } catch (error) {
+        console.error("Failed to revoke local sessions after upstream 202 deletion", error instanceof Error ? error.message : String(error));
+      }
+      this.onAccountDeleted();
+    } finally {
       this.deletingAccount = false;
-      throw error;
     }
-    try {
-      await this.confirmAccountDelete?.(upstream.subject);
-    } catch {
-      // onAccountDeleted -> retire() also persists state: "confirmed".
-    }
-    const sessions = this.store.all("SELECT id FROM user_sessions WHERE revoked_at IS NULL AND id<>?", this.store.session);
-    this.store.transaction(() => {
-      this.store.run("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE revoked_at IS NULL AND id<>?", now(), this.store.session);
-      this.store.run("UPDATE external_identities SET status='revoked',revoked_at=? WHERE status='active'", now());
-      this.store.audit("identity.delete", "session", String(session.id), {});
-    });
-    for (const row of sessions) this.sessionLost(String(row.id));
-    this.onAccountDeleted();
   }
   /** Ends a pending transaction and drops its secret; false when it was no longer pending. */
   private closeTransaction(transactionId: string, failure?: { status: number; message: string }) {

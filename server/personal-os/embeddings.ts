@@ -1,6 +1,9 @@
+import { assertPublicUrlSync, createPublicFetch } from './net-guard.ts';
+import type { EmbeddingSettings } from './retrieval-env.ts';
+
 // Client of an OpenAI-compatible embeddings endpoint (POST {base}/embeddings). Errors name the HTTP status only:
 // neither the request headers nor the response body ever reach a message or a log.
-export interface EmbeddingSettings { baseUrl: string; model: string; dimensions?: number; apiKey?: string }
+export type { EmbeddingSettings };
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 32_000_000;
@@ -46,9 +49,12 @@ function unit(values: number[]): Float32Array {
   return vector;
 }
 
-export async function embedTexts(settings: EmbeddingSettings, input: string[], signal?: AbortSignal, fetcher: typeof fetch = fetch): Promise<{ vectors: Float32Array[]; tokens: number | null }> {
+export async function embedTexts(settings: EmbeddingSettings, input: string[], signal?: AbortSignal, fetcher?: typeof fetch): Promise<{ vectors: Float32Array[]; tokens: number | null }> {
   if (!input.length || input.length > EMBED_BATCH) throw new Error('向量请求数量无效');
-  const response = await fetcher(joinUrl(settings.baseUrl, '/embeddings'), {
+  const url = joinUrl(settings.baseUrl, '/embeddings');
+  if (settings.restrictPrivateNetwork) assertPublicUrlSync(url, { allowHttp: false });
+  const requestFetch = fetcher ?? (settings.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch);
+  const response = await requestFetch(url, {
     method: 'POST', redirect: 'error', signal: withTimeout(signal),
     headers: { 'Content-Type': 'application/json', ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {}) },
     body: JSON.stringify({ model: settings.model, input, encoding_format: 'float', ...(settings.dimensions ? { dimensions: settings.dimensions } : {}) }),

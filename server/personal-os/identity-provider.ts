@@ -24,8 +24,8 @@ export class IdentityError extends Error {
   }
 }
 export interface UpstreamSession { cookie: string; csrf: string; subject: string; displayName: string; expiresAt: number }
-/** The client a login request came from, as Core saw it. */
-export interface ClientContext { ip?: string }
+/** The client a login request came from, as Core saw it. `bucket` carries the rate-limit key (including "unknown") when `ip` is missing. */
+export interface ClientContext { ip?: string; bucket?: string }
 export interface IdentityProvider {
   login(account: string, password: string, client?: ClientContext): Promise<UpstreamSession>;
   status(session: UpstreamSession): Promise<{ subject: string; displayName: string }>;

@@ -1,17 +1,21 @@
 import { boundedJson, joinUrl, withTimeout } from './embeddings.ts';
+import { assertPublicUrlSync, createPublicFetch } from './net-guard.ts';
+import type { RerankFormat, RerankSettings } from './retrieval-env.ts';
 
 // Client of a reranker. Two wire formats cover the common services:
 //   cohere  POST {base}/rerank  {model, query, documents, top_n}  ->  {results:[{index, relevance_score}]}
 //           (SiliconFlow, Jina, Cohere)
 //   tei     POST {base}/rerank  {query, texts}                    ->  [{index, score}]
 //           (Hugging Face text-embeddings-inference; its model is whatever it serves)
-export type RerankFormat = 'cohere' | 'tei';
-export interface RerankSettings { format: RerankFormat; baseUrl: string; model: string; apiKey?: string }
+export type { RerankFormat, RerankSettings };
 
 /** A score per input document, in input order; undefined where the service returned none. */
-export async function rerankDocuments(settings: RerankSettings, query: string, documents: string[], signal?: AbortSignal, fetcher: typeof fetch = fetch): Promise<{ scores: Array<number | undefined>; tokens: number | null }> {
+export async function rerankDocuments(settings: RerankSettings, query: string, documents: string[], signal?: AbortSignal, fetcher?: typeof fetch): Promise<{ scores: Array<number | undefined>; tokens: number | null }> {
   if (!documents.length) return { scores: [], tokens: 0 };
-  const response = await fetcher(joinUrl(settings.baseUrl, '/rerank'), {
+  const url = joinUrl(settings.baseUrl, '/rerank');
+  if (settings.restrictPrivateNetwork) assertPublicUrlSync(url, { allowHttp: false });
+  const requestFetch = fetcher ?? (settings.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch);
+  const response = await requestFetch(url, {
     method: 'POST', redirect: 'error', signal: withTimeout(signal),
     headers: { 'Content-Type': 'application/json', ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {}) },
     body: JSON.stringify(settings.format === 'tei' ? { query, texts: documents } : { model: settings.model, query, documents, top_n: documents.length }),

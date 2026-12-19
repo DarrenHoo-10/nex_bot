@@ -917,8 +917,15 @@ export async function createPersonalApp(options: AppOptions) {
       forwarded = trustedHeader === "x-forwarded-for" ? canonicalIp(raw.split(",").pop() ?? "") : canonicalIp(raw);
     }
     const remoteAddress = fromTrustedProxy && (hasAnyProxyHeader || Boolean(options.publicOrigin)) ? (forwarded ?? "") : socketAddress;
-    const loopback = isLocalSocket && (!options.trustProxy || (!hasAnyProxyHeader && !options.publicOrigin));
-    const privateRemote = loopback || (!options.trustProxy && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(socketAddress));
+    const clientIp = remoteAddress || undefined;
+    const clientContext = { ...(clientIp ? { ip: clientIp } : {}), bucket: rateLimitIpKey(clientIp) };
+    const publicOriginHost = options.publicOrigin ? new URL(options.publicOrigin).host.toLowerCase() : "";
+    const requestHost = String(request.headers.host ?? "").trim().toLowerCase();
+    const isLoopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(requestHost);
+    // Decouple public-host exposure from trustProxy: a request addressed to a public Host never gets loopback/bootstrap privileges.
+    const viaPublicHost = Boolean(publicOriginHost && !isLoopbackHost);
+    const loopback = isLocalSocket && !hasAnyProxyHeader && !viaPublicHost && !(options.trustProxy && Boolean(options.publicOrigin));
+    const privateRemote = loopback || (!options.trustProxy && !hasAnyProxyHeader && !viaPublicHost && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(socketAddress));
     const bootstrap = loopback ? clients.authenticate(cookieValue("nex-bootstrap")) : undefined;
     if (url.pathname.startsWith("/api/auth/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid login request" }); return; }
     // The OSS mirror, when configured, replaces GitHub links: installers download reliably in China.
@@ -970,11 +977,10 @@ export async function createPersonalApp(options: AppOptions) {
       const data = await body(request);
       // The user center rate-limits logins per client; Core signs the address it saw.
       if (url.pathname.endsWith("/start")) {
-        const client = { ip: remoteAddress };
-        json(response, 200, data.method === "sms" ? await identity.startSms(data, client) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin, client) : data.method === "apple" ? await identity.startApple(data, client) : identity.start(data, bootstrap, client));
+        json(response, 200, data.method === "sms" ? await identity.startSms(data, clientContext) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin, clientContext) : data.method === "apple" ? await identity.startApple(data, clientContext) : identity.start(data, bootstrap, clientContext));
         return;
       }
-      const login = await identity.respondLogin(data, bootstrap, { ip: remoteAddress });
+      const login = await identity.respondLogin(data, bootstrap, clientContext);
       if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
     }
@@ -986,7 +992,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (typeof data.transactionId === "string" && /^[A-Za-z0-9_-]{8,100}$/.test(data.transactionId.trim())) {
         throttlePollTransaction(data.transactionId.trim());
       }
-      const result = await identity.pollBrowser(data, { ip: remoteAddress });
+      const result = await identity.pollBrowser(data, clientContext);
       if ("pending" in result) { json(response, 202, { status: "pending" }); return; }
       if ("status" in result.login) { json(response, 200, result.login); return; }
       setCookie(response, result.login.token, requestOrigin, result.login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, result.login); return;
@@ -995,7 +1001,7 @@ export async function createPersonalApp(options: AppOptions) {
       // Settings use a wake-up page only. The authenticated client must poll the
       // user center and explicitly confirm; a browser URL cannot bind anything.
       const binding = url.searchParams.has("binding");
-      const { ok, appReturn } = binding ? { ok: false, appReturn: url.searchParams.get("app") === "1" } : await identity.browserCallback(url.searchParams, { ip: remoteAddress });
+      const { ok, appReturn } = binding ? { ok: false, appReturn: url.searchParams.get("app") === "1" } : await identity.browserCallback(url.searchParams, clientContext);
       const title = binding ? "返回 NexBot" : ok ? "授权完成" : "登录未完成";
       const note = binding ? "请回到账号设置查看授权结果。" : ok ? "请返回 NexBot 继续。" : "请回到 NexBot 重新登录。";
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" });
@@ -1008,7 +1014,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号绑定须使用 HTTPS Core 地址");
       if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") throw new IdentityError(403, "无效的账号请求");
       if (action === "link/start" || action === "link/confirm") throttleLogin(remoteAddress);
-      const result = await identity.accountAction(action, token, await body(request), requestOrigin, { ip: remoteAddress });
+      const result = await identity.accountAction(action, token, await body(request), requestOrigin, clientContext);
       json(response, 200, result); return;
     }
     if (identity && url.pathname === "/api/account/delete" && request.method === "POST") {
@@ -1016,7 +1022,7 @@ export async function createPersonalApp(options: AppOptions) {
       throttleLogin(remoteAddress);
       if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号注销须使用 HTTPS Core 地址");
       if ((await body(request)).confirm !== "DELETE") { json(response, 400, { error: "请确认注销" }); return; }
-      await identity.deleteAccount(token, { ip: remoteAddress });
+      await identity.deleteAccount(token, clientContext);
       response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 202, { status: "deleting" }); return;
     }
     if (url.pathname === "/api/client/login" && request.method === "POST") {

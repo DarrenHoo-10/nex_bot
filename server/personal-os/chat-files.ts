@@ -34,8 +34,12 @@ export function withoutAttachmentReference(content: string, fileId: string): str
 
 export class ChatFiles {
   private draining: Promise<void> | undefined;
+  private drainAgain = false;
   constructor(readonly store: CoreStore) {
-    store.db.exec("CREATE TABLE IF NOT EXISTS pending_attachment_deletions(object_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL) STRICT;");
+    store.db.exec("CREATE TABLE IF NOT EXISTS pending_attachment_deletions(object_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0) STRICT;");
+    const columns = new Set(store.all("PRAGMA table_info(pending_attachment_deletions)").map((row) => String(row.name)));
+    if (!columns.has("attempts")) store.db.exec("ALTER TABLE pending_attachment_deletions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;");
+    if (!columns.has("next_retry_at")) store.db.exec("ALTER TABLE pending_attachment_deletions ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0;");
   }
   upload(data: Record<string, unknown>, sessionId: string) {
     const raw = typeof data.data === "string" ? data.data.trim() : "";
@@ -68,43 +72,62 @@ export class ChatFiles {
       for (const fileId of candidates) {
         const obj = this.store.get("SELECT object_key FROM attachment_objects WHERE attachment_id=?", fileId);
         if (typeof obj?.object_key === "string" && obj.object_key) {
-          this.store.run("INSERT OR IGNORE INTO pending_attachment_deletions(object_key, created_at) VALUES(?, ?)", obj.object_key, at);
+          this.store.run("INSERT OR IGNORE INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0)", obj.object_key, at);
         }
         this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
       }
     });
   }
-  /** Asynchronously deletes queued OSS objects outside any DB transaction, rechecking live references first. */
+  /** Asynchronously deletes queued OSS objects outside any DB transaction, with reference recheck and exponential backoff. */
   drainPendingDeletions(shouldStop: () => boolean = () => false): Promise<void> {
-    if (this.draining) return this.draining;
+    if (this.draining) {
+      this.drainAgain = true;
+      return this.draining;
+    }
     const objects = this.store.attachmentObjects;
     if (!objects?.delete) return Promise.resolve();
     const deleteObject = objects.delete.bind(objects);
     const MAX_CONCURRENCY = 4;
     this.draining = (async () => {
-      const rows = this.store.all("SELECT object_key FROM pending_attachment_deletions ORDER BY created_at ASC LIMIT 64");
-      if (!rows.length) return;
-      let cursor = 0;
-      const worker = async () => {
-        for (;;) {
-          if (shouldStop()) return;
-          const row = rows[cursor++];
-          if (!row) return;
-          const key = String(row.object_key);
-          // If an outer transaction rolled back or re-attached this object, keep OSS intact and drop the queue entry.
-          if (this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=?", key)) {
-            this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key);
-            continue;
+      do {
+        this.drainAgain = false;
+        const rows = this.store.all(
+          "SELECT object_key, attempts FROM pending_attachment_deletions WHERE next_retry_at<=? ORDER BY next_retry_at ASC, created_at ASC LIMIT 64",
+          now(),
+        );
+        if (!rows.length) break;
+        let cursor = 0;
+        const worker = async () => {
+          for (;;) {
+            if (shouldStop()) return;
+            const row = rows[cursor++];
+            if (!row) return;
+            const key = String(row.object_key);
+            // If an outer transaction rolled back or re-attached this object, keep OSS intact and drop the queue entry.
+            if (this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=?", key)) {
+              this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key);
+              continue;
+            }
+            try {
+              await deleteObject(key);
+              try { this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key); } catch { /* store closing */ }
+            } catch (error) {
+              const nextAttempts = Number(row.attempts ?? 0) + 1;
+              const backoffMs = Math.min(60 * 60_000, 60_000 * (2 ** Math.min(nextAttempts - 1, 6)));
+              try {
+                this.store.run(
+                  "UPDATE pending_attachment_deletions SET attempts=?, next_retry_at=? WHERE object_key=?",
+                  nextAttempts,
+                  now() + backoffMs,
+                  key,
+                );
+              } catch { /* store closing */ }
+              console.warn("Failed to delete pending attachment object", key, error instanceof Error ? error.message : String(error));
+            }
           }
-          try {
-            await deleteObject(key);
-            try { this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key); } catch { /* store closing */ }
-          } catch (error) {
-            console.warn("Failed to delete pending attachment object", key, error instanceof Error ? error.message : String(error));
-          }
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENCY, rows.length) }, () => worker()));
+        };
+        await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENCY, rows.length) }, () => worker()));
+      } while (this.drainAgain && !shouldStop());
     })().catch(() => {}).finally(() => { this.draining = undefined; });
     return this.draining;
   }
@@ -241,6 +264,14 @@ export class ChatFiles {
       ...(remaining ? [botId, fileId] : [botId, messageId]),
     ).map((row) => row.object_key).filter((key): key is string => typeof key === "string");
     this.store.transaction(() => {
+      const at = now();
+      for (const key of objectKeys) {
+        this.store.run(
+          "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+          key,
+          at,
+        );
+      }
       if (remaining) {
         this.store.run("UPDATE agent_messages SET content=? WHERE id=? AND bot_id=?", remaining, messageId, botId);
         this.store.run(`UPDATE chat_attachments SET message_id=NULL WHERE id=? AND bot_id=? AND message_id=? AND ${todoLinked}`, fileId, botId, messageId);
@@ -251,11 +282,8 @@ export class ChatFiles {
         this.store.run("DELETE FROM agent_messages WHERE id=? AND bot_id=?", messageId, botId);
       }
     });
-    const objects = this.store.attachmentObjects;
-    if (objects?.delete) {
-      await Promise.all(objectKeys.map((key) => objects.delete!(key).catch(() => {
-        try { this.store.run("INSERT OR IGNORE INTO pending_attachment_deletions(object_key, created_at) VALUES(?, ?)", key, now()); } catch { /* ignore */ }
-      })));
+    if (objectKeys.length) {
+      await this.drainPendingDeletions();
     }
     return { deleted: true, messageDeleted: !remaining };
   }

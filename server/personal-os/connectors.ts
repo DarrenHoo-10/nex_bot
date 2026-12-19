@@ -2,7 +2,7 @@ import { publicFailureText } from "../../shared/public-errors.ts";
 import { githubMonitorCapability } from "./github-monitor-capability.ts";
 import type { GithubMonitorModule } from "./github-monitor.ts";
 import { isIP } from "node:net";
-import { assertPublicUrl, assertPublicUrlSync, createPublicFetch, isPrivateHostname } from "./net-guard.ts";
+import { assertPublicUrl, assertPublicUrlSync, createPublicFetch, isPrivateHostname, PublicNetGuardError } from "./net-guard.ts";
 import { RemoteMcpClient, McpHttpError } from "../mcp-http.ts";
 import { id, now, text, type CoreStore, type Row } from "./store.ts";
 import { ConnectorOAuth } from "./connector-oauth.ts";
@@ -215,7 +215,11 @@ export class ConnectorModule {
       this.changed(); return { ok: true, count: tools.length };
     } catch (error) {
       await authorize();
-      const message = error instanceof McpHttpError && error.status ? `连接失败（HTTP ${error.status}），请检查地址与认证信息。` : "连接失败，请检查服务地址、认证信息及 MCP 工具目录。";
+      const message = error instanceof PublicNetGuardError
+        ? error.message
+        : error instanceof McpHttpError && error.status
+          ? `连接失败（HTTP ${error.status}），请检查地址与认证信息。`
+          : "连接失败，请检查服务地址、认证信息及 MCP 工具目录。";
       this.store.run("UPDATE personal_connectors SET error=? WHERE id=? AND version=?", message, row.id, row.version);
       this.changed(); throw new Error(message);
     }
@@ -282,7 +286,10 @@ export class ConnectorModule {
         const images = raw.content.filter((item) => object(item) && item.type === "image" && ["image/png", "image/jpeg", "image/webp"].includes(String(item.mimeType)) && typeof item.data === "string").slice(0, 2).map((item) => ({ type: "image", data: item.data, mimeType: item.mimeType }));
         return { text: resultText, images, ...(raw.structuredContent !== undefined ? { structured: redactValue(raw.structuredContent, redact) } : {}), isError: raw.isError === true };
       });
-    } catch {
+    } catch (error) {
+      if (!dispatched && error instanceof PublicNetGuardError) {
+        throw new Error(error.message);
+      }
       if (dispatched) {
         this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND status='executing'", call.id);
         throw new Error("连接器调用中断或授权已变化，结果未知；请核实外部服务，不会自动重放。");

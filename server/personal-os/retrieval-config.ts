@@ -1,41 +1,28 @@
 import { CoreStore, hash, now, text, type Row } from './store.ts';
-import { embedTexts, type EmbeddingSettings } from './embeddings.ts';
-import { rerankDocuments, type RerankFormat, type RerankSettings } from './rerank.ts';
+import { embedTexts } from './embeddings.ts';
+import { rerankDocuments } from './rerank.ts';
 import { assertPublicUrl, createPublicFetch, isPrivateHostname } from './net-guard.ts';
+import {
+  MAX_EMBEDDING_DIMENSIONS,
+  retrievalDefaultsFromEnvironment,
+  type EmbeddingSettings,
+  type RerankFormat,
+  type RerankSettings,
+  type RetrievalDefaults,
+} from './retrieval-env.ts';
 
 // Where memory retrieval gets its embedding and rerank models. The two are configured independently. Per item:
 // the user's own settings (this Core's database, API key encrypted in `secrets`) win; otherwise the server default
 // from the process environment; otherwise the item is off (no embedding: BM25 only; no rerank: rank fusion only).
 
 export type RetrievalKind = 'embedding' | 'rerank';
-export interface RetrievalDefaults { embedding?: EmbeddingSettings; rerank?: RerankSettings }
-export type { EmbeddingSettings, RerankFormat, RerankSettings };
+export { retrievalDefaultsFromEnvironment };
+export type { EmbeddingSettings, RerankFormat, RerankSettings, RetrievalDefaults };
 export type RetrievalSource = 'custom' | 'default' | 'disabled';
 
 const SECRET: Record<RetrievalKind, string> = { embedding: 'retrieval-embedding-key', rerank: 'retrieval-rerank-key' };
-const MAX_DIMENSIONS = 8192;
+const MAX_DIMENSIONS = MAX_EMBEDDING_DIMENSIONS;
 const TEST_TIMEOUT_MS = 15_000;
-
-/** Server defaults from the environment (`/etc/nexbot/core.env` in production); invalid or partial settings count as none. */
-export function retrievalDefaultsFromEnvironment(env: NodeJS.ProcessEnv = process.env): RetrievalDefaults {
-  const value = (name: string) => env[name]?.trim() || undefined;
-  const url = (name: string) => {
-    const raw = value(name);
-    if (!raw) return;
-    try { const parsed = new URL(raw); return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password ? raw.replace(/\/+$/, '') : undefined; } catch { return undefined; }
-  };
-  const defaults: RetrievalDefaults = {};
-  const embeddingUrl = url('NEX_EMBEDDINGS_BASE_URL'), embeddingModel = value('NEX_EMBEDDINGS_MODEL');
-  if (embeddingUrl && embeddingModel) {
-    const dimensions = Number(value('NEX_EMBEDDINGS_DIMENSIONS'));
-    defaults.embedding = { baseUrl: embeddingUrl, model: embeddingModel, ...(Number.isSafeInteger(dimensions) && dimensions > 0 && dimensions <= MAX_DIMENSIONS ? { dimensions } : {}), ...(value('NEX_EMBEDDINGS_API_KEY') ? { apiKey: value('NEX_EMBEDDINGS_API_KEY') } : {}) };
-  }
-  const rerankUrl = url('NEX_RERANK_BASE_URL'), format = value('NEX_RERANK_FORMAT') ?? 'cohere', rerankModel = value('NEX_RERANK_MODEL') ?? '';
-  if (rerankUrl && (format === 'cohere' || format === 'tei') && (format === 'tei' || rerankModel)) {
-    defaults.rerank = { format, baseUrl: rerankUrl, model: rerankModel, ...(value('NEX_RERANK_API_KEY') ? { apiKey: value('NEX_RERANK_API_KEY') } : {}) };
-  }
-  return defaults;
-}
 
 export function checkedBaseUrl(value: unknown, options?: { allowPrivate?: boolean }) {
   const allowPrivate = options?.allowPrivate !== false;
@@ -71,9 +58,10 @@ export class RetrievalConfig {
     const row = this.custom('embedding');
     if (row) {
       if (!row.enabled) return;
-      return { source: 'custom', baseUrl: String(row.base_url), model: String(row.model), ...(row.dimensions ? { dimensions: Number(row.dimensions) } : {}), ...(this.key('embedding') ? { apiKey: this.key('embedding') } : {}) };
+      const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+      return { source: 'custom', baseUrl: String(row.base_url), model: String(row.model), restrictPrivateNetwork: restricted, ...(row.dimensions ? { dimensions: Number(row.dimensions) } : {}), ...(this.key('embedding') ? { apiKey: this.key('embedding') } : {}) };
     }
-    return this.defaults.embedding ? { source: 'default', ...this.defaults.embedding } : undefined;
+    return this.defaults.embedding ? { source: 'default', ...this.defaults.embedding, restrictPrivateNetwork: false } : undefined;
   }
   /** Stable generation fingerprint of the effective embedding configuration (source, endpoint, credentials, model, dimensions, custom version/reset). */
   embeddingFingerprint(cfg = this.embedding()): string {
@@ -94,9 +82,10 @@ export class RetrievalConfig {
     const row = this.custom('rerank');
     if (row) {
       if (!row.enabled) return;
-      return { source: 'custom', format: row.format === 'tei' ? 'tei' : 'cohere', baseUrl: String(row.base_url), model: String(row.model), ...(this.key('rerank') ? { apiKey: this.key('rerank') } : {}) };
+      const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+      return { source: 'custom', format: row.format === 'tei' ? 'tei' : 'cohere', baseUrl: String(row.base_url), model: String(row.model), restrictPrivateNetwork: restricted, ...(this.key('rerank') ? { apiKey: this.key('rerank') } : {}) };
     }
-    return this.defaults.rerank ? { source: 'default', ...this.defaults.rerank } : undefined;
+    return this.defaults.rerank ? { source: 'default', ...this.defaults.rerank, restrictPrivateNetwork: false } : undefined;
   }
 
   /**
@@ -135,8 +124,9 @@ export class RetrievalConfig {
     const enabled = data.enabled;
     // A switched-off item may be saved half-filled; one that is on must work.
     const blank = !enabled && (typeof data.baseUrl !== 'string' || !data.baseUrl.trim());
-    const baseUrl = blank ? '' : checkedBaseUrl(data.baseUrl, { allowPrivate: !this.restrictPrivateNetwork });
-    if (!blank && this.restrictPrivateNetwork) {
+    const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+    const baseUrl = blank ? '' : checkedBaseUrl(data.baseUrl, { allowPrivate: !restricted });
+    if (!blank && restricted) {
       await assertPublicUrl(baseUrl, { allowHttp: false });
     }
     const format: RerankFormat = data.format === undefined || data.format === null || data.format === '' ? 'cohere' : data.format as RerankFormat;
@@ -170,14 +160,15 @@ export class RetrievalConfig {
     this.store.audit('memory.retrieval.configure', 'retrieval', kind, { kind, ...details });
   }
   private async test(kind: RetrievalKind, settings: { baseUrl: string; model: string; dimensions: number | null; format: RerankFormat; apiKey?: string }) {
-    const fetcher = this.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+    const fetcher = restricted ? createPublicFetch({ allowHttp: false }) : fetch;
     const signal = AbortSignal.timeout(TEST_TIMEOUT_MS);
     try {
       if (kind === 'embedding') {
-        const result = await embedTexts({ baseUrl: settings.baseUrl, model: settings.model, ...(settings.dimensions ? { dimensions: settings.dimensions } : {}), ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, ['记忆检索连接测试'], signal, fetcher);
+        const result = await embedTexts({ baseUrl: settings.baseUrl, model: settings.model, restrictPrivateNetwork: restricted, ...(settings.dimensions ? { dimensions: settings.dimensions } : {}), ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, ['记忆检索连接测试'], signal, fetcher);
         if (settings.dimensions && result.vectors[0].length !== settings.dimensions) throw new Error(`服务返回 ${result.vectors[0].length} 维，与填写的维度不一致`);
       } else {
-        const result = await rerankDocuments({ format: settings.format, baseUrl: settings.baseUrl, model: settings.model, ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, '连接测试', ['用于测试的文档一', '用于测试的文档二'], signal, fetcher);
+        const result = await rerankDocuments({ format: settings.format, baseUrl: settings.baseUrl, model: settings.model, restrictPrivateNetwork: restricted, ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, '连接测试', ['用于测试的文档一', '用于测试的文档二'], signal, fetcher);
         if (result.scores.length !== 2) throw new Error('服务返回的排序结果数量不符');
       }
     } catch (error) {

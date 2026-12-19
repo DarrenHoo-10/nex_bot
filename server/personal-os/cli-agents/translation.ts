@@ -389,7 +389,7 @@ export class CliTranslation {
       path = new URL(endpoint).pathname.endsWith("/v1") ? "/messages" : "/v1/messages";
       headers = { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" };
     }
-    const requestFetch = (this.store.restrictPrivateNetwork || this.store.isAdmin === false) ? createPublicFetch({ allowHttp: false }) : fetch;
+    const requestFetch = this.store.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
     const response = await requestFetch((provider === "anthropic" ? endpoint : openAiBase(endpoint)) + path, {
       method: "POST", signal, redirect: "error", headers, body: JSON.stringify(body),
     });

@@ -19,6 +19,35 @@ export class FeishuWorkspaceRouter {
     if (!inboxColumns.has("target_subject")) central.db.exec("ALTER TABLE feishu_router_inbox ADD COLUMN target_subject TEXT;");
     if (!inboxColumns.has("binding_version")) central.db.exec("ALTER TABLE feishu_router_inbox ADD COLUMN binding_version INTEGER;");
     if (!inboxColumns.has("actor_open_id")) central.db.exec("ALTER TABLE feishu_router_inbox ADD COLUMN actor_open_id TEXT;");
+    // Idempotent legacy inbox migration: extract group membership proofs, scrub historical terminal payloads,
+    // and ignore unpinned legacy pending messages (except pending NEX- bind commands) so they can never route cross-account.
+    central.transaction(() => {
+      central.run(
+        `INSERT OR IGNORE INTO feishu_group_members(app_id,tenant_key,chat_id,open_id,seen_at)
+         SELECT app_id,tenant_key,chat_id,json_extract(payload,'$.sender.sender_id.open_id'),?
+         FROM feishu_router_inbox
+         WHERE payload<>'{}' AND json_valid(payload)=1
+           AND json_extract(payload,'$.message.chat_type')='group'
+           AND typeof(json_extract(payload,'$.sender.sender_id.open_id'))='text'
+           AND json_extract(payload,'$.sender.sender_id.open_id')<>''`,
+        now(),
+      );
+      central.run("UPDATE feishu_router_inbox SET payload='{}' WHERE state IN ('routed','ignored','bound') AND payload<>'{}'");
+      const unpinned = central.all("SELECT app_id,tenant_key,chat_id,message_id,payload FROM feishu_router_inbox WHERE state='pending' AND (target_issuer IS NULL OR target_subject IS NULL)");
+      for (const row of unpinned) {
+        let isBindCode = false;
+        try {
+          const parsed = JSON.parse(String(row.payload)) as { message?: { chat_type?: unknown; content?: unknown } };
+          if (parsed?.message?.chat_type !== "group" && typeof parsed?.message?.content === "string") {
+            const msgText = String((JSON.parse(parsed.message.content) as { text?: unknown })?.text ?? "").trim();
+            if (msgText.startsWith("NEX-")) isBindCode = true;
+          }
+        } catch { /* malformed payload */ }
+        if (!isBindCode) {
+          central.run("UPDATE feishu_router_inbox SET state='ignored',payload='{}' WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=?", row.app_id, row.tenant_key, row.chat_id, row.message_id);
+        }
+      }
+    });
   }
   private sharedAppId:string|undefined;
   setSharedApp(appId:string|undefined){this.sharedAppId=appId;}
@@ -95,6 +124,7 @@ export class FeishuWorkspaceRouter {
     const binding=this.binding(target,text(data.appId,100));if(!binding)throw new Error('binding_not_found');
     this.central.transaction(()=>{
       this.central.run('UPDATE feishu_account_bindings SET enabled=0,version=version+1 WHERE app_id=? AND tenant_key=? AND open_id=?',binding.app_id,binding.tenant_key,binding.open_id);
+      this.central.run('UPDATE feishu_account_codes SET consumed_at=? WHERE app_id=? AND issuer=? AND subject=? AND consumed_at IS NULL',now(),binding.app_id,binding.issuer,binding.subject);
       this.central.run("UPDATE feishu_router_inbox SET state='ignored',payload='{}' WHERE state='pending' AND ((target_issuer=? AND target_subject=?) OR (app_id=? AND tenant_key=? AND actor_open_id=?))",binding.issuer,binding.subject,binding.app_id,binding.tenant_key,binding.open_id);
     });
     target.changed();
@@ -153,14 +183,22 @@ export class FeishuWorkspaceRouter {
       this.central.run('INSERT INTO feishu_group_members(app_id,tenant_key,chat_id,open_id,seen_at) VALUES(?,?,?,?,?) ON CONFLICT(app_id,tenant_key,chat_id,open_id) DO UPDATE SET seen_at=excluded.seen_at',appId,tenant,chatId,actor,now());
     }
     this.central.run('INSERT OR IGNORE INTO feishu_router_inbox(app_id,tenant_key,message_id,chat_id,payload,actor_open_id) VALUES(?,?,?,?,?,?)',appId,tenant,messageId,chatId,JSON.stringify(event),actor);
-    const receipt=this.central.get('SELECT state FROM feishu_router_inbox WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=?',appId,tenant,chatId,messageId);
+    const receipt=this.central.get('SELECT state,target_issuer,target_subject,binding_version FROM feishu_router_inbox WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=?',appId,tenant,chatId,messageId);
     if(receipt?.state!=='pending')return;
+    const pinned={
+      targetIssuer:replay?.targetIssuer??(receipt.target_issuer?String(receipt.target_issuer):null),
+      targetSubject:replay?.targetSubject??(receipt.target_subject?String(receipt.target_subject):null),
+      bindingVersion:replay?.bindingVersion??(receipt.binding_version==null?null:Number(receipt.binding_version)),
+    };
+    const isInboxStillPending=()=>this.central.get('SELECT state FROM feishu_router_inbox WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=?',appId,tenant,chatId,messageId)?.state==='pending';
     let content='';try{content=String(object(JSON.parse(String(message.content??'{}'))).text??'').trim();}catch{/* unsupported payload */}
     if(message.chat_type!=='group'&&content.startsWith('NEX-')) {
       const candidate=this.central.get('SELECT * FROM feishu_account_codes WHERE code_hash=? AND app_id=? AND consumed_at IS NULL AND expires_at>?',hash(content),appId,now());
       if(candidate){
         const target=this.target(candidate);if(!target||!await this.authorized(target))throw new Error('account_session_required');
-        this.central.transaction(()=>{
+        const bound=this.central.transaction(()=>{
+          const currentInbox=this.central.get('SELECT state FROM feishu_router_inbox WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=?',appId,tenant,chatId,messageId);
+          if(currentInbox?.state!=='pending')return false;
           const code=this.central.get('SELECT * FROM feishu_account_codes WHERE code_hash=? AND app_id=? AND consumed_at IS NULL AND expires_at>?',hash(content),appId,now());
           if(!code)throw new Error('bind_code_invalid');
           const liveBinding=this.central.get('SELECT * FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND open_id=? AND enabled=1',appId,tenant,actor);
@@ -173,22 +211,26 @@ export class FeishuWorkspaceRouter {
           if(Number(upserted.changes)!==1)throw new Error('actor_already_bound');
           const consumed=this.central.run('UPDATE feishu_account_codes SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL',now(),code.code_hash);
           if(Number(consumed.changes)!==1)throw new Error('bind_code_invalid');
+          this.central.run("UPDATE feishu_router_inbox SET state='bound',payload='{}' WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=? AND state='pending'",appId,tenant,chatId,messageId);
+          return true;
         });
-        target.changed();
+        if(bound)target.changed();
+        return;
       }
       finalizeInbox('bound');return;
     }
     // A QR registration already proves the original owner's actor and current Core account association.
-    if(!replay&&!binding&&!this.central.get('SELECT app_id FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND open_id=?',appId,tenant,actor)){const source=this.source(appId),app=this.app(appId),identity=source?this.identity(source):undefined;
+    if(!replay&&!pinned.targetIssuer&&!pinned.targetSubject&&!binding&&!this.central.get('SELECT app_id FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND open_id=?',appId,tenant,actor)){const source=this.source(appId),app=this.app(appId),identity=source?this.identity(source):undefined;
       if(source&&identity&&app?.owner_open_id===actor&&await this.authorized(source)){
         this.central.run('INSERT OR IGNORE INTO feishu_account_bindings(app_id,tenant_key,open_id,issuer,subject) VALUES(?,?,?,?,?)',appId,tenant,actor,identity.issuer,identity.subject);
         binding=this.central.get('SELECT * FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND open_id=? AND enabled=1',appId,tenant,actor);
       }
     }
     if(message.chat_type==='group'){
+      if(replay&&(!pinned.targetIssuer||!pinned.targetSubject)){finalizeInbox('ignored');return;}
       let claim=this.central.get('SELECT * FROM feishu_group_claims WHERE app_id=? AND tenant_key=? AND chat_id=? AND enabled=1',appId,tenant,chatId);
-      if(replay&&(replay.targetIssuer||replay.targetSubject)){
-        if(!claim||claim.issuer!==replay.targetIssuer||claim.subject!==replay.targetSubject){finalizeInbox('ignored');return;}
+      if(pinned.targetIssuer||pinned.targetSubject){
+        if(!claim||claim.issuer!==pinned.targetIssuer||claim.subject!==pinned.targetSubject){finalizeInbox('ignored');return;}
       }
       if(!claim&&!replay&&binding){
         const candidateTarget=this.target(binding);
@@ -200,24 +242,39 @@ export class FeishuWorkspaceRouter {
       if(claim){
         this.central.run("UPDATE feishu_router_inbox SET target_issuer=COALESCE(target_issuer,?),target_subject=COALESCE(target_subject,?) WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=? AND state='pending'",claim.issuer,claim.subject,appId,tenant,chatId,messageId);
       }
-      const target=claim?this.target(claim):undefined;
+      const liveClaim=this.central.get('SELECT * FROM feishu_group_claims WHERE app_id=? AND tenant_key=? AND chat_id=? AND enabled=1',appId,tenant,chatId);
+      const expectedIssuer=pinned.targetIssuer??(claim?String(claim.issuer):null);
+      const expectedSubject=pinned.targetSubject??(claim?String(claim.subject):null);
+      if(!isInboxStillPending())return;
+      if(!liveClaim||!expectedIssuer||!expectedSubject||liveClaim.issuer!==expectedIssuer||liveClaim.subject!==expectedSubject){finalizeInbox('ignored');return;}
+      const target=this.target(liveClaim);
       if(!target){finalizeInbox('ignored');return;}
       target.feishu.receiveMessage(appId,event);
       finalizeInbox('routed');
       return;
     }
-    if(replay){
-      if(!binding){finalizeInbox('ignored');return;}
-      if((replay.targetIssuer||replay.targetSubject)&&(binding.issuer!==replay.targetIssuer||binding.subject!==replay.targetSubject||(replay.bindingVersion!=null&&Number(binding.version)!==replay.bindingVersion))){
+    if(replay&&(!pinned.targetIssuer||!pinned.targetSubject)){finalizeInbox('ignored');return;}
+    if(pinned.targetIssuer||pinned.targetSubject){
+      if(!binding||binding.issuer!==pinned.targetIssuer||binding.subject!==pinned.targetSubject||(pinned.bindingVersion!=null&&Number(binding.version)!==pinned.bindingVersion)){
         finalizeInbox('ignored');return;
       }
     }else if(binding){
       this.central.run("UPDATE feishu_router_inbox SET target_issuer=COALESCE(target_issuer,?),target_subject=COALESCE(target_subject,?),binding_version=COALESCE(binding_version,?),actor_open_id=COALESCE(actor_open_id,?) WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=? AND state='pending'",binding.issuer,binding.subject,binding.version,actor,appId,tenant,chatId,messageId);
     }
+    const expectedIssuer=pinned.targetIssuer??(binding?String(binding.issuer):null);
+    const expectedSubject=pinned.targetSubject??(binding?String(binding.subject):null);
+    const expectedVersion=pinned.bindingVersion??(binding?Number(binding.version):null);
     const target=binding?this.target(binding):undefined;
     if(target&&!await this.authorized(target))throw new Error('account_session_required');
-    if(!target){finalizeInbox('ignored');return;}
-    target.feishu.receiveMessage(appId,event);
+    // Recheck inbox state and live binding atomically after async authorization so an in-flight unbind/delete cannot be bypassed.
+    if(!isInboxStillPending())return;
+    const liveBinding=this.central.get('SELECT * FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND open_id=? AND enabled=1',appId,tenant,actor);
+    if(!liveBinding||!expectedIssuer||!expectedSubject||liveBinding.issuer!==expectedIssuer||liveBinding.subject!==expectedSubject||(expectedVersion!=null&&Number(liveBinding.version)!==expectedVersion)){
+      finalizeInbox('ignored');return;
+    }
+    const liveTarget=this.target(liveBinding);
+    if(!liveTarget){finalizeInbox('ignored');return;}
+    liveTarget.feishu.receiveMessage(appId,event);
     finalizeInbox('routed');
   }
   async recover(){
