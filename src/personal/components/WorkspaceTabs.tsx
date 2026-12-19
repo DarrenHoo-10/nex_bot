@@ -8,6 +8,7 @@ export type WorkspaceTab = "bot" | "agent" | "me";
 export interface WorkspaceTabsProps {
   active: WorkspaceTab;
   hidden?: boolean;
+  meSheetOpen?: boolean;
   showAgent: boolean;
   botUnread?: number;
   agentWaiting: number;
@@ -76,6 +77,7 @@ export function PlushTabMark({ variant, size }: { variant: WorkspaceTab; size: n
 export function WorkspaceTabs({
   active,
   hidden,
+  meSheetOpen = false,
   showAgent,
   botUnread = 0,
   agentWaiting,
@@ -102,6 +104,8 @@ export function WorkspaceTabs({
         data-tab="me"
         aria-label={active === "me" ? "返回工作区" : "我的"}
         aria-current={active === "me" ? "page" : undefined}
+        aria-haspopup={active === "me" ? undefined : "dialog"}
+        aria-expanded={active === "me" ? undefined : meSheetOpen}
         onClick={() => onSelect(active === "me" ? lastWorkspace.current : "me")}
       >
         {active === "me" ? (

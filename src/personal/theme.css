@@ -612,8 +612,8 @@
     .rk-workspace .assistant-switch-trigger.who > .agent-glyph { order: -1; }
     .rk-workspace .assistant-switch-trigger.who > svg { flex: none; opacity: .65; }
     .rk-workspace .assistant-switch-trigger.who[aria-expanded="true"] > svg { transform: rotate(180deg); }
-    .rk-workspace .header-side .mobile-menu { position: relative; }
-    .rk-workspace .header-side .mobile-menu::after { content: ""; position: absolute; inset: -5px; }
+    .rk-workspace :is(.header-side, .group-chat > header) .mobile-menu { position: relative; }
+    .rk-workspace :is(.header-side, .group-chat > header) .mobile-menu::after { content: ""; position: absolute; inset: -5px; }
   }
 
   /* Override glass.css --me-a/--me-b (per-bot colour) so user bubbles are always ink */

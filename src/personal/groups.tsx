@@ -1,7 +1,7 @@
 import { DictationButton } from "./dictation/DictationButton";
 import { Select } from "./ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, AtSign, Check, Menu, MoreHorizontal, Paperclip, Send, Shield } from "lucide-react";
+import { AtSign, Check, ChevronLeft, MoreHorizontal, Paperclip, Send, Shield } from "lucide-react";
 import { useTranscriptScroll } from "../lib/bottom-follow";
 import { api, desktop, str, type RecordRow, type State } from "./api";
 import { AgentAvatar } from "./components/AgentAvatar";
@@ -307,7 +307,7 @@ function GroupEditor({
     <div className="group-editor">
       <header>
         <button type="button" className="icon-button" aria-label="返回" onClick={exit}>
-          <ArrowLeft />
+          <ChevronLeft size={22} aria-hidden="true" />
         </button>
         <GroupAvatar group={{ memberIds: members }} bots={bots} initial={initial} />
         <h2>{group ? "群资料" : "新建群组"}</h2>
@@ -697,8 +697,8 @@ function GroupChat({
   return (
     <div className="group-chat">
       <header>
-        <button className="icon-button mobile-menu" aria-label="联系人" onClick={menu}>
-          <Menu />
+        <button type="button" className="icon-button mobile-menu" aria-label="返回助手列表" onClick={menu}>
+          <ChevronLeft size={22} aria-hidden="true" />
         </button>
         <GroupAvatar group={group} bots={bots} initial={initial} />
         <button className="group-heading" onClick={() => setEditing(true)}>

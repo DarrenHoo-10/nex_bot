@@ -62,7 +62,7 @@ struct ContactsView: View {
                 // Use separate stacks so switching tabs does not lay out a long
                 // chat again. Drop hidden Agent views to release PTYs and observers.
                 TabView(selection: Binding(get: { nav.rootTab }, set: { tab in
-                    if tab != nav.rootTab { searchOpen = false; query = ""; nav.selectTab(tab) }
+                    if tab != nav.rootTab { closePhoneSearch(); nav.openDirectory(tab) }
                 })) {
                     phoneStack(.bot).tag(Navigation.RootTab.bot)
                     ForEach([Navigation.RootTab.agent, .me], id: \.self) { tab in
@@ -78,6 +78,9 @@ struct ContactsView: View {
                 }
                 .tabViewStyle(.automatic)
             }
+        }
+        .onChange(of: nav.currentBotID) { _, id in
+            if !isWide, id != nil, searchOpen || searching { closePhoneSearch() }
         }
         .onChange(of: nav.missingConversation) { _, missing in
             if missing { nav.selectTab(nav.rootTab) }
@@ -584,6 +587,12 @@ struct ContactsView: View {
         .accessibilityLabel("新建")
     }
 
+    private func closePhoneSearch() {
+        searchFocused = false
+        searchOpen = false
+        query = ""
+    }
+
     private var phoneBotToolbar: some View {
         Group {
             if searchOpen || searching {
@@ -607,11 +616,7 @@ struct ContactsView: View {
                     .background(Theme.secondary, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
 
-                    Button("取消") {
-                        searchOpen = false
-                        query = ""
-                        searchFocused = false
-                    }
+                    Button("取消", action: closePhoneSearch)
                     .font(.subheadline.weight(.medium)).foregroundStyle(Theme.muted)
                     .frame(minHeight: 38).contentShape(Rectangle())
                     .buttonStyle(.plain)

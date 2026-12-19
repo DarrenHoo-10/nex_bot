@@ -127,6 +127,15 @@ final class Navigation {
         }
     }
 
+    /// A tap on the phone dock always takes the user to the other list.
+    /// Only a conversation shortcut or a deep link should restore a detail.
+    func openDirectory(_ tab: RootTab) {
+        guard rootTab != tab else { return }
+        showMenu = false
+        // Changing the root also resets its path and releases the old Agent stack.
+        rootTab = tab
+    }
+
     /// Retapping the active tab pops to its list. A notification replaces any return target.
     func selectTab(_ tab: RootTab, target: String? = nil) {
         showMenu = false

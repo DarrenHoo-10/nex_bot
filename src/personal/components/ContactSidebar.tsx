@@ -14,13 +14,13 @@ import { RollText, useHoverLens } from "../ui/motion";
 
 interface Props {
   onAction:(id:string,action:"delete"|"reset_memory")=>void;
-  state: State; selectedId: string; page: string; search: string; pinned: string[];
+  state: State; selectedId: string; page: string; search: string | null; pinned: string[];
   bottomBar?: ReactNode; userName: string; connected: boolean; open: boolean; collapsed: boolean;
   /** Desktop main navigation: Bot | Agent at the top and the account row at the bottom. */
   modeSwitch?(compact: boolean): ReactNode; accountBar?: ReactNode;
   /** Dot indicator on the collapsed expand button when hidden items need attention. */
   railBadge?: boolean; railBadgeTone?: "bot" | "agent";
-  onSearch(value: string): void; onSelect(id: string): void; onPage(page: string): void;
+  onSearch(value: string | null): void; onSelect(id: string): void; onPage(page: string): void;
   onSearchResult(match: ConversationMatch): void;
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateMenu?(): void;
   onCreate(): void; onClose(): void; onToggle(): void;
@@ -36,22 +36,15 @@ function time(value: string | number | null | undefined) {
   return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 }
 export function ContactSidebar(props: Props) {
-  const { state, selectedId, page, pinned, search, collapsed } = props;
+  const { state, selectedId, page, pinned, collapsed } = props;
   const unifiedToolbar = !collapsed;
-  const [searchOpen, setSearchOpen] = useState(false);
-  const searchInput = useRef<HTMLInputElement>(null), focusSearch = useRef(false);
+  const searchOpen = props.search !== null, search = props.search ?? "";
+  const searchInput = useRef<HTMLInputElement>(null);
   const searchKeys = useRef<SearchKeys>(null), [activeResult, setActiveResult] = useState<string>();
   const aside = useRef<HTMLElement>(null), lens = useRef<HTMLSpanElement>(null);
   useHoverLens(aside, lens, ".contact-item, .cli-row, .conversation-search-result");
-  useEffect(() => {
-    if (!collapsed && focusSearch.current) {
-      focusSearch.current = false;
-      setSearchOpen(true);
-      setTimeout(() => searchInput.current?.focus());
-    }
-  }, [collapsed]);
   useEffect(() => { if (unifiedToolbar && searchOpen) searchInput.current?.focus(); }, [unifiedToolbar, searchOpen]);
-  const closeSearch = () => { setSearchOpen(false); props.onSearch(""); };
+  const closeSearch = () => props.onSearch(null);
   const contacts = state.bots;
   const summary = state.todoSummary;
   const agentMode = modes && (page === "cli" || Boolean(props.agent));
@@ -71,7 +64,7 @@ export function ContactSidebar(props: Props) {
       </> : <>
       {unifiedToolbar ? (
         <div className="phone-dir-toolbar">
-          {searchOpen || Boolean(search) ? <>
+          {searchOpen ? <>
             <label className="phone-inline-search">
               <Search size={14}/>
               <input ref={searchInput} aria-label="搜索会话记录" placeholder="搜索会话记录" maxLength={200} value={search} onChange={(event) => props.onSearch(event.target.value)}
@@ -95,11 +88,11 @@ export function ContactSidebar(props: Props) {
               <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
             <span className="phone-dir-spacer"/>
-            <button type="button" className="phone-dir-search-btn" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => setSearchOpen(true)}><Search size={17}/></button>
+            <button type="button" className="phone-dir-search-btn" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => props.onSearch("")}><Search size={17}/></button>
           </>}
         </div>
       ) : <>
-      <button type="button" className="sidebar-search dock-search" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => { focusSearch.current = true; props.onToggle(); }}><Search size={16}/></button>
+      <button type="button" className="sidebar-search dock-search" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => { props.onSearch(search); props.onToggle(); }}><Search size={16}/></button>
       <div className="directory-links">
         <button type="button" className={`contact-item todo-entry ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
           <ListTodo size={19}/>

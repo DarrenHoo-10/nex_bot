@@ -487,6 +487,13 @@ final class AgentRenderingTests: XCTestCase {
         nav.openChat("other")
         XCTAssertEqual(nav.path, [.chat("other")])
         try await snapshot(chat, name: "ios-dark-bot-long-title", size: CGSize(width: 320, height: 640), wait: 700, dark: true)
+        nav.selectTab(.agent)
+        nav.openDirectory(.bot)
+        XCTAssertTrue(nav.path.isEmpty)
+        nav.openDirectory(.agent)
+        XCTAssertNil(model.pendingNavigationKey)
+        nav.selectTab(.bot, target: "fixture-bot")
+        XCTAssertEqual(nav.path, [.chat("fixture-bot")])
         nav.phonePath(.bot).wrappedValue = []
         XCTAssertTrue(nav.path.isEmpty)
     }

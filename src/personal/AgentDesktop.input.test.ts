@@ -263,6 +263,43 @@ function mockPhoneWidth() {
   return originalMatchMedia;
 }
 
+it("restores the phone directory and its dock after opening a Bot or a search hit", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fallback = fixture.api.getMockImplementation()!;
+  const hit = { id: "m1", botId: "agent", botName: "Fixture", createdAt: 123, snippet: "导航" };
+  fixture.api.mockImplementation(async (route: string, ...args: unknown[]) => {
+    if (route.startsWith("agents/search?")) return { sync, results: [hit], nextBefore: null };
+    return fallback(route, ...args);
+  });
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-search" })); });
+    const tabs = container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    for (const withQuery of [false, true]) {
+      await press(".contact-sidebar .phone-dir-search-btn");
+      const input = container.querySelector<HTMLInputElement>(".contact-sidebar .phone-inline-search input")!;
+      if (withQuery) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "导航");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+        await press('.conversation-search-results [role="option"]');
+      } else {
+        await press('.contact-item[data-agent="agent"]');
+      }
+      expect(tabs.hidden).toBe(true);
+      await press('button[aria-label="返回助手列表"]');
+      expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+      expect(container.querySelector(".phone-inline-search")).toBeNull();
+      expect(tabs.hidden).toBe(false);
+      expect(tabs.querySelector('.workspace-bottom-dock [data-tab="agent"]')).toBeTruthy();
+    }
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
 it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
   const originalMatchMedia = mockPhoneWidth();
   try {
@@ -273,10 +310,12 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
       return {};
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
-    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    const profile = container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!;
+    expect(profile.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(profile.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { profile.click(); });
+    expect(container.querySelector('.me-sheet[role="dialog"]')).toBeTruthy();
+    expect(profile.getAttribute("aria-expanded")).toBe("true");
     const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
     expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
@@ -296,8 +335,10 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
 
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    expect(container.querySelector(".me-sheet")).toBeNull();
+    expect(profile.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(false);
   } finally {
     window.matchMedia = originalMatchMedia;
   }
@@ -1501,6 +1542,34 @@ it("keeps one mobile tab bar in sync with the directory on header and Android ba
   } finally {
     window.matchMedia = originalMatchMedia;
     fetchSpy.mockRestore();
+  }
+});
+
+it("opens the Agent directory from the dock after leaving a session directly for a Bot", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fetchSpy = mockAgentDirectory();
+  fixture.desktop = { platform: "android", minimize: vi.fn() };
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    await import("./cli-agents/CliAgentsWorkspace");
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-handoff" })); });
+    const tabs = container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    const agent = '.workspace-bottom-dock [data-tab="agent"]';
+    await press(agent);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    await press('.cli-side button[title="修复登录"]');
+    expect(tabs.hidden).toBe(true);
+    expect(container.querySelector('.cli-app[data-mobile="pane"]')).toBeTruthy();
+    await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+    await press('button[aria-label="返回助手列表"]');
+    expect(tabs.hidden).toBe(false);
+    await press(agent);
+    expect(container.querySelector('.cli-app[data-mobile="list"]')).toBeTruthy();
+    expect(container.querySelector(".cli-side")?.hasAttribute("inert")).toBe(false);
+    expect(tabs.hidden).toBe(false);
+  } finally {
+    fetchSpy.mockRestore();
+    window.matchMedia = originalMatchMedia;
   }
 });
 

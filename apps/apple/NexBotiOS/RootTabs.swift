@@ -30,7 +30,7 @@ private struct PhoneWorkspaceDock: View {
 
     var body: some View {
         PhoneWorkspaceSwitch(active: active, botUnread: nav.botUnreadCount, agentWaiting: nav.agentWaitingCount) { tab in
-            if tab != active { nav.selectTab(tab) }
+            nav.openDirectory(tab)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

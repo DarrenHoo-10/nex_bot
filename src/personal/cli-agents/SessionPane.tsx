@@ -4,7 +4,7 @@ import { userErrorText } from "../../lib/http-errors";
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, SquareTerminal, X } from "lucide-react";
+import { ChevronLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
 import { TerminalView } from "./TerminalView";
 import { terminalLabels } from "./terminal-i18n";
@@ -967,7 +967,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   return (
     <section className="cli-pane" aria-label={heading}>
       {!onFloatSent && <header className="cli-pane-head">
-        <button type="button" className="icon-button cli-back" aria-label={backLabel} onClick={onBack}><ArrowLeft size={18} /></button>
+        <button type="button" className="icon-button cli-back" aria-label={backLabel} onClick={onBack}><ChevronLeft size={22} aria-hidden="true" /></button>
         <div className="cli-pane-title">
           <strong title={heading}>{heading}</strong>
 

@@ -516,7 +516,7 @@ describe("time view", () => {
       expect(titles()).toEqual(["主任务", "实现", "检查对比度"]);
       await click(container.querySelector('[data-level="2"] .cli-row-main'));
       expect(onSelect).toHaveBeenCalledWith(review.key);
-      await click(container.querySelector(".phone-inline-search-cancel"));
+      expect(container.querySelector(".phone-inline-search")).toBeNull();
       expect(titles()).toEqual(["主任务", "独立会话"]);
       await click(modeButtons()[1]);
       expect(localStorage.getItem("nexagent.mobileTimeSort")).toBe("0");

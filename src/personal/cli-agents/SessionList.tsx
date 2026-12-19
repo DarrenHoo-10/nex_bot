@@ -524,7 +524,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     if(narrow){setMobileByTime(next);try{localStorage.setItem(MOBILE_TIME_KEY,next?"1":"0")}catch{/* lasts for the page */}}
     else{setDesktopByTime(next);try{localStorage.setItem(TIME_KEY,next?"1":"0")}catch{/* lasts for the page */}}
   }
-  function closeSearch(){setSearchOpen(false);setFilter("");setStatusFilter(null)}
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setFilter("");
+    setStatusFilter(null);
+  }, []);
   useEffect(()=>{
     if(!back)return;
     back.current=()=>{if(searchOpen){closeSearch();return true}if(archived){setArchived(false);return true}return false};
@@ -747,6 +751,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       held.current = ctx.activeFilter && ctx.matchesStatus(key) ? { key, filter: ctx.activeFilter.id } : null;
       ctx.setMenu(null);
       ctx.setProjectMenu(null);
+      if (ctx.narrow) closeSearch();
       ctx.onSelect(key);
     },
     onToggle: (key) => rowActionCtxRef.current.toggle(key),
@@ -799,7 +804,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       rowActionCtxRef.current.setSessionDrag(null);
       rowActionCtxRef.current.setSessionDrop(null);
     },
-  }), [activeRef]);
+  }), [activeRef, closeSearch]);
 
   /** One session row, and under it the conversation line a content search matched. */
   function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;draggable?:boolean;dragging?:boolean;dragDevice?:string;dragProject?:string;dragParent?:CliSessionKey|null}):ReactNode {

@@ -956,6 +956,12 @@ struct AgentSessionList: View {
         return (out, visible.count, olderCount)
     }
 
+    private func closeDirectorySearch() {
+        searchFocused = false
+        searchOpen = false
+        filter = ""
+    }
+
     /// Directory title, companions, sorting, projects, notifications and search. Kept out of `body`, which is
     /// otherwise too large for the type checker.
     @ViewBuilder
@@ -984,11 +990,7 @@ struct AgentSessionList: View {
                     .background(Theme.secondary, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
 
-                    Button("取消") {
-                        searchOpen = false
-                        filter = ""
-                        searchFocused = false
-                    }
+                    Button("取消", action: closeDirectorySearch)
                     .font(.subheadline.weight(.medium)).foregroundStyle(Theme.muted)
                     .frame(minHeight: 38).contentShape(Rectangle())
                     .buttonStyle(.plain)
@@ -1037,11 +1039,7 @@ struct AgentSessionList: View {
                 .background(Theme.nexAgentSurface, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
 
-                Button("取消") {
-                    searchOpen = false
-                    filter = ""
-                    searchFocused = false
-                }
+                Button("取消", action: closeDirectorySearch)
                 .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.nexAgentMuted)
                 .buttonStyle(.plain)
                 #if os(macOS)
@@ -3571,6 +3569,7 @@ struct AgentSessionList: View {
             Button {
                 draggingSession = nil
                 sessionDropTarget = nil
+                if searchOpen && navigation?.regularWidth == false { closeDirectorySearch() }
                 onSelect(session.key)
             } label: {
                 PhoneSessionLabel(
