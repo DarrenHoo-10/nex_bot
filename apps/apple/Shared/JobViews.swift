@@ -69,6 +69,8 @@ struct CliDispatchMarkerView: View {
         case "start": return "已派发到 NexAgent"
         case "accepted": return "NexAgent 已验收"
         case "cancelled": return "NexAgent 已取消"
+        case "approval": return "NexAgent 权限待审核"
+        case "escalated": return "NexAgent 高危操作待审批"
         case "question", "recovery": return "NexAgent 需要决定"
         default:
             if message.cliDispatchReason == "error" { return "NexAgent 出错 · 待验收" }
@@ -82,7 +84,8 @@ struct CliDispatchMarkerView: View {
         case "start": return Theme.nexAgentAccent
         case "accepted": return Color.green
         case "cancelled": return Theme.muted
-        case "question", "recovery": return Color.orange
+        case "approval": return Theme.brand
+        case "escalated", "question", "recovery": return Color.orange
         default:
             if message.cliDispatchReason == "error" { return Theme.danger }
             if message.cliDispatchReason == "interrupted" { return Theme.muted }
@@ -91,7 +94,7 @@ struct CliDispatchMarkerView: View {
     }
 
     private var detail: String? {
-        guard message.cliDispatchEvent == "question" || message.cliDispatchEvent == "recovery" else { return nil }
+        guard message.cliDispatchEvent == "escalated" || message.cliDispatchEvent == "question" || message.cliDispatchEvent == "recovery" else { return nil }
         let raw = message.content
         if let range = raw.range(of: "）：") {
             let trimmed = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)

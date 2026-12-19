@@ -2991,11 +2991,12 @@ function cliDispatchMeta(message: RecordRow): { label: string; tone: "running" |
   if (event === "start") return { label: "已派发到 NexAgent", tone: "running" };
   if (event === "accepted") return { label: "NexAgent 已验收", tone: "accepted" };
   if (event === "cancelled") return { label: "NexAgent 已取消", tone: "cancelled" };
-  if (event === "question" || event === "recovery") {
+  if (event === "approval") return { label: "NexAgent 权限待审核", tone: "reviewing" };
+  if (event === "escalated" || event === "question" || event === "recovery") {
     const raw = str(message.content);
     const sep = raw.indexOf("）：");
     const detail = sep >= 0 ? raw.slice(sep + 2).trim() : raw;
-    return { label: "NexAgent 需要决定", tone: "question", detail: detail || undefined };
+    return { label: event === "escalated" ? "NexAgent 高危操作待审批" : "NexAgent 需要决定", tone: "question", detail: detail || undefined };
   }
   if (reason === "error") return { label: "NexAgent 出错 · 待验收", tone: "error" };
   if (reason === "interrupted") return { label: "NexAgent 已中断 · 待验收", tone: "cancelled" };
