@@ -36,8 +36,7 @@ struct DailyPanelToggle: View {
 private struct PanelDay: Identifiable, Hashable {
     let workspace: ObjectIdentifier
     let core: String
-    let boot: String
-    let privacyEpoch: Int
+    let generation: Int
     let date: String
     var id: Self { self }
 }
@@ -58,8 +57,8 @@ struct DailyTodoPresentation: ViewModifier {
 
     private var panelState: PanelState? {
         guard let summary = workspace.state?.todoSummary, let sync = workspace.sync else { return nil }
-        let day = PanelDay(workspace: ObjectIdentifier(workspace), core: sync.coreId, boot: sync.bootId,
-                           privacyEpoch: sync.privacyEpoch, date: summary.date)
+        let day = PanelDay(workspace: ObjectIdentifier(workspace), core: sync.coreId,
+                           generation: workspace.workspaceGeneration, date: summary.date)
         return PanelState(day: day, eligible: summary.dailyPanel)
     }
 

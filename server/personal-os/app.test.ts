@@ -13,6 +13,7 @@ import { evaluateTool } from "./policy.ts";
 import { changeSkill, listSkills, readBotSkill, skillRead } from "./skills.ts";
 import { createClientNode } from "./client-node.ts";
 import { pruneCoreCalls, pruneNodeCalls, retentionKey } from "./call-retention.ts";
+import { ClientSync } from "./sync.ts";
 function pdfFixture(content: string) {
   const stream = `BT /F1 12 Tf 60 750 Td (${content}) Tj ET`;
   const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`];
@@ -103,9 +104,13 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(store.get("SELECT result_json FROM device_call_receipts WHERE id=?",call.id)?.result_json).toBe(call.result_json);
     const base = Math.max(Number(local.result_acknowledged_at),Number(store.get("SELECT ended_at FROM tasks WHERE id=?",taskId)!.ended_at));
     const day = 86_400_000;
-    pruneCoreCalls(store,base+6*day);
+    const sync = new ClientSync(store);
+    const before = sync.snapshot();
+    expect(sync.pruneCalls(base+6*day)).toBe(false);
+    expect(sync.snapshot().callRetention).toBeUndefined();
     expect(store.get("SELECT retention_stage FROM tool_calls WHERE id=?",call.id)?.retention_stage).toBe(0);
-    pruneCoreCalls(store,base+7*day);
+    expect(sync.pruneCalls(base+7*day)).toBe(true);
+    expect(sync.event(before.cursor).callRetention).toEqual({ since: before.privacyEpoch, tasks: [taskId] });
     expect(store.get("SELECT * FROM tool_calls WHERE id=?",call.id)).toMatchObject({ retention_stage: 1, arguments_json: "{}",canonical_envelope: "{}",status: "succeeded",tool_name: "device.info" });
     expect(store.get("SELECT result_json FROM device_call_receipts WHERE id=?",call.id)?.result_json).not.toBe(call.result_json);
     // An unacknowledged executor must keep the original bytes regardless of age.
@@ -117,7 +122,10 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(journal.prepare("SELECT 1 FROM node_calls WHERE call_id=?").get(call.id)).toBeUndefined();
     expect(journal.prepare("SELECT capability FROM node_call_summaries WHERE call_id=?").get(call.id)?.capability).toBe("device.info");
     pruneNodeCalls(journal,base+30*day);
-    pruneCoreCalls(store,base+30*day);
+    expect(sync.pruneCalls(base+30*day)).toBe(true);
+    expect(sync.snapshot().callRetention?.since).toBe(before.privacyEpoch);
+    store.run("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1");
+    expect(sync.snapshot().callRetention).toBeUndefined();
     expect(journal.prepare("SELECT 1 FROM node_call_summaries WHERE call_id=?").get(call.id)).toBeUndefined();
     expect(store.get("SELECT 1 FROM tool_calls WHERE id=? AND retention_stage<2",call.id)).toBeUndefined();
     expect(store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",retentionKey("proposal",call.runtime_session_id,call.assistant_entry_id,call.provider_tool_call_id))).toBeTruthy();

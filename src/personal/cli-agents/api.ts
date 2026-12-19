@@ -64,7 +64,7 @@ import {
   type CliTranslationVerdictRecord,
 } from "../../../shared/cli-agents";
 import { compressPickedImage } from "./image-preview";
-import { localCacheScope, rememberSentPreview } from "../local-content-cache";
+import { agentWorkspaceScope, localCacheScope, rememberSentPreview } from "../local-content-cache";
 import { CLI_OSS_UPLOAD_THRESHOLD, CLI_OSS_PREFIX_BYTES, isCliOssObject } from "../../../shared/cli-oss";
 import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
 import {
@@ -199,7 +199,7 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
   }
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
+    if (response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
     if (response.status === 402) window.dispatchEvent(new CustomEvent("nex-subscription-required", { detail: record }));
     const code = isCliErrorCode(record.code) ? record.code : undefined;
     const control = code === "busy" && typeof record.error === "string" && isSwitchSignal(record.error);
@@ -638,12 +638,12 @@ async function uploadPayload(key: CliSessionKey, kind: "images" | "attach", name
   const inline = () => call<{ path?: unknown }>(route, file);
   // Android's isolated WebView can talk only to Core. Its native transport handles OSS.
   if (file.size <= CLI_OSS_UPLOAD_THRESHOLD || desktop?.platform === "android" || !globalThis.crypto?.subtle) return inline();
-  const scope = localCacheScope();
+  const scope = agentWorkspaceScope();
   const plan = await call<UploadPlan>("/uploads/prepare", { key, kind, name, size: file.size }).catch(error => {
     if (error instanceof CliApiError && error.status === 404 && !error.code) return { mode: "core" as const };
     throw error;
   });
-  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  if (scope !== agentWorkspaceScope()) throw new CliApiError("登录已失效");
   if (plan?.mode === "core") return inline();
   if (plan?.mode !== "oss" || !isCliOssObject(plan.objectUrl)) {
     throw new CliApiError("附件上传地址无效");
@@ -659,7 +659,7 @@ async function uploadPayload(key: CliSessionKey, kind: "images" | "attach", name
   const form = new FormData();
   for (const [field, value] of Object.entries(plan.fields)) form.append(field, value);
   form.append("file", new Blob(parts, { type: "application/octet-stream" }), "upload.enc");
-  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  if (scope !== agentWorkspaceScope()) throw new CliApiError("登录已失效");
   // A simple PostObject request works without granting the web origin read access
   // to the bucket. Only Core's authenticated read can confirm the opaque response.
   try {
@@ -669,7 +669,7 @@ async function uploadPayload(key: CliSessionKey, kind: "images" | "attach", name
     });
     if (!response.ok && response.type !== "opaque") throw new Error();
   } catch { throw new CliApiError("附件上传失败，请重试"); }
-  if (scope !== localCacheScope()) throw new CliApiError("登录已失效");
+  if (scope !== agentWorkspaceScope()) throw new CliApiError("登录已失效");
   return call("/uploads/complete", { key, ticket: plan.ticket, objectUrl: plan.objectUrl });
 }
 
@@ -723,7 +723,7 @@ export interface SendRetry {
   key: CliSessionKey;
   text: string;
   options: SendOptions;
-  scope: ReturnType<typeof localCacheScope>;
+  scope: ReturnType<typeof agentWorkspaceScope>;
 }
 
 export class UncertainSendError extends CliApiError {
@@ -733,7 +733,7 @@ export class UncertainSendError extends CliApiError {
 }
 
 export async function sendMessage(key: CliSessionKey, text: string, options: SendOptions = {}): Promise<SendOutcome> {
-  const scope = localCacheScope();
+  const scope = agentWorkspaceScope();
   const { requestId, clientMessageId } = options;
   const withContract = clientMessageId !== undefined || requestId !== undefined || options.delivery !== undefined;
   const waiting = options.delivery === "steer" && (options.questionId || options.interruptWaiting);
@@ -746,11 +746,11 @@ export async function sendMessage(key: CliSessionKey, text: string, options: Sen
     if (!data) throw new CliApiError(httpErrorText(0));
   } catch (error) {
     if (!(error instanceof CliApiError) || error.code || ![0, 408, 502, 504].includes(error.status)) throw error;
-    if (!clientMessageId || !requestId || scope !== localCacheScope()) throw new UncertainSendError(error.status);
+    if (!clientMessageId || !requestId || scope !== agentWorkspaceScope()) throw new UncertainSendError(error.status);
     // A lost response can follow a successful write. Only read the receipt here.
     const query = new URLSearchParams({ key, requestId, clientMessageId });
     const receipt = await call<Record<string, unknown>>(`/send-receipt?${query}`, undefined, "GET").catch(() => null);
-    if (!receipt || typeof receipt.messageId !== "string" || typeof receipt.status !== "string" || scope !== localCacheScope()) {
+    if (!receipt || typeof receipt.messageId !== "string" || typeof receipt.status !== "string" || scope !== agentWorkspaceScope()) {
       throw new UncertainSendError(error.status, { key, text, options, scope });
     }
     data = receipt;

@@ -66,6 +66,13 @@ class SseTest {
     }
 
     @Test
+    fun `forwards the call retention range and latest batch to the workspace`() {
+        val frame = SseFrame("""{"privacyEpoch":5,"callRetention":{"since":2,"tasks":["task-1"]}}""", "change", null)
+        val live = frame.toLiveFrame() as LiveFrame.Change
+        assertEquals(CallRetention(2, listOf("task-1")), live.callRetention)
+    }
+
+    @Test
     fun `decodes revoked and keeps unknown events as data`() {
         assertEquals(LiveFrame.Revoked, parse("event: revoked\ndata: {}\n\n").single().toLiveFrame())
         val unknown = parse("event: future-thing\ndata: x\n\n").single().toLiveFrame()

@@ -233,7 +233,7 @@ private struct ChatFilePage: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: workspace.contentCacheScope) { await load() }
+        .task(id: workspace.agentWorkspaceScope) { await load() }
     }
 
     private func load() async {

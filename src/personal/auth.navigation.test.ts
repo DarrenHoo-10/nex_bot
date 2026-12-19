@@ -109,6 +109,42 @@ it("keeps the workspace during a transient check failure and tears it down on re
   }
 });
 
+it("confirms concurrent HTTP denials once without losing a valid draft, but always honors revocation", async () => {
+  await render();
+  const draft = host.querySelector("textarea")!;
+  draft.value = "临时草稿";
+  let complete!: (value: unknown) => void;
+  fixture.api.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  await act(async () => {
+    window.dispatchEvent(new Event("nex-session-check"));
+    window.dispatchEvent(new Event("nex-session-check"));
+  });
+  expect(fixture.api).toHaveBeenCalledTimes(2);
+  expect(host.querySelector("textarea")).toBe(draft);
+  await act(async () => complete({ authenticated: true, initialized: true }));
+  expect(host.querySelector("textarea")).toBe(draft);
+  expect(draft.value).toBe("临时草稿");
+  fixture.api.mockResolvedValue({ authenticated: false, initialized: true });
+  await act(async () => window.dispatchEvent(new Event("nex-session-check")));
+  expect(host.querySelector("textarea")).toBeNull();
+});
+
+it("locks the same workspace until a failed denial check can be verified", async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  try {
+    await render();
+    const draft = host.querySelector("textarea")!;
+    fixture.api.mockRejectedValueOnce(new Error("Network unavailable"));
+    await act(async () => window.dispatchEvent(new Event("nex-session-check")));
+    expect(host.querySelector("textarea")).toBe(draft);
+    expect(draft.parentElement!.style.display).toBe("none");
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(host.querySelector("textarea")).toBe(draft);
+    expect(draft.parentElement!.style.display).toBe("contents");
+  } finally { visibility.mockRestore(); }
+});
+
 it("keeps native client shells in their workspace even with a homepage fragment", async () => {
   fixture.desktop = { mode: "client" };
   history.replaceState(null, "", "/#home");

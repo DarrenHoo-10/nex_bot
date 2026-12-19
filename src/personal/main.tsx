@@ -21,7 +21,9 @@ async function boot() {
  );
  if (desktop?.platform === "win32" && desktop.floating) {
    const bridge = desktop.floating;
-   window.addEventListener("nex-session-expired", () => bridge.expired(), { once: true });
+   const expired = () => bridge.expired();
+   window.addEventListener("nex-session-expired", expired, { once: true });
+   window.addEventListener("nex-session-check", expired, { once: true });
    document.documentElement.classList.add("nex-float-host");
    const { FloatingWorkspace } = await import("./cli-agents/FloatingWorkspace");
    render(<FloatingWorkspace bridge={bridge}/>);

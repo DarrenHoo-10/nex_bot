@@ -86,6 +86,45 @@ async function enter(options: KeyboardEventInit = {}) {
   return event;
 }
 
+it("keeps the chat mounted across a Core restart and call expiry, but drops it on a privacy change", async () => {
+  vi.useFakeTimers();
+  try {
+    const field = composer();
+    await type("未发送草稿");
+    field.focus();
+    const transcript = container.querySelector(".transcript");
+    let rows = [{ id: "reply", seq: 1, role: "assistant", kind: "message", content: "已保存的回答", task_id: "old", stream_progress: "历史调用详情" }];
+    fixture.api.mockImplementation(async (url: string) => {
+      if (url.startsWith("state?")) return state;
+      if (url.startsWith("agents/messages")) return { sync: state.sync, streaming: [], messages: rows, hasMore: false };
+      return {};
+    });
+    const change = async (next: State["sync"]) => {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+    };
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await change({ ...sync, bootId: "second", revision: 1 });
+    expect(composer()).toBe(field);
+    await settle();
+    expect(container.textContent).toContain("已保存的回答");
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    rows = [{ ...rows[0], stream_progress: "" }];
+    await change({ ...state.sync, privacyEpoch: 2, revision: 2, callRetention: { since: 1, tasks: ["old"] } });
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(container.textContent).toContain("已保存的回答");
+    await settle();
+    expect(composer()).toBe(field);
+    expect(composer().value).toBe("未发送草稿");
+    expect(document.activeElement).toBe(field);
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    await change({ ...sync, bootId: "second", privacyEpoch: 3 });
+    expect(container.textContent).not.toContain("已保存的回答");
+    expect(composer()).not.toBe(field);
+  } finally { vi.useRealTimers(); }
+});
+
 it("opens the shelf, document and verified sources on demand and keeps reading and book revisions separate", async () => {
   const fallback = fixture.api.getMockImplementation()!;
   const chapter = { id: "first", revision: "edition", title: "工程约定", saved: false, unread: false, contributors: ["伙伴"], updatedAt: 10 };
@@ -2190,6 +2229,19 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     await clickTab("agent");
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);
+
+    const directory = container.querySelector(".contact-sidebar .agent-session-groups");
+    for (const next of [
+      { ...sync, bootId: "restarted" },
+      { ...sync, bootId: "restarted", privacyEpoch: 2, callRetention: { since: 1, tasks: ["historic"] } },
+    ]) {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 240)); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      expect(directoryReads()).toBe(1);
+    }
 
     // Settings from the account row keeps the NexAgent session list beside it and returns cleanly to NexAgent.
     await openSettingsFromAccount();

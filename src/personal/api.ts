@@ -155,7 +155,8 @@ export interface State {
   connectorMonitors?: ConnectorMonitorView[];
   feishu?: FeishuState;
   wecom?: WecomState;
-  sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number };
+  sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number;
+    callRetention?: { since: number; tasks: string[] } };
   config?: RecordRow; bots: RecordRow[]; conversations: RecordRow[]; approvals: RecordRow[];
   approvalRules?: Array<{ id: string; bot_id: string; label: string; active?: boolean }>;
   memories: RecordRow[]; delegations: RecordRow[]; devices: RecordRow[]; tasks: RecordRow[]; onlineDevices: string[];
@@ -234,7 +235,7 @@ export async function listModels(settings: { provider: string; endpoint: string;
   if (response.status === 404) throw new Error(desktop?.listModels ? "当前版本暂不能用已保存的 Key 查询模型。请在上方重新填写 Key 后获取，无需先保存。" : "当前服务暂不支持获取模型列表，请手动填写模型 ID");
   const result = await readJson<{ models: string[]; hasMore: boolean; error?: string }>(response);
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
+    if (response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
     throw new Error(response.status === 400 ? userErrorText(result?.error, "获取模型列表失败，请检查服务地址和 Key") : responseErrorText(response.status, result));
   }
   if (!result) throw new Error(httpErrorText(502));
@@ -245,7 +246,7 @@ export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, 
   // a proxy answers a restart or an outage with an HTML page: never parse that as the reply
   const result = await readJson<T & { error?: string; code?: string }>(response);
   if (!response.ok) {
-    if (!url.startsWith("auth/") && response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
+    if (!url.startsWith("auth/") && response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
     throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status, ...(typeof result?.code === "string" ? { code: result.code } : {}) });
   }
   if (result === null) throw new Error(httpErrorText(502));

@@ -525,7 +525,7 @@ struct ChatView: View {
                 switchingAssistant = false
             }
         }
-        .onChange(of: workspace.contentCacheScope) { old, _ in
+        .onChange(of: workspace.agentWorkspaceScope) { old, _ in
             if old != nil { closeChatOverlays() }
         }
         .onChange(of: workspace.state == nil) { _, isNil in if isNil { closeChatOverlays() } }

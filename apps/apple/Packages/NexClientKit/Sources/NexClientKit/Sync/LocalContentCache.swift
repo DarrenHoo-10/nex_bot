@@ -17,6 +17,7 @@ actor LocalContentCache {
     private let root: URL?
     private let managesLegacyCaches: Bool
     private var active: String?
+    private var retainedAgentScope: String?
     private var pending: [PendingWrite] = []
     private var protectedSessions = Set<String>()
     private var draining = false
@@ -43,9 +44,10 @@ actor LocalContentCache {
         return nil
     }
 
-    func authorize(_ scope: String, cleanup shouldClean: Bool = true) {
+    func authorize(_ scope: String, cleanup shouldClean: Bool = true, retainedAgentScope: String? = nil) {
         guard scope.utf8.count == 64, scope.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }), active != scope else { return }
         active = scope
+        self.retainedAgentScope = retainedAgentScope
         pending.removeAll()
         protectedSessions.removeAll()
         if shouldClean {
@@ -54,14 +56,23 @@ actor LocalContentCache {
         }
     }
 
+    // Only NexAgent's independent directory and transcripts survive a tool-retention rotation.
+    // Never read the old directory, or accept its token for Bot history and attachments.
+    private func storageScope(_ scope: String, key: String) -> String? {
+        if active == scope { return scope }
+        guard scope == retainedAgentScope, key == "cli-dir" || Self.nexAgentSessionKey(for: key) != nil else { return nil }
+        return active
+    }
+
     func setProtectedSessions(scope: String, keys: [String]) {
-        guard active == scope else { return }
+        guard active == scope || retainedAgentScope == scope else { return }
         protectedSessions = Set(keys.map(Self.digest))
     }
 
     func clear(_ scope: String) {
         guard active == scope else { return }
         active = nil
+        retainedAgentScope = nil
         pending.removeAll()
         protectedSessions.removeAll()
         clean = true
@@ -69,13 +80,13 @@ actor LocalContentCache {
     }
 
     func remove(scope: String, key: String) {
-        guard active == scope, let url = file(scope, key) else { return }
+        guard let scope = storageScope(scope, key: key), let url = file(scope, key) else { return }
         pending.removeAll { $0.scope == scope && $0.key == key }
         try? manager.removeItem(at: url)
     }
 
     func removeAgentSession(scope: String, sessionKey: String) {
-        guard active == scope else { return }
+        guard let scope = storageScope(scope, key: "cli-tail:" + sessionKey) else { return }
         pending.removeAll { $0.scope == scope && Self.nexAgentSessionKey(for: $0.key) == sessionKey }
         if let dir = agentSessionFolder(scope, sessionKey) {
             try? manager.removeItem(at: dir)
@@ -83,7 +94,7 @@ actor LocalContentCache {
     }
 
     func load<T: Codable & Sendable>(_ type: T.Type, scope: String, key: String) -> T? {
-        guard scope == active, let file = file(scope, key),
+        guard let scope = storageScope(scope, key: key), let file = file(scope, key),
               let data = try? Data(contentsOf: file),
               let decoded = try? JSONDecoder().decode(type, from: data) else { return nil }
         if Self.nexAgentSessionKey(for: key) != nil {
@@ -93,7 +104,7 @@ actor LocalContentCache {
     }
 
     func enqueue<T: Codable & Sendable>(_ value: T, scope: String, key: String) {
-        guard scope == active else { return }
+        guard let scope = storageScope(scope, key: key) else { return }
         pending.removeAll { $0.key == key }
         pending.append(PendingWrite(key: key, scope: scope, encode: { try JSONEncoder().encode(value) }))
         if pending.count > Self.maxPendingWrites { pending.removeFirst() }

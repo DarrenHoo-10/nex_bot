@@ -502,6 +502,15 @@ public struct AgentMessage: RowBacked {
     }
     public var taskID: String? { row.string("task_id") }
     public var streamProgress: String { row.string("stream_progress") ?? "" }
+    public func removingExpiredCallDetails(from previous: SyncIdentity, to next: SyncIdentity) -> AgentMessage {
+        guard let batch = next.callRetention, next.isCallRetention(after: previous),
+              next.privacyEpoch - previous.privacyEpoch > 1 || batch.tasks.contains(taskID ?? "") else { return self }
+        var clean = row
+        for field in ["tool_steps", "asks", "references", "todo", "todos", "stream_progress"] where clean[field] != nil {
+            clean.removeValue(forKey: field)
+        }
+        return AgentMessage(row: clean)
+    }
     public var senderBotID: String? { row.string("sender_bot_id") }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     public var a2aDirection: String? { row.string("a2a_direction") }

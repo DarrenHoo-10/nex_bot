@@ -29,7 +29,7 @@ private struct ConnectedWorkspace: View {
     init(model: AppModel, workspace: WorkspaceStore) {
         self.model = model
         self.workspace = workspace
-        let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope })
+        let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope })
         _agents = State(initialValue: agents)
         _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))
     }
@@ -125,7 +125,7 @@ private struct ConnectedWorkspace: View {
         ContactsView(model: model, workspace: workspace, agents: agents, nav: nav)
             .task(id: workspace.connection) { syncAgentStream() }
             .onChange(of: chatVisible, initial: true, handleChatVisibleChange)
-            .onChange(of: workspace.contentCacheScope, initial: false, handleCacheScopeChange)
+            .onChange(of: workspace.agentWorkspaceScope, initial: false, handleCacheScopeChange)
     }
 
     private func handleScenePhaseChange(_ previous: ScenePhase, _ next: ScenePhase) {
@@ -257,7 +257,7 @@ private struct ConnectedWorkspace: View {
     private func syncAgentStream(reconnect: Bool = false, forceReplace: Bool = false) {
         if !agents.notificationsOn && scenePhase == .background {
             agents.suspend(background: true)
-        } else if workspace.contentCacheScope != nil {
+        } else if workspace.agentWorkspaceScope != nil {
             agents.start()
             if reconnect { agents.reconnect(force: forceReplace) }
         }

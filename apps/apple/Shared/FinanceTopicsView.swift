@@ -372,8 +372,16 @@ struct FinanceTopicsView: View {
         .onChange(of: botID) {
             computerPreviewTarget = nil
         }
-        .onChange(of: workspace.state == nil) { _, isNil in
-            if isNil { computerPreviewTarget = nil }
+        .onChange(of: workspace.pendingGeneration ?? workspace.sync) { previous, next in
+            guard let previous else { return }
+            guard let next, next.canKeepWorkspace(after: previous) else {
+                generation += 1
+                messages = []; taskRows = []; topics = []; computerPreviewTarget = nil
+                return
+            }
+            if previous.privacyEpoch != next.privacyEpoch {
+                messages = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
+            }
         }
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
@@ -894,7 +902,7 @@ struct FinanceTopicsView: View {
             let history = feed.messages
             let tasks = try await workspace.client.topicTasks(botID: botID, conversationID: id)
             guard epoch == generation, id == selected, workspace.connection == .connected,
-                  workspace.sync?.sameGeneration(as: feed.sync) == true, !Task.isCancelled else { return }
+                  workspace.pendingGeneration == nil, workspace.sync?.sameGeneration(as: feed.sync) == true, !Task.isCancelled else { return }
             if pendingTopicReadSeq == nil, unreadMessageAnchor == nil, let topic = topics.first(where: { $0.id == id }), topic.unread > 0 {
                 pendingTopicReadSeq = topic.readSeq
             }
@@ -917,7 +925,8 @@ struct FinanceTopicsView: View {
                 do { try await workspace.client.readTopic(botID: botID, conversationID: id, seq: seq) }
                 catch { if readSeq[id] == seq { readSeq[id] = previous }; throw error }
             }
-        } catch { if epoch == generation, id == selected { errorText = error.localizedDescription } }
+        } catch is CancellationError { return }
+        catch { if epoch == generation, id == selected { errorText = error.localizedDescription } }
     }
 
     private func send() async {
@@ -962,7 +971,8 @@ struct FinanceTopicsView: View {
         guard let before = messages.first?.seq else { return }
         do {
             let feed = try await workspace.cachedTopicFeed(botID: botID, conversationID: id, before: before, at: messages.first?.row.int("created_at"))
-            guard selected == id, workspace.connection == .connected, workspace.sync?.sameGeneration(as: feed.sync) == true else { return }
+            guard selected == id, workspace.connection == .connected, workspace.pendingGeneration == nil,
+                  workspace.sync?.sameGeneration(as: feed.sync) == true else { return }
             hasOlder = feed.hasOlder ?? false
             let existing = Set(messages.map(\.id))
             messages = feed.messages.filter { !existing.contains($0.id) } + messages

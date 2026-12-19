@@ -44,7 +44,7 @@ struct AgentMemoryTab: View {
             records
             if let sync = workspace.sync {
                 MemoryWorkbench(workspace: workspace, botID: botID)
-                    .id("\(botID)|\(sync.bootId)|\(sync.privacyEpoch)")
+                    .id("\(botID)|\(sync.coreId)|\(workspace.workspaceGeneration)")
             }
         }
         .sheet(item: $editor) { target in MemoryEditorSheet(workspace: workspace, botID: botID, existing: target.memory) }

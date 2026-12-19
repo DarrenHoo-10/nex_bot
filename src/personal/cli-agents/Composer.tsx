@@ -7,7 +7,7 @@ import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashe
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendResult, type SendRetry } from "./api";
-import { localCacheScope } from "../local-content-cache";
+import { agentWorkspaceScope } from "../local-content-cache";
 import { isLaunchKey } from "./launch-key";
 import type { CliStream } from "./stream";
 import { desktop } from "../api";
@@ -774,7 +774,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       // Retrying an unchanged draft keeps the original delivery even if the session is now busy.
       restoredRetries.delete(sendKey);
       result = active&&review ? await review.run("queue",targetSessionKey,{text:value})
-        : retry && retry.text === value && retry.scope === localCacheScope() ? await onSend(value, retry.options.delivery, retry)
+        : retry && retry.text === value && retry.scope === agentWorkspaceScope() ? await onSend(value, retry.options.delivery, retry)
         : pasteRanges ? await onSend(value, queuesWhileBusy ? "queue" : undefined, undefined, pasteRanges)
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {

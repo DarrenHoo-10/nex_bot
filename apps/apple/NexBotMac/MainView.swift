@@ -25,7 +25,7 @@ struct MainView: View {
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope }))
         _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
@@ -542,13 +542,13 @@ struct MainView: View {
             AgentUI.shared.pastedTextPreview = nil
             if let next { preferences.selectedAgentID = next }
         }
-        .onChange(of: workspace.contentCacheScope) { old, new in
+        .onChange(of: workspace.agentWorkspaceScope) { old, new in
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
             if old != new { ui.openTopics.removeAll() }
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
-        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.contentCacheScope != nil { agents.start() } }
+        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.agentWorkspaceScope != nil { agents.start() } }
         .task(id: workspace.connection) {
             if workspace.connection == .connected, workspace.selectedBotID == nil {
                 let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }

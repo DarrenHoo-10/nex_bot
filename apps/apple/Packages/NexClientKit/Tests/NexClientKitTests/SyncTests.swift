@@ -115,8 +115,56 @@ final class SyncTests: XCTestCase {
         XCTAssertTrue(conv.messages.isEmpty); XCTAssertNil(store.state); XCTAssertEqual(conv.draft, "typing")
     }
 
-    func testEpochBootAndCoreChangeInvalidate() async throws {
-        for changed in [syncJSON(epoch: 1), syncJSON(boot: "boot-2"), syncJSON(core: "core-2")] {
+    func testCoreRestartKeepsVisibleWindowAndDraftWhileReloading() async throws {
+        let core = StubCore(), fake = Fake(); fake.seqs = Array(1...150); core.handle(fake.handler)
+        let store = makeStore(core); store.select("b1"); await store.refresh()
+        let conv = store.conversation(for: "b1")
+        await conv.loadOlder()
+        conv.draft = "未发送"
+        var next = try XCTUnwrap(store.sync)
+        next.bootId = "boot-2"
+        store.handleChange(ChangeEvent(sync: next))
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(conv.messages.count, 150)
+        fake.lock.withLock { fake.sync = syncJSON(boot: "boot-2"); fake.seqs.append(151) }
+        await store.refresh()
+        XCTAssertEqual(store.sync?.bootId, "boot-2")
+        XCTAssertEqual(conv.messages.map(\.seq), Array(1...151))
+        XCTAssertEqual(conv.draft, "未发送")
+        XCTAssertNil(store.pendingGeneration)
+    }
+
+    func testRetentionScrubsCallDetailsWithoutDiscardingTheConversation() async throws {
+        let core = StubCore(), fake = Fake(); core.handle(fake.handler)
+        let store = makeStore(core); store.select("b1"); await store.refresh()
+        let conv = store.conversation(for: "b1")
+        var row = try XCTUnwrap(conv.messages.first?.row)
+        row["task_id"] = .string("old-task")
+        row["stream_progress"] = .string("expired")
+        conv.commit([AgentMessage(row: row)] + conv.messages.dropFirst(), sync: try XCTUnwrap(store.sync), streaming: [], hasOlder: false)
+        store.todoQuickTitle = "草稿"
+        store.diskCacheScope = LocalContentCache.digest("fixture-before-retention")
+        let liveScope = store.agentWorkspaceScope
+        var next = syncJSON(epoch: 1)
+        next["callRetention"] = ["since": 0, "tasks": ["old-task"]] as [String: Any]
+        let event = try JSONDecoder().decode(ChangeEvent.self, from: JSONSerialization.data(withJSONObject: next))
+        store.handleChange(event)
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(store.todoQuickTitle, "草稿")
+        XCTAssertEqual(store.agentWorkspaceScope, liveScope)
+        XCTAssertNil(store.contentCacheScope)
+        XCTAssertEqual(conv.messages.count, 3)
+        XCTAssertEqual(conv.messages.first?.streamProgress, "")
+        XCTAssertEqual(conv.refreshFrom, 1)
+        fake.lock.withLock { fake.sync = next }
+        await store.refresh()
+        XCTAssertNil(conv.refreshFrom)
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+        XCTAssertTrue(core.recorded("/api/agents/messages").last!.query.contains("after=0"))
+    }
+
+    func testPrivacyAndCoreChangesInvalidate() async throws {
+        for changed in [syncJSON(epoch: 1), syncJSON(core: "core-2")] {
             let core = StubCore(), fake = Fake(); core.handle(fake.handler)
             let store = makeStore(core); store.select("b1")
             let conv = store.conversation(for: "b1")

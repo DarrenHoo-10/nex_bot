@@ -86,15 +86,24 @@ export function LoginGate({ children }: { children: ReactNode }) {
   const checkInFlight = useRef<number | undefined>(undefined);
   const loggingOut = useRef(false);
   const returningToLogin = useRef(false);
-  const refresh = useCallback(async (background = false) => {
+  const checkingDenial = useRef(false);
+  const [verifying, setVerifying] = useState(false);
+  const refresh = useCallback(async (background = false, denied = checkingDenial.current) => {
     if (loggingOut.current || returningToLogin.current || checkInFlight.current !== undefined) return;
     if (background && Date.now() - lastCheckedAt.current < FOREGROUND_CHECK_MIN_INTERVAL) return;
     const current = ++generation.current;
     checkInFlight.current = current;
+    checkingDenial.current = denied;
+    setVerifying(denied);
     try {
-      const result = await api<IdentityStatus>("auth/status");
+      const result = denied
+        ? await api<IdentityStatus>("auth/status", undefined, AbortSignal.timeout(8_000))
+        : await api<IdentityStatus>("auth/status");
       if (current !== generation.current || loggingOut.current) return;
-      if (!result.authenticated && checkedStatus.current?.authenticated) clearLocalCache();
+      checkingDenial.current = false;
+      setVerifying(false);
+      const saved = checkedStatus.current;
+      if (saved?.authenticated && (!result.authenticated || saved.sessionId !== result.sessionId || saved.coreId !== result.coreId)) clearLocalCache();
       checkedStatus.current = result;
       lastCheckedAt.current = Date.now();
       setFailedChecks(0);
@@ -109,7 +118,10 @@ export function LoginGate({ children }: { children: ReactNode }) {
     catch (e) {
       if (current === generation.current) {
         const saved = checkedStatus.current;
-        if (!saved?.authenticated || (saved.expiresAt !== undefined && saved.expiresAt <= Date.now())) {
+        const rejected = e instanceof Error && "status" in e && (e.status === 401 || e.status === 403);
+        if (rejected || !saved?.authenticated || (saved.expiresAt !== undefined && saved.expiresAt <= Date.now())) {
+          checkingDenial.current = false;
+          setVerifying(false);
           checkedStatus.current = undefined;
           clearLocalCache();
           setStatus(undefined);
@@ -138,13 +150,21 @@ export function LoginGate({ children }: { children: ReactNode }) {
       setError("登录已失效，请重新登录");
       void refresh();
     };
+    const denied = () => {
+      if (!checkedStatus.current?.authenticated || checkingDenial.current || loggingOut.current || returningToLogin.current) return;
+      // A status check started before the 401 cannot confirm the current session.
+      checkInFlight.current = undefined;
+      void refresh(false, true);
+    };
     const visible = () => { if (document.visibilityState === "visible") void refresh(true); };
+    window.addEventListener("nex-session-check", denied);
     window.addEventListener("nex-session-expired", expired);
     window.addEventListener("online", visible);
     document.addEventListener("visibilitychange", visible);
     return () => {
       ++generation.current;
       checkInFlight.current = undefined;
+      window.removeEventListener("nex-session-check", denied);
       window.removeEventListener("nex-session-expired", expired);
       window.removeEventListener("online", visible);
       document.removeEventListener("visibilitychange", visible);
@@ -161,6 +181,8 @@ export function LoginGate({ children }: { children: ReactNode }) {
   /** Logout and account deletion leave the same way: Core first, then this device's cache, then the login screen. */
   async function leave(revoke: () => Promise<unknown>) {
     loggingOut.current = true;
+    checkingDenial.current = false;
+    setVerifying(false);
     try {
       ++generation.current;
       checkInFlight.current = undefined;
@@ -185,11 +207,12 @@ export function LoginGate({ children }: { children: ReactNode }) {
     checkInFlight.current = undefined;
     await refresh();
   }
-  if (status?.authenticated) return <Account.Provider key={status.sessionId} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); } }}>
+  if (status?.authenticated) return <Account.Provider key={JSON.stringify([status.coreId, status.sessionId])} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); } }}>
     {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
-    <div style={{ display: home ? "none" : "contents" }}>{children}</div>
+    <div inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
+    {!home && verifying && failedChecks > 0 && <main className="boot"><p role="alert">{error}</p><button onClick={() => void refresh()}>重新检查</button></main>}
     {home && <HomePage signedIn/>}
-    {confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
+    {!verifying && confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
   </Account.Provider>;
   if (loading && !status) return <main className={desktop ? "boot" : "home-splash"} aria-busy="true"><LaunchMascot/></main>;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;

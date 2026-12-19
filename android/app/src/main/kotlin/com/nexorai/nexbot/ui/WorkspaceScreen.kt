@@ -285,6 +285,7 @@ internal class AndroidWorkspace(
     @Volatile private var pageNeedsPort = true
     @Volatile private var pageGeneration = 0L
     @Volatile private var bridgePort: WebMessagePort? = null
+    private var recoveryPort: WebMessagePort? = null
     private var reattachJob: Job? = null
     private var reattachAttempts = 0
     private data class OutboundFrame(val kind: String, val id: String, val type: String, val data: String, val estimatedBytes: Int)
@@ -595,6 +596,8 @@ internal class AndroidWorkspace(
     }
 
     private fun clearPageSessionState() {
+        runCatching { recoveryPort?.close() }
+        recoveryPort = null
         val jobsToCancel = synchronized(streamLock) {
             subscriptions.clear()
             streams.values.toList().also { streams.clear() }
@@ -653,11 +656,22 @@ internal class AndroidWorkspace(
                 } catch (_: Exception) { /* Ignore malformed bridge messages. */ }
             }
         })
+        var recoveryPeer: WebMessagePort? = null
         try {
-            view.postWebMessage(WebMessage("nex-workspace-port", arrayOf(channel[1])), Uri.parse(origin))
+            // The page may observe a broken data port before the native side does.
+            val recovery = view.createWebMessageChannel()
+            recoveryPort = recovery[0]
+            recoveryPeer = recovery[1]
+            recovery[0].setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+                override fun onMessage(port: WebMessagePort, message: WebMessage) {
+                    if (port === recoveryPort && message.data == "reattach") handleBrokenPort(generation, hostPort)
+                }
+            })
+            view.postWebMessage(WebMessage("nex-workspace-port", arrayOf(channel[1], recovery[1])), Uri.parse(origin))
         } catch (failure: Exception) {
             Log.w(WORKSPACE_LOG_TAG, "Failed to transfer workspace message port (gen=$generation)", failure)
             runCatching { channel[1].close() }
+            runCatching { recoveryPeer?.close() }
             handleBrokenPort(generation, hostPort, scheduleRecovery = false)
             return false
         }
@@ -668,14 +682,7 @@ internal class AndroidWorkspace(
         if (closed || !active || !loaded || bridgePort != null) return
         if (reattachJob?.isActive == true) return
         val expectedGeneration = pageGeneration
-        val attempt = reattachAttempts + 1
-        if (attempt > BRIDGE_REATTACH_MAX_ATTEMPTS) {
-            Log.w(WORKSPACE_LOG_TAG, "Workspace bridge reattach exhausted ($BRIDGE_REATTACH_MAX_ATTEMPTS attempts); reloading page")
-            reattachAttempts = 0
-            pageNeedsPort = true
-            runCatching { web.reload() }
-            return
-        }
+        val attempt = (reattachAttempts + 1).coerceAtMost(BRIDGE_REATTACH_BACKOFF_STEPS)
         reattachAttempts = attempt
         val backoffMs = BRIDGE_REATTACH_BASE_DELAY_MS shl (attempt - 1)
         reattachJob = scope.launch {
@@ -1468,9 +1475,13 @@ internal class AndroidWorkspace(
                                 val nextAssetGeneration = Triple(frame.coreId, frame.bootId, frame.privacyEpoch)
                                 if (frame.reset || (assetGeneration != null && assetGeneration != nextAssetGeneration)) transport.clearAssets()
                                 assetGeneration = nextAssetGeneration
-                                event(generation, id, "change", JSONObject().put("cursor", frame.cursor).put("privacyEpoch", frame.privacyEpoch)
+                                val change = JSONObject().put("cursor", frame.cursor).put("privacyEpoch", frame.privacyEpoch)
                                     .put("coreId", frame.coreId).put("bootId", frame.bootId).put("reset", frame.reset)
-                                    .put("revision", frame.revision ?: JSONObject.NULL).toString())
+                                    .put("revision", frame.revision ?: JSONObject.NULL)
+                                frame.callRetention?.let { batch ->
+                                    change.put("callRetention", JSONObject().put("since", batch.since).put("tasks", JSONArray(batch.tasks)))
+                                }
+                                event(generation, id, "change", change.toString())
                             }
                             LiveFrame.Revoked -> {
                                 revoked = true
@@ -1679,7 +1690,7 @@ internal class AndroidWorkspace(
 }
 
 private const val WORKSPACE_LOG_TAG = "NexBotWorkspace"
-private const val BRIDGE_REATTACH_MAX_ATTEMPTS = 3
+private const val BRIDGE_REATTACH_BACKOFF_STEPS = 6
 private const val BRIDGE_REATTACH_BASE_DELAY_MS = 100L
 private const val FRAME_BATCH_MAX_COUNT = 64
 private const val FRAME_BATCH_MAX_BYTES = 128 * 1024
