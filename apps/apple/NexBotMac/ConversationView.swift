@@ -30,6 +30,7 @@ struct ConversationView: View {
     @State private var videoPreview: ChatVideoPreview?
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
+    @State private var scrollPillVisible = false
     @State private var computerPreviewTarget: ComputerPreviewMacTarget?
 
     private var dropHighlight: some View {
@@ -74,6 +75,7 @@ struct ConversationView: View {
                     bot: bot,
                     isActive: isMainChatActive,
                     messageSelection: $messageSelection,
+                    scrollPillVisible: $scrollPillVisible,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
                     onOpenTopic: { openTopicID = $0 }
@@ -103,7 +105,7 @@ struct ConversationView: View {
                     if messageSelection != nil {
                         ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
                     } else {
-                        Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 })
+                        Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 }, hideCompanions: scrollPillVisible)
                     }
                 }
                 .frame(maxWidth: Theme.readingWidth)
@@ -114,12 +116,16 @@ struct ConversationView: View {
         .overlay { if dropTargeted { dropHighlight } }
         .onChange(of: botID) {
             messageSelection = nil
+            scrollPillVisible = false
             computerPreviewTarget = nil
             memoryNotice = nil
             memoryDetail = nil
             memoryBaseline = memorySignatures
         }
-        .onChange(of: openTopicID) { messageSelection = nil }
+        .onChange(of: openTopicID) {
+            messageSelection = nil
+            scrollPillVisible = false
+        }
         .onChange(of: modelBanner) { _, next in if next == nil { modelChooserOpen = false } }
         .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
@@ -304,6 +310,7 @@ private struct MessageList: View {
     let bot: Bot?
     let isActive: Bool
     @Binding var messageSelection: Set<String>?
+    @Binding var scrollPillVisible: Bool
     @State private var actionMessageID: String?
     let onOpenImage: (ChatImagePreview) -> Void
     var onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil
@@ -617,7 +624,8 @@ private struct MessageList: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil {
+                let showsScrollPill = (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil
+                if showsScrollPill {
                     let showBadge = focusedID == nil && unseenCount > 0
                     Button {
                         if focusedID != nil { workspace.showLatest(botID: botID) }
@@ -677,6 +685,10 @@ private struct MessageList: View {
                     proxy.scrollTo(hit.scrollID, anchor: .center)
                 }
             }
+            .onChange(of: (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil, initial: true) { _, next in
+                if scrollPillVisible != next { scrollPillVisible = next }
+            }
+            .onDisappear { scrollPillVisible = false }
             .onChange(of: botID) { _, _ in
                 actionMessageID = nil
                 findOpen = false

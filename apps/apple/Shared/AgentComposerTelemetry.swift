@@ -1,5 +1,8 @@
 import SwiftUI
 import NexClientKit
+#if os(iOS)
+import UIKit
+#endif
 
 struct AgentQuotaWindowInfo: Identifiable, Sendable {
     var id: String { label }
@@ -240,19 +243,42 @@ struct AgentComposerTelemetrySnapshot: Sendable {
 
 // MARK: - Plush Companions Perched on Top of the Composer
 
+@MainActor
 struct ChatComposerCompanions: ViewModifier {
     let state: CompanionState
+    var hidden: Bool = false
     @State private var celebrations = 0
+    @State private var wideEnough = true
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    private var supportsCompanions: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone
+        #else
+        return true
+        #endif
+    }
+
+    private var visible: Bool {
+        !hidden && supportsCompanions && wideEnough
+    }
 
     func body(content: Content) -> some View {
-        VStack(alignment: .trailing, spacing: -6) {
-            AgentPixelCompanions(running: state == .thinking || state == .working, celebrateNonce: celebrations)
-                .padding(.trailing, 18)
-                .zIndex(1)
-                .onChange(of: state) { _, next in
-                    if next == .done { celebrations += 1 }
-                }
+        VStack(alignment: .trailing, spacing: visible ? -6 : 0) {
+            if visible {
+                AgentPixelCompanions(running: state == .thinking || state == .working, celebrateNonce: celebrations)
+                    .padding(.trailing, 18)
+                    .zIndex(1)
+            }
             content
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 380 } action: { next in
+            if wideEnough != next { wideEnough = next }
+        }
+        .onChange(of: state) { _, next in
+            if visible, next == .done { celebrations += 1 }
         }
     }
 }

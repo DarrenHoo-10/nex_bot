@@ -280,6 +280,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   const activeModalCard = visibleCards.find(isModalRequest);
   const inlineCards = visibleCards.filter((record) => record !== activeModalCard);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
+  const [scrollPillVisible, setScrollPillVisible] = useState(false);
+  useEffect(() => { setScrollPillVisible(false); }, [session.key]);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
   const phone = usePhoneWidth();
@@ -789,13 +791,16 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     [],
   );
 
+  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === activeModalCard.view.id));
+  const companionsActive = paneVisible && !inTerminal && !scrollPillVisible && !modalMinimized;
+
   const chat = (
     <>
       <div className="cli-pane-main">
         <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
           <TranscriptView hidden={inTerminal} paneVisible={paneVisible} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries} teamRuns={!compact ? teamRuns : undefined}
             pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={handleSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? handleRegenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
-            onStop={session.state === "running" ? handleStop : undefined} />
+            onStop={session.state === "running" ? handleStop : undefined} onScrollPillChange={setScrollPillVisible} />
         </div>
         {startFailure ? (
           <div className="cli-requests" role="region" aria-label="会话没有启动">
@@ -893,7 +898,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           onInterrupt={() => review ? interruptSession(session.key) : stop()}
           steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
           telemetry={telemetry}
-          hideCompanions={Boolean(hideCompanions || hasQueueTray)}
+          hideCompanions={Boolean(hideCompanions || hasQueueTray || compactEntry)}
+          companionsActive={companionsActive}
           autoFocus={!inTerminal && autoFocusComposer}
           celebrateNonce={celebrateNonce}
           onInspectPaste={onInspectPaste}

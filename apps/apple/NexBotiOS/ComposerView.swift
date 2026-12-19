@@ -31,6 +31,7 @@ struct ComposerView: View {
     @Binding var quote: QuoteDraft?
     @Binding var menu: ComposerMenu?
     @FocusState.Binding var composerFocused: Bool
+    var hideCompanions: Bool = false
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var dictation = DictationController()
@@ -218,7 +219,7 @@ struct ComposerView: View {
             }
             .iosToneComposerSurface(focused: composerFocused, dictation: dictation)
             .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
-            .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID)))
+            .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID), hidden: hideCompanions))
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .animation(IOSToneMotion.animation(IOSToneMotion.overlay, reduceMotion: reduceMotion), value: menu)

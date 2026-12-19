@@ -461,8 +461,10 @@ struct ChatView: View {
             if messageSelection != nil {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
             } else {
+                let scrollPillVisible = (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent",
-                             quote: $quote, menu: $composerMenu, composerFocused: $composerFocused)
+                             quote: $quote, menu: $composerMenu, composerFocused: $composerFocused,
+                             hideCompanions: scrollPillVisible || !isTopChat || computerPreviewTarget != nil)
             }
         }
         .animation(.easeOut(duration: 0.2), value: activeComputerBanner?.taskID)

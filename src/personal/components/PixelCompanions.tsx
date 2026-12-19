@@ -7,6 +7,8 @@ import { plushArt, plushEyes } from "../../../shared/plush-art";
 export interface PixelCompanionsProps {
   running?: boolean;
   celebrateNonce?: number;
+  /** False while hidden behind scroll/minimized pills, terminal view, or an inactive pane. */
+  active?: boolean;
 }
 
 const PLUSH_ROSTER: readonly { id: PlushId; slot: 1 | 2 | 3 | 4 }[] = [
@@ -20,6 +22,7 @@ const PET_SIZE = 30;
 const JUMP_DURATION_MS = 1120;
 const CELEBRATE_STAGGER_MS = 90;
 const GAZE_RADIUS_PX = 210;
+const WIDE_COMPANIONS_QUERY = "(min-width: 1024px)";
 
 interface PetBurst {
   nonce: number;
@@ -49,12 +52,30 @@ function readReducedMotion(): boolean {
   }
 }
 
-export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCompanionsProps) {
+function readWideViewport(): boolean {
+  if (typeof window === "undefined") return true;
+  if (typeof window.matchMedia === "function") {
+    try {
+      return window.matchMedia(WIDE_COMPANIONS_QUERY).matches;
+    } catch {
+      // Fall back to innerWidth below.
+    }
+  }
+  return window.innerWidth >= 1024;
+}
+
+export function PixelCompanions({ running = false, celebrateNonce = 0, active = true }: PixelCompanionsProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const timersRef = useRef<Partial<Record<PlushId, ReturnType<typeof setTimeout>>>>({});
   const [bursts, setBursts] = useState<BurstMap>(initialBursts);
   const [visible, setVisible] = useState(() => (typeof document === "undefined" ? true : !document.hidden));
   const [reducedMotion, setReducedMotion] = useState(readReducedMotion);
+  const [wideEnough, setWideEnough] = useState(readWideViewport);
+
+  const shown = active && visible && wideEnough;
+  const canAnimate = shown && !reducedMotion;
+  const canAnimateRef = useRef(canAnimate);
+  canAnimateRef.current = canAnimate;
 
   useEffect(() => {
     const onVisibility = () => setVisible(!document.hidden);
@@ -73,16 +94,53 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
   }, []);
 
   useEffect(() => {
-    const timers = timersRef.current;
+    if (typeof window === "undefined") return;
+    const onChange = () => setWideEnough(readWideViewport());
+    const mq = typeof window.matchMedia === "function" ? window.matchMedia(WIDE_COMPANIONS_QUERY) : null;
+    onChange();
+    mq?.addEventListener?.("change", onChange);
+    window.addEventListener("resize", onChange);
     return () => {
-      for (const key of Object.keys(timers) as PlushId[]) {
-        const timer = timers[key];
-        if (timer !== undefined) clearTimeout(timer);
-      }
+      mq?.removeEventListener?.("change", onChange);
+      window.removeEventListener("resize", onChange);
     };
   }, []);
 
+  const clearTimers = useCallback(() => {
+    const timers = timersRef.current;
+    for (const key of Object.keys(timers) as PlushId[]) {
+      const timer = timers[key];
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        delete timers[key];
+      }
+    }
+  }, []);
+
+  useEffect(() => clearTimers, [clearTimers]);
+
+  useEffect(() => {
+    if (canAnimate) return;
+    clearTimers();
+    setBursts((prev) => {
+      let changed = false;
+      for (const { id } of PLUSH_ROSTER) {
+        if (prev[id].active) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = { ...prev };
+      for (const { id } of PLUSH_ROSTER) {
+        if (next[id].active) next[id] = { ...next[id], active: false, delayMs: 0 };
+      }
+      return next;
+    });
+  }, [canAnimate, clearTimers]);
+
   const triggerPet = useCallback((id: PlushId, delayMs = 0) => {
+    if (!canAnimateRef.current) return;
     const existing = timersRef.current[id];
     if (existing !== undefined) clearTimeout(existing);
     setBursts((prev) => ({
@@ -100,15 +158,15 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
 
   const previousCelebrate = useRef(celebrateNonce);
   useEffect(() => {
-    if (celebrateNonce && previousCelebrate.current !== celebrateNonce) {
+    if (celebrateNonce && previousCelebrate.current !== celebrateNonce && canAnimate) {
       PLUSH_ROSTER.forEach(({ id }, index) => triggerPet(id, index * CELEBRATE_STAGGER_MS));
     }
     previousCelebrate.current = celebrateNonce;
-  }, [celebrateNonce, triggerPet]);
+  }, [celebrateNonce, canAnimate, triggerPet]);
 
   useEffect(() => {
     const root = rootRef.current;
-    if (!root || reducedMotion || !visible) return;
+    if (!root || !canAnimate) return;
     const area = root.closest<HTMLElement>(".composer-area, .cli-pane") ?? root.parentElement;
     if (!area) return;
 
@@ -132,6 +190,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
         clearGaze();
         return;
       }
+      // Read phase: measure container and all eye boxes together before mutating styles.
       const group = root.getBoundingClientRect();
       if (group.width === 0 || group.height === 0) {
         clearGaze();
@@ -143,13 +202,18 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
         clearGaze();
         return;
       }
+      const rects = gazes.map((gaze) => gaze.getBoundingClientRect());
+      // Write phase: apply all computed --gaze offsets without interleaving layout reads.
       gazing = true;
-      for (const gaze of gazes) {
-        const rect = gaze.getBoundingClientRect();
+      for (let i = 0; i < gazes.length; i++) {
+        const rect = rects[i]!;
         const dx = pointerX - (rect.left + rect.width / 2);
         const dy = pointerY - (rect.top + rect.height / 2);
         const distance = Math.max(24, Math.hypot(dx, dy));
-        gaze.style.setProperty("--gaze", `${((11 * dx) / distance).toFixed(2)}% ${((12 * dy) / distance).toFixed(2)}%`);
+        gazes[i]!.style.setProperty(
+          "--gaze",
+          `${((11 * dx) / distance).toFixed(2)}% ${((12 * dy) / distance).toFixed(2)}%`,
+        );
       }
     };
 
@@ -177,14 +241,14 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       area.removeEventListener("pointerleave", reset);
       window.removeEventListener("blur", reset);
     };
-  }, [reducedMotion, visible]);
+  }, [canAnimate]);
 
   return (
     <div
       ref={rootRef}
       className="na-pets"
       data-running={running ? "1" : "0"}
-      data-visible={visible ? "1" : "0"}
+      data-visible={shown ? "1" : "0"}
       onMouseDown={(event) => event.preventDefault()}
       aria-hidden="true"
     >
@@ -202,7 +266,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
           "--pet-tint": art.tint,
           "--pet-delay": `${burst.delayMs}ms`,
         } as CSSProperties;
-        const jumpParity = burst.active ? (burst.nonce % 2 === 0 ? "even" : "odd") : undefined;
+        const jumpParity = burst.active && canAnimate ? (burst.nonce % 2 === 0 ? "even" : "odd") : undefined;
 
         return (
           <button
@@ -216,7 +280,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
             onClick={() => triggerPet(id, 0)}
             title={`逗逗${art.name}`}
           >
-            {burst.active && !reducedMotion ? (
+            {burst.active && canAnimate ? (
               <span key={`${id}-${burst.nonce}`} className="na-pet-plus">
                 ✦
               </span>
