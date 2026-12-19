@@ -150,6 +150,7 @@ struct FinanceTopicsView: View {
     @State private var atBottom = true
     #if os(iOS)
     @State private var previewFile: TopicPreviewFile?
+    @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
     #endif
 
     private var bot: Bot? { workspace.bot(botID) }
@@ -179,43 +180,72 @@ struct FinanceTopicsView: View {
                     ProgressView("正在重新同步…")
                     Spacer()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(iOS)
+                .contentShape(Rectangle())
+                .iosDismissKeyboardOnTapAndSwipeDown(
+                    bridge: keyboardDismissBridge,
+                    enabled: previewFile == nil && messageSelection == nil
+                ) {
+                    composerFocused = false
+                }
+                #endif
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if let current {
-                                // Isolate opened topic: only render this topic's thread (matching Web).
-                                openTopicThread(current)
-                            } else if conversationID != nil {
-                                HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
-                            } else {
-                                ForEach(topics) { topic in
-                                    topicSummaryCard(topic).id(topic.id)
-                                }
-                                if topics.isEmpty {
-                                    VStack(spacing: 8) {
-                                        if let bot {
-                                            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 64)
-                                        }
-                                        Text("新建一段话题").font(.headline)
-                                        Text("输入消息开始一个新的私人话题。").font(.caption).foregroundStyle(Theme.muted)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 48)
-                                }
+                    let topicContent = LazyVStack(alignment: .leading, spacing: 12) {
+                        if let current {
+                            // Isolate opened topic: only render this topic's thread (matching Web).
+                            openTopicThread(current)
+                        } else if conversationID != nil {
+                            HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
+                        } else {
+                            ForEach(topics) { topic in
+                                topicSummaryCard(topic).id(topic.id)
                             }
-                            Color.clear.frame(height: 1).id("topic-bottom")
-                                .onAppear { atBottom = true }
-                                .onDisappear { atBottom = false }
+                            if topics.isEmpty {
+                                VStack(spacing: 8) {
+                                    if let bot {
+                                        AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 64)
+                                    }
+                                    Text("新建一段话题").font(.headline)
+                                    Text("输入消息开始一个新的私人话题。").font(.caption).foregroundStyle(Theme.muted)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
+                            }
                         }
-                        .frame(maxWidth: Theme.readingWidth)
-                        .padding(.horizontal, 14).padding(.vertical, 14)
-                        .frame(maxWidth: .infinity)
+                        Color.clear.frame(height: 1).id("topic-bottom")
+                            .onAppear { atBottom = true }
+                            .onDisappear { atBottom = false }
                     }
-                    .defaultScrollAnchor(.bottom)
-                    #if os(iOS)
-                    .scrollDismissesKeyboard(.interactively)
-                    #endif
+                    .frame(maxWidth: Theme.readingWidth)
+                    .padding(.horizontal, 14).padding(.vertical, 14)
+
+                    Group {
+                        #if os(iOS)
+                        GeometryReader { area in
+                            ScrollView {
+                                topicContent
+                                    .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: selected != nil ? .bottom : .top)
+                                    .contentShape(Rectangle())
+                            }
+                            .defaultScrollAnchor(.bottom)
+                            .scrollDismissesKeyboard(.interactively)
+                            .iosDismissKeyboardOnTapAndSwipeDown(
+                                bridge: keyboardDismissBridge,
+                                enabled: previewFile == nil && messageSelection == nil
+                            ) {
+                                composerFocused = false
+                            }
+                        }
+                        #else
+                        ScrollView {
+                            topicContent
+                                .frame(maxWidth: .infinity)
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        #endif
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if selected != nil && !atBottom && !messages.isEmpty {
                             Button {
@@ -284,6 +314,9 @@ struct FinanceTopicsView: View {
                     }
                 } else if onClose == nil || current != nil {
                     composerDock
+                        #if os(iOS)
+                        .iosKeyboardDismissScope(bridge: keyboardDismissBridge)
+                        #endif
                 }
             }
         }

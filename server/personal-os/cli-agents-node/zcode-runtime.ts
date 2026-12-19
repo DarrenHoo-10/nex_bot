@@ -123,6 +123,40 @@ interface ModelMeta {
   contextWindow?: number;
 }
 
+type ZcodeDiagnosticKind = "timeout" | "closed" | "rpc_error" | "invalid" | "busy" | "cli_missing" | "paused" | "unknown";
+
+interface ZcodeDiagnostic {
+  op: string;
+  kind: ZcodeDiagnosticKind;
+  rpcCode?: number;
+  at: number;
+}
+
+function classifyDiagnostic(error: unknown): { kind: ZcodeDiagnosticKind; rpcCode?: number } {
+  if (error instanceof ZcodeError) {
+    switch (error.code) {
+      case "invalid":
+      case "busy":
+      case "cli_missing":
+      case "paused":
+        return { kind: error.code };
+      default:
+        return { kind: "unknown" };
+    }
+  }
+  if (error instanceof ZcodeProtocolError) {
+    if (typeof error.rpcCode === "number" && Number.isFinite(error.rpcCode)) {
+      return { kind: "rpc_error", rpcCode: Math.trunc(error.rpcCode) };
+    }
+    if (error.message === "ZCode 响应超时") return { kind: "timeout" };
+    if (error.message === "ZCode 已断开" || error.message === "无法启动 ZCode" || error.message === "ZCode 仍在退出") {
+      return { kind: "closed" };
+    }
+    return { kind: "unknown" };
+  }
+  return { kind: "unknown" };
+}
+
 interface ModelSelection {
   providerId: string;
   modelId: string;
@@ -291,6 +325,13 @@ function readThoughtLevel(value: unknown): string {
   return asZcodeString(obj.current).trim() || asZcodeString(obj.defaultLevel).trim();
 }
 
+function readExplicitCurrentThoughtLevel(value: unknown): string | undefined {
+  const direct = asZcodeString(value).trim();
+  if (direct) return direct;
+  const current = asZcodeString(asZcodeRecord(value).current).trim();
+  return current || undefined;
+}
+
 function parseAvailableModels(
   settings: ZcodeRecord,
   providerMeta: ReadonlyMap<string, ZcodeProviderConfigMeta> = new Map(),
@@ -312,7 +353,7 @@ function parseAvailableModels(
       if (disabledSet.size < 5) disabledSet.add(disabled);
       continue;
     }
-    const ref = formatModelRef(asZcodeRecord(rec.ref));
+    const ref = formatModelRef(asZcodeRecord(rec.ref)) ?? formatModelRef(rec);
     if (!ref || !isCliModel(ref.id) || meta.has(ref.id)) continue;
     const label = clipUnits(asZcodeString(rec.label).trim() || ref.modelId, CLI_MODEL_LIMITS.label);
     const rawProviderLabel = asZcodeString(rec.providerLabel).trim();
@@ -322,10 +363,11 @@ function parseAvailableModels(
     const providerBadge = clipUnits(providerInfo.badge, CLI_MODEL_LIMITS.providerBadge);
     const reasoning = asZcodeRecord(rec.reasoning);
     const rawLevels = asZcodeArray(reasoning.levels)
-      .map((item) => asZcodeString(asZcodeRecord(item).value).trim())
+      .map((item) => (typeof item === "string" ? item.trim() : asZcodeString(asZcodeRecord(item).value).trim()))
       .filter(Boolean);
     const efforts = CLI_EFFORTS.zcode.filter((level) => rawLevels.includes(level));
-    const defaultLevel = asZcodeString(reasoning.defaultLevel).trim() || efforts[0];
+    const rawDefaultLevel = asZcodeString(reasoning.defaultLevel).trim();
+    const defaultLevel = rawDefaultLevel && efforts.includes(rawDefaultLevel) ? rawDefaultLevel : efforts[0];
     const inputFormat = asZcodeRecord(asZcodeRecord(rec.properties).inputFormat);
     const supportsImage = inputFormat.supportsImage !== false;
     const contextWindow = Number(rec.contextWindow);
@@ -431,11 +473,14 @@ export class ZcodeRuntime {
   private server: ZcodeAppServer | null = null;
   private connecting: Promise<ZcodeAppServer> | null = null;
   private serverIdle: NodeJS.Timeout | null = null;
+  private readonly serverLeases = new WeakMap<ZcodeAppServer, number>();
+  private readonly taintedServers = new WeakSet<ZcodeAppServer>();
   private readonly processes = new Set<ZcodeAppServer>();
   private readonly requests = new Map<string, Request>();
   private modelMeta = new Map<string, ModelMeta>();
   private catalog?: { until: number; result: Promise<CliModelCatalog> };
   private scans?: Promise<void>;
+  private diagnostic?: ZcodeDiagnostic;
 
   constructor(private readonly options: ZcodeRuntimeOptions) {
     const homes = options.homes ?? [];
@@ -664,15 +709,52 @@ export class ZcodeRuntime {
       });
   }
 
+  get lastDiagnostic(): Readonly<ZcodeDiagnostic> | undefined {
+    return this.diagnostic;
+  }
+
+  private recordDiagnostic(op: string, error: unknown): void {
+    const { kind, rpcCode } = classifyDiagnostic(error);
+    this.diagnostic = { op, kind, ...(rpcCode !== undefined ? { rpcCode } : {}), at: Date.now() };
+    console.warn(rpcCode !== undefined ? `[zcode] ${op}: ${kind} (${rpcCode})` : `[zcode] ${op}: ${kind}`);
+  }
+
+  private borrowServer(server: ZcodeAppServer): void {
+    this.serverLeases.set(server, (this.serverLeases.get(server) ?? 0) + 1);
+  }
+
+  private releaseServerBorrow(server: ZcodeAppServer): void {
+    const next = (this.serverLeases.get(server) ?? 1) - 1;
+    if (next <= 0) this.serverLeases.delete(server);
+    else this.serverLeases.set(server, next);
+    this.reapOrArmServer(server);
+  }
+
+  private activeBorrowCount(server: ZcodeAppServer): number {
+    return this.serverLeases.get(server) ?? 0;
+  }
+
+  private reapOrArmServer(server: ZcodeAppServer): void {
+    if (this.sessions.size === 0 && this.activeBorrowCount(server) === 0 && this.taintedServers.has(server)) {
+      this.taintedServers.delete(server);
+      if (this.server === server) this.server = null;
+      if (!server.isClosed) void server.close().catch(() => {});
+      return;
+    }
+    if (this.server === server && !server.isClosed) {
+      this.armServerIdle();
+    }
+  }
+
   private armServerIdle(): void {
     clearTimeout(this.serverIdle ?? undefined);
     this.serverIdle = null;
-    if (this.disposed || this.sessions.size > 0 || !this.server) return;
+    if (this.disposed || this.sessions.size > 0 || !this.server || this.activeBorrowCount(this.server) > 0) return;
+    const target = this.server;
     this.serverIdle = setTimeout(() => {
-      if (this.sessions.size === 0 && this.server) {
-        const proc = this.server;
+      if (this.sessions.size === 0 && this.server === target && this.activeBorrowCount(target) === 0) {
         this.server = null;
-        void proc.close().catch(() => {});
+        void target.close().catch(() => {});
       }
     }, IDLE_MS);
     this.serverIdle.unref();
@@ -698,7 +780,8 @@ export class ZcodeRuntime {
       await server.request("session/close", { sessionId: session.id }, 5000).catch(() => {});
     }
     this.options.changed();
-    this.armServerIdle();
+    if (server) this.reapOrArmServer(server);
+    else this.armServerIdle();
   }
 
   /** Natively archives or restores a ZCode session in `db.sqlite` and `tasks-index.sqlite`. */
@@ -761,20 +844,29 @@ export class ZcodeRuntime {
 
   private async readModels(): Promise<CliModelCatalog> {
     const server = await this.ensureServer();
-    const workspacePath = await canonicalCwd(this.options.homedir ?? os.homedir());
-    const response = await server.request(
-      "session/create",
-      {
-        workspace: { workspacePath, workspaceKey: workspacePath },
-        persistence: "deferred",
-      },
-      12_000,
-    );
+    this.borrowServer(server);
+    let response: ZcodeRecord;
+    try {
+      const workspacePath = await canonicalCwd(this.options.homedir ?? os.homedir());
+      response = await server.request(
+        "session/create",
+        {
+          workspace: { workspacePath, workspaceKey: workspacePath },
+          persistence: "deferred",
+        },
+        12_000,
+      );
+    } catch (error) {
+      this.taintedServers.add(server);
+      this.recordDiagnostic("readModels", error);
+      throw operationError(error);
+    } finally {
+      this.releaseServerBorrow(server);
+    }
     const probeId = asZcodeString(asZcodeRecord(response.session).sessionId);
     if (probeId) {
       void server.request("session/close", { sessionId: probeId }, 5000).catch(() => {});
     }
-    this.armServerIdle();
     const parsed = parseAvailableModels(asZcodeRecord(response.settings), this.providerMeta());
     this.modelMeta = parsed.meta;
     if (!parsed.catalog.models.length && parsed.disabledReasons.length) {
@@ -828,6 +920,7 @@ export class ZcodeRuntime {
     selection?: ModelSelection;
     thoughtLevel?: string;
     fullId?: string;
+    supportsReasoning?: boolean;
   } {
     if (!modelId) {
       return effort ? { thoughtLevel: effort } : {};
@@ -835,11 +928,17 @@ export class ZcodeRuntime {
     const meta = this.modelMeta.get(modelId);
     const parsed = meta ? { providerId: meta.providerId, modelId: meta.modelId } : parseModelId(modelId);
     if (!parsed) return effort ? { thoughtLevel: effort } : {};
-    let reasoningLevel = effort;
-    if (meta?.requiresReasoning) {
-      if (!reasoningLevel || !meta.efforts.includes(reasoningLevel)) {
-        reasoningLevel = meta.defaultLevel ?? meta.efforts[0];
+    let reasoningLevel: string | undefined;
+    if (meta) {
+      if (meta.requiresReasoning && meta.efforts.length > 0) {
+        reasoningLevel = effort && meta.efforts.includes(effort)
+          ? effort
+          : (meta.defaultLevel ?? meta.efforts[0]);
+      } else {
+        reasoningLevel = undefined;
       }
+    } else {
+      reasoningLevel = effort;
     }
     return {
       selection: {
@@ -849,6 +948,27 @@ export class ZcodeRuntime {
       },
       ...(reasoningLevel ? { thoughtLevel: reasoningLevel } : {}),
       fullId: `${parsed.providerId}/${parsed.modelId}`,
+      ...(meta ? { supportsReasoning: meta.requiresReasoning && meta.efforts.length > 0 } : {}),
+    };
+  }
+
+  private normalizeModelSelection(selection: ModelSelection | undefined): ModelSelection | undefined {
+    if (!selection) return undefined;
+    const fullId = `${selection.providerId}/${selection.modelId}`;
+    const meta = this.modelMeta.get(fullId);
+    if (!meta) return selection;
+    if (!meta.requiresReasoning || meta.efforts.length === 0) {
+      if (!selection.reasoningLevel) return selection;
+      return { providerId: selection.providerId, modelId: selection.modelId };
+    }
+    const level =
+      selection.reasoningLevel && meta.efforts.includes(selection.reasoningLevel)
+        ? selection.reasoningLevel
+        : (meta.defaultLevel ?? meta.efforts[0]);
+    return {
+      providerId: selection.providerId,
+      modelId: selection.modelId,
+      ...(level ? { reasoningLevel: level } : {}),
     };
   }
 
@@ -861,7 +981,19 @@ export class ZcodeRuntime {
     if (currentRef) {
       session.model = currentRef.id;
       const meta = this.modelMeta.get(currentRef.id);
-      const level = thoughtLevel ?? (meta?.requiresReasoning ? meta.defaultLevel : undefined);
+      let level: string | undefined;
+      if (meta) {
+        if (meta.requiresReasoning && meta.efforts.length > 0) {
+          level = thoughtLevel && meta.efforts.includes(thoughtLevel)
+            ? thoughtLevel
+            : (meta.defaultLevel ?? meta.efforts[0]);
+        } else {
+          level = undefined;
+          delete session.settings.effort;
+        }
+      } else {
+        level = thoughtLevel;
+      }
       session.modelSelection = {
         providerId: currentRef.providerId,
         modelId: currentRef.modelId,
@@ -893,63 +1025,68 @@ export class ZcodeRuntime {
     if (!this.enabled || !this.launchable) {
       throw new ZcodeError("cli_missing", "找不到可用的 ZCode，请先在本机安装 ZCode");
     }
-    const server = await this.ensureServer();
     const safeCwd = await canonicalCwd(cwd);
     if ((settings.model || settings.effort) && this.modelMeta.size === 0) {
-      await this.models().catch(() => {});
+      await this.models().catch((error) => this.recordDiagnostic("start.modelsWarmup", error));
     }
-    const resolved = this.resolveSelection(settings.model, settings.effort);
-    const params: ZcodeRecord = {
-      workspace: { workspacePath: safeCwd, workspaceKey: safeCwd },
-      mode: toZcodeMode(settings.permissions ?? "full"),
-      persistence: "immediate",
-    };
-    if (resolved.selection) params.model = this.toWireModelParam(resolved.selection);
-    if (resolved.thoughtLevel) params.thoughtLevel = resolved.thoughtLevel;
-
-    let response: ZcodeRecord;
+    const server = await this.ensureServer();
+    this.borrowServer(server);
     try {
-      response = await server.request("session/create", params, 20_000);
-    } catch (error) {
-      throw operationError(error);
-    }
-    const sessionObj = asZcodeRecord(response.session);
-    const id = asZcodeString(sessionObj.sessionId);
-    if (!isCliNativeId(id)) throw new ZcodeError("invalid", "ZCode 返回了无效会话");
+      const resolved = this.resolveSelection(settings.model, settings.effort);
+      const params: ZcodeRecord = {
+        workspace: { workspacePath: safeCwd, workspaceKey: safeCwd },
+        mode: toZcodeMode(settings.permissions ?? "full"),
+        persistence: "immediate",
+      };
+      if (resolved.selection) params.model = this.toWireModelParam(resolved.selection);
+      if (resolved.thoughtLevel) params.thoughtLevel = resolved.thoughtLevel;
 
-    const session: Session = {
-      id,
-      cwd: safeCwd,
-      configDir: this.primaryHome,
-      at: Date.now(),
-      settings: { ...settings, permissions: settings.permissions ?? "full" },
-      title: clipUnits(asZcodeString(sessionObj.title), CLI_LIMITS.title),
-      tails: [],
-      allowed: new Set(),
-      count: 0,
-      subscribed: false,
-    };
-    const responseSettings = asZcodeRecord(response.settings);
-    this.absorbSettings(session, responseSettings);
-    if (!settings.model && (!session.model || !this.modelMeta.has(session.model))) {
-      const available = parseAvailableModels(responseSettings, this.providerMeta()).catalog;
-      const fallback = this.pickFallbackModel(available, session.model);
-      if (fallback) {
-        await this.applySettings(server, session, { model: fallback, ...(settings.effort ? { effort: settings.effort } : {}) });
+      let response: ZcodeRecord;
+      try {
+        response = await server.request("session/create", params, 20_000);
+      } catch (error) {
+        throw operationError(error);
       }
-    }
-    try {
-      await server.request("session/subscribe", { sessionId: id, deliveryKind: "desktop-continuous", includeSnapshot: false }, 10_000);
-      session.subscribed = true;
-    } catch (error) {
-      void server.request("session/close", { sessionId: id }, 5000).catch(() => {});
-      throw operationError(error);
-    }
+      const sessionObj = asZcodeRecord(response.session);
+      const id = asZcodeString(sessionObj.sessionId);
+      if (!isCliNativeId(id)) throw new ZcodeError("invalid", "ZCode 返回了无效会话");
 
-    this.sessions.set(id, session);
-    this.armSessionIdle(session);
-    this.options.changed();
-    return id;
+      const session: Session = {
+        id,
+        cwd: safeCwd,
+        configDir: this.primaryHome,
+        at: Date.now(),
+        settings: { ...settings, permissions: settings.permissions ?? "full" },
+        title: clipUnits(asZcodeString(sessionObj.title), CLI_LIMITS.title),
+        tails: [],
+        allowed: new Set(),
+        count: 0,
+        subscribed: false,
+      };
+      const responseSettings = asZcodeRecord(response.settings);
+      this.absorbSettings(session, responseSettings);
+      if (!settings.model && (!session.model || !this.modelMeta.has(session.model))) {
+        const available = parseAvailableModels(responseSettings, this.providerMeta()).catalog;
+        const fallback = this.pickFallbackModel(available, session.model);
+        if (fallback) {
+          await this.applySettings(server, session, { model: fallback, ...(settings.effort ? { effort: settings.effort } : {}) });
+        }
+      }
+      try {
+        await server.request("session/subscribe", { sessionId: id, deliveryKind: "desktop-continuous", includeSnapshot: false }, 10_000);
+        session.subscribed = true;
+      } catch (error) {
+        void server.request("session/close", { sessionId: id }, 5000).catch(() => {});
+        throw operationError(error);
+      }
+
+      this.sessions.set(id, session);
+      this.armSessionIdle(session);
+      this.options.changed();
+      return id;
+    } finally {
+      this.releaseServerBorrow(server);
+    }
   }
 
   private isOpenElsewhere(id: string): boolean {
@@ -962,38 +1099,48 @@ export class ZcodeRuntime {
     const known = this.sessions.get(row.nativeId);
     if (known) {
       const server = await this.ensureServer();
-      if (!known.subscribed) {
-        await this.attachExisting(server, known, { ...known.settings, ...settings });
-      } else if (Object.keys(settings).length > 0) {
-        if (known.active) throw new ZcodeError("busy", "等当前轮结束后再更改 ZCode 设置");
-        await this.applySettings(server, known, settings);
+      this.borrowServer(server);
+      try {
+        if (!known.subscribed) {
+          await this.attachExisting(server, known, { ...known.settings, ...settings });
+        } else if (Object.keys(settings).length > 0) {
+          if (known.active) throw new ZcodeError("busy", "等当前轮结束后再更改 ZCode 设置");
+          await this.applySettings(server, known, settings);
+        }
+        this.armSessionIdle(known);
+        this.options.changed();
+      } finally {
+        this.releaseServerBorrow(server);
       }
-      this.armSessionIdle(known);
-      this.options.changed();
       return;
     }
 
-    const server = await this.ensureServer();
     const safeCwd = await canonicalCwd(row.cwd);
-    const configDir = row.configDir || this.primaryHome;
-    const scanned = this.native.get(row.nativeId);
-    const session: Session = {
-      id: row.nativeId,
-      cwd: safeCwd,
-      configDir,
-      context: scanned?.home === configDir ? scanned.row.context : undefined,
-      at: Date.now(),
-      settings: { ...settings },
-      title: "",
-      tails: [],
-      allowed: new Set(),
-      count: 0,
-      subscribed: false,
-    };
-    await this.attachExisting(server, session, settings);
-    this.sessions.set(session.id, session);
-    this.armSessionIdle(session);
-    this.options.changed();
+    const server = await this.ensureServer();
+    this.borrowServer(server);
+    try {
+      const configDir = row.configDir || this.primaryHome;
+      const scanned = this.native.get(row.nativeId);
+      const session: Session = {
+        id: row.nativeId,
+        cwd: safeCwd,
+        configDir,
+        context: scanned?.home === configDir ? scanned.row.context : undefined,
+        at: Date.now(),
+        settings: { ...settings },
+        title: "",
+        tails: [],
+        allowed: new Set(),
+        count: 0,
+        subscribed: false,
+      };
+      await this.attachExisting(server, session, settings);
+      this.sessions.set(session.id, session);
+      this.armSessionIdle(session);
+      this.options.changed();
+    } finally {
+      this.releaseServerBorrow(server);
+    }
   }
 
   private async attachExisting(server: ZcodeAppServer, session: Session, settings: CliLaunchOptions): Promise<void> {
@@ -1046,6 +1193,22 @@ export class ZcodeRuntime {
     }
   }
 
+  private assertAppliedSettings(
+    settings: ZcodeRecord | undefined,
+    expected: { modelId?: string; thoughtLevel?: string },
+  ): { observedModelId?: string; observedThoughtLevel?: string } {
+    if (!settings) return {};
+    const observedModelId = formatModelRef(asZcodeRecord(asZcodeRecord(settings.model).current))?.id;
+    if (expected.modelId && observedModelId && observedModelId !== expected.modelId) {
+      throw new ZcodeError("invalid", "ZCode 未确认切换目标模型，请检查模型配置后重试");
+    }
+    const observedThoughtLevel = readExplicitCurrentThoughtLevel(settings.thoughtLevel);
+    if (expected.thoughtLevel && observedThoughtLevel && observedThoughtLevel !== expected.thoughtLevel) {
+      throw new ZcodeError("invalid", "ZCode 未确认切换思考强度，请重试");
+    }
+    return { observedModelId, observedThoughtLevel };
+  }
+
   private async applySettings(server: ZcodeAppServer, session: Session, settings: CliLaunchOptions): Promise<void> {
     try {
       if (settings.permissions) {
@@ -1053,33 +1216,111 @@ export class ZcodeRuntime {
         session.settings.permissions = settings.permissions;
       }
       if (settings.model) {
-        if (this.modelMeta.size === 0) await this.models().catch(() => {});
-        const resolved = this.resolveSelection(settings.model, settings.effort ?? session.settings.effort);
+        if (this.modelMeta.size === 0) {
+          await this.models().catch((error) => this.recordDiagnostic("applySettings.modelsWarmup", error));
+        }
+        const targetMeta = this.modelMeta.get(settings.model);
+        const inheritedEffort =
+          settings.effort ??
+          (targetMeta && targetMeta.requiresReasoning && targetMeta.efforts.length > 0 && session.settings.effort && targetMeta.efforts.includes(session.settings.effort)
+            ? session.settings.effort
+            : undefined);
+        const resolved = this.resolveSelection(settings.model, inheritedEffort);
         if (resolved.selection) {
+          const appliedModelId = resolved.fullId ?? settings.model;
           const result = await server.request(
             "session/setModel",
             { sessionId: session.id, model: this.toWireModelParam(resolved.selection) },
             10_000,
           );
-          if (result.settings) this.absorbSettings(session, asZcodeRecord(result.settings));
-          session.model = resolved.fullId ?? settings.model;
-          session.modelSelection = resolved.selection;
+          const resultSettings = result.settings ? asZcodeRecord(result.settings) : undefined;
+          // Validate target model before mutating session state via absorbSettings.
+          // `session/setModel` does not take a top-level `thoughtLevel` parameter (only optional
+          // `model.options.reasoningLevel`), so thoughtLevel mismatches are resolved by `session/setThoughtLevel` below.
+          const { observedModelId, observedThoughtLevel } = this.assertAppliedSettings(resultSettings, {
+            modelId: appliedModelId,
+          });
+          if (resultSettings) this.absorbSettings(session, resultSettings);
+          const postMeta = this.modelMeta.get(appliedModelId);
+          const postSupportsReasoning = postMeta
+            ? (postMeta.requiresReasoning && postMeta.efforts.length > 0)
+            : resolved.supportsReasoning;
+          const normalizedSelection = this.normalizeModelSelection(resolved.selection) ?? resolved.selection;
+          const targetBaseSelection: ModelSelection = {
+            providerId: normalizedSelection.providerId,
+            modelId: normalizedSelection.modelId,
+          };
+          session.model = appliedModelId;
           session.settings.model = settings.model;
-          if (resolved.thoughtLevel) {
-            await server.request("session/setThoughtLevel", { sessionId: session.id, thoughtLevel: resolved.thoughtLevel }, 10_000).catch(() => {});
-            session.settings.effort = resolved.thoughtLevel;
+          if (postSupportsReasoning === false) {
+            session.modelSelection = targetBaseSelection;
+            delete session.settings.effort;
+          } else if (resolved.thoughtLevel) {
+            const absorbedMatchesTarget =
+              observedModelId === appliedModelId &&
+              session.modelSelection?.providerId === targetBaseSelection.providerId &&
+              session.modelSelection?.modelId === targetBaseSelection.modelId;
+            const preThoughtSelection: ModelSelection = absorbedMatchesTarget && session.modelSelection
+              ? session.modelSelection
+              : {
+                  ...targetBaseSelection,
+                  ...(observedThoughtLevel
+                    ? { reasoningLevel: observedThoughtLevel }
+                    : normalizedSelection.reasoningLevel
+                      ? { reasoningLevel: normalizedSelection.reasoningLevel }
+                      : {}),
+                };
+            session.modelSelection = this.normalizeModelSelection(preThoughtSelection) ?? normalizedSelection;
+            if (observedThoughtLevel === resolved.thoughtLevel) {
+              session.modelSelection = normalizedSelection;
+              session.settings.effort = resolved.thoughtLevel;
+            } else {
+              const thoughtResult = await server.request(
+                "session/setThoughtLevel",
+                { sessionId: session.id, thoughtLevel: resolved.thoughtLevel },
+                10_000,
+              );
+              const thoughtSettings = thoughtResult.settings ? asZcodeRecord(thoughtResult.settings) : undefined;
+              this.assertAppliedSettings(thoughtSettings, {
+                modelId: appliedModelId,
+                thoughtLevel: resolved.thoughtLevel,
+              });
+              if (thoughtSettings) this.absorbSettings(session, thoughtSettings);
+              session.model = appliedModelId;
+              session.modelSelection = this.normalizeModelSelection({
+                ...targetBaseSelection,
+                reasoningLevel: resolved.thoughtLevel,
+              });
+              session.settings.model = settings.model;
+              session.settings.effort = resolved.thoughtLevel;
+            }
+          } else {
+            session.modelSelection = normalizedSelection;
           }
         }
       } else if (settings.effort) {
+        const expectedModelId =
+          session.model ?? (session.modelSelection ? `${session.modelSelection.providerId}/${session.modelSelection.modelId}` : undefined);
         const result = await server.request(
           "session/setThoughtLevel",
           { sessionId: session.id, thoughtLevel: settings.effort },
           10_000,
         );
-        if (result.settings) this.absorbSettings(session, asZcodeRecord(result.settings));
-        session.settings.effort = settings.effort;
-        if (session.modelSelection) {
-          session.modelSelection = { ...session.modelSelection, reasoningLevel: settings.effort };
+        const resultSettings = result.settings ? asZcodeRecord(result.settings) : undefined;
+        this.assertAppliedSettings(resultSettings, {
+          modelId: expectedModelId,
+          thoughtLevel: settings.effort,
+        });
+        if (resultSettings) this.absorbSettings(session, resultSettings);
+        const currentMeta = session.model ? this.modelMeta.get(session.model) : undefined;
+        if (currentMeta && (!currentMeta.requiresReasoning || currentMeta.efforts.length === 0)) {
+          delete session.settings.effort;
+          session.modelSelection = this.normalizeModelSelection(session.modelSelection);
+        } else {
+          session.settings.effort = settings.effort;
+          if (session.modelSelection) {
+            session.modelSelection = this.normalizeModelSelection({ ...session.modelSelection, reasoningLevel: settings.effort });
+          }
         }
       }
     } catch (error) {
@@ -1165,120 +1406,133 @@ export class ZcodeRuntime {
     if (!steer && !replacement && turn) throw new ZcodeError("busy", "当前轮次还在运行");
 
     const server = await this.ensureServer();
-    if (!session.subscribed) {
-      await this.attachExisting(server, session, session.settings);
-    }
-
-    const meta = session.model ? this.modelMeta.get(session.model) : undefined;
-    const content = await promptAttachments(text, this.options.origin(), meta?.supportsImage !== false);
-    if (replacement) {
-      const bound = () => this.sessions.get(id) === session && session.subscribed && this.server === server && !server.isClosed && replacement.current();
-      if (!bound() || !turn || session.active !== turn || turn.stopping) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-      await replacement.interrupt();
-      // A local cancel timer alone is not a server acknowledgement.
-      if (!bound() || !turn.cancelled || turn.error || session.active) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-      turn = undefined;
-    }
-    if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-
-    const v4Attachments =
-      steer && content.attachments.length > 0 ? await this.uploadV4Attachments(server, session, content.attachments) : [];
-    if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-
-    clearTimeout(session.idle);
-    if (!turn) {
-      if (session.active) throw new ZcodeError("busy", "当前轮次还在运行");
-      const baseUnit = this.dbFor(id).lastSequence(id);
-      turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), stopping: false, completed: false, version: 0, items: [], calls: new Map() };
-      session.active = turn;
-      session.tails.push(turn);
-      if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
-      session.count += 1;
-    }
-
-    const active = turn;
-    const turnNumber = session.count;
-    const ts = Date.now();
-    session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0] ?? "", CLI_LIMITS.title);
-    session.at = ts;
-    active.lastText = undefined;
-    const optimistic: CliItem = { ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) };
-    active.items.push(optimistic);
-    active.version += 1;
-
-    const modelSelection = session.modelSelection ? this.toWireModelParam(session.modelSelection) : undefined;
+    this.borrowServer(server);
     try {
-      if (steer) {
-        const ack = await server.request(
-          "v4/command",
-          {
-            workspace: { workspacePath: session.cwd, workspaceKey: session.cwd },
-            commandId: randomUUID(),
-            clientId: "nexagent",
-            sessionId: id,
-            type: "sendText",
-            payload: {
-              text: content.text,
-              ...(v4Attachments.length ? { attachments: v4Attachments } : {}),
-              requestedDelivery: "guide",
+      if (!session.subscribed) {
+        await this.attachExisting(server, session, session.settings);
+      }
+
+      const meta = session.model ? this.modelMeta.get(session.model) : undefined;
+      const content = await promptAttachments(text, this.options.origin(), meta?.supportsImage !== false);
+      if (replacement) {
+        const bound = () => this.sessions.get(id) === session && session.subscribed && this.server === server && !server.isClosed && replacement.current();
+        if (!bound() || !turn || session.active !== turn || turn.stopping) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+        await replacement.interrupt();
+        // A local cancel timer alone is not a server acknowledgement.
+        if (!bound() || !turn.cancelled || turn.error || session.active) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+        turn = undefined;
+      }
+      if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+
+      const v4Attachments =
+        steer && content.attachments.length > 0 ? await this.uploadV4Attachments(server, session, content.attachments) : [];
+      if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+
+      clearTimeout(session.idle);
+      if (!turn) {
+        if (session.active) throw new ZcodeError("busy", "当前轮次还在运行");
+        const baseUnit = this.dbFor(id).lastSequence(id);
+        turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), stopping: false, completed: false, version: 0, items: [], calls: new Map() };
+        session.active = turn;
+        session.tails.push(turn);
+        if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
+        session.count += 1;
+      }
+
+      const active = turn;
+      const turnNumber = session.count;
+      const ts = Date.now();
+      session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0] ?? "", CLI_LIMITS.title);
+      session.at = ts;
+      active.lastText = undefined;
+      const optimistic: CliItem = { ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) };
+      active.items.push(optimistic);
+      active.version += 1;
+
+      const normalizedSelection = this.normalizeModelSelection(session.modelSelection);
+      session.modelSelection = normalizedSelection;
+      if (normalizedSelection && !normalizedSelection.reasoningLevel) {
+        const currentMeta = this.modelMeta.get(`${normalizedSelection.providerId}/${normalizedSelection.modelId}`);
+        if (currentMeta && (!currentMeta.requiresReasoning || currentMeta.efforts.length === 0)) {
+          delete session.settings.effort;
+        }
+      }
+      const modelSelection = normalizedSelection ? this.toWireModelParam(normalizedSelection) : undefined;
+      try {
+        if (steer) {
+          const ack = await server.request(
+            "v4/command",
+            {
+              workspace: { workspacePath: session.cwd, workspaceKey: session.cwd },
+              commandId: randomUUID(),
+              clientId: "nexagent",
+              sessionId: id,
+              type: "sendText",
+              payload: {
+                text: content.text,
+                ...(v4Attachments.length ? { attachments: v4Attachments } : {}),
+                requestedDelivery: "guide",
+                ...(modelSelection ? { modelSelection } : {}),
+              },
+              issuedAt: ts,
+            },
+            15_000,
+          );
+          const status = asZcodeString(ack.status);
+          if (status !== "accepted") {
+            const idx = active.items.indexOf(optimistic);
+            if (idx >= 0) {
+              active.items.splice(idx, 1);
+              active.version += 1;
+            }
+            const reasonCode = asZcodeString(ack.reasonCode);
+            if (status === "stale" || /turn|idle|ended|completed/i.test(reasonCode)) {
+              throw new ZcodeError("turn_changed", "目标轮次已经结束");
+            }
+            throw new ZcodeError("invalid", safeError(asZcodeString(ack.message) || reasonCode || "ZCode 拒绝了引导消息"));
+          }
+          const ackResult = asZcodeRecord(ack.result);
+          const delivery = asZcodeString(ackResult.delivery) || asZcodeString(asZcodeRecord(ackResult.input).delivery);
+          this.options.changed();
+          return { turn: turnNumber, started: delivery === "startNow", accepted: true };
+        } else {
+          const sendAttachments = content.attachments.map(({ kind, filename, mimeType, dataBase64, sizeBytes }) => ({
+            kind,
+            filename,
+            mimeType,
+            dataBase64,
+            sizeBytes,
+          }));
+          await server.request(
+            "session/send",
+            {
+              sessionId: id,
+              content: content.text,
+              ...(sendAttachments.length ? { attachments: sendAttachments } : {}),
               ...(modelSelection ? { modelSelection } : {}),
             },
-            issuedAt: ts,
-          },
-          15_000,
-        );
-        const status = asZcodeString(ack.status);
-        if (status !== "accepted") {
+            15_000,
+          );
+        }
+      } catch (error) {
+        if (!steer && session.active === active) {
+          active.error = safeError(error);
+          this.endTurn(session, active);
+        } else if (steer) {
           const idx = active.items.indexOf(optimistic);
           if (idx >= 0) {
             active.items.splice(idx, 1);
             active.version += 1;
           }
-          const reasonCode = asZcodeString(ack.reasonCode);
-          if (status === "stale" || /turn|idle|ended|completed/i.test(reasonCode)) {
-            throw new ZcodeError("turn_changed", "目标轮次已经结束");
-          }
-          throw new ZcodeError("invalid", safeError(asZcodeString(ack.message) || reasonCode || "ZCode 拒绝了引导消息"));
         }
-        const ackResult = asZcodeRecord(ack.result);
-        const delivery = asZcodeString(ackResult.delivery) || asZcodeString(asZcodeRecord(ackResult.input).delivery);
-        this.options.changed();
-        return { turn: turnNumber, started: delivery === "startNow", accepted: true };
-      } else {
-        const sendAttachments = content.attachments.map(({ kind, filename, mimeType, dataBase64, sizeBytes }) => ({
-          kind,
-          filename,
-          mimeType,
-          dataBase64,
-          sizeBytes,
-        }));
-        await server.request(
-          "session/send",
-          {
-            sessionId: id,
-            content: content.text,
-            ...(sendAttachments.length ? { attachments: sendAttachments } : {}),
-            ...(modelSelection ? { modelSelection } : {}),
-          },
-          15_000,
-        );
+        throw operationError(error);
       }
-    } catch (error) {
-      if (!steer && session.active === active) {
-        active.error = safeError(error);
-        this.endTurn(session, active);
-      } else if (steer) {
-        const idx = active.items.indexOf(optimistic);
-        if (idx >= 0) {
-          active.items.splice(idx, 1);
-          active.version += 1;
-        }
-      }
-      throw operationError(error);
-    }
 
-    this.options.changed();
-    return { turn: turnNumber, started: true };
+      this.options.changed();
+      return { turn: turnNumber, started: true };
+    } finally {
+      this.releaseServerBorrow(server);
+    }
   }
 
   async interrupt(id: string): Promise<{ outcome: string }> {

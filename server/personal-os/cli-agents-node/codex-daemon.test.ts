@@ -157,8 +157,59 @@ describe("joining the daemon", () => {
     expect(server.methods()).toEqual(["initialize", "initialized", "thread/loaded/list"]);
     const init = server.find("initialize")?.params as Rec;
     expect((init.clientInfo as Rec).name).toBe("nexbot");
+    expect(init.capabilities).toEqual({ experimentalApi: true });
     expect(server.received.every((m) => !("jsonrpc" in m))).toBe(true);
     expect([...(daemons.threads(HOME) ?? [])]).toEqual([THREAD]);
+  });
+
+  it("falls back to capabilities: null on a fresh connection when an older daemon rejects experimentalApi and disconnects asynchronously", async () => {
+    const servers: FakeServer[] = [];
+    const connect = vi.fn(async () => {
+      const s = new FakeServer();
+      servers.push(s);
+      s.events.on("initialize", (message: Rec) => {
+        const params = (message.params ?? {}) as Rec;
+        if (params.capabilities) {
+          s.push({ id: message.id, error: { code: -32602, message: "unsupported capabilities" } });
+          // Simulate an older daemon that returns an error first and drops the peer on the next tick.
+          setTimeout(() => s.drop(), 0);
+        } else {
+          s.push({ id: message.id, result: { userAgent: "legacy" } });
+        }
+      });
+      return s.peer;
+    });
+    const { daemons } = track(setup(undefined, { connect }));
+    await daemons.refresh(HOME);
+    await tick();
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(servers).toHaveLength(2);
+    expect(servers[0]!.closed).toBe(true);
+    expect(servers[1]!.closed).toBe(false);
+    expect((servers[0]!.find("initialize")?.params as Rec | undefined)?.capabilities).toEqual({ experimentalApi: true });
+    expect((servers[1]!.find("initialize")?.params as Rec | undefined)?.capabilities).toBeNull();
+    expect([...(daemons.threads(HOME) ?? [])]).toEqual([THREAD]);
+  });
+
+  it("forwards native thread/prediction/updated completed payloads and ignores failed ones", async () => {
+    const { server, daemons, emitted } = track(setup());
+    await daemons.refresh(HOME);
+    server.push({
+      method: "thread/prediction/updated",
+      params: { threadId: THREAD, sourceTurnId: "turn-1", result: { type: "completed", text: "  运行测试\n验证修复  " } },
+    });
+    server.push({
+      method: "thread/prediction/updated",
+      params: { threadId: THREAD, sourceTurnId: "turn-2", result: { type: "completed", text: null } },
+    });
+    server.push({
+      method: "thread/prediction/updated",
+      params: { threadId: THREAD, sourceTurnId: "turn-3", result: { type: "failed" } },
+    });
+    expect(emitted).toEqual([
+      { type: "cli.suggestion", ref: `codex:${THREAD}`, text: "运行测试 验证修复", turnId: "turn-1" },
+      { type: "cli.suggestion", ref: `codex:${THREAD}`, text: "", turnId: "turn-2" },
+    ]);
   });
 
   it("follows the pages of the thread list and ignores malformed ids", async () => {

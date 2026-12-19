@@ -16,7 +16,7 @@ import { readdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import path from "node:path";
-import { CLI_LIMITS, SKILL_LIMIT, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
@@ -604,24 +604,43 @@ export class CodexDaemons {
     if (this.now() < state.retryAt) return Promise.resolve(null);
     state.connecting = (async () => {
       let rpc: Rpc | null = null;
+      const openRpc = (peer: DaemonPeer): Rpc => {
+        const conn: Rpc = new Rpc(peer, {
+          notification: (method, params) => this.onNotification(home, method, params),
+          request: (id, method, params) => this.onRequest(home, conn, id, method, params),
+          closed: () => this.onClosed(home, conn),
+        });
+        return conn;
+      };
       try {
         const peer = await this.options.connect(home);
-        rpc = new Rpc(peer, {
-          notification: (method, params) => this.onNotification(home, method, params),
-          request: (id, method, params) => this.onRequest(home, rpc as Rpc, id, method, params),
-          closed: () => this.onClosed(home, rpc),
-        });
-        await rpc.request(
-          "initialize",
-          { clientInfo: { name: "nexbot", title: "NexBot", version: "1" }, capabilities: null },
-          this.options.rpcTimeoutMs,
-        );
+        rpc = openRpc(peer);
+        const clientInfo = { name: "nexbot", title: "NexBot", version: "1" };
+        const initWith = async (conn: Rpc, capabilities: { experimentalApi: true } | null) => {
+          await conn.request("initialize", { clientInfo, capabilities }, this.options.rpcTimeoutMs);
+        };
+        try {
+          await initWith(rpc, { experimentalApi: true });
+        } catch (error) {
+          const timedOut = error instanceof DaemonError && error.message === "会话没有响应";
+          if (timedOut || this.closed) throw error;
+          // Older Codex daemons may reject `experimentalApi` and asynchronously drop the peer;
+          // close the rejected connection and fall back once on a fresh connection with `capabilities: null`.
+          const rejected = rpc;
+          rpc = null;
+          rejected.close();
+          if (this.closed) throw error;
+          const fallbackPeer = await this.options.connect(home);
+          rpc = openRpc(fallbackPeer);
+          await initWith(rpc, null);
+        }
         rpc.notify("initialized");
         if (this.closed) {
           rpc.close();
           return null;
         }
         state.rpc = rpc;
+        state.retryAt = 0;
         state.threads = undefined;
         state.listedAt = Number.NEGATIVE_INFINITY;
         return rpc;
@@ -875,6 +894,17 @@ export class CodexDaemons {
       for (const tracked of this.requests.values()) {
         if (tracked.home === home && tracked.rpcId === rpcId) this.resolve(tracked, "terminal");
       }
+    } else if (method === "thread/prediction/updated" && threadId && isCliNativeId(threadId)) {
+      const result = rec(params.result);
+      if (result?.type !== "completed") return;
+      const turnId = str(params.sourceTurnId);
+      const text = typeof result.text === "string" ? normalizeCliSuggestion(result.text) : "";
+      this.options.emit({
+        type: "cli.suggestion",
+        ref: cliRef("codex", threadId),
+        text,
+        ...(turnId && turnId.length <= CLI_LIMITS.itemId ? { turnId } : {}),
+      });
     } else if (method === "thread/closed" && threadId) {
       this.forgetThread(home, threadId);
     }

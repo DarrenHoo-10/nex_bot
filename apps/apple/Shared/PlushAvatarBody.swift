@@ -2,7 +2,7 @@ import ImageIO
 import SwiftUI
 import NexClientKit
 
-private extension PlushAvatar {
+extension PlushAvatar {
     /// Eye layer coordinates in the square portrait, before body transforms.
     var face: (x: CGFloat, y: CGFloat, width: CGFloat, tilt: Double) {
         switch self {
@@ -12,6 +12,22 @@ private extension PlushAvatar {
         case .iris: (0.46, 0.56, 0.41, 4.9)
         case .petal: (0.52, 0.62, 0.38, 6.6)
         case .slate: (0.54, 0.56, 0.41, -2)
+        }
+    }
+
+    var eyesAssetName: String {
+        self == .green ? "green-eyes" : "blue-eyes"
+    }
+
+    /// Signature theme colour aligned with `shared/plush-art.ts` (`tint`).
+    var tintColor: Color {
+        switch self {
+        case .blue: Color(hex: 0x4579FF)
+        case .green: Color(hex: 0x23C590)
+        case .apricot: Color(hex: 0xFFA40E)
+        case .iris: Color(hex: 0x9655EB)
+        case .petal: Color(hex: 0xFF7186)
+        case .slate: Color(hex: 0x52698C)
         }
     }
 }
@@ -145,7 +161,7 @@ struct PlushAvatarBody: View {
             }
             ZStack {
                 if let coat = PlushArtwork.image(avatar.rawValue, small: small),
-                   let mask = PlushArtwork.image(avatar == .green ? "green-eyes" : "blue-eyes", small: small) {
+                   let mask = PlushArtwork.image(avatar.eyesAssetName, small: small) {
                     Image(decorative: coat, scale: 1).resizable().scaledToFit()
                     Image(decorative: mask, scale: 1).resizable().scaledToFit().frame(width: eyes)
                         .scaleEffect(x: 1, y: CGFloat(pose.blink))

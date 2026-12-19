@@ -169,7 +169,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
       {peek && notification && <button type="button" className="float-inline" onClick={() => open(peek.key)}><strong>{notification.title}</strong><span>{peek.text}</span><ChevronRight size={14}/></button>}
       {error && <div className="float-error" role="alert"><span>{error}</span><button type="button" onClick={() => void reload()}>重试</button></div>}
       {active ? <div className="app rk-workspace cli-app float-conversation" data-dark={theme} data-theme="studio" data-page="cli" data-mobile="pane">
-        <SessionPane key={active.key} session={active.session} title={active.title} stream={stream} compact autoFocusComposer companionsEnabled={false}
+        <SessionPane key={active.key} session={active.session} title={active.title} stream={stream} compact autoFocusComposer hideCompanions
           device={device} features={device?.cliAgents?.features} requests={requests.store.get(active.key)} now={requests.now}
           onAnswer={async (id, decision, answers, always) => {
             await answerRequest(id, decision, answers, always);

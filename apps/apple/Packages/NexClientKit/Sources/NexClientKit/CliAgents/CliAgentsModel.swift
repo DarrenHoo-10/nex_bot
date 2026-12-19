@@ -191,6 +191,7 @@ public final class CliAgentsModel {
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:] {
         didSet { syncTranscriptBoxes() }
     }
+    public private(set) var suggestions: [CliSessionKey: CliSuggestion] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     @ObservationIgnored private var nextCloseToken = 0
     @ObservationIgnored private var closeTokens: [CliSessionKey: Int] = [:]
@@ -382,8 +383,23 @@ public final class CliAgentsModel {
     @ObservationIgnored private var olderPageCursors: [CliSessionKey: Set<String>] = [:]
     @ObservationIgnored private var terminal: CliTerminalController?
     @ObservationIgnored private let streamFactory: (@MainActor (CliAgentsModel) -> CliAgentStream)?
+    private struct InflightCatalog {
+        let token: UUID
+        let invalidationGeneration: Int
+        let task: Task<CliModelCatalog, Error>
+    }
+    private static let accountCatalogEngines: Set<CliEngine> = [.codex, .claude, .agy]
+    private struct AccountCatalogFingerprint: Equatable {
+        let id: String
+        let isDefault: Bool
+        let status: CliAccountStatus
+        let continuationKey: String
+    }
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogs: [String: (at: Int, catalog: CliModelCatalog)] = [:]
+    @ObservationIgnored private var catalogInflight: [String: InflightCatalog] = [:]
+    private var deviceCatalogInvalidations: [String: Int] = [:]
+    private var engineCatalogInvalidations: [String: Int] = [:]
     /// How long a send waits between tries while a just-started session is not listed yet.
     @ObservationIgnored var launchRetryNanos: UInt64 = 500_000_000
 
@@ -1081,7 +1097,7 @@ public final class CliAgentsModel {
         hasServerList = false
         translationVersion = 0
         devices = []; sessions = []; loaded = false; loadError = nil
-        requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll()
+        requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll(); suggestions.removeAll()
         previousRequestIds = nil; previousStates = nil
         deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
@@ -1092,7 +1108,10 @@ public final class CliAgentsModel {
         visibleSessionKeys = []
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
-        catalogs.removeAll(); supervision = nil
+        for entry in catalogInflight.values { entry.task.cancel() }
+        catalogInflight.removeAll(); catalogs.removeAll()
+        deviceCatalogInvalidations.removeAll(); engineCatalogInvalidations.removeAll()
+        supervision = nil
         automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
         // Existing boxes were notified via property didSets above; drop old account keys cleanly.
         clearBoxMapsAfterReset()
@@ -1429,6 +1448,7 @@ public final class CliAgentsModel {
         queueAnchors[key] = nil
         pendingQueuePriorEchoIDs[key] = nil
         telemetries[key] = nil
+        suggestions[key] = nil
         clearDetails(key)
         if let scope = authorizedScope {
             Task { await contentCache.removeAgentSession(scope: scope, sessionKey: key) }
@@ -1517,6 +1537,7 @@ public final class CliAgentsModel {
             pendingQueuePriorEchoIDs[key] = nil
             fragments[key] = nil
             if telemetries[key] != nil { telemetries[key] = nil }
+            if suggestions[key] != nil { suggestions[key] = nil }
             if let stream { Task { await stream.unsubscribeSession(key) } }
         } else { subscribed[key] = count - 1 }
     }
@@ -1861,15 +1882,21 @@ public final class CliAgentsModel {
 
     // MARK: Actions (each throws a CoreError; `CliErrorText.text(for:)` is the line to show)
 
+    public func dismissSuggestion(for key: CliSessionKey) {
+        if suggestions[key] != nil { suggestions[key] = nil }
+    }
+
     @discardableResult public func send(_ key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil, preserveWhitespace: Bool = false) async throws -> CliSendResult? {
         let payload = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !payload.isEmpty else { return nil }
         guard payload.utf8.count <= CoreClient.cliMaxSendBytes else { throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large") }
+        dismissSuggestion(for: key)
         return try await clientProvider().cliSend(key: key, text: payload, revisesMessageId: revisesMessageId, clientMessageId: clientMessageId, requestId: requestId)
     }
 
     public func steer(_ key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
-        try await clientProvider().cliSteer(key: key, text: text, questionId: questionId, interruptWaiting: interruptWaiting)
+        dismissSuggestion(for: key)
+        return try await clientProvider().cliSteer(key: key, text: text, questionId: questionId, interruptWaiting: interruptWaiting)
     }
 
     public func supportsCompact(_ session: CliSession) -> Bool {
@@ -2415,8 +2442,53 @@ public final class CliAgentsModel {
     /// model lists are read afresh, so a CLI installed since it connected can start a session without a reconnect.
     public func probe(deviceId: String) async throws {
         let device = try await clientProvider().cliProbe(deviceId: deviceId)
-        catalogs = catalogs.filter { !$0.key.hasPrefix("\(deviceId)\n") }
+        invalidateCatalogs(forDevice: deviceId)
         if let device, let index = devices.firstIndex(where: { $0.id == device.id }) { devices[index] = device }
+    }
+
+    /// Observable invalidation counter for `(deviceId, engine)` model catalogs so views automatically
+    /// re-fetch after a genuine reprobe or account change without being disrupted by unrelated broadcasts.
+    public func catalogInvalidationGeneration(deviceId: String, engine: CliEngine) -> Int {
+        (deviceCatalogInvalidations[deviceId] ?? 0) &+ (engineCatalogInvalidations["\(deviceId)\n\(engine.rawValue)"] ?? 0)
+    }
+
+    private func invalidateCatalogs(forDevice deviceId: String, engines: Set<CliEngine>? = nil) {
+        let prefix = "\(deviceId)\n"
+        func matches(_ key: String) -> Bool {
+            guard key.hasPrefix(prefix) else { return false }
+            guard let engines else { return true }
+            let rest = key.dropFirst(prefix.count)
+            let engineRaw = rest.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            guard let engine = CliEngine(rawValue: engineRaw) else { return false }
+            return engines.contains(engine)
+        }
+        for (key, entry) in catalogInflight where matches(key) {
+            entry.task.cancel()
+            catalogInflight.removeValue(forKey: key)
+        }
+        catalogs = catalogs.filter { !matches($0.key) }
+        if let engines {
+            for engine in engines {
+                let scopeKey = "\(deviceId)\n\(engine.rawValue)"
+                engineCatalogInvalidations[scopeKey] = (engineCatalogInvalidations[scopeKey] ?? 0) &+ 1
+            }
+        } else {
+            deviceCatalogInvalidations[deviceId] = (deviceCatalogInvalidations[deviceId] ?? 0) &+ 1
+        }
+    }
+
+    private static func changedAccountEngines(previous: [CliAccountView]?, next: [CliAccountView]) -> Set<CliEngine> {
+        guard let previous else { return accountCatalogEngines }
+        func fingerprint(_ list: [CliAccountView], engine: CliEngine) -> [AccountCatalogFingerprint] {
+            list.filter { $0.engine == engine }
+                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey) }
+                .sorted { $0.id < $1.id }
+        }
+        var changed: Set<CliEngine> = []
+        for engine in accountCatalogEngines where fingerprint(previous, engine: engine) != fingerprint(next, engine: engine) {
+            changed.insert(engine)
+        }
+        return changed
     }
 
     public func branches(deviceId: String, cwd: String) async -> CliGitBranches? {
@@ -2467,11 +2539,40 @@ public final class CliAgentsModel {
         guard device(deviceId)?.cliAgents?.features.contains("models") == true else { return fallback }
         let id = "\(deviceId)\n\(engine.rawValue)\n\(accountId ?? "")"
         if let cached = catalogs[id], Self.currentMs() - cached.at < 60_000 { return cached.catalog }
-        let catalog = try await clientProvider().cliModels(deviceId: deviceId, engine: engine, accountId: accountId)
-        if !catalog.models.isEmpty {
-            catalogs[id] = (Self.currentMs(), catalog)
+        let invalidationGen = catalogInvalidationGeneration(deviceId: deviceId, engine: engine)
+        let entry: InflightCatalog
+        if let existing = catalogInflight[id], existing.invalidationGeneration == invalidationGen {
+            entry = existing
         } else {
-            catalogs.removeValue(forKey: id)
+            let token = UUID()
+            let client = clientProvider()
+            let task = Task<CliModelCatalog, Error> { @MainActor [weak self] in
+                defer {
+                    if self?.catalogInflight[id]?.token == token {
+                        self?.catalogInflight.removeValue(forKey: id)
+                    }
+                }
+                let catalog = try await client.cliModels(deviceId: deviceId, engine: engine, accountId: accountId)
+                guard !Task.isCancelled,
+                      let self,
+                      self.catalogInflight[id]?.token == token,
+                      self.catalogInvalidationGeneration(deviceId: deviceId, engine: engine) == invalidationGen else {
+                    throw CancellationError()
+                }
+                if !catalog.models.isEmpty {
+                    self.catalogs[id] = (Self.currentMs(), catalog)
+                } else {
+                    self.catalogs.removeValue(forKey: id)
+                }
+                return catalog
+            }
+            entry = InflightCatalog(token: token, invalidationGeneration: invalidationGen, task: task)
+            catalogInflight[id] = entry
+        }
+        let catalog = try await entry.task.value
+        try Task.checkCancellation()
+        guard catalogInvalidationGeneration(deviceId: deviceId, engine: engine) == invalidationGen else {
+            throw CancellationError()
         }
         return catalog
     }
@@ -2921,6 +3022,7 @@ public final class CliAgentsModel {
             listBatch = nil
             if status != .open {
                 attention = nil
+                suggestions.removeAll()
                 clearBoard()
                 cancelPrefetch()
             }
@@ -2980,6 +3082,13 @@ public final class CliAgentsModel {
         case .telemetry(let key, let telemetry):
             guard subscribed[key] != nil else { return }
             if telemetries[key] != telemetry { telemetries[key] = telemetry }
+        case .suggestion(let key, let suggestion):
+            guard subscribed[key] != nil else { return }
+            if suggestion.text.isEmpty {
+                if suggestions[key] != nil { suggestions[key] = nil }
+            } else if suggestions[key] != suggestion {
+                suggestions[key] = suggestion
+            }
         case .workbench(let rows):
             workbenchGeneration += 1
             setWorkbench(rows)
@@ -2988,12 +3097,19 @@ public final class CliAgentsModel {
             else if let run { mergeTeamRun(run) }
             scheduleBoardRefresh()
         case .accounts(let deviceId, let accounts):
+            let previousAccounts: [CliAccountView]?
             if let idx = devices.firstIndex(where: { $0.id == deviceId }) {
+                previousAccounts = devices[idx].accounts
                 var copy = devices
                 copy[idx].accounts = accounts
                 devices = copy
+            } else {
+                previousAccounts = nil
             }
-            for k in catalogs.keys where k.hasPrefix("\(deviceId)\n") { catalogs.removeValue(forKey: k) }
+            let affectedEngines = Self.changedAccountEngines(previous: previousAccounts, next: accounts)
+            if !affectedEngines.isEmpty {
+                invalidateCatalogs(forDevice: deviceId, engines: affectedEngines)
+            }
         case .auth(let flow):
             activeAuthFlows[flow.flowId] = flow
         case .listFragment(let devices, let sessions):
@@ -3009,6 +3125,12 @@ public final class CliAgentsModel {
             generation += 1
             if devices != newDevices { devices = newDevices }
             if sessions != newSessions { sessions = newSessions }
+            if !suggestions.isEmpty {
+                let validKeys = Set(newSessions.filter { $0.online && $0.state != .running && !$0.archived && !$0.hidden }.map(\.key))
+                for key in Array(suggestions.keys) where !validKeys.contains(key) {
+                    suggestions[key] = nil
+                }
+            }
             // the requests of every session that has some follow this list
             requests.dropOpen()
             loaded = true; loadError = nil
@@ -3033,6 +3155,9 @@ public final class CliAgentsModel {
                 } else {
                     indexByKey[session.key] = next.count
                     next.append(session)
+                }
+                if (!session.online || session.state == .running || session.archived || session.hidden), suggestions[session.key] != nil {
+                    suggestions[session.key] = nil
                 }
             }
             if !removes.isEmpty {

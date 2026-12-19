@@ -187,7 +187,38 @@
 
 /* composer */
 .cli-app .cli-composer { position: relative; display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; margin: 8px 12px 12px; padding: 8px; border: 1px solid var(--input); border-radius: 14px; background: var(--card); }
-.cli-app .cli-composer textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--foreground); padding: 6px 6px; line-height: 1.5; max-height: 140px; overflow-y: auto; overflow-x: hidden; }
+.cli-app .cli-composer .na-input-wrap { position: relative; flex: 1 0 100%; width: 100%; min-width: 0; display: flex; }
+.cli-app .cli-composer textarea { flex: 1; width: 100%; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--foreground); padding: 6px 6px; line-height: 1.5; max-height: 140px; overflow-y: auto; overflow-x: hidden; }
+.cli-app .cli-composer .na-suggestion-layer {
+  position: absolute; inset: 0; z-index: 1; display: flex; align-items: flex-start; gap: 8px;
+  padding: 6px 6px; line-height: 1.5; color: var(--muted-foreground);
+  pointer-events: none; overflow: hidden; user-select: none;
+}
+.cli-app .cli-composer .na-suggestion-text {
+  flex: 0 1 auto; min-width: 0; opacity: .78;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden; overflow-wrap: anywhere;
+}
+.cli-app .cli-composer .na-suggestion-tab {
+  flex: none; pointer-events: auto; cursor: pointer; touch-action: manipulation;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px; min-height: 20px; margin-top: 1.5px; padding: 0 6px;
+  border-radius: 5px; border: 1px solid color-mix(in srgb, var(--muted-foreground) 28%, transparent);
+  background: color-mix(in srgb, var(--secondary) 75%, transparent);
+  color: var(--muted-foreground); font-size: 11px; font-weight: 500; line-height: 1;
+  letter-spacing: 0.01em; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.cli-app .cli-composer .na-suggestion-tab:hover {
+  background: var(--secondary); color: var(--foreground);
+  border-color: color-mix(in srgb, var(--foreground) 24%, transparent);
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .cli-app .cli-composer .na-suggestion-layer { justify-content: space-between; }
+  .cli-app .cli-composer .na-suggestion-tab {
+    height: 28px; min-height: 28px; min-width: 44px; margin-top: -1px; padding: 0 10px;
+    border-radius: 8px; font-size: 12px;
+  }
+}
 @supports (field-sizing: content) {
   .cli-app .cli-composer textarea { field-sizing: content; height: auto; }
 }

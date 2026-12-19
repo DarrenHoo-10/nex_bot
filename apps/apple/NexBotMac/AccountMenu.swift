@@ -8,7 +8,6 @@ struct AccountMenu: View {
     let connected: Bool
     @Binding var appearanceRaw: String
     let agents: CliAgentsModel
-    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     let openSettings: () -> Void
     let editAvatar: () -> Void
     let logout: () -> Void
@@ -88,16 +87,6 @@ struct AccountMenu: View {
                 HStack(spacing: 10) {
                     Image(systemName: "bell").font(.system(size: 14)).foregroundStyle(Theme.muted).frame(width: 18)
                     Text("会话通知").font(Theme.font(13.5)).foregroundStyle(Theme.foreground)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .padding(.horizontal, 10).frame(minHeight: 34)
-
-            Toggle(isOn: $companionsEnabled) {
-                HStack(spacing: 10) {
-                    Image(systemName: "sparkles").font(.system(size: 14)).foregroundStyle(Theme.muted).frame(width: 18)
-                    Text("Claude 玩宠").font(Theme.font(13.5)).foregroundStyle(Theme.foreground)
                 }
             }
             .toggleStyle(.switch)
