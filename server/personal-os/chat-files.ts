@@ -214,7 +214,39 @@ export class ChatFiles {
       const row = this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId);
       if (!row || !row.ciphertext) return;
       const ciphertext = String(row.ciphertext);
-      const { key, digest } = await this.writeObject(fileId, ciphertext);
+      let key = this.objectKey(fileId);
+      let digest: string;
+      let uploadAttempted = false;
+      try {
+        uploadAttempted = true;
+        const written = await this.writeObject(fileId, ciphertext);
+        key = written.key;
+        digest = written.digest;
+      } catch (error) {
+        if (uploadAttempted) {
+          // If objects.put succeeded (or may have succeeded) before digest verification failed and the attachment row
+          // was concurrently removed/changed without an attachment_objects reference, queue the OSS key for cleanup.
+          let orphanQueued = false;
+          try {
+            this.store.transaction(() => {
+              const current = this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId);
+              const referenced = this.store.get('SELECT 1 FROM attachment_objects WHERE object_key=?', key);
+              if (!referenced && current?.ciphertext !== ciphertext) {
+                this.store.run(
+                  "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+                  key,
+                  now(),
+                );
+                orphanQueued = true;
+              }
+            });
+          } catch { /* store closing or read failure */ }
+          if (orphanQueued) {
+            void this.drainPendingDeletions();
+          }
+        }
+        throw error;
+      }
       let orphanQueued = false;
       this.store.transaction(() => {
         if (this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId)?.ciphertext !== ciphertext) {

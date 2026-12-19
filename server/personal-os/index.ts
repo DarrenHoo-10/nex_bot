@@ -898,7 +898,8 @@ export async function createPersonalApp(options: AppOptions) {
     if (url.pathname.startsWith("/api/connectors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
     if (url.pathname.startsWith("/api/connector-monitors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
     const socketAddress = canonicalIp(request.socket.remoteAddress ?? "") ?? "";
-    const isLocalSocket = socketAddress === "127.0.0.1" || socketAddress === "::1";
+    const isLoopbackIp = (ip: string | undefined) => Boolean(ip && (ip === "::1" || ip.startsWith("127.")));
+    const isLocalSocket = isLoopbackIp(socketAddress);
     // Behind a trusted local reverse proxy read ONLY the single configured header (default: last hop of X-Forwarded-For),
     // with no fallback to other headers and no backward scanning across malformed hops. Proxied traffic is never loopback.
     const fromTrustedProxy = options.trustProxy === true && isLocalSocket;
@@ -910,20 +911,22 @@ export async function createPersonalApp(options: AppOptions) {
     const trustedHeader = rawConfiguredHeader
       ? (ALLOWED_TRUST_PROXY_HEADERS.has(rawConfiguredHeader) ? rawConfiguredHeader : undefined)
       : "x-forwarded-for";
-    const hasAnyProxyHeader = ANY_PROXY_HEADERS.some((name) => headerString(name).trim().length > 0);
+    // Presence of any proxy header key (even with an empty value) indicates forwarded context.
+    const hasAnyProxyHeader = ANY_PROXY_HEADERS.some((name) => request.headers[name] !== undefined);
     const publicOriginHost = options.publicOrigin ? new URL(options.publicOrigin).host.toLowerCase() : "";
     const isLoopbackPublicOrigin = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(publicOriginHost);
     const hasPublicOrigin = Boolean(publicOriginHost && !isLoopbackPublicOrigin);
     const requestHost = String(request.headers.host ?? "").trim().toLowerCase();
     const isLoopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(requestHost);
-    // Evaluate public/forwarded context BEFORE resolving clientIp so a public Host with trustProxy=false
-    // or missing/invalid proxy headers never falls back to socketAddress ("127.0.0.1") for attestation or bucketing.
+    // Evaluate public/forwarded context BEFORE resolving clientIp so a public Host with trustProxy=false,
+    // missing/empty/invalid proxy headers, or a forwarded loopback address never attests "127.0.0.1" or gets loopback privileges.
     const viaPublicHost = Boolean(hasPublicOrigin && !isLoopbackHost);
     const forwardedContext = viaPublicHost || hasAnyProxyHeader || (options.trustProxy === true && hasPublicOrigin);
     let forwarded: string | undefined;
     if (fromTrustedProxy && trustedHeader) {
       const raw = headerString(trustedHeader);
-      forwarded = trustedHeader === "x-forwarded-for" ? canonicalIp(raw.split(",").pop() ?? "") : canonicalIp(raw);
+      const parsedForwarded = trustedHeader === "x-forwarded-for" ? canonicalIp(raw.split(",").pop() ?? "") : canonicalIp(raw);
+      forwarded = isLoopbackIp(parsedForwarded) ? undefined : parsedForwarded;
     }
     const clientIp = forwardedContext ? (fromTrustedProxy ? forwarded : undefined) : (socketAddress || undefined);
     const remoteAddress = clientIp ?? "";

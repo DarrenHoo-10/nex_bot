@@ -127,13 +127,13 @@ export class FeishuWorkspaceRouter {
     this.central.transaction(()=>{
       this.central.run('UPDATE feishu_account_bindings SET enabled=0,version=version+1 WHERE app_id=? AND tenant_key=? AND open_id=?',binding.app_id,binding.tenant_key,binding.open_id);
       this.central.run('UPDATE feishu_account_codes SET consumed_at=? WHERE app_id=? AND issuer=? AND subject=? AND consumed_at IS NULL',now(),binding.app_id,binding.issuer,binding.subject);
-      this.central.run("UPDATE feishu_router_inbox SET state='ignored',payload='{}' WHERE state='pending' AND ((target_issuer=? AND target_subject=?) OR (app_id=? AND tenant_key=? AND actor_open_id=?))",binding.issuer,binding.subject,binding.app_id,binding.tenant_key,binding.open_id);
+      this.central.run("UPDATE feishu_router_inbox SET state='ignored',payload='{}' WHERE state='pending' AND ((target_issuer=? AND target_subject=?) OR (target_issuer IS NULL AND target_subject IS NULL AND app_id=? AND tenant_key=? AND actor_open_id=?))",binding.issuer,binding.subject,binding.app_id,binding.tenant_key,binding.open_id);
     });
     target.changed();
     // Group public responsibility and its subscriptions remain explicit; no other account inherits them.
     return {ok:true};
   }
-  /** Permanently removes bindings, group claims, codes, memberships and associated inbox identity for a deleted account. */
+  /** Permanently removes bindings, group claims, codes, and unshared memberships/inbox records for a deleted account. */
   purgeSubject(issuer:string,subject:string) {
     this.central.transaction(()=>{
       const actors=new Map<string,{app_id:string;tenant_key:string;open_id:string}>();
@@ -148,12 +148,19 @@ export class FeishuWorkspaceRouter {
       this.central.run('DELETE FROM feishu_account_codes WHERE issuer=? AND subject=?',issuer,subject);
       this.central.run('DELETE FROM feishu_group_claims WHERE issuer=? AND subject=?',issuer,subject);
       this.central.run('DELETE FROM feishu_account_bindings WHERE issuer=? AND subject=?',issuer,subject);
+      // 1. Pinned inbox rows: strictly match the deleted (issuer, subject); never touch rows belonging to another subject.
       this.central.run("UPDATE feishu_router_inbox SET state='ignored',payload='{}',target_issuer=NULL,target_subject=NULL,binding_version=NULL,actor_open_id=NULL WHERE state='pending' AND target_issuer=? AND target_subject=?",issuer,subject);
       this.central.run("UPDATE feishu_router_inbox SET payload='{}',target_issuer=NULL,target_subject=NULL,binding_version=NULL,actor_open_id=NULL WHERE target_issuer=? AND target_subject=?",issuer,subject);
+      // 2. Unpinned inbox rows and group membership proofs: only remove when this open_id is NOT actively bound to another account.
       for(const row of actors.values()){
+        const reboundElsewhere=this.central.get(
+          'SELECT 1 FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND open_id=? AND enabled=1 AND (issuer<>? OR subject<>?)',
+          row.app_id,row.tenant_key,row.open_id,issuer,subject,
+        );
+        if(reboundElsewhere)continue;
         this.central.run('DELETE FROM feishu_group_members WHERE app_id=? AND tenant_key=? AND open_id=?',row.app_id,row.tenant_key,row.open_id);
-        this.central.run("UPDATE feishu_router_inbox SET state='ignored',payload='{}',target_issuer=NULL,target_subject=NULL,binding_version=NULL,actor_open_id=NULL WHERE state='pending' AND app_id=? AND tenant_key=? AND actor_open_id=?",row.app_id,row.tenant_key,row.open_id);
-        this.central.run("UPDATE feishu_router_inbox SET payload='{}',target_issuer=NULL,target_subject=NULL,binding_version=NULL,actor_open_id=NULL WHERE app_id=? AND tenant_key=? AND actor_open_id=?",row.app_id,row.tenant_key,row.open_id);
+        this.central.run("UPDATE feishu_router_inbox SET state='ignored',payload='{}',actor_open_id=NULL WHERE state='pending' AND target_issuer IS NULL AND target_subject IS NULL AND app_id=? AND tenant_key=? AND actor_open_id=?",row.app_id,row.tenant_key,row.open_id);
+        this.central.run("UPDATE feishu_router_inbox SET payload='{}',actor_open_id=NULL WHERE target_issuer IS NULL AND target_subject IS NULL AND app_id=? AND tenant_key=? AND actor_open_id=?",row.app_id,row.tenant_key,row.open_id);
       }
     });
   }
@@ -202,9 +209,6 @@ export class FeishuWorkspaceRouter {
       const finalizeInbox=(state:'routed'|'ignored'|'bound')=>{
         this.central.run("UPDATE feishu_router_inbox SET state=?,payload='{}' WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=?",state,appId,tenant,chatId,messageId);
       };
-      if(message.chat_type==='group'){
-        this.central.run('INSERT INTO feishu_group_members(app_id,tenant_key,chat_id,open_id,seen_at) VALUES(?,?,?,?,?) ON CONFLICT(app_id,tenant_key,chat_id,open_id) DO UPDATE SET seen_at=excluded.seen_at',appId,tenant,chatId,actor,now());
-      }
       this.central.run('INSERT OR IGNORE INTO feishu_router_inbox(app_id,tenant_key,message_id,chat_id,payload,actor_open_id) VALUES(?,?,?,?,?,?)',appId,tenant,messageId,chatId,JSON.stringify(event),actor);
       const receipt=this.central.get('SELECT state,target_issuer,target_subject,binding_version FROM feishu_router_inbox WHERE app_id=? AND tenant_key=? AND chat_id=? AND message_id=?',appId,tenant,chatId,messageId);
       if(receipt?.state!=='pending')return;
@@ -256,6 +260,11 @@ export class FeishuWorkspaceRouter {
         let claim=this.central.get('SELECT * FROM feishu_group_claims WHERE app_id=? AND tenant_key=? AND chat_id=? AND enabled=1',appId,tenant,chatId);
         if(pinned.targetIssuer||pinned.targetSubject){
           if(!claim||claim.issuer!==pinned.targetIssuer||claim.subject!==pinned.targetSubject){finalizeInbox('ignored');return;}
+        }
+        if(!isInboxStillPending())return;
+        // Record group membership only after inbox dedup/pending verification for live, non-replay events with an active binding or live claim.
+        if(!replay&&(binding||(claim&&this.target(claim)))){
+          this.central.run('INSERT INTO feishu_group_members(app_id,tenant_key,chat_id,open_id,seen_at) VALUES(?,?,?,?,?) ON CONFLICT(app_id,tenant_key,chat_id,open_id) DO UPDATE SET seen_at=excluded.seen_at',appId,tenant,chatId,actor,now());
         }
         if(!claim&&!replay&&binding){
           const candidateTarget=this.target(binding);

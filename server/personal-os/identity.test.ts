@@ -214,24 +214,11 @@ describe("mandatory built-in account login", () => {
     expect((await start(trusted.app, "10.0.0.1")).status).toBe(429);
     expect((await start(trusted.app, "10.0.0.2")).status).not.toBe(429);
 
-    // Without trustProxy: direct loopback without proxy headers stays local, while untrusted proxy headers over HTTP
-    // must be rejected with 426 and bucketed together under "unknown".
-    const untrusted = await fixture();
-    expect((await request(untrusted.app, "auth/start", { account: "owner@example.test", name: "合成设备" })).status).not.toBe(426);
-    expect((await start(untrusted.app, "203.0.113.9")).status).toBe(426);
-    for (let attempt = 0; attempt < 19; attempt++) expect((await start(untrusted.app, `10.0.1.${attempt}`)).status).toBe(426);
-    expect((await start(untrusted.app, "10.0.2.1")).status).toBe(429);
-
-    // With a publicOrigin and missing trusted client IP (public Host + trustProxy=false):
-    // Core must never attest "127.0.0.1" to the user center and must rate-limit in the "unknown" bucket.
-    const secret = randomBytes(32);
-    const pub = await fixture({ publicOrigin: "https://bot.example.test", userServiceSecret: secret });
-    Object.assign(pub.provider.state, { coreSecret: secret, phone: true, nexbotSessions: true });
-    expect((await login(pub.app, await bootstrap(pub.app))).status).toBe(200);
-    pub.provider.state.attestations.length = 0;
-    const postPublic = (data: unknown, headers: Record<string, string>) => new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+    // Without trustProxy: direct loopback without proxy headers stays local, while untrusted proxy headers
+    // (including an empty header value) over HTTP must be rejected with 426 and bucketed together under "unknown".
+    const postRaw = (app: typeof trusted.app, data: unknown, headers: Record<string, string>) => new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
       const payload = JSON.stringify(data);
-      const target = new URL(pub.app.origin + "/api/auth/start");
+      const target = new URL(app.origin + "/api/auth/start");
       const req = httpRequest(
         { hostname: target.hostname, port: target.port, path: target.pathname, method: "POST", headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), ...headers } },
         (res) => {
@@ -246,14 +233,49 @@ describe("mandatory built-in account login", () => {
       req.on("error", reject);
       req.end(payload);
     });
+    const untrusted = await fixture();
+    expect((await request(untrusted.app, "auth/start", { account: "owner@example.test", name: "合成设备" })).status).not.toBe(426);
+    expect((await postRaw(untrusted.app, { account: "owner@example.test", name: "合成设备" }, { "X-Forwarded-For": "" })).status).toBe(426);
+    expect((await start(untrusted.app, "203.0.113.9")).status).toBe(426);
+    for (let attempt = 0; attempt < 18; attempt++) expect((await start(untrusted.app, `10.0.1.${attempt}`)).status).toBe(426);
+    expect((await start(untrusted.app, "10.0.2.1")).status).toBe(429);
+
+    // With a publicOrigin and missing trusted client IP (public Host + trustProxy=false):
+    // Core must never attest "127.0.0.1" to the user center and must rate-limit in the "unknown" bucket.
+    const secret = randomBytes(32);
+    const pub = await fixture({ publicOrigin: "https://bot.example.test", userServiceSecret: secret });
+    Object.assign(pub.provider.state, { coreSecret: secret, phone: true, nexbotSessions: true });
+    expect((await login(pub.app, await bootstrap(pub.app))).status).toBe(200);
+    pub.provider.state.attestations.length = 0;
     for (let attempt = 0; attempt < 20; attempt++) {
-      const res = await postPublic({ method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" });
+      const res = await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" });
       expect(res.status).toBe(503);
     }
     expect(pub.provider.state.attestations).toEqual([]);
-    expect((await postPublic({ method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" })).status).toBe(429);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" })).status).toBe(429);
     // Direct local loopback uses its own bucket and is unaffected by the saturated "unknown" bucket.
     expect((await request(pub.app, "auth/start", { account: "owner@example.test", name: "本机设备" })).status).toBe(200);
+
+    // With trustProxy=true and publicOrigin: a trusted proxy header supplying a loopback IP (127.0.0.1 / ::1)
+    // or an empty header value must also be rejected as untrusted (never attested, bucketed under "unknown"),
+    // while a valid public forwarded IP is attested normally.
+    await pub.app.close();
+    pub.app = await createPersonalApp({
+      dir: pub.root, key: pub.key, token: "synthetic-bootstrap", memoryRuntime: false,
+      identity: { fixtureOrigin: pub.provider.origin }, publicOrigin: "https://bot.example.test", trustProxy: true, userServiceSecret: secret,
+    });
+    pub.provider.state.attestations.length = 0;
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" })).status).toBe(503);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "::1" })).status).toBe(503);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "" })).status).toBe(503);
+    for (let attempt = 0; attempt < 17; attempt++) {
+      expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" })).status).toBe(503);
+    }
+    expect(pub.provider.state.attestations).toEqual([]);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" })).status).toBe(429);
+    const validForwarded = await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "203.0.113.42" });
+    expect(validForwarded.status).toBe(200);
+    expect(pub.provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/sms/code", ip: "203.0.113.42" });
   });
   it("locally revokes logout even if upstream is down, and leaves the other device logged in", async () => {
     const { app, provider } = await fixture(); const first = await login(app, await bootstrap(app)), second = await login(app);
