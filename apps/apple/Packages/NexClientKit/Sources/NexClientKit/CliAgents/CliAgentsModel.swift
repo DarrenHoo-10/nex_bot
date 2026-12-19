@@ -2127,11 +2127,8 @@ public final class CliAgentsModel {
         let uploads = try await withThrowingTaskGroup(of: (Int, String, String).self) { group in
             for (index, image) in images.enumerated() {
                 group.addTask { [weak self] in
-                    let client: CoreClient = try await MainActor.run {
-                        guard let self, let liveClient = self.activeClient(generation: gen, scope: scope) else {
-                            throw CancellationError()
-                        }
-                        return liveClient
+                    guard let client = await self?.activeClient(generation: gen, scope: scope) else {
+                        throw CancellationError()
                     }
                     let upload = try await client.cliUploadMedia(key: key, image: image)
                     return (index, upload.path, upload.reference)

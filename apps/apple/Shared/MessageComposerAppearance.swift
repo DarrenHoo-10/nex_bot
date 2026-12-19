@@ -1532,7 +1532,7 @@ struct ComposerContextIndicator: View {
             }
         }
         .padding(.horizontal, fraction == nil ? 0 : 8)
-        .frame(minWidth: 32, minHeight: 32, maxHeight: 32)
+        .frame(minWidth: 32).frame(height: 32)
         .background(open ? Theme.nexAgentSoft : (hovering ? Theme.wash : .clear), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         #if os(macOS)
         .onHover { hovering = $0 }
