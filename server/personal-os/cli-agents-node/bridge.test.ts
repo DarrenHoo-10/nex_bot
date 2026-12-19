@@ -734,11 +734,11 @@ describe("start", () => {
   });
 });
 
-/** Strips the single-launch NexAgent team overrides (`-c developer_instructions=...` and `-c mcp_servers.nex...`) appended to Codex argv. */
+/** Strips the single-launch NexAgent team overrides (`-c developer_instructions=...` and `-c mcp_servers.nexbot_cli...`) appended to Codex argv. */
 function stripCodexTeamArgs(argv: string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "-c" && typeof argv[i + 1] === "string" && /^(developer_instructions=|mcp_servers\.nex\b)/.test(argv[i + 1])) {
+    if (argv[i] === "-c" && typeof argv[i + 1] === "string" && /^(developer_instructions=|mcp_servers\.nexbot_cli(?:_openmausbot\d*)?\.)/.test(argv[i + 1])) {
       i++;
       continue;
     }
@@ -771,6 +771,38 @@ describe("Codex session mapping", () => {
     await until(() => terminal.sent.length === 1);
     expect(terminal.pressed).toEqual([]);
     expect(await pending).toMatchObject({ ok: true, result: { delivery: "unconfirmed", started: false } });
+  });
+
+  it("avoids colliding with user-declared [mcp_servers.*] entries in Codex config.toml on start and continue", async () => {
+    writeFileSync(
+      path.join(codexHome, "config.toml"),
+      [
+        "[mcp_servers.nex]",
+        'url = "https://mcp.example.com/mcp"',
+        "",
+        "[mcp_servers.nexbot_cli]",
+        'url = "https://custom.example.com/mcp"',
+        "",
+      ].join("\n"),
+    );
+    const existingId = XID(2);
+    codexRollout(existingId, "earlier message");
+    const t = setup();
+    await t.start();
+
+    const started = await t.call("start", { engine: "codex", cwd: workDir, permissions: "full" });
+    expect(started.ok).toBe(true);
+    const startArgv = hc.terminals.get((started.result as { terminal: string }).terminal)!.argv;
+    expect(startArgv.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
+    expect(startArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli."))).toBe(false);
+    expect(startArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli_openmausbot.command="))).toBe(true);
+
+    const continued = await t.call("continue", { ref: `codex:${existingId}`, permissions: "full" });
+    expect(continued.ok).toBe(true);
+    const continueArgv = hc.terminals.get((continued.result as { terminal: string }).terminal)!.argv;
+    expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
+    expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli."))).toBe(false);
+    expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli_openmausbot.command="))).toBe(true);
   });
 
   it.each(["› existing local draft", "› phone message", "Warnings · 1 of 2 · Startup\nesc dismiss & close"])("delivers a phone message to a restored Codex terminal without altering its screen: %s", async (screen) => {

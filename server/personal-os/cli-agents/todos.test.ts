@@ -15,6 +15,7 @@ import {
 import { parsePureNexCommand } from "../../../shared/cli-team.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
 import {
+  CODEX_NEX_MCP_SERVER,
   codexMcpArgs,
   ensureTeamBin,
   isSafeAutoApproveNexCommand,
@@ -103,8 +104,8 @@ describe("NexAgent nex todo", () => {
       sessionToken: "abc.codex:1",
       allowInAsk: true,
     });
-    expect(args).toContain('mcp_servers.nex.tools.nex_todo_list.approval_mode="approve"');
-    expect(args).toContain('mcp_servers.nex.tools.nex_todo_show.approval_mode="approve"');
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_list.approval_mode="approve"`);
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_show.approval_mode="approve"`);
 
     expect(leadInstruction("off")).toBe("");
     expect(sessionInstruction("off")).toContain("nex todo list");

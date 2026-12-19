@@ -20,6 +20,7 @@ import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
 import { parsePromptScreen } from "../cli-agents-node/screen-prompts.ts";
 import {
+  CODEX_NEX_MCP_SERVER,
   codexMcpArgs,
   ensureTeamBin,
   leadInstruction,
@@ -383,9 +384,21 @@ describe("pure nex command validator & worktree trust fixes", () => {
       sessionToken: "abc.codex:1",
       allowInAsk: true,
     });
-    expect(args).toContain('mcp_servers.nex.tools.nex_models.approval_mode="approve"');
-    expect(args).toContain('mcp_servers.nex.tools.nex_start.approval_mode="approve"');
-    expect(args).toContain('mcp_servers.nex.tools.nex_report.approval_mode="approve"');
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_models.approval_mode="approve"`);
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_start.approval_mode="approve"`);
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_report.approval_mode="approve"`);
+    expect(args.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
+
+    const collided = codexMcpArgs({
+      node: "C:\\node\\node.exe",
+      mcpScript: "C:\\data\\nex-mcp.mjs",
+      pipe: "\\\\.\\pipe\\nexbot-hook-test",
+      sessionToken: "abc.codex:1",
+      allowInAsk: true,
+      takenServerNames: new Set(["nex", CODEX_NEX_MCP_SERVER]),
+    });
+    expect(collided).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}_openmausbot.tools.nex_start.approval_mode="approve"`);
+    expect(collided.some((arg) => arg.startsWith(`mcp_servers.${CODEX_NEX_MCP_SERVER}.`))).toBe(false);
   });
 });
 
