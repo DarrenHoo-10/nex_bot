@@ -13,12 +13,15 @@ import {
 import { fetchBoard } from "./api";
 import {
   BOARD_SNOOZE_MS,
+  BOARD_TASK_STATUSES,
   BOARD_WAITING_SNOOZE_KEY,
   dispatchByTeamRun,
   formatRelativeTime,
   formatWaitingDependencies,
   isWaitingSnoozed,
+  openActivityCount,
   parseBoard,
+  runActivity,
   readWaitingSnoozes,
   resolveTaskDependencies,
   snoozeWaitingItem,
@@ -418,5 +421,46 @@ describe("fetchBoard", () => {
     expect(board.at).toBe(12_345);
     expect(board.dispatches.map((d) => d.id)).toEqual(["d-good"]);
     expect(board.runs.map((r) => r.id)).toEqual(["r-good"]);
+  });
+});
+
+describe("Agent activity", () => {
+  it("distinguishes a settled run from successful tasks, including failed starts without a session", () => {
+    const ok = makeTask({ status: "succeeded" });
+    const tasks = [ok, makeTask({ id: "t2", status: "failed", sessionKey: null })];
+    expect(runActivity({ status: "finished", tasks })).toEqual({
+      label: "已结束", resultLine: "1 成功 · 1 失败", hasObstacles: true, allSucceeded: false, succeeded: 1,
+    });
+    expect(runActivity({ status: "finished", tasks: [ok] }).label).toBe("已完成");
+    expect(runActivity({ status: "cancelled", tasks: [ok] }).label).toBe("已取消");
+    expect(runActivity({ status: "finished", tasks: [] })).toEqual({
+      label: "已结束", resultLine: null, hasObstacles: false, allSucceeded: false, succeeded: 0,
+    });
+  });
+
+  it("keeps live progress separate from blocked or cancelled work", () => {
+    const tasks = BOARD_TASK_STATUSES.map(status => makeTask({ id: status, status }));
+    expect(runActivity({ status: "paused", tasks })).toEqual({
+      label: "已暂停", resultLine: "1/7 成功 · 1 失败 · 1 阻塞 · 1 取消 · 1 进行中 · 2 等待中", hasObstacles: true, allSucceeded: false, succeeded: 1,
+    });
+    expect(runActivity({ status: "finished", tasks }).resultLine).toContain("3 未完成");
+  });
+
+  it("counts an explicitly linked live run once without merging reused sessions or legacy hints", () => {
+    const dispatch = makeDispatch({ teamRunId: "legacy" });
+    const runs = [
+      makeRun({ id: "owned", dispatchId: dispatch.id }),
+      makeRun({ id: "legacy" }),
+      makeRun({ id: "reused", dispatchId: "previous" }),
+      makeRun({ id: "other", dispatchId: dispatch.id, leadKey: KEY_B }),
+      makeRun({ id: "past", status: "finished" }),
+    ];
+    const byKey = new Map([[KEY_A, {
+      key: KEY_A, phase: "dispatched" as const, rank: 31, counted: false, since: 100,
+      dispatch: { ...dispatch, status: "running" as const },
+    }]]);
+    expect(openActivityCount({ byKey }, runs)).toBe(4);
+    expect(openActivityCount(null, runs)).toBe(4);
+    expect(splitBoard({ dispatches: [dispatch], runs }).activeCount).toBe(4);
   });
 });

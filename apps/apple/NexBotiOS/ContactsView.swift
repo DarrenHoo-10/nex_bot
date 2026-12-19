@@ -407,7 +407,7 @@ struct ContactsView: View {
                     agentBoard = false
                     agents.select(key)
                 }
-                .navigationTitle("任务")
+                .navigationTitle("动态")
                 .navigationBarTitleDisplayMode(.inline)
             } else if let key = agents.selectedKey, agents.selected != nil {
                 AgentSessionDetail(

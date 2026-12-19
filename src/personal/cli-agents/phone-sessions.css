@@ -168,15 +168,17 @@
     color: var(--na-ink);
   }
   .na-stage .cli-app .cli-list .na-child-count span {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 5px 8px;
+    gap: 2px;
+    padding: 4px 6px;
     background: color-mix(in srgb, var(--na-ink) 6%, transparent);
     border-radius: 18px;
-    font-size: .8125rem;
+    font-size: .75rem;
     font-weight: 600;
+    line-height: 1.2;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }

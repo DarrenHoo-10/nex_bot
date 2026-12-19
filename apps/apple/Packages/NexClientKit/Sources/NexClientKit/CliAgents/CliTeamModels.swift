@@ -10,8 +10,8 @@ public enum CliTeamRunStatus: String, Codable, Sendable, Hashable {
         switch self {
         case .active: "进行中"
         case .paused: "已暂停"
-        case .finished: "已完成"
-        case .cancelled: "已结束"
+        case .finished: "已结束"
+        case .cancelled: "已取消"
         }
     }
 
@@ -709,6 +709,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
 
 public struct CliTeamRunView: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
+    public var dispatchId: String?
     public var leadKey: CliSessionKey
     public var title: String
     public var status: CliTeamRunStatus
@@ -730,21 +731,23 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Decodable {
         return copy
     }
 
-    public init(id: String, leadKey: CliSessionKey, title: String = "协作", status: CliTeamRunStatus = .active, limit: Int = 5,
+    public init(id: String, dispatchId: String? = nil, leadKey: CliSessionKey, title: String = "协作", status: CliTeamRunStatus = .active, limit: Int = 5,
                 limitHit: String? = nil, heldCount: Int? = nil, summary: String? = nil, workers: [CliTeamWorkerView] = [],
                 createdAt: Int = 0, updatedAt: Int = 0, finishedAt: Int? = nil) {
+        self.dispatchId = dispatchId
         self.id = id; self.leadKey = leadKey; self.title = title; self.status = status; self.limit = limit
         self.limitHit = limitHit; self.heldCount = heldCount; self.summary = summary; self.workers = workers
         self.createdAt = createdAt; self.updatedAt = updatedAt; self.finishedAt = finishedAt
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, leadKey, title, status, limit, limitHit, heldCount, summary, workers, createdAt, updatedAt, finishedAt
+        case id, dispatchId, leadKey, title, status, limit, limitHit, heldCount, summary, workers, createdAt, updatedAt, finishedAt
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = String((try c.decode(String.self, forKey: .id)).prefix(128))
+        dispatchId = try? c.boardLink(.dispatchId)
         leadKey = try c.decode(String.self, forKey: .leadKey)
         let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines)
         title = rawTitle?.isEmpty == false ? String(rawTitle!.prefix(200)) : "协作"

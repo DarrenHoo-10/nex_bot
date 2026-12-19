@@ -25,6 +25,7 @@ final class CliBoardRowsTests: XCTestCase {
         XCTAssertEqual(rows.decisionDispatches["q"]?.id, "d")
         XCTAssertEqual(rows.linkedRuns["d"]?.map(\.id), ["r"])
         XCTAssertEqual(rows.runs.map(\.id), ["legacy", "other"])
+        XCTAssertEqual(board.openCount, 3)
         XCTAssertTrue(rows.dispatches.isEmpty)
         let ended = CliBoardRows(board, tab: .ended, snoozed: [:], now: 0)
         XCTAssertEqual(ended.runs.map(\.id), ["past"])
@@ -59,5 +60,35 @@ final class CliBoardRowsTests: XCTestCase {
         ])
         XCTAssertEqual(run.focusTask?.id, "c")
         XCTAssertEqual(run.succeededCount, 1)
+    }
+
+    func testSettledRunIsNotNecessarilySuccessful() {
+        var run = CliBoardRun(id: "r", leadKey: key, status: .finished)
+        XCTAssertEqual(run.activityLabel, "已结束")
+        XCTAssertNil(run.resultLine)
+        run.tasks = [CliBoardTask(id: "a", title: "读取", status: .succeeded)]
+        XCTAssertEqual(run.activityLabel, "已完成")
+        run.tasks.append(CliBoardTask(id: "b", title: "校验", status: .failed, sessionKey: nil))
+        XCTAssertEqual(run.activityLabel, "已结束")
+        XCTAssertEqual(run.resultLine, "1 成功 · 1 失败")
+        XCTAssertTrue(run.hasObstacles)
+        run.status = .cancelled
+        XCTAssertEqual(run.activityLabel, "已取消")
+        run.status = .paused
+        run.tasks.append(CliBoardTask(id: "c", title: "导出", status: .ready))
+        XCTAssertEqual(run.resultLine, "1/3 成功 · 1 失败 · 1 等待中")
+    }
+
+    func testBadgeRequiresBothDispatchAndLeadIdentity() throws {
+        let data = Data(#"{"id":"r","dispatchId":"d","leadKey":"d:codex:a","status":"active"}"#.utf8)
+        let owned = try JSONDecoder().decode(CliTeamRunView.self, from: data)
+        let attention = CliAttentionSnapshot(sessions: [
+            CliAttentionView(key: key, phase: .dispatched, rank: 31, counted: false, since: 1,
+                             dispatch: CliAttentionDispatch(id: "d", botId: "b", title: "整理", status: .running))
+        ], needsYou: 0, unread: 0)
+        XCTAssertEqual(CliBoard.openBadgeCount(attention: attention, teams: [owned]), 1)
+        let other = CliTeamRunView(id: "r2", dispatchId: "d", leadKey: "d:codex:b")
+        let reuse = CliTeamRunView(id: "r3", dispatchId: "previous", leadKey: key)
+        XCTAssertEqual(CliBoard.openBadgeCount(attention: attention, teams: [owned, other, reuse]), 3)
     }
 }

@@ -705,7 +705,7 @@ describe("session list", () => {
       expect(container.querySelector(".task-board")?.hasAttribute("hidden")).toBe(true);
       await resize(false);
       expect(fixture.fetchBoard).toHaveBeenCalledTimes(1);
-      await click(button("返回任务"));
+      await click(button("返回动态"));
       expect(container.querySelector(".tb-scroll")).toBe(scroll);
       expect(button("已结束")?.getAttribute("aria-selected")).toBe("true");
       expect(container.querySelector(".tb-run-card")?.getAttribute("data-expanded")).toBe("1");

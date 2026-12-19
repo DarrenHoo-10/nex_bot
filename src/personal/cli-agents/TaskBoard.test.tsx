@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import type { CliBoard, CliBoardWaitingItem } from "../../../shared/cli-board";
 import { acceptDispatch, answerRequest, cancelDispatch, CliApiError, fetchBoard } from "./api";
-import { BOARD_SNOOZE_MS, BOARD_WAITING_SNOOZE_KEY } from "./board";
+import { BOARD_SNOOZE_MS, BOARD_WAITING_SNOOZE_KEY, runActivity } from "./board";
 import { session } from "./fixtures";
 import type { CliStream, StreamEvent } from "./stream";
 import { TaskBoard, type TaskBoardProps } from "./TaskBoard";
@@ -277,15 +277,13 @@ describe("TaskBoard", () => {
     const waiting = container.querySelector<HTMLElement>(".tb-waiting-text")!;
     expect(waiting.textContent).toBe(safe);
     expect(waiting.title).toBe(safe);
-    if (phone) await act(async () => container.querySelector<HTMLButtonElement>(".tb-run-card .tb-row-main")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".tb-run-card .tb-row-main")!.click());
     const note = container.querySelector<HTMLElement>('.tb-task-row[data-status="failed"] .tb-task-error')!;
     expect(note.textContent).toBe(safe);
     expect(note.title).toBe(safe);
-    if (phone) {
-      await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-item .tb-row-main")!.click());
-      await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-tools [data-tone=muted]")!.click());
-      expect(container.querySelector(".tb-later")?.textContent).toContain(safe);
-    }
+    if (phone) await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-item .tb-row-main")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-tools [data-tone=muted]")!.click());
+    expect(container.querySelector(".tb-later")?.textContent).toContain(safe);
     expect(container.innerHTML).not.toContain("private upstream detail");
   });
 
@@ -353,8 +351,9 @@ describe("TaskBoard", () => {
     }];
     vi.mocked(fetchBoard).mockResolvedValue(board);
     await renderBoard();
+    const expectedResult = runActivity(board.runs[0]!).resultLine!;
     const row = () => container.querySelector(".tb-waiting-item");
-    expect(row()?.textContent).toContain("已完成 1/7");
+    expect(row()?.textContent).toContain(expectedResult);
     expect(container.querySelector(".tb-run-card")).toBeNull();
     await act(async () => row()!.querySelector<HTMLButtonElement>(".tb-row-main")!.click());
     expect(row()!.querySelectorAll(".tb-task-row")).toHaveLength(7);
@@ -362,18 +361,55 @@ describe("TaskBoard", () => {
     expect(row()).toBeNull();
     expect(container.querySelector('[data-status="needs_user"]')).toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>(".tb-later button")!.click());
-    expect(row()?.textContent).toContain("已完成 1/7");
+    expect(row()?.textContent).toContain(expectedResult);
+    expect(container.querySelector(".tb-later")).toBeNull();
+  });
+
+  it("deduplicates decision, dispatch and explicitly linked run on desktop without swallowing actions or snooze", async () => {
+    const board = sampleBoard();
+    board.dispatches[0]!.doneWhen = [];
+    board.runs[0]!.dispatchId = "d-need";
+    board.runs[0]!.leadKey = DISP_KEY;
+    board.waiting = [{
+      id: "decide:d-need", dispatchId: "d-need", sessionKey: DISP_KEY, sessionTitle: "鉴权",
+      kind: "decide", text: "需要修改回调吗？", since: NOW,
+    }];
+    vi.mocked(fetchBoard).mockResolvedValue(board);
+    await renderBoard();
+    const expectedResult = runActivity(board.runs[0]!).resultLine!;
+    const row = () => container.querySelector(".tb-waiting-item");
+    expect(container.querySelectorAll('[data-status="needs_user"].tb-dispatch-item')).toHaveLength(1);
+    expect(container.querySelector('section[aria-label="派活"] small')?.textContent).toBe("1");
+    expect(container.querySelector(".tb-run-card")).toBeNull();
+    expect(row()?.textContent).toContain(expectedResult);
+    expect(row()?.textContent).toContain("算完成");
+    expect(row()?.textContent).toContain("取消这一单");
+    expect(row()?.textContent).toContain("稍后");
+    // Expand button stays available for linked runs even when doneWhen is empty.
+    const expandBtn = row()!.querySelector<HTMLButtonElement>(".tb-expand-btn")!;
+    expect(expandBtn).not.toBeNull();
+    expect(row()!.querySelector(".tb-linked-run")).toBeNull();
+    await act(async () => expandBtn.click());
+    expect(row()!.querySelectorAll(".tb-linked-run .tb-task-row")).toHaveLength(7);
+    await act(async () => row()!.querySelector<HTMLButtonElement>('[data-tone="muted"]')!.click());
+    expect(row()).toBeNull();
+    expect(container.querySelector(".tb-later")?.textContent).toContain("稍后处理 · 1");
+    await act(async () => container.querySelector<HTMLButtonElement>(".tb-later button")!.click());
+    expect(row()?.textContent).toContain(expectedResult);
     expect(container.querySelector(".tb-later")).toBeNull();
   });
 
   it("keeps phone collaboration progress visible when collapsed and opens worker sessions from the steps", async () => {
     phoneViewport();
-    vi.mocked(fetchBoard).mockResolvedValue(sampleBoard());
+    const board = sampleBoard();
+    vi.mocked(fetchBoard).mockResolvedValue(board);
     const { props } = await renderBoard();
     const card = container.querySelector(".tb-run-card")!;
     const toggle = card.querySelector<HTMLButtonElement>(".tb-row-main")!;
-    expect(toggle.textContent).toContain("已完成 1/7");
-    expect(toggle.textContent).toContain("跑端到端验证");
+    expect(toggle.textContent).toContain(runActivity(board.runs[0]!).resultLine!);
+    expect(toggle.textContent).toContain("联调组件样式");
+    expect(toggle.textContent).not.toContain("跑端到端验证");
+    expect(card.querySelector(".tb-progress-track")).not.toBeNull();
     expect(card.querySelector(".tb-task-list")).toBeNull();
     await act(async () => toggle.click());
     expect(card.querySelectorAll(".tb-task-row")).toHaveLength(7);
@@ -383,17 +419,20 @@ describe("TaskBoard", () => {
     expect(props.onSelect).toHaveBeenCalledWith(WORKER_KEY);
     await act(async () => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新任务"]')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新动态"]')!.click());
     expect(fetchBoard).toHaveBeenCalledTimes(2);
   });
 
   it("renders active and ended sections, statuses, dependencies, notes, criteria and summaries", async () => {
-    vi.mocked(fetchBoard).mockResolvedValueOnce(sampleBoard());
+    const board = sampleBoard();
+    vi.mocked(fetchBoard).mockResolvedValueOnce(board);
     await renderBoard();
 
-    expect(container.querySelector(".tb-title h2")?.textContent).toBe("任务");
+    expect(container.querySelector(".task-board")?.getAttribute("aria-label")).toBe("动态");
+    expect(container.querySelector(".tb-title h2")?.textContent).toBe("动态");
     expect(container.querySelector(".tb-title small")).toBeNull();
     expect(container.querySelector('[data-testid="supervision-slot"]')?.textContent).toBe("自动处理");
+    expect([...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((b) => b.textContent?.trim())).toEqual(["当前", "已结束"]);
 
     // Active dispatches
     const dispatchItems = container.querySelectorAll(".tb-dispatch-item");
@@ -420,11 +459,16 @@ describe("TaskBoard", () => {
     expect(criteria).toEqual(["补齐回归测试", "确认无破坏性变更"]);
     expect(container.querySelector('.tb-criteria .tb-check[data-checked="1"]')).toBeNull();
 
-    // Active collaboration run card
+    // Active collaboration run card starts collapsed on desktop too
     const runCards = container.querySelectorAll(".tb-run-card");
     expect(runCards).toHaveLength(1);
     expect(runCards[0]!.querySelector(".tb-run-title")?.textContent).toBe("任务总览联调");
-    expect(runCards[0]!.querySelector(".tb-run-status")?.textContent).toBe("进行中");
+    expect(runCards[0]!.querySelector(".tb-run-status")?.textContent).toBe(runActivity(board.runs[0]!).label);
+    expect(runCards[0]!.querySelector(".tb-run-result")?.textContent).toBe(runActivity(board.runs[0]!).resultLine);
+    expect(runCards[0]!.querySelector(".tb-progress-track")).not.toBeNull();
+    expect(runCards[0]!.querySelector(".tb-task-list")).toBeNull();
+
+    await act(async () => runCards[0]!.querySelector<HTMLButtonElement>(".tb-row-main")!.click());
     expect(runCards[0]!.querySelector(".tb-run-lead")?.textContent).toBe("主控会话");
     expect(runCards[0]!.querySelector(".tb-run-origin")?.textContent).toBe("来自 小助手 派活「修复登录鉴权」");
 
@@ -446,7 +490,7 @@ describe("TaskBoard", () => {
     expect(taskRows[5]!.querySelector(".tb-task-error")?.textContent).toBe("前置任务「跑端到端验证」失败");
     expect(runCards[0]!.querySelector(".tb-run-summary")).toBeNull();
 
-    // Switch to "已结束" tab
+    // Switch to "已结束" tab via keyboard or click
     const endedTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "已结束")!;
     await act(async () => endedTab.click());
     expect(endedTab.getAttribute("aria-selected")).toBe("true");
@@ -460,9 +504,59 @@ describe("TaskBoard", () => {
 
     const endedCards = container.querySelectorAll(".tb-run-card");
     expect(endedCards).toHaveLength(1);
-    expect(endedCards[0]!.querySelector(".tb-run-status")?.textContent).toBe("已结束");
-    expect(endedCards[0]!.querySelector(".tb-run-origin")?.textContent).toBe("来自 小助手 派活「整理发布记录」");
+    expect(endedCards[0]!.querySelector(".tb-run-status")?.textContent).toBe(runActivity(board.runs[1]!).label);
+    expect(endedCards[0]!.querySelector(".tb-run-result")?.textContent).toBe(runActivity(board.runs[1]!).resultLine);
+    expect(endedCards[0]!.querySelector(".tb-progress-track")).toBeNull();
     expect(endedCards[0]!.querySelector(".tb-run-summary")?.textContent).toBe("已完成前后端联调并通过静态检查。");
+    expect(endedCards[0]!.querySelector(".tb-task-list")).toBeNull();
+    await act(async () => endedCards[0]!.querySelector<HTMLButtonElement>(".tb-row-main")!.click());
+    expect(endedCards[0]!.querySelector(".tb-run-origin")?.textContent).toBe("来自 小助手 派活「整理发布记录」");
+    expect(endedCards[0]!.querySelectorAll(".tb-run-summary")).toHaveLength(1);
+    expect(endedCards[0]!.querySelectorAll(".tb-task-row")).toHaveLength(1);
+  });
+
+  it("highlights ended results without progress bars, red failure titles or duplicate raw titles", async () => {
+    const rawPrompt = "我需要你认真检查下现在 web 页面和 iOS App 的交互问题并逐项修复，然后同步核对静态检查";
+    const board: CliBoard = {
+      at: NOW,
+      dispatches: [],
+      runs: [{
+        id: "run-mixed-ended",
+        leadKey: LEAD_KEY,
+        title: rawPrompt,
+        status: "finished",
+        summary: "已完成三项修复，其中移动端目录层级任务因冲突失败。",
+        createdAt: NOW - 3 * 3_600_000,
+        updatedAt: NOW - 2 * 3_600_000,
+        finishedAt: NOW - 2 * 3_600_000,
+        tasks: [
+          { id: "m1", title: "子任务一", status: "succeeded", sessionKey: WORKER_KEY, after: [], rounds: 1, updatedAt: NOW - 2 * 3_600_000 },
+          { id: "m2", title: "子任务二", status: "succeeded", sessionKey: WORKER_KEY, after: [], rounds: 1, updatedAt: NOW - 2 * 3_600_000 },
+          { id: "m3", title: "子任务三", status: "succeeded", sessionKey: WORKER_KEY, after: [], rounds: 1, updatedAt: NOW - 2 * 3_600_000 },
+          { id: "m4", title: "重构 Web 移动端 Agent 任务树的设备、目录和会话层级", status: "failed", sessionKey: null, after: [], note: "目录层级冲突", rounds: 1, updatedAt: NOW - 2 * 3_600_000 },
+        ],
+      }],
+    };
+    vi.mocked(fetchBoard).mockResolvedValueOnce(board);
+    await renderBoard({ titleOf: () => rawPrompt });
+
+    const tablist = container.querySelector<HTMLElement>('[role="tablist"]')!;
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    const card = container.querySelector(".tb-run-card")!;
+    expect(card.querySelector(".tb-run-status")?.textContent).toBe("已结束");
+    expect(card.querySelector(".tb-run-status")?.getAttribute("data-obstacles")).toBe("1");
+    expect(card.querySelector(".tb-run-result")?.textContent).toBe("3 成功 · 1 失败");
+    expect(card.querySelector(".tb-progress-track")).toBeNull();
+    expect(card.textContent).not.toContain("重构 Web 移动端 Agent 任务树的设备、目录和会话层级");
+    expect(card.textContent?.split(rawPrompt).length).toBe(2);
+
+    await act(async () => card.querySelector<HTMLButtonElement>(".tb-row-main")!.click());
+    expect(card.querySelector(".tb-run-lead")?.textContent).toBe("打开主控会话");
+    expect(card.textContent?.split(rawPrompt).length).toBe(2);
+    expect(card.querySelector(".tb-task-row[data-status=failed] .tb-task-error")?.textContent).toBe("目录层级冲突");
+    expect(card.querySelector(".tb-task-row[data-status=failed]")?.textContent).toContain("未关联会话");
   });
 
   it("renders empty states for active and ended tabs", async () => {
@@ -470,11 +564,11 @@ describe("TaskBoard", () => {
     await renderBoard();
 
     expect(container.querySelector(".tb-title small")).toBeNull();
-    expect(container.querySelector(".tb-state")?.textContent).toBe("没有进行中的任务");
+    expect(container.querySelector(".tb-state")?.textContent).toBe("当前没有动态");
 
     const endedTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "已结束")!;
     await act(async () => endedTab.click());
-    expect(container.querySelector(".tb-state")?.textContent).toBe("24 小时内没有结束的任务");
+    expect(container.querySelector(".tb-state")?.textContent).toBe("近 24 小时没有结束的任务");
   });
 
   it("invokes click callbacks and keeps tasks without sessionKey non-clickable", async () => {
@@ -502,6 +596,9 @@ describe("TaskBoard", () => {
     await act(async () => pinBtn.click());
     expect(onPin).toHaveBeenLastCalledWith(DISP_KEY);
     expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // Expand run card on desktop to access lead and worker rows
+    await act(async () => container.querySelector<HTMLButtonElement>(".tb-run-card .tb-row-main")!.click());
 
     // Run card lead click
     await act(async () => container.querySelector<HTMLButtonElement>(".tb-run-lead")!.click());

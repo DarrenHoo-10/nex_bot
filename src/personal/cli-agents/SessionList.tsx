@@ -2,7 +2,7 @@ import { usePhoneWidth } from "./use-phone-width";
 import { userErrorText } from "../../lib/http-errors";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
+import { Activity, AlignJustify, Archive, ArchiveRestore, CheckCheck, GitBranch, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt } from "lucide-react";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
@@ -61,7 +61,7 @@ export interface SessionListProps extends Pick<DispatchActions, "onCancelDispatc
   /** pending requests per session */
   pending?: ReadonlyMap<string, number>;
   timeline?: { open(): void; waiting: number; selected: boolean };
-  /** the 「任务」 overview: open dispatches plus live collaborations */
+  /** the 「动态」 overview: waiting items, open dispatches and live collaborations */
   tasks?: { open(): void; count: number; selected: boolean };
   /** logical-session rows from Core; absent in the isolated preview */
   workbench?: ReadonlyMap<CliSessionKey, WorkbenchMeta>;
@@ -352,9 +352,10 @@ const SessionRow = memo(function SessionRow({
         )}
       </button>}
       {hasChildren && <button type="button" className="na-child-count" disabled={filterActive}
+        title={`${childCount} 个子会话`}
         aria-label={(isOpen ? "收起" : "展开") + title + "的 " + childCount + " 个子会话" + (hasChildWaiting ? "，有待处理" : "")}
         aria-expanded={isOpen} onClick={() => handlers.onToggle(sessionKey)}>
-        <span>{childCount}{isOpen ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}</span>
+        <span><GitBranch className="na-child-branch" size={11} strokeWidth={2.2} aria-hidden="true"/>{childCount}{isOpen ? <ChevronDown size={12} aria-hidden="true"/> : <ChevronRight size={12} aria-hidden="true"/>}</span>
       </button>}
       <button type="button" className="icon-button na-more" title={`会话操作 · ${AGENT_LABEL[engine]}`} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={title + "的操作"} onClick={e => handlers.onMoreClick(sessionKey, e.currentTarget)}>{engineMark}</button>
     </div>
@@ -370,7 +371,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const review=useReview();
   const narrow = usePhoneWidth();
   const wbActions = review ? undefined : onWorkbenchAction;
-  const [closed,setClosed]=useState<Set<string>>(()=>new Set());
+  const [foldOverrides,setFoldOverrides]=useState(() => new Map<string, boolean>());
   /** projects whose earlier history is expanded; collapsed by default */
   const [earlier,setEarlier]=useState<Set<string>>(()=>new Set());
   /** lead sessions whose historical collaboration workers are expanded */
@@ -506,7 +507,10 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return Boolean(meta(s.key)?.archived);
   },[review,meta,deviceOf]);
   const ownRow=(key:CliSessionKey)=>{const own=meta(key);return own&&"id" in own&&own.id?own as WorkbenchMeta:undefined};
-  function toggle(id:string){setClosed(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
+  function toggle(id: string) {
+    const fold = !closed.has(id);
+    setFoldOverrides(previous => new Map(previous).set(id, fold));
+  }
   function toggleEarlier(id:string){setEarlier(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
   function toggleTeamHistory(leadKey:CliSessionKey){setTeamHistoryOpen(previous=>{const next=new Set(previous);if(next.has(leadKey))next.delete(leadKey);else next.add(leadKey);return next})}
   const query=searchText.trim();
@@ -556,7 +560,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const title=label(row)+"（fork）";
     const known=new Set(groups.flatMap(group=>group.agents.flatMap(agent=>agent.sessions.map(session=>session.key))));
     setForking({parent:row,title,known});
-    setClosed(current=>{const next=new Set(current);next.delete(row.key);return next});
+    setFoldOverrides(previous => new Map(previous).set(row.key, false));
     onSelect(row.key);
     try {
       const key=review ? await review.run("fork",row.key,{title}) : (await wbActions!.fork(row,title)).key;
@@ -995,6 +999,35 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     }
     return out;
   },[allListedSessions,allParents,pending,workerBinding,attention,teams,listedByKey]);
+  // Default to one line for a settled collaboration. Ordinary branches, live sessions,
+  // pending responses and the current selection must remain discoverable.
+  const closed = useMemo(() => {
+    const folded = new Set<string>();
+    if (teams && !filter && !archived) {
+      const keepOpen = new Set<CliSessionKey>();
+      for (const session of allListedSessions) {
+        const parent = allParents.get(session.key);
+        if (!parent) continue;
+        // A worker with a branch of its own is not a leaf.
+        const grandparent = allParents.get(parent);
+        if (grandparent) keepOpen.add(grandparent);
+        const binding = workerBinding(session.key);
+        if (!binding || isRunLive(binding.run.status) || workerLiveNow(session, binding)
+          || session.key === selectedKey || childWaitingKeys.has(parent)
+          || teams.activeRunByLead.has(parent) || forking?.parent.key === parent) {
+          keepOpen.add(parent);
+        } else {
+          folded.add(parent);
+        }
+      }
+      for (const key of keepOpen) folded.delete(key);
+    }
+    for (const [key, fold] of foldOverrides) {
+      if (fold) folded.add(key);
+      else folded.delete(key);
+    }
+    return folded;
+  }, [teams, filter, archived, allListedSessions, allParents, workerBinding, workerLiveNow, selectedKey, childWaitingKeys, forking, foldOverrides]);
   const filterPills=useMemo(()=>(searchOpen && !archived && attention ? ATTENTION_FILTERS
     .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
     .filter(item => item.count || item.id === activeFilter?.id) : []),[searchOpen,archived,attention,allListedSessions,activeFilter?.id]);
@@ -1343,13 +1376,13 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   };
   useEffect(()=>{if(active&&showDeviceBar)updateDeviceStripMask()},[active,showDeviceBar,groups.length]);
   const taskEntry = tasks && <button type="button" className="na-tasks-entry" aria-pressed={tasks.selected} onClick={tasks.open}>
-      <ListChecks size={narrow ? 17 : 14} aria-hidden/><span>任务</span>
+      <Activity size={narrow ? 16 : 14} aria-hidden="true"/><span>动态</span>
       {narrow && attention && attention.needsYou > 0
         ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou} 待处理</small>
         : attention && attention.needsYou > 0
-          ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou}</small>
-          : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{narrow ? `${tasks.count} 项进行中` : tasks.count}</small>}
-      <ChevronRight size={narrow ? 16 : 13} aria-hidden/>
+          ? <small className="na-tasks-count" data-waiting="1" aria-label={attention.needsYou+" 项待处理"}>{attention.needsYou}</small>
+          : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项当前动态"}>{narrow ? `${tasks.count} 项进行中` : tasks.count}</small>}
+      <ChevronRight size={narrow ? 15 : 13} aria-hidden="true"/>
     </button>;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
     {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}

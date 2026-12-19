@@ -163,6 +163,7 @@ function teamRunBaseline(run: CliTeamRunView): KnownTeamBaseline {
   }
   const runFp = JSON.stringify([
     run.status,
+    run.dispatchId ?? "",
     run.limitHit ?? "",
     run.heldCount ?? 0,
     run.title,

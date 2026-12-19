@@ -1,4 +1,4 @@
-// Task overview ("任务") strict parser and pure view helpers for `GET /api/cli-agents/board`.
+// Agent activity ("动态") strict parser and pure view helpers for `GET /api/cli-agents/board`.
 // Pure TypeScript with no React or DOM APIs so view logic stays unit-testable.
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -18,8 +18,9 @@ import {
   type CliBoardWaitingItem,
   type CliBoardWaitingKind,
 } from "../../../shared/cli-board";
+import type { AttentionSnapshot } from "./attention";
 import { parseDispatchChecks } from "../../../shared/cli-dispatch";
-import { CLI_TEAM_RUN_STATUSES, isRunLive, type CliTeamRunStatus } from "../../../shared/cli-team";
+import { CLI_TEAM_RUN_STATUSES, TEAM_RUN_STATUS_LABEL, isRunLive, type CliTeamRunStatus, type CliTeamRunView } from "../../../shared/cli-team";
 
 export const BOARD_WAITING_KINDS: readonly CliBoardWaitingKind[] = ["request", "decide", "error"];
 export const BOARD_WAITING_SNOOZE_KEY = "nexbot.cliBoardSnooze";
@@ -52,12 +53,7 @@ export const BOARD_DISPATCH_STATUS_LABEL: Record<CliBoardDispatchStatus, string>
   cancelled: "已取消",
 };
 
-export const BOARD_RUN_STATUS_LABEL: Record<CliTeamRunStatus, string> = {
-  active: "进行中",
-  paused: "已暂停",
-  finished: "已结束",
-  cancelled: "已取消",
-};
+export const BOARD_RUN_STATUS_LABEL = TEAM_RUN_STATUS_LABEL;
 
 export const BOARD_TASK_STATUS_LABEL: Record<CliBoardTaskStatus, string> = {
   waiting: "等待中",
@@ -299,9 +295,68 @@ export function isBoardRunOpen(status: CliTeamRunStatus): boolean {
   return isRunLive(status);
 }
 
+/** Closing a run settles the lead. Its tasks can still include failed starts with no session. */
+export function runActivity(run: Pick<CliBoardRun, "status" | "tasks">) {
+  const counts = { waiting: 0, ready: 0, running: 0, succeeded: 0, failed: 0, blocked: 0, cancelled: 0 };
+  for (const task of run.tasks) counts[task.status]++;
+  const total = run.tasks.length;
+  const live = isRunLive(run.status);
+  const allSucceeded = run.status === "finished" && total > 0 && counts.succeeded === total;
+  const parts: string[] = [];
+  if (live && total) parts.push(`${counts.succeeded}/${total} 成功`);
+  else if (counts.succeeded) parts.push(`${counts.succeeded} 成功`);
+  if (counts.failed) parts.push(`${counts.failed} 失败`);
+  if (counts.blocked) parts.push(`${counts.blocked} 阻塞`);
+  if (counts.cancelled) parts.push(`${counts.cancelled} 取消`);
+  const waiting = counts.waiting + counts.ready;
+  if (live) {
+    if (counts.running) parts.push(`${counts.running} 进行中`);
+    if (waiting) parts.push(`${waiting} 等待中`);
+  } else if (counts.running + waiting) {
+    parts.push(`${counts.running + waiting} 未完成`);
+  }
+  return {
+    label: allSucceeded ? "已完成" : BOARD_RUN_STATUS_LABEL[run.status],
+    allSucceeded,
+    succeeded: counts.succeeded,
+    resultLine: parts.length ? parts.join(" · ") : null,
+    hasObstacles: counts.failed + counts.blocked > 0,
+  };
+}
+
+/** Match the board's explicit ownership rule without fetching a board for the sidebar. */
+export function openActivityCount(
+  attention: Pick<AttentionSnapshot, "byKey"> | null | undefined,
+  runs: Iterable<Pick<CliTeamRunView, "status" | "leadKey" | "dispatchId">>,
+): number {
+  let count = 0;
+  for (const view of attention?.byKey.values() ?? []) if (view.dispatch) count++;
+  for (const run of runs) {
+    if (!isRunLive(run.status)) continue;
+    if (run.dispatchId && attention?.byKey.get(run.leadKey)?.dispatch?.id === run.dispatchId) continue;
+    count++;
+  }
+  return count;
+}
+
 export interface BoardSectionData {
   dispatches: CliBoardDispatch[];
   runs: CliBoardRun[];
+}
+
+/** Fold only explicit links in the same tab. A session can serve several unrelated dispatches. */
+export function groupBoardRuns(section: BoardSectionData) {
+  const owners = new Map(section.dispatches.map(d => [d.id, d.sessionKey]));
+  const linked = new Map<string, CliBoardRun[]>();
+  const runs = section.runs.filter(run => {
+    const id = run.dispatchId;
+    if (!id || owners.get(id) !== run.leadKey) return true;
+    const previous = linked.get(id);
+    if (previous) previous.push(run);
+    else linked.set(id, [run]);
+    return false;
+  });
+  return { runs, linked };
 }
 
 export interface SplitBoard {
@@ -310,7 +365,7 @@ export interface SplitBoard {
   activeCount: number;
 }
 
-/** Splits board entries into active ("进行中") and ended ("已结束"), preserving Core's sort order. */
+/** Splits board entries into active ("当前") and ended ("已结束"), preserving Core's sort order. */
 export function splitBoard(board: Pick<CliBoard, "dispatches" | "runs">): SplitBoard {
   const activeDispatches: CliBoardDispatch[] = [];
   const endedDispatches: CliBoardDispatch[] = [];
@@ -324,10 +379,11 @@ export function splitBoard(board: Pick<CliBoard, "dispatches" | "runs">): SplitB
     if (isBoardRunOpen(run.status)) activeRuns.push(run);
     else endedRuns.push(run);
   }
+  const active = { dispatches: activeDispatches, runs: activeRuns };
   return {
-    active: { dispatches: activeDispatches, runs: activeRuns },
+    active,
     ended: { dispatches: endedDispatches, runs: endedRuns },
-    activeCount: activeDispatches.length + activeRuns.length,
+    activeCount: activeDispatches.length + groupBoardRuns(active).runs.length,
   };
 }
 

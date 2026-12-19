@@ -649,6 +649,10 @@ describe("time view", () => {
     ];
     await mount([lead, worker, startingLead, oldLead, oldWorker], { teams: indexTeams(runs) });
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 1"]);
+    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务"]);
+    const historyToggle = container.querySelector('.na-flat .cli-row-main[title="历史主任务"]')?.closest(".cli-row")?.querySelector("button.na-child-count");
+    expect(historyToggle?.getAttribute("aria-expanded")).toBe("false");
+    await click(historyToggle!);
     expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务", "历史工人"]);
     // A historical run's stale waiting status does not leak live waiting UI onto an idle worker row.
     const oldWorkerRow = container.querySelector<HTMLElement>('.na-flat .cli-row-main[title="历史工人"]')?.closest<HTMLElement>(".cli-row");

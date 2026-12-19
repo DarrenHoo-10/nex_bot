@@ -1,7 +1,7 @@
 import SwiftUI
 import NexClientKit
 
-/// Agent area phase 3: Task overview ("任务") showing Bot dispatches and multi-agent collaboration runs,
+/// Agent area phase 3: Activity overview ("动态") showing Bot dispatches and multi-agent collaboration runs,
 /// shared between macOS and iOS.
 struct AgentTaskBoardView: View {
     let model: CliAgentsModel
@@ -26,6 +26,7 @@ struct AgentTaskBoardView: View {
     @State private var supervisionOpen = false
     @State private var expandedDispatches: Set<String> = []
     @State private var expandedWaiting: Set<String> = []
+    @State private var expandedRuns: Set<String> = []
     @State private var snoozedWaiting: [String: CliBoardWaitingSnooze.Entry] = [:]
     @State private var busyWaiting: [String: String] = [:]
     @State private var waitingErrors: [String: String] = [:]
@@ -91,14 +92,17 @@ struct AgentTaskBoardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.nexAgentCanvas)
         #if os(iOS)
-        .navigationTitle("任务")
+        .navigationTitle("动态")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if isPhoneLayout {
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 7) {
-                        FeltTaskMark(size: 26)
-                        Text("任务").font(.headline).foregroundStyle(Theme.ink)
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                            .accessibilityHidden(true)
+                        Text("动态").font(.headline).foregroundStyle(Theme.ink)
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
@@ -116,7 +120,7 @@ struct AgentTaskBoardView: View {
                     } label: {
                         Image(systemName: "ellipsis").chatHitTarget()
                     }
-                    .accessibilityLabel("任务设置与自动处理")
+                    .accessibilityLabel("动态设置与自动处理")
                 } else {
                     Button("自动处理") { supervisionOpen = true }
                     Button(model.automationPaused ? "恢复" : "全部暂停") { toggleAutomationPause() }
@@ -164,6 +168,7 @@ struct AgentTaskBoardView: View {
             snoozedWaiting = CliBoardWaitingSnooze.load(scope: nextScope, now: currentLocalMs())
             expandedWaiting.removeAll()
             expandedDispatches.removeAll()
+            expandedRuns.removeAll()
             waitingErrors.removeAll()
             confirmingCancelDispatch = nil
             dispatchError = nil
@@ -174,7 +179,7 @@ struct AgentTaskBoardView: View {
     // MARK: - Header
 
     private var segmentedPicker: some View {
-        Picker("任务状态", selection: $tab) {
+        Picker("动态状态", selection: $tab) {
             ForEach(CliBoardTab.allCases, id: \.self) { item in
                 Text(item.label).tag(item)
             }
@@ -242,9 +247,15 @@ struct AgentTaskBoardView: View {
 
     #if os(macOS)
     private var titleCluster: some View {
-        Text("任务")
-            .font(Theme.font(15, weight: .semibold))
-            .foregroundStyle(Theme.nexAgentInk)
+        HStack(spacing: 6) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentAccent)
+                .accessibilityHidden(true)
+            Text("动态")
+                .font(Theme.font(15, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+        }
     }
 
     private var supervisionButton: some View {
@@ -319,16 +330,13 @@ struct AgentTaskBoardView: View {
     @ViewBuilder
     private var content: some View {
         if let board = model.board {
-            let section = board.section(for: tab)
-            let visibleWaiting = tab == .open
-                ? CliBoardWaitingSnooze.visible(board.waiting, snoozed: snoozedWaiting, now: currentLocalMs())
-                : []
-            if section.isEmpty && visibleWaiting.isEmpty {
+            let rows = CliBoardRows(board, tab: tab, snoozed: snoozedWaiting, now: currentLocalMs())
+            if rows.dispatches.isEmpty && rows.runs.isEmpty && rows.waiting.isEmpty && rows.later.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "checklist")
+                    Image(systemName: tab == .open ? "waveform.path.ecg" : "clock")
                         .font(.system(size: 24))
                         .foregroundStyle(Theme.nexAgentMuted.opacity(0.7))
-                    Text(tab == .open ? "没有进行中的任务" : "24 小时内没有结束的任务")
+                    Text(tab == .open ? "当前没有动态" : "近 24 小时没有结束的任务")
                         .font(Theme.font(13.5))
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
@@ -338,14 +346,17 @@ struct AgentTaskBoardView: View {
                 let dispatchByRunId = board.dispatchByTeamRunId()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        if !visibleWaiting.isEmpty {
-                            waitingSection(visibleWaiting)
+                        if !rows.waiting.isEmpty {
+                            waitingSection(rows)
                         }
-                        if !section.dispatches.isEmpty {
-                            dispatchesSection(section.dispatches)
+                        if !rows.dispatches.isEmpty {
+                            dispatchesSection(rows)
                         }
-                        if !section.runs.isEmpty {
-                            runsSection(section.runs, dispatchByRunId: dispatchByRunId)
+                        if !rows.runs.isEmpty {
+                            runsSection(rows.runs, dispatchByRunId: dispatchByRunId)
+                        }
+                        if !rows.later.isEmpty {
+                            deferredSection(rows.later)
                         }
                     }
                     .frame(maxWidth: 860, alignment: .leading)
@@ -373,12 +384,32 @@ struct AgentTaskBoardView: View {
         case muted
     }
 
-    private func waitingSection(_ items: [CliBoardWaitingItem]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func deferredSection(_ items: [CliBoardWaitingItem]) -> some View {
+        DisclosureGroup("稍后处理 · \(items.count)") {
+            ForEach(items) { item in
+                HStack {
+                    Text(item.text).lineLimit(2)
+                    Spacer()
+                    Button("放回") { restoreWaiting(item) }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .font(Theme.font(12.5))
+        .foregroundStyle(Theme.nexAgentMuted)
+    }
+
+    private func waitingSection(_ rows: CliBoardRows) -> some View {
+        let items = rows.waiting
+        return VStack(alignment: .leading, spacing: 8) {
             sectionHeader("等你处理", count: items.count)
             VStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    waitingRow(item)
+                    if let dispatch = rows.decisionDispatches[item.id] {
+                        dispatchRow(dispatch, runs: rows.linkedRuns[dispatch.id] ?? [], decision: item)
+                    } else {
+                        waitingRow(item)
+                    }
                     if index < items.count - 1 {
                         Divider().overlay(Theme.nexAgentBorder)
                     }
@@ -619,12 +650,13 @@ struct AgentTaskBoardView: View {
         }
     }
 
-    private func dispatchesSection(_ dispatches: [CliBoardDispatch]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func dispatchesSection(_ rows: CliBoardRows) -> some View {
+        let dispatches = rows.dispatches
+        return VStack(alignment: .leading, spacing: 8) {
             sectionHeader("派活", count: dispatches.count)
             VStack(spacing: 0) {
                 ForEach(Array(dispatches.enumerated()), id: \.element.id) { index, dispatch in
-                    dispatchRow(dispatch)
+                    dispatchRow(dispatch, runs: rows.linkedRuns[dispatch.id] ?? [])
                     if index < dispatches.count - 1 {
                         Divider().overlay(Theme.nexAgentBorder)
                     }
@@ -635,7 +667,9 @@ struct AgentTaskBoardView: View {
         }
     }
 
-    private func dispatchRow(_ dispatch: CliBoardDispatch) -> some View {
+    private func dispatchRow(
+        _ dispatch: CliBoardDispatch, runs: [CliBoardRun], decision: CliBoardWaitingItem? = nil
+    ) -> some View {
         let expanded = expandedDispatches.contains(dispatch.id)
         let titleText = dispatch.title.isEmpty ? (sessionTitle(for: dispatch.sessionKey) ?? "派活") : dispatch.title
         let subtitle = dispatchSubtitle(dispatch)
@@ -652,7 +686,7 @@ struct AgentTaskBoardView: View {
                             Text(titleText)
                                 .font(Theme.font(13.5, weight: .semibold))
                                 .foregroundStyle(Theme.nexAgentInk)
-                                .lineLimit(1)
+                                .lineLimit(expanded ? nil : 2)
                             if !subtitle.isEmpty {
                                 Text(subtitle)
                                     .font(Theme.font(12))
@@ -665,11 +699,11 @@ struct AgentTaskBoardView: View {
                                     .foregroundStyle(Theme.nexAgentMuted)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            if dispatch.status == .needsUser, let question = dispatch.question, !question.isEmpty {
+                            if dispatch.status == .needsUser, let question = dispatch.question ?? decision?.text, !question.isEmpty, question != titleText {
                                 Text(question)
                                     .font(Theme.font(12.5))
                                     .foregroundStyle(Theme.nexAgentInk)
-                                    .lineLimit(2)
+                                    .lineLimit(expanded ? nil : 2)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .padding(.top, 2)
                             }
@@ -685,7 +719,7 @@ struct AgentTaskBoardView: View {
                 .focused($focusedRow, equals: .dispatch(dispatch.id, dispatch.sessionKey))
                 #endif
 
-                if !dispatch.doneWhen.isEmpty {
+                if !dispatch.doneWhen.isEmpty || !runs.isEmpty || decision != nil {
                     Button {
                         withAnimation(.easeOut(duration: 0.16)) {
                             if expanded { expandedDispatches.remove(dispatch.id) }
@@ -693,7 +727,7 @@ struct AgentTaskBoardView: View {
                         }
                     } label: {
                         HStack(spacing: 3) {
-                            Text("完成标准")
+                            Text(runs.isEmpty && decision == nil ? "完成标准" : "详情")
                                 .font(Theme.font(11.5, weight: .medium))
                             Image(systemName: expanded ? "chevron.down" : "chevron.right")
                                 .font(.system(size: 9.5, weight: .semibold))
@@ -715,6 +749,10 @@ struct AgentTaskBoardView: View {
 
             if dispatch.status == .needsUser {
                 HStack(spacing: 6) {
+                    if let decision {
+                        dispatchButton("去回复", color: Theme.nexAgentInk) { onOpenSession(decision.sessionKey) }
+                        dispatchButton("稍后", color: Theme.nexAgentMuted) { snoozeWaiting(decision) }
+                    }
                     dispatchButton("算完成", color: Theme.nexAgentAccent) {
                         acceptDispatch(dispatch)
                     }
@@ -722,6 +760,28 @@ struct AgentTaskBoardView: View {
                 }
                 .padding(.leading, 18)
                 .disabled(acceptingDispatches.contains(dispatch.id))
+            }
+
+            if expanded {
+                ForEach(runs) { run in
+                    VStack(alignment: .leading, spacing: 6) {
+                        let title = run.title == dispatch.title ? "协作" : run.title
+                        Text([title, run.activityLabel, run.resultLine].compactMap { $0 }.joined(separator: " · "))
+                            .font(Theme.font(12, weight: .medium))
+                            .foregroundStyle(run.hasObstacles ? Theme.nexAgentWarn : Theme.nexAgentInk)
+                        if let held = run.heldCount, held > 0 {
+                            Text("\(held) 条协作消息待投递").font(.caption).foregroundStyle(Theme.approval)
+                        }
+                        runDetails(run)
+                    }
+                    .padding(.leading, 18)
+                }
+            } else if let run = runs.first(where: \.hasObstacles) ?? runs.first {
+                let result = [run.activityLabel, run.resultLine].compactMap { $0 }.joined(separator: " · ")
+                Text(runs.count == 1 ? "协作 · \(result)" : "协作 \(runs.count) · \(result)")
+                    .font(Theme.font(12))
+                    .foregroundStyle(run.hasObstacles ? Theme.nexAgentWarn : Theme.nexAgentMuted)
+                    .padding(.leading, 18)
             }
 
             if expanded, !dispatch.doneWhen.isEmpty {
@@ -768,7 +828,7 @@ struct AgentTaskBoardView: View {
     private func dispatchSubtitle(_ dispatch: CliBoardDispatch) -> String {
         var parts: [String] = []
         if !dispatch.botName.isEmpty { parts.append(dispatch.botName) }
-        if let title = sessionTitle(for: dispatch.sessionKey), !title.isEmpty { parts.append(title) }
+        if let title = sessionTitle(for: dispatch.sessionKey), !title.isEmpty, title != dispatch.title { parts.append(title) }
         if dispatch.reworkCount > 0 { parts.append("返工 \(dispatch.reworkCount)/2") }
         let relative = CliBoard.relativeTime(dispatch.updatedAt, now: nowMs)
         if !relative.isEmpty { parts.append(relative) }
@@ -798,27 +858,99 @@ struct AgentTaskBoardView: View {
         }
     }
 
+    @ViewBuilder private func runDetails(_ run: CliBoardRun) -> some View {
+        if !run.tasks.isEmpty {
+            Divider().overlay(Theme.nexAgentBorder)
+            VStack(spacing: 0) {
+                ForEach(Array(run.tasks.enumerated()), id: \.element.id) { index, task in
+                    taskRow(task, in: run)
+                    if index < run.tasks.count - 1 {
+                        Divider().overlay(Theme.nexAgentBorder.opacity(0.6)).padding(.leading, 36)
+                    }
+                }
+            }
+        }
+
+        if !run.isLive, let summary = run.summary, !summary.isEmpty, summary != run.title {
+            Divider().overlay(Theme.nexAgentBorder)
+            Text(summary)
+                .font(Theme.font(12))
+                .foregroundStyle(Theme.nexAgentInk)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+        }
+    }
+
     private func runCard(_ run: CliBoardRun, drivingDispatch: CliBoardDispatch?) -> some View {
-        let leadName = sessionTitle(for: run.leadKey) ?? "主会话"
+        let expanded = expandedRuns.contains(run.id)
+        let rawLeadName = sessionTitle(for: run.leadKey)
+        let sameLeadTitle = rawLeadName?.trimmingCharacters(in: .whitespacesAndNewlines) == run.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let leadName = (rawLeadName == nil || sameLeadTitle) ? "主会话" : rawLeadName!
         let relative = CliBoard.relativeTime(run.finishedAt ?? run.updatedAt, now: nowMs)
+        let resultText = run.resultLine ?? ""
+        let showLiveBar = run.isLive && !run.tasks.isEmpty
+        let briefSummary = expanded ? nil : run.activityBrief
+
         return VStack(alignment: .leading, spacing: 0) {
-            Button { onOpenSession(run.leadKey) } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    if expanded { expandedRuns.remove(run.id) }
+                    else { expandedRuns.insert(run.id) }
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .top, spacing: 8) {
                         Text(run.title)
                             .font(Theme.font(13.5, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentInk)
-                            .lineLimit(1)
+                            .lineLimit(expanded ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
                         Spacer(minLength: 6)
-                        teamStatusPill(run.status.label, tone: runStatusTone(run.status))
+                        HStack(spacing: 6) {
+                            teamStatusPill(run.activityLabel, tone: runActivityTone(run))
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 14)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.top, 1)
                     }
+
+                    if !resultText.isEmpty {
+                        Text(resultText)
+                            .font(Theme.font(12).monospacedDigit())
+                            .foregroundStyle(run.hasObstacles ? Theme.nexAgentWarn : Theme.nexAgentMuted)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if showLiveBar {
+                        let complete = run.succeededCount
+                        let total = run.tasks.count
+                        ProgressView(value: Double(complete), total: Double(total))
+                            .tint(run.hasObstacles ? Theme.nexAgentWarn : (complete == total ? Theme.success : Theme.nexAgentAccent))
+                            .accessibilityHidden(true)
+                    }
+
+                    if let briefSummary {
+                        Text(briefSummary)
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     HStack(spacing: 4) {
                         LucideIcon(glyph: .network, size: 11)
-                        Text(leadName)
+                        Text(leadName == run.title ? "主会话" : leadName)
                             .lineLimit(1)
                         if let held = run.heldCount, held > 0 {
                             Text("·")
-                            Text("\(held) 项等待启动")
+                            Text("\(held) 条协作消息待投递")
                                 .foregroundStyle(Theme.approval)
                         }
                         Spacer(minLength: 4)
@@ -831,7 +963,11 @@ struct AgentTaskBoardView: View {
                     .foregroundStyle(Theme.nexAgentMuted)
 
                     if let driving = drivingDispatch {
-                        Text("来自 \(driving.botName) 派活「\(driving.title)」")
+                        let sameTitle = driving.title.trimmingCharacters(in: .whitespacesAndNewlines) == run.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let origin = (driving.title.isEmpty || sameTitle)
+                            ? "来自 \(driving.botName) 派活"
+                            : "来自 \(driving.botName) 派活「\(driving.title)」"
+                        Text(origin)
                             .font(Theme.font(11.5))
                             .foregroundStyle(Theme.nexAgentAccent)
                             .lineLimit(1)
@@ -843,6 +979,8 @@ struct AgentTaskBoardView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            .accessibilityHint(expanded ? "收起详情" : "展开查看详情与子任务")
             #if os(macOS)
             .focusable()
             .focusEffectDisabled()
@@ -856,35 +994,45 @@ struct AgentTaskBoardView: View {
                 onCancelDispatch: nil
             ))
 
-            if !run.tasks.isEmpty {
-                Divider().overlay(Theme.nexAgentBorder)
-                VStack(spacing: 0) {
-                    ForEach(Array(run.tasks.enumerated()), id: \.element.id) { index, task in
-                        taskRow(task, in: run)
-                        if index < run.tasks.count - 1 {
-                            Divider().overlay(Theme.nexAgentBorder.opacity(0.6)).padding(.leading, 36)
-                        }
-                    }
-                }
-            }
+            if expanded {
+                runDetails(run)
 
-            if !run.isLive, let summary = run.summary, !summary.isEmpty {
-                let brief = CliTeamBriefing.buildReportBrief(
-                    brief: nil,
-                    body: summary,
-                    findings: [],
-                    isReview: false,
-                    outcome: nil
-                ).brief
-                if !brief.isEmpty {
-                    Divider().overlay(Theme.nexAgentBorder)
-                    Text(brief)
-                        .font(Theme.font(12))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .lineLimit(2)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                Divider().overlay(Theme.nexAgentBorder)
+                HStack(spacing: 12) {
+                    Button { onOpenSession(run.leadKey) } label: {
+                        Label("打开主会话", systemImage: "arrow.up.right")
+                            .font(Theme.font(12, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if let peekAction {
+                        Button { peekAction(run.leadKey) } label: {
+                            Label("速览", systemImage: "eye")
+                                .font(Theme.font(12, weight: .medium))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    #if os(macOS)
+                    if let pinAction {
+                        Button { pinAction(run.leadKey) } label: {
+                            Label("在右侧打开", systemImage: "sidebar.right")
+                                .font(Theme.font(12, weight: .medium))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    #endif
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
             }
         }
         .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
@@ -893,7 +1041,7 @@ struct AgentTaskBoardView: View {
     @ViewBuilder
     private func taskRow(_ task: CliBoardTask, in run: CliBoardRun) -> some View {
         let rowBody = VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Group {
                     if task.status == .succeeded {
                         Image(systemName: "checkmark.circle.fill")
@@ -906,28 +1054,42 @@ struct AgentTaskBoardView: View {
                 }
                     .font(.system(size: 12.5))
                     .frame(width: 16)
+                    .padding(.top, 1)
                     .accessibilityLabel(task.status.label)
                 Text(task.title)
                     .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 6)
                 taskAssignee(task)
             }
 
+            if task.sessionKey == nil && (task.status == .failed || task.status == .blocked) {
+                Text("未关联会话")
+                    .font(Theme.font(11.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.leading, 24)
+            }
             if let waiting = run.waitingText(for: task) {
                 Text(waiting)
                     .font(Theme.font(11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(2)
                     .padding(.leading, 24)
-            }
-
-            if (task.status == .failed || task.status == .blocked), let note = task.note, !note.isEmpty {
+            } else if (task.status == .failed || task.status == .blocked), let note = task.note, !note.isEmpty {
                 Text(note)
                     .font(Theme.font(11.5))
                     .foregroundStyle(Theme.danger)
                     .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 24)
+            } else if let note = task.note, !note.isEmpty {
+                Text(note)
+                    .font(Theme.font(11.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 24)
             }
@@ -1001,12 +1163,17 @@ struct AgentTaskBoardView: View {
         }
     }
 
-    private func runStatusTone(_ status: CliTeamRunStatus) -> TeamStatusTone {
-        switch status {
-        case .active: .running
-        case .paused: .paused
-        case .finished: .reported
-        case .cancelled: .stopped
+    private func runActivityTone(_ run: CliBoardRun) -> TeamStatusTone {
+        switch run.status {
+        case .active:
+            return run.hasObstacles ? .waiting : .running
+        case .paused:
+            return .paused
+        case .finished:
+            if run.hasObstacles { return .waiting }
+            return run.allSucceeded ? .reported : .stopped
+        case .cancelled:
+            return .stopped
         }
     }
 
@@ -1021,6 +1188,10 @@ struct AgentTaskBoardView: View {
                 .font(.caption)
                 .foregroundStyle(Theme.nexAgentMuted)
                 .monospacedDigit()
+            if tab == .ended {
+                Spacer()
+                Text("近 24 小时").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+            }
         }
         .padding(.horizontal, 2)
     }

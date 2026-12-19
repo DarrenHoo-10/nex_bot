@@ -37,6 +37,7 @@ import { useSideChats } from "./use-side-chats";
 import { SessionPane, TeamLiveRunsContext, type SessionPaneProps } from "./SessionPane";
 import { SessionPeek } from "./SessionPeek";
 import { CliSessionActionsContext, type CliSessionActions } from "./session-actions";
+import { openActivityCount } from "./board";
 import { TaskBoard } from "./TaskBoard";
 import { SupervisionPanel } from "./SupervisionPanel";
 import { FileTab } from "./FileTab";
@@ -959,7 +960,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [canPin, onExitSettings, sideChats.pin]);
   const pin = canPin ? pinSession : undefined;
   const sessionActions = useMemo<CliSessionActions>(() => ({ pin, openPeek, closePeek }), [pin, openPeek, closePeek]);
-  // the 「任务」 entry counts open dispatches and live collaborations from data already on hand, without reading the board
+  // the 「动态」 entry counts open dispatches and live collaborations from data already on hand, without reading the board
   const openTaskCountCacheRef = useRef<{
     attention: typeof attention;
     activeRuns: typeof teams.index.activeRunByLead;
@@ -975,9 +976,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     if (cached && cached.attention === attention && cached.activeRuns === teams.index.activeRunByLead) {
       return cached.value;
     }
-    let count = 0;
-    for (const view of attention?.byKey.values() ?? []) if (view.dispatch) count += 1;
-    for (const run of teams.index.activeRunByLead.values()) if (isRunLive(run.status)) count += 1;
+    const count = openActivityCount(attention, teams.index.activeRunByLead.values());
     openTaskCountCacheRef.current = { attention, activeRuns: teams.index.activeRunByLead, value: count };
     return count;
   }, [active, listNeedsSync, attention, teams.index.activeRunByLead]);
@@ -1330,7 +1329,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   echo={launcher.echo(paneSession.key)}
                   onEchoSettled={launcher.clearEcho}
                   onBack={leavePane}
-                  backLabel={returnLead ? "返回主会话" : fromBoard ? "返回任务" : undefined}
+                  backLabel={returnLead ? "返回主会话" : fromBoard ? "返回动态" : undefined}
                   back={paneBack}
                   onSelectSession={openRelatedSession}
                   onTeamPause={teams.pause}

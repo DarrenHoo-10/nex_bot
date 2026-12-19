@@ -1,4 +1,4 @@
-/* NexAgent 任务总览: Bot dispatches and collaboration runs on one page.
+/* NexAgent 动态总览: waiting items, Bot dispatches and collaboration runs on one page.
    Header geometry mirrors timeline.css; colours follow NexAgent skin tokens and dark mode. */
 
 .task-board[hidden] { display: none; }
@@ -55,7 +55,8 @@
   padding: 8px 16px 8px var(--workspace-title-inset);
   border-bottom: 1px solid var(--tb-hair);
 }
-.tb-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; margin-right: auto; }
+.tb-title { display: flex; align-items: center; gap: 7px; min-width: 0; margin-right: auto; }
+.tb-title-icon { flex: none; color: var(--tb-accent); }
 .tb-title h2 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.02em; line-height: 1.3; color: var(--tb-ink); white-space: nowrap; }
 .tb-title small { font-size: 12px; color: var(--tb-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tb-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -196,6 +197,8 @@
   font-variant-numeric: tabular-nums;
 }
 
+.tb-time-range { margin-inline-start: auto; }
+
 /* Dispatches */
 .tb-dispatch-list {
   display: flex;
@@ -253,15 +256,22 @@
   gap: 2px;
 }
 .tb-dispatch-title {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   min-width: 0;
   font-size: 14px;
   font-weight: 550;
   line-height: 1.4;
   color: var(--tb-ink);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+.tb-dispatch-item[data-expanded="1"] .tb-dispatch-title {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  white-space: pre-wrap;
 }
 .tb-dispatch-meta {
   display: flex;
@@ -417,10 +427,19 @@
 }
 .tb-dispatch-row:hover .tb-hover-actions,
 .tb-dispatch-row:focus-within .tb-hover-actions,
+.tb-run-trigger-row:hover .tb-hover-actions,
+.tb-run-trigger-row:focus-within .tb-hover-actions,
 .tb-task-row:hover .tb-hover-actions,
 .tb-task-row:focus-within .tb-hover-actions {
   opacity: 1;
 }
+.tb-chevron {
+  flex: none;
+  margin-top: 2px;
+  color: var(--tb-muted);
+  transition: transform 140ms ease;
+}
+.tb-row-main[aria-expanded="true"] .tb-chevron { transform: rotate(90deg); }
 .task-board .tb-action-btn,
 .task-board .tb-expand-btn {
   display: inline-grid;
@@ -445,6 +464,12 @@
 .tb-decisions,
 .tb-criteria {
   padding: 2px 12px 10px 28px;
+}
+.tb-decisions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* Read-only completion criteria list */
@@ -492,10 +517,35 @@
 .tb-run-card {
   box-sizing: border-box;
   min-width: 0;
-  padding: 12px;
+  padding: 4px;
   border: 1px solid var(--tb-border);
   border-radius: 12px;
   background: var(--tb-card);
+  transition: background-color 120ms ease;
+}
+.tb-run-trigger-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+.tb-run-trigger-row > .tb-row-actions {
+  padding: 6px 4px 0 0;
+}
+.tb-run-meta-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tb-run-meta-head .tb-meta-time {
+  font-size: 12px;
+  color: var(--tb-muted);
+  font-variant-numeric: tabular-nums;
+}
+.tb-run-details {
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--tb-hair);
 }
 .tb-run-head {
   display: flex;
@@ -505,14 +555,23 @@
   min-width: 0;
 }
 .tb-run-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   min-width: 0;
   font-size: 14px;
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.4;
   color: var(--tb-ink);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tb-run-card[data-expanded="1"] .tb-run-title {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  white-space: pre-wrap;
 }
 .tb-run-status {
   flex: none;
@@ -536,19 +595,103 @@
   color: var(--tb-warn-ink);
   background: color-mix(in srgb, var(--tb-orange) 14%, transparent);
 }
-.tb-run-status[data-status="finished"] {
+.tb-run-status[data-success] {
   color: var(--tb-green);
   background: color-mix(in srgb, var(--tb-green) 13%, transparent);
+}
+.tb-run-status[data-status="finished"][data-obstacles="1"] {
+  color: var(--tb-warn-ink);
+  background: var(--tb-warn-bg);
 }
 .tb-run-status[data-status="cancelled"] {
   color: var(--tb-muted);
   background: var(--tb-inset);
 }
-.task-board .tb-run-lead {
-  margin-left: auto;
-  max-width: 45%;
+.tb-run-progress {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 2px;
   min-width: 0;
-  padding: 2px 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tb-muted);
+}
+.tb-run-result {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--tb-ink-2);
+  font-weight: 500;
+}
+.tb-run-result[data-obstacles="1"] {
+  color: var(--tb-warn-ink);
+}
+.tb-run-step {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tb-muted);
+}
+.tb-progress-track {
+  display: block;
+  margin-top: 5px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: var(--tb-inset);
+  overflow: hidden;
+}
+.tb-progress-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--tb-green);
+}
+.tb-linked-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  min-width: 0;
+}
+.tb-linked-badge {
+  flex: none;
+  font-weight: 550;
+  color: var(--tb-muted);
+}
+.tb-linked-badge[data-success] {
+  color: var(--tb-green);
+}
+.tb-linked-badge[data-obstacles="1"] {
+  color: var(--tb-warn-ink);
+}
+.tb-linked-run {
+  margin: 4px 12px 8px 28px;
+  padding: 8px 10px;
+  border: 1px solid var(--tb-hair);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--tb-inset) 50%, var(--tb-card));
+}
+.tb-linked-run-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.tb-linked-run-title {
+  min-width: 0;
+  font-weight: 600;
+  color: var(--tb-ink);
+  overflow-wrap: anywhere;
+}
+.task-board .tb-run-lead {
+  max-width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  margin-left: -6px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -671,19 +814,56 @@
 .tb-task-error { color: var(--tb-red); }
 
 .tb-run-summary {
-  margin: 10px 0 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--tb-hair);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--tb-muted);
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--tb-ink-2);
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 2;
   overflow: hidden;
   overflow-wrap: anywhere;
-  white-space: pre-wrap;
 }
+.tb-run-summary[data-expanded="1"] {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  white-space: pre-wrap;
+  margin: 6px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--tb-hair);
+  line-height: 1.5;
+}
+
+.tb-later {
+  border-top: 1px solid var(--tb-hair);
+  padding-top: 6px;
+  font-size: 12.5px;
+  color: var(--tb-muted);
+}
+.tb-later summary {
+  padding: 6px 4px;
+  cursor: pointer;
+  font-weight: 550;
+  user-select: none;
+}
+.tb-later summary:hover { color: var(--tb-ink); }
+.tb-later > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 4px;
+  color: var(--tb-ink);
+  overflow-wrap: anywhere;
+}
+.tb-later small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--tb-muted);
+}
+.task-board .tb-later button { flex: none; }
 
 @media (hover: none) {
   .tb-hover-actions { opacity: 1; }
@@ -841,6 +1021,11 @@
     line-height: 1.4;
     font-weight: 600;
   }
+  .tb-run-title {
+    font-size: 1rem;
+    line-height: 1.4;
+    font-weight: 600;
+  }
   .tb-waiting-head .tb-meta-time { font-size: .75rem; }
   .tb-run-status { height: auto; font-size: .8125rem; line-height: 1.4; padding: 2px 7px; font-weight: 550; }
   .tb-run-status[data-status="needs_user"] { color: var(--tb-warn-ink); background: var(--tb-warn-bg); }
@@ -864,6 +1049,8 @@
   .tb-dispatch-body .tb-task-sub[data-ok="false"] { color: var(--tb-red); }
   .tb-row-main[aria-expanded="true"] :is(.tb-dispatch-title, .tb-run-title, .tb-meta-session, .tb-meta-bot, .tb-dispatch-question, .tb-waiting-text) {
     display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     max-width: none;
@@ -899,27 +1086,26 @@
   .task-board .tb-waiting-actions .tb-waiting-btn[data-tone="muted"], .tb-waiting-actions > .tb-hover-actions + button { margin-inline-start: auto; }
   .task-board .tb-waiting-actions .tb-hover-actions .tb-waiting-btn { background: var(--tb-inset); border-color: transparent; }
 
-  .tb-linked-run { padding: 6px 4px; font-size: .9375rem; overflow-wrap: anywhere; }
-  .tb-run-step[data-obstacle] { color: var(--tb-red); }
+  .tb-linked-run { margin: 4px 4px 10px; padding: 8px 10px; font-size: .875rem; overflow-wrap: anywhere; }
   .tb-later { font-size: .9375rem; color: var(--tb-muted); }
   .tb-later summary { padding: 12px 4px; cursor: pointer; min-height: 44px; }
   .tb-later > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 4px; color: var(--tb-ink); overflow-wrap: anywhere; }
   .tb-later small { display: block; margin-top: 4px; color: var(--tb-muted); }
   .task-board .tb-later button { flex: none; }
-  .tb-run-progress { display: flex; align-items: baseline; gap: 10px; font-size: .875rem; color: var(--tb-ink-2); line-height: 1.5; }
-  .tb-run-count { flex: none; color: var(--tb-muted); font-variant-numeric: tabular-nums; font-size: .8125rem; }
+  .tb-run-details { padding: 0 4px 8px; border-top: 0; }
+  .tb-run-progress { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-size: .8125rem; color: var(--tb-ink-2); line-height: 1.45; }
   .tb-run-step { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tb-progress-track { margin-top: 4px; height: 4px; border-radius: 4px; background: var(--tb-inset); }
   .tb-progress-track > span { display: block; height: 100%; border-radius: inherit; background: var(--tb-green); }
-  .tb-run-head { padding: 0 4px; }
+  .tb-run-head { padding: 0; }
   .task-board .tb-run-lead { flex: 1; max-width: 100%; margin: 0; padding: 0; font-size: .875rem; min-height: 44px; color: var(--tb-ink); }
   .tb-run-origin, .tb-run-summary, .tb-task-title, .tb-task-worker {
     font-size: .875rem;
     white-space: normal;
     overflow-wrap: anywhere;
   }
-  .tb-run-summary { display: block; white-space: pre-wrap; margin: 0; padding: 12px 4px; }
-  .tb-run-origin { padding: 0 4px 8px; }
+  .tb-run-summary[data-expanded="1"] { display: block; white-space: pre-wrap; margin: 4px 0 0; padding: 8px 0 4px; }
+  .tb-run-origin { padding: 0 0 8px; }
   .tb-task-list { padding: 0 0 8px; margin-top: 4px; }
   .task-board .tb-task-main { padding: 10px 4px; min-height: 44px; }
   .tb-task-title { font-size: .9375rem; }
@@ -944,17 +1130,19 @@
 
 @media (prefers-reduced-motion: reduce) {
   .tb-dispatch-item,
+  .tb-run-card,
   .tb-task-row,
   .tb-hover-actions,
   .task-board .cli-switch,
   .task-board .cli-switch::after,
+  .tb-chevron,
   .tb-expand-btn svg { transition: none; }
 }
 
 /* Match the cascade layer of workbench.css so the unlayered base rule never overrides
    the compact pill toolbar in plush.css / workbench.css (e.g. width: 100% pushing icons off-screen). */
 @layer legacy {
-  /* the 「任务」 entry in the session directory, under 「时间线」, styled like it */
+  /* the 「动态」 entry in the session directory, under 「时间线」, styled like it */
   .na-stage .cli-app .na-tasks-entry { display: flex; align-items: center; justify-content: flex-start; gap: 5px; box-sizing: border-box; width: 100%; min-height: var(--directory-nav-height); margin: 0; padding: 0 7px; border: 0; border-radius: 10px; background: transparent; font-size: 13px; font-weight: 500; color: var(--na-ink); }
   .na-stage .cli-app .na-tasks-entry svg { width: 19px; flex: none; color: var(--na-muted); }
   .na-stage .cli-app .na-tasks-entry:hover { background: var(--na-hover); }

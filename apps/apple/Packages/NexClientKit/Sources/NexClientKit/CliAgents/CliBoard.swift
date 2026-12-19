@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-// Agent area phase 3: Task overview ("任务") models, lossy wire decoders and pure helpers.
+// Agent area phase 3: Agent activity ("动态") models, lossy wire decoders and pure helpers.
 // Ported from `shared/cli-board.ts`.
 
 public enum CliBoardDispatchStatus: String, Codable, Sendable, Hashable, CaseIterable {
@@ -64,7 +64,7 @@ public enum CliBoardTab: String, Sendable, Hashable, CaseIterable {
 
     public var label: String {
         switch self {
-        case .open: "进行中"
+        case .open: "当前"
         case .ended: "已结束"
         }
     }
@@ -300,7 +300,7 @@ public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
     }
 }
 
-private extension KeyedDecodingContainer {
+extension KeyedDecodingContainer {
     /// An absent link denotes an older Core. Invalid links cannot be used for a fallback match.
     func boardLink(_ key: Key) throws -> String? {
         guard contains(key) else { return nil }
@@ -398,7 +398,7 @@ public struct CliBoardRun: Sendable, Hashable, Identifiable, Decodable {
     public var title: String
     public var status: CliTeamRunStatus
     public var summary: String?
-    /// Worker starts held back by the worker limit.
+    /// Collaboration messages held back from delivery.
     public var heldCount: Int?
     /// In creation order.
     public var tasks: [CliBoardTask]
@@ -549,7 +549,7 @@ public struct CliBoard: Sendable, Equatable, Decodable {
 
     // MARK: Pure Grouping & Lookup Helpers
 
-    /// Splits dispatches and collaboration runs into "进行中" (`open`) and "已结束" (`ended`).
+    /// Splits dispatches and collaboration runs into "当前" (`open`) and "已结束" (`ended`).
     public func grouped() -> CliBoardGroups {
         CliBoardGroups(
             open: CliBoardSection(
@@ -567,9 +567,14 @@ public struct CliBoard: Sendable, Equatable, Decodable {
         grouped().section(for: tab)
     }
 
-    /// Total count of open dispatches and live collaboration runs.
+    /// One entry per open dispatch, plus live runs outside those dispatches.
     public var openCount: Int {
-        dispatches.filter(\.isOpen).count + runs.filter(\.isLive).count
+        let open = section(for: .open)
+        let owners = Dictionary(open.dispatches.map { ($0.id, $0.sessionKey) }, uniquingKeysWith: { first, _ in first })
+        return open.dispatches.count + open.runs.filter { run in
+            guard let id = run.dispatchId else { return true }
+            return owners[id] != run.leadKey
+        }.count
     }
 
     /// Resolves task dependency ids (`after`) to titles within `tasks`, preserving order and deduplicating.
@@ -630,22 +635,16 @@ public struct CliBoard: Sendable, Equatable, Decodable {
         return runs.first { $0.dispatchId == dispatch.id }
     }
 
-    /// Sidebar badge count for the 「任务」 entry, calculated solely from already-loaded `attention` and `teams`
-    /// without fetching `/api/cli-agents/board`.
-    /// = sessions with an open dispatch (`running` / `reviewing` / `needs_user`) + live runs (`active` / `paused`).
+    /// Count each dispatch once, including a run only if it has no matching open owner.
+    /// A reused lead session alone is insufficient evidence of ownership.
     public static func openBadgeCount(attention: CliAttentionSnapshot?, teams: [CliTeamRunView]) -> Int {
-        let openDispatches = attention?.byKey.values.filter { view in
-            guard let dispatch = view.dispatch else { return false }
-            switch dispatch.status {
-            case .running, .reviewing, .needsUser: return true
-            }
-        }.count ?? 0
+        var count = attention?.byKey.values.filter { $0.dispatch != nil }.count ?? 0
         var seenRunIds = Set<String>()
-        var liveRuns = 0
-        for run in teams where run.status.isLive {
-            if seenRunIds.insert(run.id).inserted { liveRuns += 1 }
+        for run in teams where run.status.isLive && seenRunIds.insert(run.id).inserted {
+            if let id = run.dispatchId, attention?.byKey[run.leadKey]?.dispatch?.id == id { continue }
+            count += 1
         }
-        return openDispatches + liveRuns
+        return count
     }
 
     /// Concise Chinese relative timestamp (`刚刚` / `n 分钟前` / `n 小时前` / `n 天前`).
