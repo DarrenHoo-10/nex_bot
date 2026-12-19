@@ -23,12 +23,12 @@ export class IdentityError extends Error {
     this.definiteRefusal = options?.definiteRefusal ?? (status >= 400 && status < 500);
   }
 }
-export interface UpstreamSession { cookie: string; csrf: string; subject: string; displayName: string; expiresAt: number }
+export interface UpstreamSession { cookie: string; csrf: string; subject: string; displayName: string; expiresAt: number; isInternal?: boolean }
 /** The client a login request came from, as Core saw it. `bucket` carries the rate-limit key (including "unknown") when `ip` is missing. */
 export interface ClientContext { ip?: string; bucket?: string }
 export interface IdentityProvider {
   login(account: string, password: string, client?: ClientContext): Promise<UpstreamSession>;
-  status(session: UpstreamSession): Promise<{ subject: string; displayName: string }>;
+  status(session: UpstreamSession): Promise<{ subject: string; displayName: string; isInternal?: boolean }>;
   revoke(session: UpstreamSession): Promise<void>;
 }
 export function identityBase(value: unknown, allowFixtureHttp = false) {
@@ -146,7 +146,7 @@ export class NexUserProvider implements IdentityProvider {
   }
   private user(data: Record<string, unknown>) {
     const user = data.user as Record<string, unknown> | undefined;
-    return { subject: bounded(user?.userId), displayName: bounded(user?.displayName, 160) };
+    return { subject: bounded(user?.userId), displayName: bounded(user?.displayName, 160), isInternal: user?.isInternal === true };
   }
   /** The upstream session a login response set, checked once against the session endpoint. */
   private async session(response: Response, data: Record<string, unknown>, scoped: boolean) {
@@ -162,7 +162,7 @@ export class NexUserProvider implements IdentityProvider {
       (scoped ? isNexBotCookie(cookie.value) : /^[A-Za-z0-9_-]{20,256}$/.test(cookie.value) && !isNexBotCookie(cookie.value)));
     if (usable.length !== 1 || !Number.isSafeInteger(usable[0].expiresAt)) throw new IdentityError(502, "用户中心没有返回有效的登录会话");
     const session: UpstreamSession = { ...user, csrf, cookie: usable[0].value, expiresAt: usable[0].expiresAt };
-    try { const verified = await this.status(session); if (verified.subject !== session.subject) throw new IdentityError(502, "用户中心身份不一致"); return { ...session, displayName: verified.displayName }; }
+    try { const verified = await this.status(session); if (verified.subject !== session.subject) throw new IdentityError(502, "用户中心身份不一致"); return { ...session, displayName: verified.displayName, isInternal: verified.isInternal === true }; }
     catch (error) { await this.revoke(session).catch(() => {}); throw error; }
   }
   async login(account: string, password: string, client?: ClientContext) {

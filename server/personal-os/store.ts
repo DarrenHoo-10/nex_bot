@@ -110,6 +110,8 @@ export class CoreStore {
   attachmentObjects?: AttachmentObjects;
   /** False only for non-admin hosted tenant workspaces (never inherits server-level paid decision keys). */
   isAdmin = true;
+  /** True when the user center marks this account as an internal user (lifts private-network restrictions only). */
+  isInternal = false;
   /** True only for non-admin production hosted tenant workspaces (blocks outbound private/loopback endpoints). */
   restrictPrivateNetwork = false;
   /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */

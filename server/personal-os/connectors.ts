@@ -58,10 +58,13 @@ export class ConnectorModule {
   private closed = false;
   readonly oauth: ConnectorOAuth;
   monitors?: GithubMonitorModule;
-  constructor(readonly store: CoreStore, readonly changed: () => void, gmail?: GmailConfiguration, github?: GithubConfiguration, private readonly publicOrigin?: string, private readonly restrictPrivateNetwork = false) {
+  constructor(readonly store: CoreStore, readonly changed: () => void, gmail?: GmailConfiguration, github?: GithubConfiguration, private readonly publicOrigin?: string, private readonly restrictPrivateNetworkOverride?: boolean) {
     this.oauth = new ConnectorOAuth(store, changed, gmail ? new GmailProvider(gmail) : undefined, new GithubProvider(github ?? {}));
     const catalog = JSON.stringify(this.oauth.github!.tools);
     store.run("UPDATE personal_connectors SET tools_json=?,version=version+1 WHERE provider='github' AND tools_json!='[]' AND tools_json!=?", catalog, catalog);
+  }
+  private get restrictPrivateNetwork(): boolean {
+    return this.restrictPrivateNetworkOverride ?? this.store.restrictPrivateNetwork;
   }
   catalog() {
     return [

@@ -42,9 +42,12 @@ const origin = (value: unknown) => { try { return new URL(String(value)).origin;
 export class RetrievalConfig {
   /** Server defaults; set once at startup (service.ts reads them from the environment). */
   defaults: RetrievalDefaults = {};
-  restrictPrivateNetwork: boolean;
+  private readonly restrictPrivateNetworkOverride?: boolean;
   constructor(readonly store: CoreStore, options?: { restrictPrivateNetwork?: boolean }) {
-    this.restrictPrivateNetwork = options?.restrictPrivateNetwork ?? store.restrictPrivateNetwork ?? false;
+    this.restrictPrivateNetworkOverride = options?.restrictPrivateNetwork;
+  }
+  get restrictPrivateNetwork(): boolean {
+    return this.restrictPrivateNetworkOverride ?? this.store.restrictPrivateNetwork ?? false;
   }
 
   private custom(kind: RetrievalKind): Row | undefined { return this.store.get('SELECT * FROM memory_retrieval_settings WHERE kind=?', kind); }
@@ -58,7 +61,7 @@ export class RetrievalConfig {
     const row = this.custom('embedding');
     if (row) {
       if (!row.enabled) return;
-      const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+      const restricted = this.restrictPrivateNetwork;
       return { source: 'custom', baseUrl: String(row.base_url), model: String(row.model), restrictPrivateNetwork: restricted, ...(row.dimensions ? { dimensions: Number(row.dimensions) } : {}), ...(this.key('embedding') ? { apiKey: this.key('embedding') } : {}) };
     }
     return this.defaults.embedding ? { source: 'default', ...this.defaults.embedding, restrictPrivateNetwork: false } : undefined;
@@ -82,7 +85,7 @@ export class RetrievalConfig {
     const row = this.custom('rerank');
     if (row) {
       if (!row.enabled) return;
-      const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+      const restricted = this.restrictPrivateNetwork;
       return { source: 'custom', format: row.format === 'tei' ? 'tei' : 'cohere', baseUrl: String(row.base_url), model: String(row.model), restrictPrivateNetwork: restricted, ...(this.key('rerank') ? { apiKey: this.key('rerank') } : {}) };
     }
     return this.defaults.rerank ? { source: 'default', ...this.defaults.rerank, restrictPrivateNetwork: false } : undefined;
@@ -124,7 +127,7 @@ export class RetrievalConfig {
     const enabled = data.enabled;
     // A switched-off item may be saved half-filled; one that is on must work.
     const blank = !enabled && (typeof data.baseUrl !== 'string' || !data.baseUrl.trim());
-    const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+    const restricted = this.restrictPrivateNetwork;
     const baseUrl = blank ? '' : checkedBaseUrl(data.baseUrl, { allowPrivate: !restricted });
     if (!blank && restricted) {
       await assertPublicUrl(baseUrl, { allowHttp: false });
@@ -160,7 +163,7 @@ export class RetrievalConfig {
     this.store.audit('memory.retrieval.configure', 'retrieval', kind, { kind, ...details });
   }
   private async test(kind: RetrievalKind, settings: { baseUrl: string; model: string; dimensions: number | null; format: RerankFormat; apiKey?: string }) {
-    const restricted = this.restrictPrivateNetwork || this.store.restrictPrivateNetwork;
+    const restricted = this.restrictPrivateNetwork;
     const fetcher = restricted ? createPublicFetch({ allowHttp: false }) : fetch;
     const signal = AbortSignal.timeout(TEST_TIMEOUT_MS);
     try {

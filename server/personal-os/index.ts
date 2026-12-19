@@ -113,14 +113,19 @@ export async function createPersonalApp(options: AppOptions) {
   if (options.publicOrigin) { const publicUrl = new URL(options.publicOrigin); if (publicUrl.protocol !== "https:" || publicUrl.username || publicUrl.password || publicUrl.pathname !== "/" || publicUrl.search || publicUrl.hash) throw new Error("公共 Core 地址须为 HTTPS 根地址"); }
   const hostedMultiTenant = options.accountWorkspaces === true || options.isAdmin === false;
   const isFixture = options.identity === false || Boolean(options.identity && typeof options.identity === "object" && options.identity.fixtureOrigin);
-  const allowPrivateWebFetch = !hostedMultiTenant || isFixture;
-  const restrictPrivateNetwork = options.isAdmin === false && !isFixture;
+  const baseAllowPrivateWebFetch = !hostedMultiTenant || isFixture;
+  const baseRestrictPrivateNetwork = options.isAdmin === false && !isFixture;
   const allowedPrivateModelHosts = parseAllowedPrivateHosts(options.allowedPrivateModelHosts ?? process.env.NEX_ALLOWED_PRIVATE_MODEL_HOSTS);
   const modelNetOptions = allowedPrivateModelHosts.length ? { allowHttp: false, allowPrivateHosts: allowedPrivateModelHosts } : { allowHttp: false };
   const store = new CoreStore(options.dir, options.key, options.token, options.modelCatalog);
+  store.db.exec("CREATE TABLE IF NOT EXISTS account_flags(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT;");
+  const savedIsInternalRow = store.get("SELECT value FROM account_flags WHERE key='is_internal'");
+  let persistedIsInternal: boolean | undefined = savedIsInternalRow ? savedIsInternalRow.value === "1" : undefined;
+  const initialIsInternal = persistedIsInternal === true;
   store.attachmentObjects = options.attachmentObjects;
   store.isAdmin = options.isAdmin !== false;
-  store.restrictPrivateNetwork = restrictPrivateNetwork;
+  store.isInternal = initialIsInternal;
+  store.restrictPrivateNetwork = !initialIsInternal && baseRestrictPrivateNetwork;
   store.allowedPrivateModelHosts = allowedPrivateModelHosts;
   const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
   const rawStock = options.stock ?? stockConnectionFromEnv();
@@ -181,7 +186,20 @@ export async function createPersonalApp(options: AppOptions) {
   const push = options.apns ? new WorkspacePush(store, options.apns, vault, async sessionId =>
     identity ? identity.authorizeClient(sessionId) : !!clients.authenticateTokenSession(sessionId)) : undefined;
   const runtime = new TaskRuntime(store, changed);
-  runtime.allowPrivateWebFetch = allowPrivateWebFetch;
+  const applyAccountFlags = (isInternal: boolean, persist = false) => {
+    if (persist && persistedIsInternal !== isInternal) {
+      store.run(
+        "INSERT INTO account_flags(key,value,updated_at) VALUES('is_internal',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+        isInternal ? "1" : "0",
+        Date.now(),
+      );
+      persistedIsInternal = isInternal;
+    }
+    store.isInternal = isInternal;
+    store.restrictPrivateNetwork = !isInternal && baseRestrictPrivateNetwork;
+    runtime.allowPrivateWebFetch = baseAllowPrivateWebFetch || isInternal;
+  };
+  applyAccountFlags(initialIsInternal, false);
   if (push) runtime.onApproval = callId => push.approval(callId);
   runtime.vault = vault;
   runtime.piExtensionPaths = options.piExtensions;
@@ -205,11 +223,12 @@ export async function createPersonalApp(options: AppOptions) {
     }
   };
   runtime.memory.retrieval.config.defaults = options.retrieval ?? {};
-  const connectors = new ConnectorModule(store, changed, options.gmail, options.github, options.publicOrigin, restrictPrivateNetwork);
+  const connectors = new ConnectorModule(store, changed, options.gmail, options.github, options.publicOrigin);
   runtime.connectorExecutor = (call, args, authorize) => finance.handles(args) ? finance.execute(call, args, authorize, runtime.isTopicTask(String(call.task_id))?.audience === "public" || wecom?.isGroupTask(String(call.task_id)) ? "public" : "private") : feishu?.handles(args) ? feishu.execute(call, args, authorize) : connectors.execute(call, args, authorize);
   runtime.connectorDirectory = (botId) => connectors.directory(botId);
   runtime.isStockAssistant = (botId) => finance.connectedAssistantId() === botId;
   if (identity) {
+    identity.onAccountFlags = ({ isInternal }) => applyAccountFlags(isInternal, true);
     runtime.authorizeTask = (task) => finance.hasSession(String(task.authorized_session_id)) ? finance.authorizeTask(String(task.authorized_session_id)) : identity.authorizeTask(task, finance.hasBinding());
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
@@ -1712,7 +1731,7 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/connectors/oauth/cancel") { json(response, 200, connectors.oauth.cancel(text(data.id, 100), String(session.id))); return; }
       if (url.pathname === "/api/connectors/save") {
-        if (restrictPrivateNetwork) {
+        if (store.restrictPrivateNetwork) {
           await connectors.verifySaveUrl(data);
           if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
         }
@@ -1901,7 +1920,7 @@ export async function createPersonalApp(options: AppOptions) {
         // Changing a provider under a running model request would mix keys or endpoints within one task.
         if (url.pathname !== "/api/connections/model" && runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
         if (url.pathname === "/api/connections/save") {
-          if (restrictPrivateNetwork) {
+          if (store.restrictPrivateNetwork) {
             const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
             await assertPublicUrl(ep, modelNetOptions);
             if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
@@ -1919,16 +1938,16 @@ export async function createPersonalApp(options: AppOptions) {
         const saved = data.connectionId === undefined ? (store.config()?.configured ? store.modelConfig() : undefined) : store.connectionSecret(text(data.connectionId, 100));
         if (data.connectionId !== undefined && !saved && !(typeof data.apiKey === "string" && data.apiKey.trim())) throw new Error("请先填写这个供应商的 API Key");
         const connection = data.connectionId === undefined ? undefined : store.connection(text(data.connectionId, 100));
-        const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved, { allowPrivate: !restrictPrivateNetwork });
-        const catalogFetch = restrictPrivateNetwork ? createPublicFetch(modelNetOptions) : fetch;
-        const result = await fetchModelCatalog(settings, catalogFetch, { allowPrivate: !restrictPrivateNetwork });
+        const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved, { allowPrivate: !store.restrictPrivateNetwork });
+        const catalogFetch = store.restrictPrivateNetwork ? createPublicFetch(modelNetOptions) : fetch;
+        const result = await fetchModelCatalog(settings, catalogFetch, { allowPrivate: !store.restrictPrivateNetwork });
         store.saveModelNames(settings.provider, settings.endpoint, result.models, result.names ?? {}, !result.hasMore);
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
         json(response, 200, result); return;
       }
       if (url.pathname === "/api/config") {
         if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型");
-        if (restrictPrivateNetwork) {
+        if (store.restrictPrivateNetwork) {
           const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
           await assertPublicUrl(ep, modelNetOptions);
           if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");

@@ -42,6 +42,8 @@ export class CoreIdentity {
   private deletingAccount = false;
   private accountDeleted = false;
   onSessionLost?: (sessionId: string, temporary?: boolean) => void;
+  /** Runs when upstream login or session verification reports account-level flags (for example `isInternal`). */
+  onAccountFlags?: (flags: { subject: string; isInternal: boolean }) => void;
   /** Server-owned routing after successful upstream password/session verification. */
   routeVerified?: (session: UpstreamSession, client: LoginClient) => Promise<ReturnType<CoreIdentity["acceptVerified"]>>;
   /** Core-owned work whose authorization anchor is a live channel (e.g. a connected Feishu app), not a client session. */
@@ -652,6 +654,7 @@ export class CoreIdentity {
       return previous;
     });
     this.checked.set(sessionId, { version: 1, wall: now(), mono: performance.now() });
+    this.onAccountFlags?.({ subject: upstream.subject, isInternal: upstream.isInternal === true });
     for (const session of replaced) this.sessionLost(String(session.id));
     return { token, sessionId, expiresAt, coreId: this.clients.coreId(), protocol: "native-v1", version: 1 };
   }
@@ -671,6 +674,7 @@ export class CoreIdentity {
         if (!current || current.version !== session.version || !this.connected()) return undefined;
         this.checked.set(sessionId, { version: Number(session.version), wall: now(), mono: performance.now() });
         this.store.run("UPDATE user_sessions SET status_checked_at=? WHERE id=?", now(), sessionId);
+        this.onAccountFlags?.({ subject: user.subject, isInternal: user.isInternal === true });
         return current;
       } catch (error) {
         if (this.closed) return undefined;
