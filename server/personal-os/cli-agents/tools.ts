@@ -12,7 +12,7 @@ import type { Row } from "../store.ts";
 import { hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR, type BotLinks } from "./bot-links.ts";
 import type { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts";
-import { AUTOMATION_PAUSED_ERROR, CliOpError, type CliAgentHub } from "./hub.ts";
+import { AUTOMATION_PAUSED_ERROR, CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
 import { MAX_CLI_ATTACHMENTS, isCliToolAction, normalizeCliAttachmentIds, validateCliToolArgs } from "./tool-args.ts";
@@ -226,22 +226,23 @@ export function cliToolExecutor(
           const launch: CliLaunchOptions = {
             ...(cand.model ? { model: cand.model } : {}),
             ...(cand.effort ? { effort: cand.effort } : {}),
-            ...(hub.supportsPermission(deviceId, "full") ? { permissions: "full" } : {}),
+            permissions: DISPATCH_PERMISSIONS,
           };
           const fallbackMeta = cand.isFallback && reasons[0] ? { usedFallback: true, fallbackReason: reasons[0] } : {};
           try {
+            hub.requireFeature(deviceId, "permissions");
             if (args.worktree === true) {
               const baseBranch = typeof args.baseBranch === "string" ? args.baseBranch : undefined;
               if (baseBranch) hub.requireFeature(deviceId, "gitBranch");
               const baseReqId = String(call.id ?? "");
               const requestId = cliWorktreeRequestId(cand.isFallback ? `${baseReqId}-fb` : baseReqId);
               const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
-              store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}), ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...(launch.permissions ? { permissions: launch.permissions } : {}), ...fallbackMeta });
+              store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}), ...launch, ...fallbackMeta });
               const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, launch, baseBranch);
               links?.recordBotActivity(call, started.key);
               return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), branch, ...fallbackMeta };
             }
-            store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...(launch.permissions ? { permissions: launch.permissions } : {}), ...fallbackMeta });
+            store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, ...launch, ...fallbackMeta });
             const started = await hub.start(actor, deviceId, engine, cwd, undefined, launch);
             links?.recordBotActivity(call, started.key);
             return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), ...fallbackMeta };

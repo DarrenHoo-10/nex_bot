@@ -1,27 +1,22 @@
 import path from "node:path";
 import {
   CLI_LIMITS, cliPermissionModes, isAbsoluteCwd,
-  type CliDirListing, type CliEngine, type CliPermissionMode,
+  type CliDirListing, type CliEngine,
 } from "../../../shared/cli-agents.ts";
 import { hasDotSegment } from "./bot-links.ts";
-import { CliOpError, type CliAgentHub } from "./hub.ts";
+import { CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 
-export function openTargets(hub: CliAgentHub, sourceId: string, restricted: boolean, enabled: readonly CliEngine[]) {
+export function openTargets(hub: CliAgentHub, sourceId: string, enabled: readonly CliEngine[]) {
   const devices = hub.sessionOpenDevices(sourceId);
   if (!devices.some((d) => d.id === sourceId && d.capability)) throw new CliOpError("device_offline");
   return devices.map(({ id, name, platform, capability }) => {
-    const modes = new Map<CliEngine, CliPermissionMode>();
-    if (capability) {
-      for (const engine of capability.engines) {
-        if ((engine === "claude" || engine === "codex") && !capability.terminal.ready) continue;
-        // ZCode can open standalone sessions but is not in the collaboration worker settings.
-        if (engine !== "zcode" && !enabled.includes(engine)) continue;
-        const available = cliPermissionModes(engine, capability.features ?? []);
-        const mode = available.find((m) => restricted ? m === "readonly" || m === "plan" : m === "ask");
-        if (mode) modes.set(engine, mode);
-      }
-    }
-    return { id, name, platform, local: id === sourceId, online: !!capability, engines: [...modes.keys()], modes };
+    const engines = capability?.engines.filter((engine) => {
+      if ((engine === "claude" || engine === "codex") && !capability.terminal.ready) return false;
+      // ZCode can open standalone sessions but is not in the collaboration worker settings.
+      if (engine !== "zcode" && !enabled.includes(engine)) return false;
+      return cliPermissionModes(engine, capability.features ?? []).includes(DISPATCH_PERMISSIONS);
+    }) ?? [];
+    return { id, name, platform, local: id === sourceId, online: !!capability, engines };
   });
 }
 

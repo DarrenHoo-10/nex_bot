@@ -611,7 +611,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.started).toHaveLength(0);
     const managed = await dev.teamCall(leadRef, "open", { agent: "codex", model: "gpt-5.4", effort: "high", body: "检查入口" });
     expect(managed).toMatchObject({ ok: true, data: { key: `${dev.id}:codex:w-1`, queued: true } });
-    expect(dev.started[0]).toMatchObject({ cwd: "C:/repo", permissions: "ask", model: "gpt-5.4", effort: "high" });
+    expect(dev.started[0]).toMatchObject({ cwd: "C:/repo", permissions: "full", model: "gpt-5.4", effort: "high" });
     await until(() => dev.sentTexts.some((s) => s.ref === "codex:w-1" && s.text.includes("检查入口")));
     expect(dev.sentTexts[0].text).toContain("不是用户本人");
     expect(f.app.cliWorkbench.find(managed.data.key)).toMatchObject({ kind: "main", parent_id: null });
@@ -623,7 +623,8 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       dev.sessions([row]);
       await until(() => f.app.cliHub.session(key)?.state === "running");
       const result = await dev.teamCall(null, "open", { agent: engine, sourceCwd: cwd });
-      expect(result).toMatchObject({ ok: true, data: { deviceId: dev.id, cwd, engine, permissions: "ask", queued: false } });
+      expect(result).toMatchObject({ ok: true, data: { deviceId: dev.id, cwd, engine, permissions: "full", queued: false } });
+      expect(dev.started.at(-1)).toMatchObject({ engine, permissions: "full" });
       dev.sessions([{ ...row, state: "stopped" }]);
       await until(() => f.app.cliHub.session(key)?.state === "stopped");
     }
@@ -650,7 +651,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(mac.started).toHaveLength(0);
     const result = await dev.teamCall(leadRef, "open", { device: "Mac Air", cwd: "~/Projects/My App", agent: "codex", text: "检查 macOS" });
     expect(result).toMatchObject({ ok: true, data: { key: `${mac.id}:codex:w-1`, deviceId: mac.id, cwd: macCwd, queued: true } });
-    expect(mac.started).toMatchObject([{ cwd: macCwd, engine: "codex", permissions: "ask" }]);
+    expect(mac.started).toMatchObject([{ cwd: macCwd, engine: "codex", permissions: "full" }]);
     await until(() => mac.sentTexts.some((s) => s.ref === "codex:w-1" && s.text.includes("检查 macOS")));
     expect(dev.started).toHaveLength(0);
     expect(dev.sentTexts).toHaveLength(0);
@@ -658,7 +659,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await mac.teamCall(null, "devices", { sourceCwd: macCwd })).data.devices).toContainEqual(expect.objectContaining({ id: dev.id, local: false }));
     expect((await mac.teamCall(null, "open", { ...native, sourceCwd: "/no/live/session" })).ok).toBe(false);
     expect((await mac.teamCall(null, "open", native)).data).toMatchObject({ deviceId: dev.id, cwd: native.cwd, queued: false });
-    expect(dev.started).toMatchObject([{ cwd: native.cwd, engine: "agy", permissions: "ask" }]);
+    expect(dev.started).toMatchObject([{ cwd: native.cwd, engine: "agy", permissions: "full" }]);
   });
 
   it("never guesses a device, remote directory or engine and never falls back to the source", async () => {
@@ -719,14 +720,27 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.started).toHaveLength(1);
   });
 
-  it("keeps plan and read-only callers restricted and never falls back to full permissions", async () => {
+  it.each([
+    { engine: "codex", permissions: "readonly" },
+    { engine: "claude", permissions: "plan" },
+  ] as const)("opens independent sessions with full access without changing the $permissions caller", async ({ engine, permissions }) => {
     const { f, dev } = await launchFixture();
-    await f.app.cliHub.start("user", dev.id, "codex", "C:/repo", undefined, { permissions: "readonly" });
+    const caller = await f.app.cliHub.start("user", dev.id, engine, "C:/repo", undefined, { permissions });
     const ref = dev.started[0].ref as CliSessionRef;
-    expect((await dev.teamCall(ref, "open", { agent: "agy" })).ok).toBe(false);
-    expect((await dev.teamCall(ref, "open", { agent: "codex" })).data.permissions).toBe("readonly");
-    expect((await dev.teamCall(ref, "open", { agent: "claude" })).data.permissions).toBe("plan");
-    expect(dev.started.map((s) => s.permissions)).toEqual(["readonly", "readonly", "plan"]);
+    expect((await dev.teamCall(ref, "open", { list: true })).data.agents).toEqual(expect.arrayContaining([...CLI_ENGINES]));
+    for (const agent of CLI_ENGINES) {
+      expect(await dev.teamCall(ref, "open", { agent })).toMatchObject({ ok: true, data: { engine: agent, permissions: "full" } });
+    }
+    expect(dev.started.slice(1).map((s) => s.permissions)).toEqual(CLI_ENGINES.map(() => "full"));
+    expect(f.app.cliHub.session(caller.key)?.permissions).toBe(permissions);
+  });
+
+  it("does not offer or launch sessions on executors that cannot take full permissions", async () => {
+    const { dev, leadRef } = await launchFixture(CLI_FEATURES.filter((feature) => feature !== "permissions"));
+    expect((await dev.teamCall(leadRef, "open", { list: true })).data.agents).toEqual([]);
+    expect((await dev.teamCall(leadRef, "open", { agent: "codex" })).ok).toBe(false);
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "检查", body: "检查" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(0);
   });
 
   it("does not retry an unconfirmed launch or claim that a first message was sent", async () => {
