@@ -850,8 +850,8 @@ struct AgentTeamMessageCard: View {
             }
         }
         .multilineTextAlignment(.leading)
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .frame(minHeight: 48).contentShape(Rectangle())
+        .padding(.horizontal, 12).padding(.vertical, AgentSessionLayout.isPhone ? 11 : 10)
+        .frame(minHeight: AgentSessionLayout.isPhone ? 56 : 48).contentShape(Rectangle())
 
         if let key = card.jumpKey, let onSelectSession {
             Button { onSelectSession(key) } label: { row }
@@ -923,6 +923,8 @@ struct AgentTeamMessageCard: View {
         let hasFindingsDetails = !card.findings.isEmpty
         let canExpand = isSummaryCard && (hasExtraBody || hasExtraFiles || hasFindingsDetails)
 
+        let insetAssignment = AgentSessionLayout.isPhone && phoneAssignment
+        let cardShape = RoundedRectangle(cornerRadius: insetAssignment ? 14 : 12, style: .continuous)
         let showDispatchMeta = isDispatch && !phoneAssignment && (card.assignee?.isEmpty == false)
         let showReportMeta = isReportLike && ((card.workerName?.isEmpty == false) || (card.taskTitle?.isEmpty == false))
         let hasContent = showDispatchMeta
@@ -1163,17 +1165,18 @@ struct AgentTeamMessageCard: View {
                         }
                     }
                 }
-                .padding(12)
+                .padding(.horizontal, insetAssignment ? 14 : 12)
+                .padding(.top, insetAssignment ? 0 : 12).padding(.bottom, 12)
             }
         }
-        .background(Theme.nexAgentSurface)
+        .background(insetAssignment ? Theme.nexAgentInset : Theme.nexAgentSurface)
         .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(accentColor)
-                .frame(width: 3)
+            if !insetAssignment {
+                Rectangle().fill(accentColor).frame(width: 3)
+            }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(accentColor.opacity(0.32), lineWidth: 1))
+        .clipShape(cardShape)
+        .overlay(cardShape.strokeBorder(insetAssignment ? Theme.nexAgentBorder : accentColor.opacity(0.32), lineWidth: 1))
     }
 }
 

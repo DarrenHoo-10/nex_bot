@@ -60,6 +60,7 @@ final class DictationController: ObservableObject {
     private var ready = false
     private var released: Bool { isFinishing || isEditing }
     private var finalText: String?
+    private(set) var awaitingEditTranscript = false
     private var pointerStartedAt: Date?
     private var maxDragDistance: CGFloat = 0
     private var allowTapUpgrade = false
@@ -76,6 +77,13 @@ final class DictationController: ObservableObject {
     private var writeDraft: ((String) -> Void)?
     private var onComplete: ((String, Bool) -> Void)?
     private var onError: ((String) -> Void)?
+
+    /// Hold off presenting the editor until recognition succeeds when failures are handled by the composer.
+    private let waitForFinalBeforeEditing: Bool
+
+    init(waitForFinalBeforeEditing: Bool = false) {
+        self.waitForFinalBeforeEditing = waitForFinalBeforeEditing
+    }
 
     func begin(
         client: CoreClient,
@@ -345,13 +353,14 @@ final class DictationController: ObservableObject {
         let edit = !handsFree && !send && action != .draft
         zone = send ? .send : .edit
         if edit { editText = preview }
-        phase = edit ? .editing : .finishing
+        awaitingEditTranscript = edit && waitForFinalBeforeEditing
+        phase = edit && !awaitingEditTranscript ? .editing : .finishing
         waitingMic = false
         slowConnect = false
         statusCue?.cancel(); statusCue = nil
         clock?.cancel(); clock = nil
         if let finalText {
-            if !edit { deliver(id, text: finalText, send: send) }
+            if !edit || awaitingEditTranscript { deliver(id, text: finalText, send: send) }
             else if editText.isEmpty { editError = Self.noSpeechMessage }
             return
         }
@@ -441,6 +450,7 @@ final class DictationController: ObservableObject {
         onError = nil
         editError = nil
         finalText = nil
+        awaitingEditTranscript = false
         pointerStartedAt = nil
         maxDragDistance = 0
         allowTapUpgrade = false
@@ -490,6 +500,12 @@ final class DictationController: ObservableObject {
 
     private func deliver(_ id: UUID, text: String, send: Bool) {
         guard self.id == id else { return }
+        if awaitingEditTranscript && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            awaitingEditTranscript = false
+            editText = text
+            phase = .editing
+            return
+        }
         if isHandsFree {
             let resolved = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? preview : text
             let report = onError

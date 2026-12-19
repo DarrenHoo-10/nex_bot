@@ -5,6 +5,7 @@ import SwiftUI
 enum LucideGlyph {
     /// `network`: three boxes joined by a bus, the collaboration (协作) icon.
     case network
+    case gitBranch
     /// `share-2`: three joined dots, the hand-off (交给助手) icon.
     case share
 }
@@ -47,6 +48,14 @@ private struct LucideShape: Shape {
             path.addLine(to: point(19, 16))
             path.move(to: point(12, 12))
             path.addLine(to: point(12, 8))
+        case .gitBranch:
+            path.move(to: point(6, 3))
+            path.addLine(to: point(6, 15))
+            path.move(to: point(18, 9))
+            path.addCurve(to: point(9, 18), control1: point(18, 14), control2: point(14, 18))
+            for (x, y) in [(CGFloat(6), CGFloat(18)), (18, 6)] {
+                path.addEllipse(in: CGRect(origin: point(x - 3, y - 3), size: CGSize(width: 6 * unit, height: 6 * unit)))
+            }
         case .share:
             let dots: [(CGFloat, CGFloat)] = [(18, 5), (6, 12), (18, 19)]
             for (x, y) in dots {
