@@ -89,12 +89,17 @@ dialog.assistant-sheet {
   min-height: 56px; padding: 0 12px; border-radius: 16px;
   text-align: left; font-size: 16px; color: var(--foreground);
 }
+.assistant-sheet button.assistant-sheet-row { border: 0; background: transparent; font-size: 16px; }
+.assistant-sheet-list .assistant-sheet-row + .assistant-sheet-row { margin-top: 4px; }
 .assistant-sheet-row .assistant-switch-name { font-weight: 500; }
 .assistant-sheet-row small { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
-.assistant-sheet-row[aria-current], .assistant-sheet-row:active, .assistant-sheet-search { background: var(--secondary); }
+.assistant-sheet .assistant-sheet-row:is([aria-current], :active), .assistant-sheet-search { background: var(--secondary); }
+@media (hover: hover) {
+  .assistant-sheet .assistant-sheet-row:hover { background: var(--secondary); }
+}
 .assistant-sheet-search { min-height: 44px; margin-bottom: 8px; }
 .assistant-sheet-search input { flex: 1; min-width: 0; background: transparent; }
-.assistant-sheet-footer { margin-top: 10px; border-top: 1px solid var(--border); }
+.assistant-sheet-footer { margin-top: 8px; padding-top: 4px; border-top: 1px solid var(--border); }
 .assistant-sheet-footer .assistant-switch-name { font-size: 15px; }
 @media (prefers-reduced-motion: no-preference) {
   .assistant-sheet[open] { animation: me-sheet-up 180ms ease-out; }
