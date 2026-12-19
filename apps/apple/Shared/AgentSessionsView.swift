@@ -3768,7 +3768,8 @@ struct AgentSessionList: View {
                             )
                             .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .animation(.easeOut(duration: 0.12), value: iconHovered)
@@ -4163,6 +4164,7 @@ struct AgentEngineIcon: View {
                 .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(tileBorder, lineWidth: 0.75))
                 .overlay {
                     Image(assetName)
+                        .renderingMode(.original)
                         .resizable()
                         .scaledToFit()
                         .frame(width: glyphSize, height: glyphSize)
