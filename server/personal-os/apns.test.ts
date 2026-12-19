@@ -7,6 +7,9 @@ import type { CliAttentionView, CliRequestView, CliSessionView, ServerMessage } 
 import { apnsFromEnvironment, providerToken, type ApnsProvider, type ApnsRequest } from "./apns.ts";
 import { ClientIdentity } from "./clients.ts";
 import { createPersonalApp } from "./index.ts";
+import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
+import { formatErrorLine, notificationText, requestPreview } from "./notification-preview.ts";
+import { activityState, botActivityItems } from "./live-activity.ts";
 import { pushLine } from "./push.ts";
 import { hash, id } from "./store.ts";
 
@@ -190,6 +193,11 @@ describe("APNs", () => {
 
     const snapshot = app.store.state();
     const snapshotApprovals = snapshot.approvals;
+    const privateApproval = snapshotApprovals.find(row => row.call_id === privateApprovalCallId);
+    expect(botActivityItems(app.store, app.vault).map(item => item.key))
+      .toEqual([`bot:${botID}:approval:${privateApproval?.id}`]);
+    const contact = app.agents.contacts(false, true).find(row => row.id === botID);
+    expect(contact?.notification_preview).toBe("私密话题回复照常推送");
     expect(snapshotApprovals.find((row) => row.call_id === groupApprovalCallId)).toEqual(expect.objectContaining({
       bot_id: botID,
       root_bot_id: botID,
@@ -220,6 +228,78 @@ describe("APNs", () => {
     ]));
   });
 
+  it("allows standalone and root sessions only, including after workers detach", async () => {
+    const { app } = await fixture();
+    const make = (id: string): CliSessionView => ({
+      key: `d:codex:${id}`, title: id, nativeId: id, deviceId: "d", engine: "codex",
+      cwd: "/", configDir: "/", state: "waiting", hidden: false, online: true, lastActivityAt: 1,
+    });
+    const rows = [make("root"), make("legacy"), make("worker"), make("old"), make("branch"), make("bot"),
+      { ...make("fork"), forkOf: "root" }, { ...make("side"), sideOf: "root" },
+      { ...make("hidden"), hidden: true }, { ...make("archived"), archived: true }];
+    for (const [id, kind] of [["root", "main"], ["worker", "worker"], ["branch", "fork"]]) {
+      app.store.run("INSERT INTO cli_agent_workbench(id,session_key,kind,created_at,updated_at) VALUES(?,?,?,1,1)", id, "d:codex:" + id, kind);
+    }
+    for (const [id, actor] of [["old", "team:run:lead"], ["bot", "bot:b"]]) {
+      app.store.run(`INSERT INTO cli_agent_ops(id,device_id,session_key,op,args_json,status,created_by,created_at)
+        VALUES(?,'d',?,'start','{}','succeeded',?,1)`, id, "d:codex:" + id, actor);
+    }
+    expect(markMobileRoots(app.store, rows).filter(s => s.mobileNotify).map(s => s.title)).toEqual(["root", "legacy"]);
+  });
+
+  it("keeps the activity token separate, encrypted and bound to the bell", async () => {
+    const { app, post, devices } = await fixture({ topic, send: async () => ({ status: 200 }) });
+    const activityToken = "fa".repeat(32);
+    expect((await post("register", { ...registration, activityToken: "bad" })).status).toBe(400);
+    await post("register", { ...registration, activityToken });
+    expect(devices()[0].activity_token).not.toBe(activityToken);
+    expect(app.store.decrypt(String(devices()[0].activity_token))).toBe(activityToken);
+    await post("register", { ...registration, activityToken, cliEnabled: false });
+    expect(devices()[0].activity_token).toBeNull();
+    expect(devices()[0].activity_hash).toBeNull();
+    expect(devices()[0].token_ciphertext).toBeTruthy();
+  });
+
+  it("extracts the result, question or safe approval without copying secrets or shell input", () => {
+    const vault = { allMaskEntries: () => [{ value: "private-example-value", label: "private" }] };
+    const clean = (s: string) => notificationText(vault, s);
+    expect(clean("已检查全部任务。\n**结论**：修复了重复提醒。\n```sh\nrm private\n```")).toBe("结论：修复了重复提醒。");
+    expect(notificationText(vault, "已经完成。\n要立即发布吗？", true)).toBe("要立即发布吗？");
+    expect(clean("结果：private-example-value")).toBe("");
+    expect(clean("Authorization: Bearer sensitive")).toBe("");
+    const card: CliRequestView = { key: "d:codex:s", id: "a", kind: "permission", tool: "Bash",
+      summary: "curl https://example.com", detail: "never include", createdAt: 1, expiresAt: 2 };
+    expect(requestPreview(card, clean)).toBe("需要执行终端命令，允许吗？");
+    expect(requestPreview({ ...card, tool: "shell", detail: "命令：private\n原因：核对签名状态" }, clean))
+      .toBe("允许执行终端命令：核对签名状态");
+    expect(requestPreview({ ...card, tool: "apply_patch", summary: "更新版本号和发布说明" }, clean))
+      .toBe("允许修改文件：更新版本号和发布说明");
+    expect(requestPreview({ ...card, kind: "secret-fill" }, clean)).toBe("请填写密钥");
+    expect(requestPreview({ ...card, kind: "secret-reveal" }, clean)).toBe("允许使用密钥吗？");
+    expect(formatErrorLine("云盘空间不足，备份未完成。")).toBe("云盘空间不足，备份未完成。");
+    expect(formatErrorLine("HTTP 502")).toBe("出错：HTTP 502");
+  });
+
+  it("aggregates only public status, prioritizes questions and keeps ordinary completions passive", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const view: CliAttentionView = { key: "d:codex:s", phase: "working", counted: false, rank: 30, since: 1 };
+    const state = activityState([view, { ...view, key: "d:codex:q", phase: "asked", rank: 15, mobilePreview: "要发布吗？" },
+      { ...view, key: "d:codex:r", phase: "done", rank: 20, mobilePreview: "已修复重复提醒" }]);
+    expect(state.items.map(row => row.preview)).toEqual(["要发布吗？", "已修复重复提醒"]);
+    expect(state).toMatchObject({
+      key: "d:codex:q", phase: "asked", waiting: 1, working: 1, unread: 1,
+    });
+    await post("register", registration);
+    const cli = { event: "done:1", title: "开发", body: "有新回复", cliSessionKey: view.key, completed: true };
+    await app.push!.deliver(cli);
+    await app.push!.deliver({ ...cli, event: "ask:1", completed: false });
+    await app.push!.deliver({ ...cli, event: "ask:2", completed: false });
+    expect(sent.map(r => JSON.parse(r.payload).aps.sound)).toEqual([undefined, "default", undefined]);
+    expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
+    expect(JSON.parse(sent[0].payload).aps["interruption-level"]).toBe("passive");
+  });
+
   it("skips the initial snapshot and deduplicates waiting, repeated cards and unchanged attention", async () => {
     const sent: ApnsRequest[] = [];
     const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
@@ -234,7 +314,7 @@ describe("APNs", () => {
     let update!: (snapshot: { sessions: CliAttentionView[]; needsYou: number; unread: number }) => void;
     const snapshot = (sessions: CliAttentionView[]) => ({ sessions, needsYou: sessions.length, unread: 0 });
     app.push!.observe({
-      session: () => session, requests: () => cards, onRequests: fn => { requests = fn; return () => {}; },
+      mobileRoots: () => new Set([session.key]), session: () => session, requests: () => cards, onRequests: fn => { requests = fn; return () => {}; },
     }, { snapshot: () => snapshot([view]), onChange: fn => { update = fn; return () => {}; } });
     update(snapshot([view]));
     update(snapshot([]));
@@ -251,6 +331,177 @@ describe("APNs", () => {
     update(snapshot([{ ...view, phase: "error", since: 3 }]));
     await vi.waitFor(() => expect(sent).toHaveLength(5));
     expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
-    expect(sent.map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["等你处理", "tool 确认", "请填写密钥", "派活待你决定", "会话出错"]);
+    expect(sent.map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["需要你确认一下", "允许使用 tool：确认", "请填写密钥", "需要你拍板决定", "运行出错"]);
+  });
+
+  it("supports standalone Bot Live Activity without cliEnabled while keeping old clients compatible", async () => {
+    const { app, post, devices } = await fixture({ topic, send: async () => ({ status: 200 }) });
+    const activityToken = "bc".repeat(32);
+    expect((await post("register", { ...registration, activityToken, activityBotEnabled: "yes" })).status).toBe(400);
+    // New client: cliEnabled=false + activityBotEnabled=true retains activity_token for Bot-only Live Activity.
+    expect((await post("register", { ...registration, cliEnabled: false, activityBotEnabled: true, activityToken })).status).toBe(200);
+    expect(devices()).toMatchObject([{ cli_enabled: 0, activity_bot_enabled: 1 }]);
+    expect(app.store.decrypt(String(devices()[0].activity_token))).toBe(activityToken);
+    // Turning Live Activity off clears activity_token while preserving the device token.
+    expect((await post("register", { ...registration, cliEnabled: false, activityBotEnabled: false })).status).toBe(200);
+    expect(devices()[0].activity_token).toBeNull();
+    expect(devices()[0].activity_bot_enabled).toBe(0);
+    expect(devices()[0].token_ciphertext).toBeTruthy();
+  });
+
+  it("aggregates Bot jobs, approvals and reports without double-counting, chat leaks or stale history", async () => {
+    const { app } = await fixture({ topic, send: async () => ({ status: 200 }) });
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botId = app.store.createBot("小助手");
+    app.agents.ensure(botId);
+    const nowMs = Date.now();
+
+    // Ordinary chat reply (`answer:*`) must never enter Live Activity.
+    app.agents.publish(botId, "assistant", "message", "晚上好，有什么我可以帮忙的？", "answer:chat-1", null, null, nowMs);
+    expect(botActivityItems(app.store, app.vault, { at: nowMs })).toEqual([]);
+
+    // Active background job + pending approval on the same job must count ONCE (as needs_you, not duplicated).
+    const convA = app.store.createConversation(botId, "后台任务：机票改签");
+    const taskA = app.store.accept(convA, "后台任务：机票改签", "job:job-a:1");
+    app.store.insert("agent_jobs", {
+      id: "job-a", bot_id: botId, conversation_id: convA, origin_task_id: null, todo_id: null,
+      title: "机票改签", brief_json: "{}", source_key: "job-start:a", created_at: nowMs - 5_000,
+    });
+    const runtimeId = String(app.store.get("SELECT id FROM runtime_sessions WHERE conversation_id=?", convA)!.id);
+    const connection = app.store.defaultConnection()!;
+    const digest = hash("fixture-approval");
+    app.store.insert("task_runs", {
+      ...app.store.scope(), task_id: taskA, conversation_id: convA, bot_id: botId, runtime_session_id: runtimeId,
+      id: "run-a", run_no: 1, worker_instance_id: "fixture", model_connection_id: connection.id,
+      model_connection_version: connection.version, model_id: "fake", status: "active", started_at: nowMs - 3_000,
+    });
+    app.store.insert("tool_calls", {
+      id: "call-a", task_id: taskA, run_id: "run-a", ...app.store.scope(), conversation_id: convA, bot_id: botId,
+      runtime_session_id: runtimeId, assistant_entry_id: "e-a", provider_tool_call_id: "p-a",
+      tool_name: "connector.call", tool_version: "1", target_kind: "connector", target_id: "c1",
+      arguments_json: JSON.stringify({ secret: "Bearer top-secret-token" }), canonical_envelope: "{}", argument_hash: digest,
+      status: "awaiting_approval", authorization_snapshot_json: "{}", created_at: nowMs - 2_000,
+    });
+    app.store.insert("approvals", {
+      id: "appr-a", tool_call_id: "call-a", ...app.store.scope(), argument_hash: digest,
+      bot_policy_version: 1, status: "pending", created_at: nowMs - 2_000, expires_at: nowMs + 60_000,
+    });
+    app.store.run("UPDATE tasks SET status='awaiting_approval' WHERE id=?", taskA);
+
+    // Second running background job without approval -> working.
+    const convB = app.store.createConversation(botId, "后台任务：整理报销单");
+    app.store.accept(convB, "后台任务：整理报销单", "job:job-b:1");
+    app.store.insert("agent_jobs", {
+      id: "job-b", bot_id: botId, conversation_id: convB, origin_task_id: null, todo_id: null,
+      title: "整理报销单", brief_json: "{}", source_key: "job-start:b", created_at: nowMs - 4_000,
+    });
+
+    // Settled failed job-report (stored as role='system', kind='error') -> error once, cleared once read.
+    const convC = app.store.createConversation(botId, "后台任务：同步云盘");
+    const taskC = app.store.accept(convC, "后台任务：同步云盘", "job:job-c:1");
+    app.store.run("UPDATE tasks SET status='failed',ended_at=? WHERE id=?", nowMs - 1_000, taskC);
+    app.store.insert("agent_jobs", {
+      id: "job-c", bot_id: botId, conversation_id: convC, origin_task_id: null, todo_id: null,
+      title: "同步云盘", brief_json: "{}", source_key: "job-start:c", created_at: nowMs - 10_000,
+    });
+    const msgC = app.agents.publishReport(botId, "system", "error", "后台任务「同步云盘」\n网盘剩余空间不足，42 张原图尚未上传。", "job-report:rep-c", taskC)!;
+    app.store.insert("agent_job_reports", {
+      id: "rep-c", job_id: "job-c", task_id: taskC, state: "failed",
+      summary: "网盘剩余空间不足，42 张原图尚未上传。", question: null, waiting_for: null, automatic: 0,
+      message_id: msgC, created_at: nowMs - 1_000,
+    });
+
+    // Unread routine-report (succeeded) and cancelled routine-report (must be ignored).
+    const convR1 = app.store.createConversation(botId, "例行任务：每日早报");
+    const taskR1 = app.store.accept(convR1, "每日早报", "routine:r1");
+    app.store.run("UPDATE tasks SET status='succeeded',ended_at=? WHERE id=?", nowMs - 500, taskR1);
+    app.agents.publishReport(botId, "assistant", "result", "定时任务「每日早报」\n今日重点日程已整理完毕。", `routine-report:${taskR1}`, taskR1);
+
+    const convR2 = app.store.createConversation(botId, "例行任务：已取消巡检");
+    const taskR2 = app.store.accept(convR2, "已取消巡检", "routine:r2");
+    app.store.run("UPDATE tasks SET status='cancelled',ended_at=? WHERE id=?", nowMs - 500, taskR2);
+    app.agents.publishReport(botId, "system", "error", "定时任务「已取消巡检」\n已停止", `routine-report:${taskR2}`, taskR2);
+
+    const bots = botActivityItems(app.store, app.vault, { at: nowMs });
+    expect(bots.map(b => [b.phase, b.title, b.preview])).toEqual([
+      ["error", "小助手 · 同步云盘", "网盘剩余空间不足，42 张原图尚未上传。"],
+      ["needs_you", "小助手 · 机票改签", "需要调用连接器，允许吗？"],
+      ["done", "小助手 · 每日早报", "今日重点日程已整理完毕。"],
+      ["working", "小助手 · 整理报销单", ""],
+    ]);
+
+    // Mix Bot + Agent main session in unified activityState.
+    const agentView: CliAttentionView = {
+      key: "d:codex:main", phase: "asked", counted: false, rank: 15, since: nowMs - 1_500,
+      mobileTitle: "旅行预算表", mobilePreview: "酒店押金按每人还是每间分摊？",
+    };
+    const merged = activityState([agentView], bots);
+    expect(merged).toMatchObject({ waiting: 3, working: 1, unread: 1, phase: "error", source: "bot", botId });
+    expect(merged.items).toHaveLength(2);
+    expect(merged.items[0]).toMatchObject({ phase: "error", source: "bot", botId, title: "小助手 · 同步云盘" });
+    expect(merged.items[1]).toMatchObject({ phase: "needs_you", source: "bot", botId, title: "小助手 · 机票改签" });
+
+    // Verify the recency limit while these reports are still unread.
+    const staleReport = botActivityItems(app.store, app.vault, { at: nowMs + 48 * 3600_000 });
+    expect(staleReport.some(b => b.key.includes(":report:"))).toBe(false);
+
+    // Reading the Bot inbox immediately clears read job-reports and routine-reports.
+    const maxSeq = Number(app.store.get("SELECT MAX(seq) seq FROM agent_messages WHERE bot_id=?", botId)?.seq ?? 0);
+    app.agents.read(botId, maxSeq);
+    const afterRead = botActivityItems(app.store, app.vault, { at: nowMs });
+    expect(afterRead.map(b => b.phase)).toEqual(["needs_you", "working"]);
+  });
+
+  it("delivers system/error job reports to opted-in bots and suppresses duplicate passive reports shown on Live Activity", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botId = app.store.createBot("财务助理");
+    app.agents.ensure(botId);
+    const activityToken = "de".repeat(32);
+    await post("register", { ...registration, cliEnabled: false, activityBotEnabled: true, activityToken, replyBotIds: [botId] });
+
+    // Failed job-report (system/error) still sends an immediate alert (with sound) to opted-in device.
+    const convErr = app.store.createConversation(botId, "后台任务：导出账单");
+    const taskErr = app.store.accept(convErr, "导出账单", "job:err:1");
+    app.store.run("UPDATE tasks SET status='failed',ended_at=? WHERE id=?", Date.now(), taskErr);
+    app.store.insert("agent_jobs", {
+      id: "job-err", bot_id: botId, conversation_id: convErr, origin_task_id: null, todo_id: null,
+      title: "导出账单", brief_json: "{}", source_key: "job-start:err", created_at: Date.now() - 2_000,
+    });
+    const errMsg = app.agents.publishReport(botId, "system", "error", "后台任务「导出账单」\n表格格式不兼容，未能导出。", "job-report:rep-err", taskErr)!;
+    app.store.insert("agent_job_reports", {
+      id: "rep-err", job_id: "job-err", task_id: taskErr, state: "failed",
+      summary: "表格格式不兼容，未能导出。", question: null, waiting_for: null, automatic: 0,
+      message_id: errMsg, created_at: Date.now(),
+    });
+    await vi.waitFor(() => expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "表格格式不兼容，未能导出。")).toBe(true));
+    const errAlert = sent.find(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "表格格式不兼容，未能导出。")!;
+    expect(JSON.parse(errAlert.payload).aps.sound).toBe("default");
+
+    // Mark the error read so a subsequent ready report fits inside the top-2 Live Activity items.
+    const errSeq = Number(app.store.get("SELECT MAX(seq) seq FROM agent_messages WHERE bot_id=?", botId)?.seq ?? 0);
+    app.agents.read(botId, errSeq);
+
+    // Normal ready job-report with active Bot Live Activity is deferred to Live Activity instead of double-notifying immediately.
+    const convOk = app.store.createConversation(botId, "后台任务：月度对账");
+    const taskOk = app.store.accept(convOk, "月度对账", "job:ok:1");
+    app.store.run("UPDATE tasks SET status='succeeded',ended_at=? WHERE id=?", Date.now(), taskOk);
+    app.store.insert("agent_jobs", {
+      id: "job-ok", bot_id: botId, conversation_id: convOk, origin_task_id: null, todo_id: null,
+      title: "月度对账", brief_json: "{}", source_key: "job-start:ok", created_at: Date.now() - 2_000,
+    });
+    const okMsg = app.agents.publishReport(botId, "assistant", "result", "后台任务「月度对账」\n本月 18 笔账单已全部核对一致。", "job-report:rep-ok", taskOk)!;
+    app.store.insert("agent_job_reports", {
+      id: "rep-ok", job_id: "job-ok", task_id: taskOk, state: "ready",
+      summary: "本月 18 笔账单已全部核对一致。", question: null, waiting_for: null, automatic: 0,
+      message_id: okMsg, created_at: Date.now(),
+    });
+    // Ordinary chat (`answer:*`) still sends passive APNs immediately even while Live Activity is active.
+    app.agents.publish(botId, "assistant", "message", "好的，有需要随时叫我。", "answer:chat-after");
+    await vi.waitFor(() => expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "好的，有需要随时叫我。")).toBe(true));
+    await vi.waitFor(() => expect(sent.some(r => r.activity && JSON.parse(r.payload).aps["content-state"].items
+      .some((item: { key: string }) => item.key === `bot:${botId}:report:${okMsg}`))).toBe(true), { timeout: 4000 });
+    expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "本月 18 笔账单已全部核对一致。")).toBe(false);
   });
 });

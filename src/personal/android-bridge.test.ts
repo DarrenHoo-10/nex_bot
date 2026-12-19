@@ -559,3 +559,23 @@ it("rejects queued calls and notifies both open and queued streams once on one-s
     vi.useRealTimers();
   }
 });
+
+it("forwards Android notification bridge actions with expected payloads", async () => {
+  connectNative();
+  const activeCall = host.nex.setActiveView({ kind: "cli", key: "dev1:claude:s1" });
+  const prefCall = host.nex.setCliNotifyPreference(false);
+  const stateCall = host.nex.notificationState();
+  expect(native.action).toHaveBeenCalledTimes(3);
+  const [id1, name1, val1] = native.action.mock.calls[0];
+  const [id2, name2, val2] = native.action.mock.calls[1];
+  const [id3, name3, val3] = native.action.mock.calls[2];
+  expect([name1, JSON.parse(val1)]).toEqual(["activeView", { kind: "cli", key: "dev1:claude:s1" }]);
+  expect([name2, val2]).toEqual(["cliNotifyPreference", "0"]);
+  expect([name3, val3]).toEqual(["notificationState", ""]);
+  host.__nexReply(id1, { value: true });
+  host.__nexReply(id2, { value: true });
+  host.__nexReply(id3, { value: { enabled: false, permission: true } });
+  expect(await activeCall).toBe(true);
+  expect(await prefCall).toBe(true);
+  expect(await stateCall).toEqual({ enabled: false, permission: true });
+});

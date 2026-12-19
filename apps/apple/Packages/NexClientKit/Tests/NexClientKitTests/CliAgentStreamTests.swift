@@ -499,7 +499,7 @@ extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? sel
 final class CliAgentsModelTests: XCTestCase {
     final class Notes: CliNotifying {
         var sent: [(title: String, body: String, key: String)] = []
-        func notify(title: String, body: String, key: CliSessionKey) { sent.append((title, body, key)) }
+        func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) { sent.append((title, body, key)) }
     }
 
     struct Rig {
@@ -1037,6 +1037,25 @@ final class CliAgentsModelTests: XCTestCase {
         try? await r.model.send("k", text: "  你好 ")
         XCTAssertEqual(r.core.recorded("/api/cli-agents/send").first?.json["text"] as? String, "你好")
         r.model.stop()
+    }
+
+    func testMobileNotificationsRequireAnExplicitRoot() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        var unknown = cliSessionJSON("d1:claude:unknown")
+        unknown.removeValue(forKey: "mobileNotify")
+        var worker = cliSessionJSON("d1:claude:worker")
+        worker["mobileNotify"] = false
+        var fork = cliSessionJSON("d1:claude:fork")
+        fork["forkOf"] = "s1"
+        var side = cliSessionJSON("d1:claude:side")
+        side["sideOf"] = "s1"
+        r.socket.push(listMessage([cliSessionJSON(), unknown, worker, fork, side]))
+        await eventually { r.model.sessions.count == 5 }
+        XCTAssertNotNil(r.model.mobileRoot("d1:claude:s1"))
+        for id in ["unknown", "worker", "fork", "side"] {
+            XCTAssertNil(r.model.mobileRoot("d1:claude:" + id))
+        }
     }
 
     func testNotificationsOnlyWhenAwayAndNew() async {

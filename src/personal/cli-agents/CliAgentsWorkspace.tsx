@@ -1061,10 +1061,11 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     return counts;
   }, [active, requests.store, requests.now, launcher.launches]);
 
-  // one notification per new request, and per session that starts waiting, while the page is hidden
+  // one notification per new request, and per session that starts waiting, while the page is hidden (web/desktop)
   const previous = useRef<Map<string, CliSessionView["state"]> | null>(null);
   const previousRequests = useRef<Set<string> | null>(null);
   useEffect(() => {
+    if (desktop?.platform === "android") return;
     if (!active || !loaded) {
       previous.current = null;
       previousRequests.current = null;
@@ -1079,6 +1080,24 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     previous.current = sessionStates(sessions);
     previousRequests.current = new Set(open.map((request) => request.id));
   }, [active, loaded, sessions, requests.store, requests.now, select]);
+
+  const paneVisibleForNotify = active && !settingsView && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected && !pastePreview));
+  const activeAndroidCliKey = paneVisibleForNotify && paneSession && !isLaunchKey(paneSession.key) ? paneSession.key : null;
+
+  useEffect(() => {
+    if (desktop?.platform !== "android" || !active) return;
+    const report = () => {
+      if (document.visibilityState === "hidden") return;
+      void desktop?.setActiveView?.(activeAndroidCliKey ? { kind: "cli", key: activeAndroidCliKey } : { kind: "none" }).catch(() => undefined);
+    };
+    report();
+    window.addEventListener("focus", report);
+    document.addEventListener("visibilitychange", report);
+    return () => {
+      window.removeEventListener("focus", report);
+      document.removeEventListener("visibilitychange", report);
+    };
+  }, [active, activeAndroidCliKey]);
 
   // Use the live card, never copy potentially sensitive arguments into team history.
   const permissionDetail = useCallback((key: CliSessionKey, id: string) => requests.store.get(key)

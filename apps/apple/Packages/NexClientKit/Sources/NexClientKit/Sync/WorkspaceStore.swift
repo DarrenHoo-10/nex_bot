@@ -990,14 +990,44 @@ public final class WorkspaceStore {
         let oldApprovals = Set(previous.approvals.map(\.id))
         for approval in next.approvals where !approval.isExternalGroup && !oldApprovals.contains(approval.id) {
             let botName = next.bots.first(where: { $0.id == approval.botID })?.name ?? "助手"
+            #if os(iOS)
+            let action: String
+            if approval.isPlanProposal {
+                action = "方案已整理好，可以开始吗？"
+            } else if approval.toolName == "memory.forget" {
+                action = "需要清理相关记忆，允许吗？"
+            } else if approval.toolName == "connector.call" {
+                action = "需要调用连接器，允许吗？"
+            } else if approval.toolName == "agent.update" {
+                action = "需要修改助手资料，允许吗？"
+            } else if approval.toolName == "user.avatar" {
+                action = "需要修改账号头像，允许吗？"
+            } else if approval.title.isEmpty || approval.title == approval.toolName {
+                action = "有一项操作待你批准"
+            } else {
+                action = "需要\(approval.title)，允许吗？"
+            }
+            notify(botName, action, approval.botID, "approval")
+            #else
             notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, "approval")
+            #endif
         }
-        let oldUnread = Dictionary(previous.bots.map { ($0.id, $0.unreadCount) }, uniquingKeysWith: { _, latest in latest })
+        let oldBots = Dictionary(previous.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for bot in next.bots {
-            let prev = oldUnread[bot.id] ?? bot.unreadCount
-            guard bot.unreadCount > prev else { continue }
+            guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
+            #if os(iOS)
+            if let seq = bot.row.int("notification_seq"), seq <= (prior.row.int("notification_seq") ?? 0) { continue }
+            if let raw = bot.row["notification_preview"] {
+                guard case .string(let text) = raw else { continue }
+                let preview = text.isEmpty ? "发来新消息" : text
+                notify(bot.name, preview, bot.id, "reply")
+            } else {
+                notify(bot.name, "发来新消息", bot.id, "reply")
+            }
+            #else
             let preview = bot.lastMessage.map(AttachmentLink.preview).flatMap { $0.isEmpty ? nil : $0 } ?? "收到新消息"
             notify(bot.name, preview, bot.id, "reply")
+            #endif
         }
     }
 

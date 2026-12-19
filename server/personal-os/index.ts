@@ -87,6 +87,7 @@ import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
 import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, isApprovalRememberDisabled, revokeApprovalRule } from "./approval-rules.ts";
+import { notificationText } from "./notification-preview.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
@@ -96,6 +97,7 @@ import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 import type { ApnsProvider } from "./apns.ts";
+import { botActivityItems } from "./live-activity.ts";
 import { WorkspacePush } from "./push.ts";
 
 export interface AppOptions {
@@ -181,9 +183,10 @@ export async function createPersonalApp(options: AppOptions) {
     feishu?.scanApprovals();
     wecom?.scan();
   };
-  const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); };
+  let push: WorkspacePush | undefined;
+  const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); push?.activityChanged(); };
   const vault = new Vault(store, changed);
-  const push = options.apns ? new WorkspacePush(store, options.apns, vault, async sessionId =>
+  push = options.apns ? new WorkspacePush(store, options.apns, vault, async sessionId =>
     identity ? identity.authorizeClient(sessionId) : !!clients.authenticateTokenSession(sessionId)) : undefined;
   const runtime = new TaskRuntime(store, changed);
   const applyAccountFlags = (isInternal: boolean, persist = false) => {
@@ -234,7 +237,7 @@ export async function createPersonalApp(options: AppOptions) {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
       computerPreview.closeSession(sessionId, temporary);
-      if (!temporary) { gateway.closePhoneSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
+      if (!temporary) { gateway.closePhoneSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); push?.refreshDevices(); }
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
         for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
@@ -376,6 +379,7 @@ export async function createPersonalApp(options: AppOptions) {
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, listBatchMs, attentionDebounceMs, inputGuard, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
+  cliHub.notificationText = (value, question) => notificationText(vault, value, question);
   gateway.cli = cliHub;
   const cliInputGuard = new CliInputGuard(inputGuard);
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
@@ -401,6 +405,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
   push?.observe(cliHub, cliAttention);
+  push?.observeBots(() => botActivityItems(store, vault));
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
   const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
   const cliNextStep = new CliNextStepService(cliHub, store);
@@ -663,7 +668,7 @@ export async function createPersonalApp(options: AppOptions) {
       // and their footnote reads its status. Memory is Core's own since the external engine was removed; this keeps those
       // builds as they were. Newer clients ignore it.
       memoryEngine: { provider: "native", status: "not_installed", revision: "native" },
-      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+      bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -688,7 +693,7 @@ export async function createPersonalApp(options: AppOptions) {
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
       ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
-      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar() } : {}),
+      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), activityItems: botActivityItems(store, vault) } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: options.isAdmin === false ? "" : store.dir,
       runtime: "Pi 1.0.4",

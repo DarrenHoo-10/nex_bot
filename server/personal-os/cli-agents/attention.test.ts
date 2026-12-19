@@ -814,11 +814,11 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
       { kind: "assistant", id: "final2", ts: 1999, text: "All done.", replyPhase: "final" },
     ] });
     vi.advanceTimersByTime(ATTENTION_GRACE_MS);
-    expect(attention.snapshot().sessions[0]?.phase).toBe("done");
+    expect(attention.snapshot().sessions[0]).toMatchObject({ phase: "done", mobilePreview: "All done." });
     send({ type: "cli.turns", deviceNow: 2010, turns: [
       { ...digest, turnId: "t2", startedAt: 1100, endedAt: 2000, reply: "Which option works?" },
     ] });
-    expect(attention.snapshot().sessions[0]?.phase).toBe("asked");
+    expect(attention.snapshot().sessions[0]).toMatchObject({ phase: "asked", mobilePreview: "Which option works?" });
     attention.seenAll();
     expect(attention.snapshot()).toEqual({ sessions: [], needsYou: 0, unread: 0 });
     expect(device.ops("read")).toHaveLength(0);

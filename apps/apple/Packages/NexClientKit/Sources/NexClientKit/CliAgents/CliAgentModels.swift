@@ -100,6 +100,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var telemetry: CliSessionTelemetry?
     /// Native session ID of the parent when forked natively on the device.
     public var forkOf: String?
+    public var mobileNotify: Bool?
     /// Native session ID of the parent when this session is a native side-chat (`/btw`).
     public var sideOf: String?
     /// Last permission mode Core started or continued this session with, when known.
@@ -143,7 +144,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands, accountId
+        case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, mobileNotify, sideOf, permissions, commands, accountId
     }
 
     public init(from decoder: Decoder) throws {
@@ -174,6 +175,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         // a usage this side cannot read is left out rather than dropping the row
         context = try? c.decodeIfPresent(CliContextUsage.self, forKey: .context)
         telemetry = try? c.decodeIfPresent(CliSessionTelemetry.self, forKey: .telemetry)
+        mobileNotify = try? c.decodeIfPresent(Bool.self, forKey: .mobileNotify)
         forkOf = try? c.decodeIfPresent(String.self, forKey: .forkOf)
         sideOf = try? c.decodeIfPresent(String.self, forKey: .sideOf)
         permissions = try? c.decodeIfPresent(CliPermissionMode.self, forKey: .permissions)
@@ -506,6 +508,7 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var kind: CliRequestKind
     public var tool: String
     public var summary: String
+    public var mobilePreview: String?
     /// The tool's arguments in full, when the computer sent them.
     public var detail: String?
     public var options: [String]?

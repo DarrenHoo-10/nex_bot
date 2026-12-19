@@ -90,6 +90,25 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(s.unfinishedTask(botID: "b1")?.id, "t1")
         XCTAssertEqual(s.routines[0].enabled, true)
         XCTAssertEqual(s.onlineDevices, ["d1"])
+        XCTAssertNil(s.activityItems)
+    }
+
+    func testActivityItemsDecoding() throws {
+        let json = """
+        {"sync":{"cursor":1,"coreId":"c1","bootId":"b1"},
+         "activityItems":[
+           {"key":"bot:b1:approval:a1","phase":"needs_you","rank":10,"title":"小助手 · 机票改签","preview":"需要调用连接器，允许吗？","since":1760000000000,"source":"bot","botId":"b1"},
+           {"key":"bot:b1:job:j1","phase":"working","rank":30,"title":"小助手 · 整理报销单","preview":"","since":1760000001000,"source":"bot","botId":"b1"}
+         ]}
+        """
+        let state = try decode(WorkspaceState.self, json)
+        let items = try XCTUnwrap(state.activityItems)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].botId, "b1")
+        XCTAssertEqual(items[0].phase, "needs_you")
+        XCTAssertEqual(items[0].title, "小助手 · 机票改签")
+        XCTAssertEqual(items[1].phase, "working")
+        XCTAssertEqual(items[1].source, "bot")
     }
 
     func testOnboardingUsesCurrentModelAndAnyBotsMessage() throws {

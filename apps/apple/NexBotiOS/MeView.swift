@@ -10,6 +10,7 @@ struct MeView: View {
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+    @AppStorage("nexbot.liveActivity") private var liveActivity = true
     @State private var confirmLogout = false
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
@@ -147,10 +148,19 @@ struct MeView: View {
             )) {
                 HStack(spacing: 12) {
                     rowIcon("bell", danger: false)
-                    Text("会话通知").font(.body).foregroundStyle(Theme.foreground)
+                    Text("主会话通知").font(.body).foregroundStyle(Theme.foreground)
                 }
             }
             .tint(Theme.nexAgentAccent)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            Divider().overlay(Theme.hairline).padding(.leading, 58)
+            Toggle(isOn: $liveActivity) {
+                HStack(spacing: 12) {
+                    rowIcon("waveform", danger: false)
+                    Text("实时活动").font(.body).foregroundStyle(Theme.foreground)
+                }
+            }
+            .tint(Theme.brand)
             .padding(.horizontal, 12).padding(.vertical, 8)
             Divider().overlay(Theme.hairline).padding(.horizontal, 12).padding(.vertical, 4)
             row(

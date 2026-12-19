@@ -8,6 +8,7 @@ export interface ApnsRequest {
   token: string;
   collapseId: string;
   payload: string;
+  activity?: boolean;
 }
 export interface ApnsProvider {
   topic: string;
@@ -59,13 +60,14 @@ class Apns implements ApnsProvider {
     return session;
   }
 
-  send({ environment, token, collapseId, payload }: ApnsRequest) {
+  send({ environment, token, collapseId, payload, activity }: ApnsRequest) {
     return new Promise<{ status: number; reason?: string }>((resolve, reject) => {
       const session = this.connection(environment);
       const stream = session.request({
         ":method": "POST", ":path": "/3/device/" + token, authorization: "bearer " + this.jwt(),
-        "apns-topic": this.topic, "apns-push-type": "alert", "apns-priority": "10",
-        "apns-collapse-id": collapseId, "apns-expiration": String(Math.floor(Date.now() / 1000) + 3600),
+        "apns-topic": activity ? this.topic + ".push-type.liveactivity" : this.topic,
+        "apns-push-type": activity ? "liveactivity" : "alert", "apns-priority": activity ? "5" : "10",
+        "apns-collapse-id": collapseId, "apns-expiration": String(Math.floor(Date.now() / 1000) + (activity ? 120 : 3600)),
         "content-type": "application/json",
       });
       let status = 0, body = "";

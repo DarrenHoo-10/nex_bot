@@ -21,6 +21,7 @@ private struct ConnectedWorkspace: View {
     @State private var update: ClientUpdateOffer?
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("nexbot.skippedUpdate") private var skipped = ""
+    @AppStorage("nexbot.liveActivity") private var liveActivity = true
     @State private var agents: CliAgentsModel
     @Environment(\.openURL) private var openURL
 
@@ -39,6 +40,7 @@ private struct ConnectedWorkspace: View {
 
     var body: some View {
         lifecycleBoundContacts
+            .background { AgentActivityObserver(workspace: workspace, agents: agents, session: model.credential?.sessionId) }
             .environment(workspace)
             .environment(nav)
             .environment(preferences)
@@ -80,6 +82,7 @@ private struct ConnectedWorkspace: View {
                     agents.stop()
                     if AgentNotifier.shared.connectedWorkspace === workspace {
                         RemoteNotifications.shared.stop()
+                        AgentActivity.shared.stop()
                         AgentNotifier.shared.disconnect()
                     }
                 }
@@ -90,6 +93,7 @@ private struct ConnectedWorkspace: View {
         agentStreamBoundContacts
             .onChange(of: scenePhase, initial: false, handleScenePhaseChange)
             .onChange(of: agents.notificationsOn, initial: false, handleNotificationsChange)
+            .onChange(of: liveActivity, initial: false, handleLiveActivityChange)
     }
 
     private var agentStreamBoundContacts: some View {
@@ -116,8 +120,12 @@ private struct ConnectedWorkspace: View {
         syncAgentStream()
     }
 
+    private func handleLiveActivityChange(_: Bool, _ on: Bool) {
+        RemoteNotifications.shared.setLiveActivityEnabled(on)
+    }
+
     private func handleTokenChange(_ old: String?, _ new: String?) {
-        if new == nil { agents.stop(); return }
+        if new == nil { agents.stop(); AgentActivity.shared.stop(); return }
         if old != nil, old != new {
             syncPush()
             syncAgentStream(reconnect: true, forceReplace: true)
@@ -147,7 +155,7 @@ private struct ConnectedWorkspace: View {
         guard model.workspace === workspace, workspace.state != nil,
               AgentNotifier.shared.connectedWorkspace === workspace, let session = model.credential?.sessionId else { return }
         AgentNotifier.shared.ready(session: session)
-        RemoteNotifications.shared.connect(workspace, cliEnabled: agents.notificationsOn)
+        RemoteNotifications.shared.connect(workspace, cliEnabled: agents.notificationsOn, liveActivityEnabled: liveActivity)
     }
 
     private func configureLifecycle() {
@@ -155,6 +163,7 @@ private struct ConnectedWorkspace: View {
         let notifier = AgentNotifier.shared
         if let previous = notifier.connectedWorkspace, previous !== workspace {
             RemoteNotifications.shared.stop()
+            AgentActivity.shared.stop()
             notifier.disconnect()
         }
         notifier.connectedWorkspace = workspace
@@ -195,7 +204,7 @@ private struct ConnectedWorkspace: View {
         workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
             guard let workspace, model?.workspace === workspace else { return }
             let push = RemoteNotifications.shared
-            if kind == "reply" && push.enabled && !push.replyBotIDs.contains(botID) { return }
+            if kind == "reply" && !push.replyBotIDs.contains(botID) { return }
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
         Task {
@@ -205,6 +214,7 @@ private struct ConnectedWorkspace: View {
             _ = await AgentNotifier.requestAuthorization()
             syncPush()
         }
+        syncPush()
         syncAgentStream()
     }
 
