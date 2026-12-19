@@ -78,6 +78,37 @@ describe("forwardSessionRequest", () => {
     expect(new Headers(init?.headers).has("cookie")).toBe(false);
   });
 
+  it("keeps same-origin credentials for Electron protocol.handle writes with same-origin referrer and no Origin header", async () => {
+    const core = "https://bot.nexorai.com.cn";
+    const req = new Request(core + "/api/bots", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: '{"name":"bot"}',
+      referrer: core + "/",
+    });
+    const fetchMock = vi.fn(async (_input: string | Request, _init?: SessionFetchInit) => new Response('{"id":"b1"}', { status: 200 }));
+    const res = await forwardSessionRequest({ fetch: fetchMock }, req, () => core);
+    expect(res.status).toBe(200);
+    await res.text();
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(init?.credentials).toBe("same-origin");
+  });
+
+  it.each(["https://other.example/", ""])("omits Core credentials for untrusted or empty referrer %j without Origin header", async referrer => {
+    const core = "https://core.example";
+    const req = new Request(core + "/api/bots", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: "nex=secret" },
+      body: "{}",
+      referrer,
+    });
+    const fetchMock = vi.fn(async (_input: string | Request, _init?: SessionFetchInit) => new Response(null, { status: 401 }));
+    await forwardSessionRequest({ fetch: fetchMock }, req, () => core);
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(init?.credentials).toBe("omit");
+    expect(new Headers(init?.headers).has("cookie")).toBe(false);
+  });
+
   it.each([undefined, "3"])("streams past the byte cap without losing the prefix, Content-Length=%s", async length => {
     const core = "https://core.example";
     const bytes = 4 * 1024 * 1024;
@@ -192,6 +223,7 @@ describe("installLocalUi", () => {
     tempDirs.push(dir);
     mkdirSync(path.join(dir, "assets"), { recursive: true });
     writeFileSync(path.join(dir, "index.html"), "<html><head></head><body>ok</body></html>", "utf8");
+    writeFileSync(path.join(dir, "html-preview.html"), "<html><head></head><body>preview</body></html>", "utf8");
     writeFileSync(path.join(dir, "assets", "app.js"), "console.log(1);", "utf8");
 
     const handlers = new Map<string, (req: Request) => Response | Promise<Response>>();
@@ -208,7 +240,11 @@ describe("installLocalUi", () => {
     const httpsHandler = handlers.get("https")!;
 
     const htmlRes = await httpsHandler(new Request("https://bot.nexorai.com.cn/"));
+    expect(htmlRes.headers.get("referrer-policy")).toBe("same-origin");
     expect(await htmlRes.text()).toContain('nexbot-ui-source');
+    const previewRes = await httpsHandler(new Request("https://bot.nexorai.com.cn/html-preview.html"));
+    expect(previewRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(previewRes.headers.get("content-security-policy")).toContain("sandbox allow-scripts");
     const headRes = await httpsHandler(new Request("https://bot.nexorai.com.cn/assets/app.js", { method: "HEAD" }));
     expect(headRes.status).toBe(200);
     expect(headRes.headers.get("content-length")).toBe(String(Buffer.byteLength("console.log(1);")));

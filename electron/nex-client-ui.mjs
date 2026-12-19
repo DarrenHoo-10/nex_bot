@@ -80,14 +80,32 @@ async function boundedBody(body, signal) {
   }
 }
 
+function referrerOrigin(request) {
+  const value = request.referrer || request.headers.get("referer");
+  if (!value || value === "about:client") return undefined;
+  try {
+    const parsed = new URL(value);
+    return parsed.origin && parsed.origin !== "null" ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function forwardedCredentials(request, target, core) {
   if (request.credentials !== "same-origin") return request.credentials;
   const source = request.headers.get("origin");
+  const ref = referrerOrigin(request);
   const site = request.headers.get("sec-fetch-site");
-  if (target !== core || (source && source !== target) || (site && site !== "same-origin" && site !== "none")) return "omit";
-  if (source) return "same-origin";
-  // Electron may omit Origin on navigation and reads. Never promote a write
-  // from an unknown or opaque initiator just because it targets Core.
+  if (
+    target !== core
+    || (source && source !== target)
+    || (ref && ref !== target)
+    || (site && site !== "same-origin" && site !== "none")
+  ) return "omit";
+  if (source || ref) return "same-origin";
+  // Electron's protocol.handle omits Origin and Sec-Fetch-Site headers from Request
+  // while exposing request.referrer for same-origin app requests. Never promote a write
+  // from an unknown or opaque initiator (such as a sandboxed iframe) just because it targets Core.
   if (site === "same-origin" || request.method === "GET" || request.method === "HEAD") return "same-origin";
   return "omit";
 }
@@ -216,6 +234,7 @@ export function installLocalUi(session, directory, getOrigin, onExtraRequest) {
           "Content-Length": String(file.body.byteLength),
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": file.preview ? "no-referrer" : "same-origin",
           ...(file.preview ? { "Content-Security-Policy": "sandbox allow-scripts; frame-ancestors 'self'" } : {}),
         },
       });
