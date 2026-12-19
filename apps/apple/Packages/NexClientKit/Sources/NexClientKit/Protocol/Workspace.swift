@@ -173,6 +173,54 @@ public struct CliAgentsSummary: Codable, Sendable, Hashable {
     }
 }
 
+/// Core-sanitized Bot entry eligible for the unified iOS Live Activity (`activityItems[]` of `/api/state`).
+public struct LiveActivityItem: Codable, Sendable, Hashable {
+    public var key: String
+    public var phase: String
+    public var rank: Int
+    public var title: String
+    public var preview: String
+    public var since: Int
+    public var source: String
+    public var botId: String?
+
+    public init(
+        key: String,
+        phase: String,
+        rank: Int,
+        title: String,
+        preview: String,
+        since: Int,
+        source: String = "bot",
+        botId: String? = nil
+    ) {
+        self.key = key
+        self.phase = phase
+        self.rank = rank
+        self.title = title
+        self.preview = preview
+        self.since = since
+        self.source = source
+        self.botId = botId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, phase, rank, title, preview, since, source, botId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        phase = try c.decode(String.self, forKey: .phase)
+        rank = (try? c.decode(Int.self, forKey: .rank)) ?? 30
+        title = (try? c.decode(String.self, forKey: .title)) ?? "助手"
+        preview = (try? c.decode(String.self, forKey: .preview)) ?? ""
+        since = (try? c.decode(Int.self, forKey: .since)) ?? 0
+        source = (try? c.decode(String.self, forKey: .source)) ?? "bot"
+        botId = try? c.decodeIfPresent(String.self, forKey: .botId)
+    }
+}
+
 public enum OnboardingStep: CaseIterable, Hashable, Sendable {
     case model, firstMessage, computer, feishu
 }
@@ -206,6 +254,8 @@ public struct WorkspaceState: Codable, Sendable {
     public var todoSummary: TodoSummary?
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
+    /// Core-sanitized Bot items eligible for the unified iOS Live Activity; nil on older Cores.
+    public var activityItems: [LiveActivityItem]?
     /// Present only when this Core can send iOS alerts.
     public var apnsTopic: String?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
@@ -272,6 +322,7 @@ public struct WorkspaceState: Codable, Sendable {
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
         todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
+        activityItems = try? c.decodeIfPresent([LiveActivityItem].self, forKey: .init("activityItems"))
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))

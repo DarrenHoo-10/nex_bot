@@ -19,6 +19,7 @@ struct NexBotApp: App {
                 .tint(Theme.brand)
                 .preferredColorScheme(AppAppearance(rawValue: appearance)?.colorScheme)
                 .task { await model.start() }
+                .onOpenURL { AgentNotifier.shared.openActivity($0) }
                 .onChange(of: scenePhase) { _, phase in
                     // Brief `.inactive` transitions (Control Center, Face ID, system sheets) keep SSE alive.
                     if phase == .active { model.setForeground(true) }

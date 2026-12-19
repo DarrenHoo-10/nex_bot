@@ -1,4 +1,6 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
+import { requestPreview } from "../notification-preview.ts";
+import { markMobileRoots } from "./mobile-notify.ts";
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
 import { canQueueCodexAnswer } from "../codex-delivery.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
@@ -387,6 +389,7 @@ export class CliAgentHub {
   /** Listeners called synchronously after a new device request is persisted, before pushing to clients. */
   private readonly requestCreatedListeners = new Set<(request: CliRequestView) => void>();
   /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
+  notificationText?: (value: string, question?: boolean) => string;
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
   onSendObserver: ((actor: string, key: CliSessionKey) => void) | null = null;
@@ -1580,8 +1583,11 @@ export class CliAgentHub {
       ? rows.map((row) => this.requestView(row)).filter((view) => !this.isRequestHidden(view))
       : rows.map((row) => this.requestView(row));
     const secretViews = this.secretRequestsProvider ? this.secretRequestsProvider(key) : [];
-    if (!secretViews.length) return dbViews;
-    return [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    const cards = !secretViews.length ? dbViews : [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    if (this.notificationText && !options?.includeHidden) {
+      for (const card of cards) card.mobilePreview = requestPreview(card, this.notificationText);
+    }
+    return cards;
   }
 
   /** A session waiting only on its lead or Bot has no user action yet. A simultaneous visible card still wins. */
@@ -3152,8 +3158,14 @@ export class CliAgentHub {
     const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
     return {
       devices: this.listDevices(allDeviceRows),
-      sessions: this.logicalDirectorySessions(),
+      sessions: markMobileRoots(this.store, this.logicalDirectorySessions()),
     };
+  }
+
+  /** A batch lookup for the small set of sessions in the activity snapshot. */
+  mobileRoots(keys: string[]) {
+    const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(keys));
+    return new Set(markMobileRoots(this.store, rows.map(row => this.view(row))).filter(s => s.mobileNotify).map(s => s.key));
   }
 
   /** Visible, non-archived sessions without the extra device metadata query. */
@@ -3402,7 +3414,7 @@ export class CliAgentHub {
       }
     }
     if (!upserts.length && !delta.removes.length && !delta.devices && !delta.summarySettingsChanged) return;
-    const filtered: ListDelta = { ...delta, upserts };
+    const filtered: ListDelta = { ...delta, upserts: markMobileRoots(this.store, upserts) };
     for (const listener of [...this.listListeners]) {
       try { listener(filtered); } catch { /* ignore a broken listener */ }
     }

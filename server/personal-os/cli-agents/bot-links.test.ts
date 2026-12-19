@@ -1967,7 +1967,7 @@ describe("PR #33 residual fixes", () => {
         DROP TABLE apns_devices;
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
         ALTER TABLE bot_cli_dispatches DROP COLUMN git_base;
-        DELETE FROM schema_migrations WHERE version IN (102,104);
+        DELETE FROM schema_migrations WHERE version IN (102,104,110,111);
       `);
     }
     if (source !== "merged") store.run("DELETE FROM schema_migrations WHERE version=105");

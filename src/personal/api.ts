@@ -189,6 +189,9 @@ type Bridge = {
   copyImage?(payload: { url?: string; base64?: string; mime?: string; name?: string }): Promise<unknown>;
   minimize?(): Promise<unknown>;
   workspaceReady?(): Promise<unknown>;
+  setActiveView?(view: { kind: "bot"; id: string } | { kind: "cli"; key: string } | { kind: "none" }): Promise<unknown>;
+  setCliNotifyPreference?(enabled: boolean): Promise<unknown>;
+  notificationState?(): Promise<{ enabled: boolean; permission: boolean }>;
   ensureMicrophone?(): Promise<string>;
   phoneState?(): Promise<{ status: string; count: number; review: boolean }>;
   phoneSettings?(): Promise<void>;

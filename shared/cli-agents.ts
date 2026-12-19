@@ -290,6 +290,8 @@ export interface CliSessionWire {
 
 /** What Core sends to browsers. */
 export interface CliSessionView extends CliSessionWire {
+  /** Set by Core only. Mobile clients require explicit eligibility for notifications. */
+  mobileNotify?: boolean;
   key: CliSessionKey;
   deviceId: string;
   hidden: boolean;
@@ -699,6 +701,7 @@ export interface CliRequestWire {
 
 /** What Core sends to browsers. */
 export interface CliRequestView {
+  mobilePreview?: string;
   id: string;
   key: CliSessionKey;
   kind: CliRequestKind;
@@ -752,6 +755,9 @@ export interface CliAttentionDispatch {
   doneWhen: string[];
 }
 export interface CliAttentionView {
+  /** Pre-redacted by Core for lock screens. Never use raw error or tool details here. */
+  mobileTitle?: string;
+  mobilePreview?: string;
   key: CliSessionKey;
   phase: CliAttentionPhase;
   /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
@@ -1962,7 +1968,7 @@ function sessionView(value: unknown): CliSessionView {
   const commands = present(o, "commands") ? skillRows(o.commands) : undefined;
   const createdAt = optInt(o, "createdAt", 0, COUNTER_MAX);
   const sortOrder = optFinite(o, "sortOrder", -1e15, 1e15);
-  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), createdAt, sortOrder, permissions, commands });
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), mobileNotify: optBool(o, "mobileNotify"), createdAt, sortOrder, permissions, commands });
 }
 
 function sessionActivity(value: unknown): CliSessionActivity {
@@ -2295,6 +2301,7 @@ function requestView(value: unknown): CliRequestView {
     kind: fields.kind,
     tool: fields.tool,
     summary: fields.summary,
+    mobilePreview: optStr(o, "mobilePreview", 280),
     detail: fields.detail,
     options: fields.options,
     questions: fields.questions,
@@ -2334,6 +2341,8 @@ function attentionView(value: unknown): CliAttentionView {
     counted: bool(o.counted),
     since: int(o.since, 0, COUNTER_MAX),
     pendingResult: optBool(o, "pendingResult"),
+    mobileTitle: optStr(o, "mobileTitle", 120),
+    mobilePreview: optStr(o, "mobilePreview", 280),
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,
   });

@@ -5,6 +5,7 @@ import NexClientKit
 import AppKit
 #else
 import UIKit
+import CryptoKit
 #endif
 
 /// Local notifications and iOS push taps share the same NexAgent and Bot deep links.
@@ -19,15 +20,62 @@ final class AgentNotifier: NSObject, CliNotifying {
     var activeBotID: (@MainActor () -> String?)?
 
     #if os(iOS)
+    private enum ActivityTarget {
+        case cli(String)
+        case bot(String)
+    }
     weak var connectedWorkspace: WorkspaceStore?
     var remoteRegistered = false
     private var sessionID: String?
+    private var lastSound: [String: Date] = [:]
+    private var activityLink: (scope: String, target: ActivityTarget)?
+
+    static func activityScope(_ session: String) -> String {
+        SHA256.hash(data: Data(session.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func openActivity(_ url: URL) {
+        guard url.scheme == "nexbot-activity", url.host == "open",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let scope = items.first(where: { $0.name == "scope" })?.value, scope.count == 64 else { return }
+        let kind = items.first(where: { $0.name == "kind" })?.value
+        let target: ActivityTarget
+        if kind == "bot" {
+            guard let botID = items.first(where: { $0.name == "botId" })?.value,
+                  !botID.isEmpty, botID.utf8.count <= 128 else { return }
+            target = .bot(botID)
+        } else {
+            guard let key = items.first(where: { $0.name == "key" })?.value,
+                  !key.isEmpty, key.utf8.count <= 1024 else { return }
+            target = .cli(key)
+        }
+        activityLink = (scope, target)
+        if let sessionID { ready(session: sessionID) }
+    }
+
+    private func configure(_ content: UNMutableNotificationContent, thread: String, passive: Bool) {
+        content.threadIdentifier = thread
+        lastSound = lastSound.filter { $0.value.timeIntervalSinceNow > -30 }
+        if passive || lastSound[thread] != nil {
+            content.interruptionLevel = .passive
+            content.sound = nil
+        } else { lastSound[thread] = Date() }
+    }
     private var pending: (session: String, cliKey: String?, botID: String?)?
 
     // A cold-start tap can arrive before login resumes and the navigation handlers exist.
     func ready(session: String) {
         guard onOpenBot != nil, onOpenCliSession != nil else { return }
         sessionID = session
+        if let link = activityLink {
+            activityLink = nil
+            if Self.activityScope(session) == link.scope {
+                switch link.target {
+                case .cli(let key): onOpenCliSession?(key)
+                case .bot(let botID): onOpenBot?(botID)
+                }
+            }
+        }
         guard let target = pending else { return }
         pending = nil
         open(session: target.session, cliKey: target.cliKey, botID: target.botID)
@@ -36,6 +84,8 @@ final class AgentNotifier: NSObject, CliNotifying {
     func disconnect() {
         connectedWorkspace = nil
         sessionID = nil
+        activityLink = nil
+        lastSound.removeAll()
         pending = nil
         remoteRegistered = false
         onOpenBot = nil
@@ -78,9 +128,9 @@ final class AgentNotifier: NSObject, CliNotifying {
         #endif
     }
 
-    func notify(title: String, body: String, key: CliSessionKey) {
+    func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) {
         #if os(iOS)
-        if remoteRegistered && !Self.foreground { return }
+        if remoteRegistered || Self.foreground { return }
         #endif
         installDelegate()
         let content = UNMutableNotificationContent()
@@ -89,7 +139,9 @@ final class AgentNotifier: NSObject, CliNotifying {
         content.sound = .default
         content.userInfo = ["cliSessionKey": key]
         #if os(iOS)
-        if let sessionID { content.userInfo["pushSession"] = sessionID }
+        guard let sessionID else { return }
+        content.userInfo["pushSession"] = sessionID
+        configure(content, thread: "cli:" + key, passive: kind == .reply)
         #endif
         let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in }
@@ -97,7 +149,7 @@ final class AgentNotifier: NSObject, CliNotifying {
 
     func notifyBot(title: String, body: String, botID: String, kind: String) {
         #if os(iOS)
-        if remoteRegistered && !Self.foreground { return }
+        if Self.foreground || remoteRegistered { return }
         #endif
         if Self.foreground && activeBotID?() == botID && kind != "approval" { return }
         installDelegate()
@@ -107,7 +159,9 @@ final class AgentNotifier: NSObject, CliNotifying {
         content.sound = .default
         content.userInfo = ["botID": botID, "kind": kind]
         #if os(iOS)
-        if let sessionID { content.userInfo["pushSession"] = sessionID }
+        guard let sessionID else { return }
+        content.userInfo["pushSession"] = sessionID
+        configure(content, thread: "bot:" + botID, passive: kind == "reply")
         #endif
         let id = kind == "approval" ? "nexbot-approval-\(botID)-\(Int(Date().timeIntervalSince1970))" : "nexbot-reply-\(botID)"
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
@@ -121,9 +175,10 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         #if os(iOS)
-        if notification.request.trigger is UNPushNotificationTrigger { return [] }
-        #endif
+        return []
+        #else
         return [.banner, .sound]
+        #endif
     }
 
     nonisolated func userNotificationCenter(

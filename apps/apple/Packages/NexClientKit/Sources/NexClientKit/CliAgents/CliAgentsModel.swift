@@ -1,9 +1,13 @@
 import Foundation
 import Observation
 
+public enum CliNotificationKind: Sendable {
+    case request, waiting, question, error, reply
+}
+
 /// Shows a local notification. The app supplies the implementation.
 public protocol CliNotifying: AnyObject {
-    @MainActor func notify(title: String, body: String, key: CliSessionKey)
+    @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind)
 }
 
 /// What the Agent section shows: computers, sessions, transcripts, pending requests and the live link. One HTTP snapshot, then
@@ -2964,6 +2968,15 @@ public final class CliAgentsModel {
         defaults.set(on ? "1" : "0", forKey: Self.notifyDefault)
     }
 
+    /// Fail closed until Core has classified the session, including historical team members.
+    public func mobileRoot(_ key: CliSessionKey) -> CliSession? {
+        guard let row = session(for: key), row.mobileNotify == true, !isArchived(row),
+              !isTeamWorker(row), !isSideSession(row), parentKey(of: row) == nil,
+              attention(for: key)?.dispatch == nil else { return nil }
+        if let meta = workbenchMeta(for: key), meta.kind != .main || meta.archived || meta.deleted { return nil }
+        return row
+    }
+
     private func evaluateNotifications() {
         let shown = displaySessions
         let pending = requests.pendingViews(now: now)
@@ -2974,12 +2987,26 @@ public final class CliAgentsModel {
         guard notificationsOn, !isForeground(), let notifier else { return }
         var notified = Set<CliSessionKey>()
         for request in newRequests {
+            #if os(iOS)
+            guard mobileRoot(request.key)?.online == true, !notified.contains(request.key) else { continue }
+            #endif
             let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
-            notifier.notify(title: title, body: CliNotify.requestBody(request), key: request.key)
+            #if os(iOS)
+            let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
+            #else
+            let body = CliNotify.requestBody(request)
+            #endif
+            notifier.notify(title: title, body: body, key: request.key, kind: .request)
             notified.insert(request.key)
         }
         for session in newlyWaiting where !notified.contains(session.key) {
-            notifier.notify(title: CliSessions.title(session), body: "等你处理", key: session.key)
+            #if os(iOS)
+            guard mobileRoot(session.key) != nil else { continue }
+            let waitingBody = "需要你确认一下"
+            #else
+            let waitingBody = "等你处理"
+            #endif
+            notifier.notify(title: CliSessions.title(session), body: waitingBody, key: session.key, kind: .waiting)
         }
     }
 
@@ -3320,7 +3347,28 @@ public final class CliAgentsModel {
         case .attention(let views, let needsYou, let unread):
             let prevSig = Self.boardAttentionSignature(of: attention)
             let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
+            #if os(iOS)
+            let previous = attention
+            #endif
             if attention != next { attention = next }
+            #if os(iOS)
+            if notificationsOn, !isForeground(), let previous, let notifier {
+                let errorReasonCues = ["未完成", "未能", "出错", "失败", "异常", "中断", "超时", "不足", "无效", "拒绝", "断开", "过期", "受限", "无法"]
+                for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
+                    let old = previous.byKey[view.key]
+                    guard old?.phase != view.phase || old?.since != view.since,
+                          let row = mobileRoot(view.key) else { continue }
+                    let text = view.phase == .error ? "运行出错" : view.phase == .asked ? "有个问题等你确认" : "查看最新回复"
+                    let detail = view.mobilePreview.map { preview -> String in
+                        guard view.phase == .error else { return preview }
+                        let hasCue = errorReasonCues.contains { preview.contains($0) }
+                        return hasCue ? preview : "出错：" + preview
+                    }
+                    notifier.notify(title: view.mobileTitle ?? CliSessions.title(row), body: detail ?? text, key: row.key,
+                                    kind: view.phase == .done ? .reply : view.phase == .asked ? .question : .error)
+                }
+            }
+            #endif
             if Self.boardAttentionSignature(of: next) != prevSig {
                 scheduleBoardRefresh()
             }

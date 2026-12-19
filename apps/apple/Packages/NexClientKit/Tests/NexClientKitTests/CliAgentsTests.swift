@@ -6,7 +6,7 @@ import Observation
 
 func cliSessionJSON(_ key: String = "d1:claude:s1", device: String = "d1", cwd: String = "/work/app", state: String = "idle", online: Bool = true,
                     hidden: Bool = false, archived: Bool = false, liveIn: String? = "nexbot", terminal: String? = "term-1", at: Int = 1000, title: String = "修复登录") -> [String: Any] {
-    var s: [String: Any] = ["key": key, "deviceId": device, "hidden": hidden, "online": online, "engine": "claude", "nativeId": "s1", "configDir": "",
+    var s: [String: Any] = ["mobileNotify": true, "key": key, "deviceId": device, "hidden": hidden, "online": online, "engine": "claude", "nativeId": "s1", "configDir": "",
                             "cwd": cwd, "title": title, "state": state, "lastActivityAt": at]
     if archived { s["archived"] = true }
     if let liveIn { s["liveIn"] = liveIn }

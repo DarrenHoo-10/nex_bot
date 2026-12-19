@@ -1102,6 +1102,17 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliNextStepUsageSchema);
       this.insert("schema_migrations", { version: 109, checksum: hash(cliNextStepUsageSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=110")) this.transaction(() => {
+      const schema = `ALTER TABLE apns_devices ADD COLUMN activity_token TEXT;
+        ALTER TABLE apns_devices ADD COLUMN activity_hash TEXT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 110, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=111")) this.transaction(() => {
+      const schema = "ALTER TABLE apns_devices ADD COLUMN activity_bot_enabled INTEGER NOT NULL DEFAULT 0;";
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 111, checksum: hash(schema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }

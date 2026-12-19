@@ -19,7 +19,8 @@ import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText
 import type { ChatPreviewTarget } from "./components/FileContent";
 import { isChatFilePath } from "../../shared/chat-file-formats";
 import { canPreviewFile, parseFileRef, type FileRef } from "../../shared/cli-files";
-import type { CliSessionKey } from "../../shared/cli-agents";
+import { isCliKey, type CliSessionKey } from "../../shared/cli-agents";
+import { syncAndroidCliNotifyPreference } from "./cli-agents/notifications";
 import { fileAwareUrlTransform, remarkFileRefs, remarkWindowsPaths } from "./markdown-file-refs";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
@@ -978,17 +979,68 @@ export function AgentDesktop() {
       if (!sidebarOpen) { setSidebarOpen(true); return; }
       void desktop?.minimize?.();
     };
-    const select = (event: Event) => { historyTarget.current=undefined;setFocusedMessage("");loaded.current=undefined;setTopicId(undefined);setBotId(String((event as CustomEvent).detail)); setPage("agent"); setSidebarOpen(false); };
+    const select = (event: Event) => {
+      const targetBot = String((event as CustomEvent).detail ?? "");
+      if (!targetBot) return;
+      historyTarget.current = undefined;
+      setFocusedMessage("");
+      loaded.current = undefined;
+      setTopicId(undefined);
+      setMeSheetOpen(false);
+      setDialog(null);
+      setPreview(undefined);
+      setDetail(false);
+      setBotId(targetBot);
+      setPage("agent");
+      setSidebarOpen(false);
+    };
+    const selectCliSession = (event: Event) => {
+      const targetKey = String((event as CustomEvent).detail ?? "");
+      if (!agentSection || !isCliKey(targetKey)) return;
+      setMeSheetOpen(false);
+      setDialog(null);
+      setPreview(undefined);
+      setDetail(false);
+      setSidebarOpen(false);
+      setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1 }));
+      setPage("cli");
+    };
     const downloadError = () => setError("附件下载失败，请重试");
     window.addEventListener("nex-android-back", back);
     window.addEventListener("nex-android-agent", select);
+    window.addEventListener("nex-android-cli-session", selectCliSession);
     window.addEventListener("nex-download-error", downloadError);
     return () => {
       window.removeEventListener("nex-android-back", back);
       window.removeEventListener("nex-android-agent", select);
+      window.removeEventListener("nex-android-cli-session", selectCliSession);
       window.removeEventListener("nex-download-error", downloadError);
     };
   }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen]);
+  useEffect(() => {
+    if (desktop?.platform !== "android") return;
+    syncAndroidCliNotifyPreference();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === "nexbot.cliNotify") syncAndroidCliNotifyPreference();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [workspaceScope]);
+  const activeAndroidBotId = !showingAgentWorkspace && chatInView && botId && !detail && !preview && !dialog && !meSheetOpen ? botId : null;
+  useEffect(() => {
+    if (desktop?.platform !== "android" || showingAgentWorkspace) return;
+    const report = () => {
+      if (document.visibilityState === "hidden") return;
+      void desktop?.setActiveView?.(activeAndroidBotId ? { kind: "bot", id: activeAndroidBotId } : { kind: "none" }).catch(() => undefined);
+    };
+    report();
+    window.addEventListener("focus", report);
+    document.addEventListener("visibilitychange", report);
+    return () => {
+      window.removeEventListener("focus", report);
+      document.removeEventListener("visibilitychange", report);
+    };
+  }, [showingAgentWorkspace, activeAndroidBotId]);
   const memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
   messagesRef.current = messages;
   const transcriptScroll = useTranscriptScroll({
