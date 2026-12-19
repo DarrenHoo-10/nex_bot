@@ -496,6 +496,11 @@ struct AgentSessionList: View {
     var onBoard: (() -> Void)? = nil
     var boardSelected = false
     var shortcutsEnabled = true
+    #if os(macOS)
+    var directoryCache = DirectoryCache()
+    #else
+    @State private var directoryCache = DirectoryCache()
+    #endif
 
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @Environment(\.agentPinSession) private var pinSession
@@ -510,7 +515,6 @@ struct AgentSessionList: View {
     @State private var searchOpen = false
     @State private var filter = ""
     @State private var contentHits: [CliSessionKey: String] = [:]
-    @State private var directoryCache = DirectoryCache()
     @State private var searchError = ""
     @State private var closedNodes: Set<String> = []
     @State private var earlierOpen: Set<String> = []
@@ -540,7 +544,7 @@ struct AgentSessionList: View {
     @State private var attentionFilter: CliAttentionFilter?
     @State private var selectedDeviceID: String? = nil
     #if os(macOS)
-    private struct PeekAnchor: Hashable {
+    fileprivate struct PeekAnchor: Hashable {
         let key: CliSessionKey
         let section: String
     }
@@ -641,15 +645,6 @@ struct AgentSessionList: View {
         return !binding.worker.isVisible
     }
 
-    private func listed(_ sessions: [CliSession], includeAttention: Bool = false) -> [CliSession] {
-        sessions.filter { s in
-            !model.isDeleted(s)
-                && !model.isSideSession(s)
-                && (!isFailedWorker(s) || (includeAttention && CliAttention.needsAttention(s.key, in: model.attention)))
-                && model.isArchived(s) == archivedMode
-        }
-    }
-
     private func isClosed(_ id: String) -> Bool {
         query.isEmpty && closedNodes.contains(id)
     }
@@ -685,7 +680,7 @@ struct AgentSessionList: View {
         return (true, nil)
     }
 
-    private enum TreeEntry: Identifiable {
+    fileprivate enum TreeEntry: Identifiable {
         case session(CliSession, depth: Int, childCount: Int, guides: [Int], historyStyle: Bool, parent: CliSessionKey?)
         case pendingFork(parentKey: CliSessionKey, title: String, depth: Int)
         case teamHistoryToggle(leadKey: CliSessionKey, count: Int, expanded: Bool, depth: Int)
@@ -701,7 +696,7 @@ struct AgentSessionList: View {
         }
     }
 
-    private struct RenderedFolder: Identifiable {
+    fileprivate struct RenderedFolder: Identifiable {
         let folder: CliFolderGroup
         let nodeId: String
         let rows: [TreeEntry]
@@ -709,7 +704,7 @@ struct AgentSessionList: View {
         var id: String { folder.id }
     }
 
-    private struct RenderedDevice: Identifiable {
+    fileprivate struct RenderedDevice: Identifiable {
         let group: CliDeviceGroup
         let nodeId: String
         let folders: [RenderedFolder]
@@ -724,8 +719,7 @@ struct AgentSessionList: View {
     }
 
     /// Re-groups a device's sessions so team workers always sit in their lead's project folder.
-    private func projectFoldersForDevice(_ group: CliDeviceGroup, order: [String]) -> [CliFolderGroup] {
-        let all = listed(group.folders.flatMap(\.sessions))
+    private func projectFoldersForDevice(_ all: [CliSession], order: [String]) -> [CliFolderGroup] {
         let byKey = Dictionary(all.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         var folders: [String: CliFolderGroup] = [:]
         var folderOrder: [String] = []
@@ -1435,22 +1429,25 @@ struct AgentSessionList: View {
                     let showDev = !single && activeDeviceID == nil
                     let hasHierarchy = outline.contains { $0.childCount > 0 || $0.depth > 0 }
                     ForEach(outline) { node in
-                        if let session = sessionsByKey[node.id] {
-                            let asked = pending[node.id] ?? 0
-                            let binding = model.teamIndex.workerBySession[node.id]
-                            row(
-                                session,
-                                asked: asked,
-                                context: node.depth == 0 ? flatContext(for: session, asked: asked, showDevice: showDev) : nil,
-                                snippet: contentHits[node.id],
-                                depth: node.depth,
-                                hasChildren: node.childCount > 0,
-                                childCount: node.childCount,
-                                guides: node.guides,
-                                historyStyle: node.depth > 0 && binding?.isActiveRun == false,
-                                reserveDisclosure: hasHierarchy,
-                                section: "flat"
-                            )
+                        // Give the lazy stack one child per node so it can count rows without building their labels.
+                        VStack(alignment: .leading, spacing: 0) {
+                            if let session = sessionsByKey[node.id] {
+                                let asked = pending[node.id] ?? 0
+                                let binding = model.teamIndex.workerBySession[node.id]
+                                row(
+                                    session,
+                                    asked: asked,
+                                    context: node.depth == 0 ? flatContext(for: session, asked: asked, showDevice: showDev) : nil,
+                                    snippet: contentHits[node.id],
+                                    depth: node.depth,
+                                    hasChildren: node.childCount > 0,
+                                    childCount: node.childCount,
+                                    guides: node.guides,
+                                    historyStyle: node.depth > 0 && binding?.isActiveRun == false,
+                                    reserveDisclosure: hasHierarchy,
+                                    section: "flat"
+                                )
+                            }
                         }
                     }
                     #endif
@@ -1517,8 +1514,9 @@ struct AgentSessionList: View {
 
     // Compare source snapshots before asking the model for displaySessions, which itself
     // materializes an array. Array equality has a shared-storage fast path on unchanged lists.
-    private struct GroupKey: Equatable {
+    fileprivate struct GroupKey: Equatable {
         let owner: ObjectIdentifier
+        let workspaceGeneration: Int
         let devices: [CliDevice]
         let sessions: [CliSession]
         let launches: [CliLaunch]
@@ -1526,7 +1524,7 @@ struct AgentSessionList: View {
         let pending: [CliSessionKey: Int]
     }
 
-    private struct DirectoryKey: Equatable {
+    fileprivate struct DirectoryKey: Equatable {
         let source: GroupKey
         let meta: [CliSessionKey: CliWorkbenchMeta]
         let teams: [CliTeamRunView]
@@ -1550,20 +1548,20 @@ struct AgentSessionList: View {
         let forkTitle: String?
     }
 
-    private struct DeviceScopeOption: Identifiable, Equatable {
+    fileprivate struct DeviceScopeOption: Identifiable, Equatable {
         let device: CliDevice
         let count: Int
         var id: String { device.id }
     }
 
-    private struct PhoneSplitOutline: Equatable {
+    fileprivate struct PhoneSplitOutline: Equatable {
         let pinned: [CliSessionOutline]
         let rest: [CliSessionOutline]
         let pinnedRoots: Int
         let restRoots: Int
     }
 
-    private struct Directory {
+    fileprivate struct Directory {
         let groups: [CliDeviceGroup]
         let deviceOptions: [DeviceScopeOption]
         let activeDeviceID: String?
@@ -1584,16 +1582,17 @@ struct AgentSessionList: View {
         #endif
     }
 
-    @MainActor private final class DirectoryCache {
-        var key: DirectoryKey?
-        var value: Directory?
-        var builtAt = 0
-        var oldestRecent: Int?
+    @MainActor final class DirectoryCache {
+        fileprivate var key: DirectoryKey?
+        fileprivate var value: Directory?
+        fileprivate var builtAt = 0
+        fileprivate var oldestRecent: Int?
     }
 
     private func directory(pending: [CliSessionKey: Int]) -> Directory {
         // Read every observable dependency on hits too. The team index is derived from teams.
-        let source = GroupKey(owner: ObjectIdentifier(model), devices: model.devices, sessions: model.sessions,
+        let source = GroupKey(owner: ObjectIdentifier(model), workspaceGeneration: model.workspaceGeneration,
+                              devices: model.devices, sessions: model.sessions,
                               launches: model.launches, removals: model.pendingRemovalKeys, pending: pending)
         let showActive = !byTime && !archivedMode
         let attention: CliAttentionSnapshot? = showActive ? model.attention : nil
@@ -1632,10 +1631,34 @@ struct AgentSessionList: View {
         let activeDeviceID: String? = single ? nil : selectedDeviceID.flatMap { id in
             groups.contains(where: { $0.device.id == id }) ? id : nil
         }
-        let deviceOptions = groups.map { DeviceScopeOption(device: $0.device, count: listed($0.folders.flatMap(\.sessions)).count) }
+        // Count all devices and archives while collecting rows for the active scope.
+        // Each session needs only one set of visibility and workbench lookups.
+        var archivedCount = 0
+        var allListed: [CliSession] = []
+        var projectSessions: [String: [CliSession]] = [:]
+        let deviceOptions = groups.map { group -> DeviceScopeOption in
+            let inScope = activeDeviceID == nil || activeDeviceID == group.device.id
+            var count = 0
+            for session in group.folders.lazy.flatMap(\.sessions) {
+                guard !model.isDeleted(session), !model.isSideSession(session) else { continue }
+                let archived = model.isArchived(session)
+                let failed = isFailedWorker(session)
+                if archived && !failed { archivedCount += 1 }
+                guard archived == archivedMode else { continue }
+                if !failed { count += 1 }
+                guard inScope else { continue }
+                // Failed workers can still require an answer, but stay out of project rows and counts.
+                if failed {
+                    guard showActive, CliAttention.needsAttention(session.key, in: attention) else { continue }
+                } else if !byTime {
+                    projectSessions[group.device.id, default: []].append(session)
+                }
+                allListed.append(session)
+            }
+            return DeviceScopeOption(device: group.device, count: count)
+        }
         let totalListedCount = deviceOptions.reduce(0) { $0 + $1.count }
         let scopedGroups = activeDeviceID.map { id in groups.filter { $0.device.id == id } } ?? groups
-        let allListed = scopedGroups.flatMap { listed($0.folders.flatMap(\.sessions), includeAttention: showActive) }
         let sessionsByKey = Dictionary(allListed.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
 
         // Mobile keeps working sessions individually addressable under their lead.
@@ -1716,7 +1739,7 @@ struct AgentSessionList: View {
             if !hideDevice && isClosed(deviceNodeId) {
                 return RenderedDevice(group: group, nodeId: deviceNodeId, folders: [])
             }
-            let folders = projectFoldersForDevice(group, order: order[group.device.id] ?? []).compactMap { folder -> RenderedFolder? in
+            let folders = projectFoldersForDevice(projectSessions[group.device.id] ?? [], order: order[group.device.id] ?? []).compactMap { folder -> RenderedFolder? in
                 let folderNodeId = "proj:\(group.device.id):\(folder.id)"
                 if isClosed(folderNodeId) {
                     return RenderedFolder(folder: folder, nodeId: folderNodeId, rows: [], olderCount: 0)
@@ -1798,10 +1821,6 @@ struct AgentSessionList: View {
             return keys
         }()
         #endif
-        let sessions = groups.lazy.flatMap(\.folders).flatMap(\.sessions)
-        let archivedCount = sessions.filter {
-            !model.isDeleted($0) && !model.isSideSession($0) && !isFailedWorker($0) && model.isArchived($0)
-        }.count
         let signature = groups.map { "\($0.device.id):\($0.folders.map(\.id).joined(separator: ","))" }
         var result = Directory(groups: groups, deviceOptions: deviceOptions, activeDeviceID: activeDeviceID,
                                totalListedCount: totalListedCount, sessionsByKey: sessionsByKey, attention: attentionResult,

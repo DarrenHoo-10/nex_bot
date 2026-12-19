@@ -95,6 +95,11 @@ final class AgentPinnedSessionsStore {
         pinned.contains(key)
     }
 
+    /// An empty account may still need to claim pins saved before account scoping.
+    var hasPinsToReconcile: Bool {
+        !pinned.isEmpty || defaults.object(forKey: CliPinnedSessions.storageKey) != nil
+    }
+
     func pin(_ key: CliSessionKey) {
         guard let scope else { return }
         let next = CliPinnedSessions.pin(key, in: pinned)
@@ -194,7 +199,7 @@ struct AgentPinnedSessionsPane: View {
     }
 
     private func session(for key: CliSessionKey) -> CliSession? {
-        model.displaySessions.first { $0.key == key && !model.isDeleted($0) }
+        model.displaySession(for: key)
     }
 
     private func dotColor(for key: CliSessionKey, session: CliSession?) -> Color? {

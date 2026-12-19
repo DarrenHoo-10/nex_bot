@@ -22,6 +22,8 @@ struct ContactsList: View {
     @State private var searchArrows = SearchArrowKeyMonitor()
     @State private var groupTarget: NativeGroupTarget?
     @State private var pendingCreatedGroupID: String?
+    // Retain the last computed directory across mode switches without keeping its UI active.
+    @State private var agentDirectory = AgentSessionList.DirectoryCache()
 
     private var collapsed: Bool { !ui.railOpen }
     private var query: String { ui.contactSearch }
@@ -48,7 +50,8 @@ struct ContactsList: View {
                         timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil,
                         onBoard: { ui.agentComposing = nil; ui.agentTimeline = false; ui.agentBoard = true },
                         boardSelected: ui.agentBoard && ui.agentComposing == nil,
-                        shortcutsEnabled: ui.agentComposing == nil
+                        shortcutsEnabled: ui.agentComposing == nil,
+                        directoryCache: agentDirectory
                     )
                     .transition(.opacity)
                 }
@@ -111,6 +114,9 @@ struct ContactsList: View {
         }
         .padding(.horizontal, collapsed ? 8 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
+        .onChange(of: agents.workspaceGeneration) { _, _ in
+            agentDirectory = AgentSessionList.DirectoryCache()
+        }
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: Bindable(AgentUI.shared).showCreateHub, onDismiss: {
@@ -429,71 +435,186 @@ struct ContactsList: View {
 
 // MARK: - Mode Switch
 
+/// The 220 ms glide starts and ends at rest. SwiftUI adds an interrupted
+/// animation's remaining movement to the new one, preserving position and velocity.
+private struct SidebarGlide: CustomAnimation {
+    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+        let t = max(0, time / 0.22)
+        guard t < 1 else { return nil }
+        let u = 1 - t
+        return value.scaled(by: 1 - u * u * u * u * (1 + 4 * t))
+    }
+}
+
 private struct SidebarModeSwitch: View {
     let active: UIState.RootTab
     let botUnread: Int
     let agentWaiting: Int
     let compact: Bool
     let onSelect: (UIState.RootTab) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var direction
+    @GestureState private var dragPosition: CGFloat?
 
-    private func badgeCount(for mode: UIState.RootTab) -> Int {
-        switch mode {
-        case .bot: active != .bot ? botUnread : 0
-        case .agent: active != .agent ? agentWaiting : 0
-        }
-    }
-
-    private func badgeText(_ count: Int) -> String {
-        count > 99 ? "99+" : "\(count)"
-    }
+    private var target: CGFloat { active == .bot ? 0 : 1 }
+    private var reversed: Bool { !compact && direction == .rightToLeft }
 
     var body: some View {
-        ToneSegmentedControl(
-            options: UIState.RootTab.allCases,
-            selection: active,
-            vertical: compact,
-            expandItems: !compact,
-            onSelect: onSelect
-        ) { mode, selected in
-            let count = badgeCount(for: mode)
-            if compact {
-                ZStack {
-                    PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
+        GeometryReader { proxy in
+            // Each half has 3 pt of outer inset and 1 pt of the centre gap.
+            let step = max(2, ((compact ? proxy.size.height : proxy.size.width) - 4) / 2)
+            let position = dragPosition ?? target
+            let layout = compact ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
+            layout {
+                ForEach(UIState.RootTab.allCases, id: \.self) { mode in
+                    tab(mode, position: position)
                 }
-                .frame(width: 34, height: 34)
-                .overlay(alignment: .topTrailing) {
-                    if count > 0 {
-                        Circle()
-                            .fill(Theme.brand)
-                            .frame(width: 8, height: 8)
-                            .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
-                            .offset(x: -4, y: 4)
-                    }
-                }
-                .help(mode.rawValue)
-                .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
-            } else {
-                HStack(spacing: 6) {
-                    PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
+            }
+            .padding(3)
+            .background {
+                SidebarModeThumb(position: position, step: step, compact: compact, reversed: reversed)
+            }
+            .recessedSurface(Capsule())
+            .animation(reduceMotion || dragPosition != nil ? nil : Animation(SidebarGlide()), value: position)
+            .contentShape(Capsule())
+            .highPriorityGesture(scrub(step: step))
+            .onKeyPress(compact ? .upArrow : .leftArrow) {
+                onSelect(reversed ? .agent : .bot)
+                return .handled
+            }
+            .onKeyPress(compact ? .downArrow : .rightArrow) {
+                onSelect(reversed ? .bot : .agent)
+                return .handled
+            }
+        }
+        .frame(width: compact ? 40 : nil, height: compact ? 76 : 36)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("切换 Bot 或 Agent")
+    }
+
+    private func scrub(step: CGFloat) -> some Gesture {
+        func position(_ value: DragGesture.Value) -> CGFloat {
+            let start = compact ? value.startLocation.y : value.startLocation.x
+            let distance = compact ? value.translation.height : value.translation.width
+            let startTab: CGFloat = start < step + 2 ? 0 : 1
+            let origin = startTab == (reversed ? 1 - target : target) ? startTab : (start - 2) / step - 0.5
+            let next = origin + distance / step
+            return min(1, max(0, reversed ? 1 - next : next))
+        }
+        return DragGesture(minimumDistance: 4)
+            .updating($dragPosition) { value, state, _ in state = position(value) }
+            .onEnded { value in
+                let velocity = compact ? value.velocity.height : value.velocity.width
+                let lead = min(0.22, max(-0.22, velocity * 0.045 / step))
+                let next: UIState.RootTab = position(value) + (reversed ? -lead : lead) >= 0.5 ? .agent : .bot
+                if next != active { onSelect(next) }
+            }
+    }
+
+    private func tab(_ mode: UIState.RootTab, position: CGFloat) -> some View {
+        let selected = active == mode
+        let count = selected ? 0 : (mode == .bot ? botUnread : agentWaiting)
+        let label = mode == .bot ? "Bot，\(count) 条未读" : "Agent，\(count) 个等你处理"
+        return Button {
+            onSelect(mode)
+        } label: {
+            HStack(spacing: 5) {
+                SidebarModeIcon(position: position, agent: mode == .agent, compact: compact,
+                                reversed: reversed, reduceMotion: reduceMotion)
+                if !compact {
                     Text(mode.rawValue)
                         .font(Theme.font(13, weight: .medium))
                         .foregroundStyle(selected ? Theme.foreground : Theme.muted)
                         .lineLimit(1)
-                    if count > 0 {
-                        Text(badgeText(count))
-                            .font(Theme.font(11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.onInk)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .padding(.horizontal, count > 9 ? 5 : 0)
-                            .background(Theme.brand, in: Capsule())
-                    }
+                        .minimumScaleFactor(0.86)
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 30)
-                .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .frame(height: compact ? 34 : 30)
+            .contentShape(Capsule())
+            .overlay(alignment: .topTrailing) {
+                if count > 0 {
+                    badge(count)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
             }
         }
-        .accessibilityLabel("切换 Bot 或 Agent")
+        .buttonStyle(TonePressStyle(.button))
+        .accessibilityLabel(count > 0 ? label : mode.rawValue)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(mode.rawValue)
+    }
+
+    @ViewBuilder private func badge(_ count: Int) -> some View {
+        if compact {
+            Circle().fill(Theme.brand)
+                .frame(width: 8, height: 8)
+                .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
+                .offset(x: -4, y: 4)
+        } else {
+            Text(count > 99 ? "99+" : "\(count)")
+                .font(Theme.font(9, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Theme.onInk)
+                .padding(.horizontal, 3)
+                .frame(minWidth: 13, minHeight: 13)
+                .fixedSize()
+                .background(Theme.brand, in: Capsule())
+                .overlay(Capsule().stroke(Theme.sidebar, lineWidth: 1))
+                .offset(y: -6)
+        }
+    }
+}
+
+/// A single persistent thumb stretches along its travel axis. Its frame never
+/// participates in label layout, even when a badge changes from 9 to 99+.
+private struct SidebarModeThumb: View, Animatable {
+    nonisolated var position: CGFloat
+    let step: CGFloat
+    let compact: Bool
+    let reversed: Bool
+
+    nonisolated var animatableData: CGFloat {
+        get { position }
+        set { position = newValue }
+    }
+
+    var body: some View {
+        let progress = min(1, max(0, position))
+        let stretch = 0.075 * sin(.pi * progress)
+        let offset = (progress - 0.5) * step * (reversed ? -1 : 1)
+        Capsule()
+            .fill(.clear)
+            .frame(width: compact ? 34 : step - 2, height: compact ? step - 2 : 30)
+            .raisedSurface(Capsule())
+            .scaleEffect(x: compact ? 1 - stretch * 0.38 : 1 + stretch,
+                         y: compact ? 1 + stretch : 1 - stretch * 0.38)
+            .offset(x: compact ? 0 : offset, y: compact ? offset : 0)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct SidebarModeIcon: View, Animatable {
+    nonisolated var position: CGFloat
+    let agent: Bool
+    let compact: Bool
+    let reversed: Bool
+    let reduceMotion: Bool
+
+    nonisolated var animatableData: CGFloat {
+        get { position }
+        set { position = newValue }
+    }
+
+    var body: some View {
+        let progress = min(1, max(0, position))
+        let strength = agent ? progress : 1 - progress
+        let wave = reduceMotion ? 0 : sin(.pi * progress)
+        let lean = wave * (agent ? -1 : 1) * (reversed ? -1 : 1)
+        let gaze = CGSize(width: compact ? 0 : lean * 0.74, height: compact ? lean * 0.74 : 0)
+        PlushTabIcon(agent: agent, size: 16, activation: strength, gaze: gaze)
+            .rotationEffect(.degrees(3 * lean), anchor: .bottom)
+            .offset(y: -1.1 * wave * strength)
     }
 }
 
