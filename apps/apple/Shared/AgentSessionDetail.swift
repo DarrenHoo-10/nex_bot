@@ -2564,7 +2564,7 @@ struct AgentSessionDetail: View {
             .id(key)
             .environment(\.agentSelectionCoordinator, selectionCoordinator)
             .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
-                if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version) }
+                if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, auto: settings.auto, version: settings.version) }
             }
 
             if !inlineCards.isEmpty {
@@ -4629,13 +4629,15 @@ private struct AgentTranscript: View {
         let settledID = suspended || !waitingForReply ? waitID : nil
         let waiting = waitID != nil && waitID != settledWaitID && settledID == nil
         // Leave the previous turn's footer intact until this send has its own records.
+        let hasDirectEcho = echo != nil || !sent.isEmpty
         let newTail = t.items.last.map { direct.last?.known.contains($0.id) != true } ?? false
+        // While a newly sent message is still waiting in `hasDirectEcho`, keep the previous turn closed.
         let display = presentationCache.presentation(
-            t, owner: ObjectIdentifier(model), session: session, active: active, running: running,
+            t, owner: ObjectIdentifier(model), session: session, active: active && !hasDirectEcho, running: running,
             pendingCodexTurn: engine == .codex && waiting && newTail, direct: direct, guides: guides,
             entries: queue?.entries ?? [], anchors: qState.anchors,
             runs: model.teamPaneRuns(forLead: key))
-        let live = t.loaded && display.last?.showsProgress == true ? display.last : nil
+        let live = !hasDirectEcho && t.loaded && display.last?.showsProgress == true ? display.last : nil
         let displayList = displayRows(display.queuedRows ?? display.rows, epoch: t.epoch)
         let revisable = sent.isEmpty && echo == nil ? availableTarget(display.target, for: session) : nil
         let timelineTurns = display.turns
@@ -5131,7 +5133,8 @@ private struct AgentTranscript: View {
                     if let message = entry.queuedMessage { queuedBubble(message) }
                     if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
                     rendered(entry, conclusions: display.conclusions, translatable: translatable,
-                             translate: t.loaded && t.translationEnabled && model.isSessionOpen(key), target: revisable)
+                             translate: t.loaded && t.translationEnabled && model.isSessionOpen(key),
+                             autoTranslate: t.translationAuto, target: revisable)
                 }
                 .id(entry.id)
                 .overlay {
@@ -5510,7 +5513,7 @@ private struct AgentTranscript: View {
 
     @ViewBuilder
     private func rendered(_ row: DisplayRow, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
-                          target: AgentRevisionTarget?) -> some View {
+                          autoTranslate: Bool, target: AgentRevisionTarget?) -> some View {
         let footer = row.footer.map { data in
             AgentTurnFooter(pages: data.pages, duration: data.duration, target: data.target, open: data.target.map { target in
                 { openExecution(target) }
@@ -5526,13 +5529,13 @@ private struct AgentTranscript: View {
                 onSelectSession: onSelectSession
             )
         } else if let block = row.block {
-            messageBlock(block, conclusions: conclusions, translatable: translatable, translate: translate, target: target, footer: footer)
+            messageBlock(block, conclusions: conclusions, translatable: translatable, translate: translate, autoTranslate: autoTranslate, target: target, footer: footer)
                 .id(block.id == row.id ? "content:" + block.id : block.id)
         } else if let footer { footer }
     }
 
     private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
-                              target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
+                              autoTranslate: Bool, target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
         let guideStatus: String? = guide.map { guide in
             let state = model.queueState(for: key).queue?.entries.first { $0.id == guide.id }?.status
@@ -5551,6 +5554,7 @@ private struct AgentTranscript: View {
         } else { startRevision = nil }
         let canTranslate = translate && !block.id.hasPrefix("after-guide:") && !guides.contains(where: { $0.tail?.id == block.id })
         let settled = translatable.contains(block.id)
+        let autoCore = canTranslate && autoTranslate
         let revisionTag: String? = startRevision != nil ? target.map { "\($0.key)|\($0.epoch)|\($0.turnID)|\($0.messageID)" } : nil
         return AgentBlockView(
             sessionKey: key,
@@ -5562,10 +5566,10 @@ private struct AgentTranscript: View {
             translate: canTranslate ? { item, trigger in
                 try await model.translateReplyOutcome(key, item: item, manual: trigger == .manual, settled: trigger == .settled)
             } : nil,
-            persistedVerdict: model.transcript(key).translationVerdicts[block.id],
+            persistedVerdict: autoCore ? model.transcript(key).translationVerdicts[block.id] : nil,
             translationVersion: model.translationVersion,
-            autoTranslate: settled,
-            unsettledReply: !settled && running,
+            autoTranslate: autoCore && settled,
+            unsettledReply: autoCore && !settled && running,
             actions: conclusions.contains(block.id),
             selectedMessageID: $selectedMessageID,
             isSelected: selectedMessageID == block.id,
@@ -5823,7 +5827,7 @@ private struct AgentBlockView: View, Equatable {
         translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?,
         persistedVerdict: CliTranslationVerdict? = nil,
         translationVersion: Int = 0,
-        autoTranslate: Bool = true,
+        autoTranslate: Bool = false,
         unsettledReply: Bool = false,
         actions: Bool = true,
         selectedMessageID: Binding<String?>,
@@ -5952,7 +5956,7 @@ private struct AgentReplyText: View {
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
     var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
     var persistedVerdict: CliTranslationVerdict? = nil
-    var autoTranslate = true
+    var autoTranslate = false
     var unsettledReply = false
     var actions = true
     var branching = false

@@ -21,7 +21,7 @@ import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
-import { cliErrorText, fetchItems, fetchTranslationEnabled } from "./api";
+import { cliErrorText, fetchItems, fetchTranslationPolicy } from "./api";
 import { useCoreReply, type CoreReply } from "./use-core-reply";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
@@ -253,8 +253,8 @@ export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<st
 
 export { CORE_STREAM_STABLE_MS } from "./use-core-reply";
 
-export function ReplyText({ source, supplied, messageKey, local = true, core, actions, onBranch, branching = false, after, execution, wrapContent }: {
-  source: string; supplied?: string; messageKey?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
+export function ReplyText({ source, supplied, messageKey, local = true, localAuto = false, core, actions, onBranch, branching = false, after, execution, wrapContent }: {
+  source: string; supplied?: string; messageKey?: string; local?: boolean; localAuto?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
   execution?: ReactNode;
   wrapContent?(body: ReactNode): ReactNode;
   /** shown under the text, above copy and branch (the turn's page cards) */
@@ -262,7 +262,7 @@ export function ReplyText({ source, supplied, messageKey, local = true, core, ac
 }) {
   const [originalSource, setOriginalSource] = useState("");
   const original = originalSource === source;
-  const localReply = useChineseReply(local && !core ? source : "", supplied && hasTranslatableEnglishCandidate(source) ? supplied : undefined);
+  const localReply = useChineseReply(local && !core ? source : "", supplied && hasTranslatableEnglishCandidate(source) ? supplied : undefined, localAuto);
   const remote = useCoreReply(source, supplied ? undefined : core);
   const { translation, status, request } = core && !supplied ? remote : localReply;
   const { manualEmpty, offerManual } = remote;
@@ -356,6 +356,7 @@ interface BlockViewProps {
   byline?: boolean;
   actions?: boolean;
   local: boolean;
+  localAuto?: boolean;
   coreKey?: CliSessionKey;
   coreGeneration?: number;
   coreAuto?: boolean;
@@ -394,6 +395,7 @@ const BlockView = memo(function BlockView({
   byline = true,
   actions = true,
   local,
+  localAuto = false,
   coreKey,
   coreGeneration,
   coreAuto,
@@ -480,6 +482,7 @@ const BlockView = memo(function BlockView({
           branching={branching}
           source={block.item.text}
           local={local}
+          localAuto={localAuto}
           core={core}
           supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}
           after={pagesKey && pagePaths?.length ? <PageCards sessionKey={pagesKey} paths={pagePaths}/> : undefined}
@@ -707,6 +710,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   latestItemsRef.current = items;
   const more = transcript.more;
   const [translationEnabled, setTranslationEnabled] = useState(memory?.translationEnabled);
+  const [translationAuto, setTranslationAuto] = useState(memory?.translationAuto === true);
   const [translationGeneration, setTranslationGeneration] = useState(0);
   const settingsRevision = useRef(0);
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>(() => memory?.translationVerdicts ?? {});
@@ -737,8 +741,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     onResize: ({ viewportChanged, following }) => scheduleActiveTurnOnResizeRef.current(viewportChanged, following),
   });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
-  const latestTranscript = useRef({ sessionKey, ...liveTranscriptRef.current, translationEnabled, translationVerdicts });
-  latestTranscript.current = { sessionKey, ...liveTranscriptRef.current, translationEnabled, translationVerdicts };
+  const latestTranscript = useRef({ sessionKey, ...liveTranscriptRef.current, translationEnabled, translationAuto, translationVerdicts });
+  latestTranscript.current = { sessionKey, ...liveTranscriptRef.current, translationEnabled, translationAuto, translationVerdicts };
   const position = useRef<ReadingPosition | undefined>(undefined);
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
@@ -840,7 +844,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           return next;
         });
       }
-      if (settingsAtStart === settingsRevision.current) setTranslationEnabled(page.translationEnabled ?? null);
+      if (settingsAtStart === settingsRevision.current) {
+        setTranslationEnabled(page.translationEnabled ?? null);
+        setTranslationAuto(page.translationAuto === true);
+      }
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...prev, ...page.translationVerdicts }));
       }
@@ -869,6 +876,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       commitTranscript((current) => (current.more ? { ...current, more: false } : current), true);
     }
     setTranslationEnabled(memory?.translationEnabled);
+    setTranslationAuto(memory?.translationAuto === true);
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
     setError("");
     if (!promotedFromLaunch && !memory?.position) scroll.reset(true);
@@ -877,10 +885,13 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     let stopped = false, removed = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
     const settingsController = new AbortController();
     const onSettingsChanged = (event: Event) => {
-      const enabled = (event as CustomEvent<boolean | null>).detail;
+      const detail = (event as CustomEvent<boolean | null | { enabled?: boolean | null; auto?: boolean }>).detail;
+      const enabled = typeof detail === "object" && detail !== null ? detail.enabled : detail;
       if (enabled !== true && enabled !== false && enabled !== null) return;
+      const auto = typeof detail === "object" && detail !== null ? detail.auto === true : false;
       settingsController.abort();
       setTranslationEnabled(enabled);
+      setTranslationAuto(auto);
       setTranslationGeneration(++settingsRevision.current);
     };
     window.addEventListener("nex-translation-settings", onSettingsChanged);
@@ -890,7 +901,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       localTail.current = cached;
       if (cached && !memory) {
         commitPreview(cached.items);
-        if (!settingsController.signal.aborted) setTranslationEnabled(cached.translationEnabled ?? null);
+        if (!settingsController.signal.aborted) {
+          setTranslationEnabled(cached.translationEnabled ?? null);
+          setTranslationAuto(cached.translationAuto === true);
+        }
         setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks.filter(Boolean) ?? [] : undefined);
@@ -899,8 +913,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         return;
       }
       if (!memory || memory.translationEnabled === undefined || Date.now() - memory.refreshedAt >= 30_000) {
-        void fetchTranslationEnabled(settingsController.signal).then(enabled => {
-          if (!stopped && !settingsController.signal.aborted) setTranslationEnabled(enabled);
+        void fetchTranslationPolicy(settingsController.signal).then(policy => {
+          if (!stopped && !settingsController.signal.aborted) {
+            setTranslationEnabled(policy.enabled);
+            setTranslationAuto(policy.auto);
+          }
         }, () => { /* A transient failure keeps the cached preference. */ });
       }
       fallback = setTimeout(() => void loadFirst(), 1200);
@@ -961,6 +978,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           view: message.view,
           ...(message.epoch !== undefined ? { epoch: message.epoch } : {}),
           translationEnabled: previous?.translationEnabled,
+          translationAuto: previous?.translationAuto,
         };
         localTail.current = tail;
         stream.updateSessionKnown(sessionKey, tail.marks);
@@ -1007,7 +1025,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   useEffect(() => {
     schedulePersist();
     return clearPersistTimer;
-  }, [sessionKey, loading, transcript, translationEnabled, translationVerdicts, schedulePersist, clearPersistTimer]);
+  }, [sessionKey, loading, transcript, translationEnabled, translationAuto, translationVerdicts, schedulePersist, clearPersistTimer]);
 
   useLayoutEffect(() => {
     if (!paneVisible || !hasDeferredTranscriptRef.current) return;
@@ -1358,15 +1376,18 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const dock = useContext(ExecutionDock);
   const dockRef = useRef(dock);
   dockRef.current = dock;
+  // While a newly sent direct message is still waiting in `directEcho`, the trailing
+  // turn in `outbox.timeline` is the previous finished turn; keep it closed.
+  const timelineActive = displayActive && !directEcho;
   const turnsCacheRef = useRef<TurnsCache | null>(null);
   const rawTurns = useMemo(() => {
-    const next = reconcileTurns(sessionKey, outbox.timeline, displayActive, turnsCacheRef.current);
+    const next = reconcileTurns(sessionKey, outbox.timeline, timelineActive, turnsCacheRef.current);
     turnsCacheRef.current = next;
     return next.turns;
-  }, [sessionKey, outbox.timeline, displayActive]);
+  }, [sessionKey, outbox.timeline, timelineActive]);
   const turns = useMemo(() => {
     const all = rawTurns;
-    if (!compact || !displayActive || !all.length) return all;
+    if (!compact || !timelineActive || !all.length) return all;
     const last = all[all.length - 1]!;
     if (last.info.state !== "running") return all;
     let lastUserIdx = -1;
@@ -1378,7 +1399,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (streamingTail.length <= 1) return all;
     const latest = streamingTail[streamingTail.length - 1]!;
     return [...all.slice(0, -1), { ...last, blocks: [...last.blocks.slice(0, tailStart), latest] }];
-  }, [rawTurns, displayActive, compact]);
+  }, [rawTurns, timelineActive, compact]);
   const selectedDetail = dock?.target?.key === sessionKey ? dock.target : undefined;
   const selectedTurn = selectedDetail && selectedDetail.epoch === transcript.epoch && preview === null
     ? turns.find(turn => turn.id === selectedDetail.turnId) : undefined;
@@ -1526,7 +1547,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     };
   }, [selected, dismissMessage]);
   const latestTurn = turns.at(-1);
-  const liveTurn = latestTurn?.info.state === "running" && preview === null ? latestTurn : undefined;
+  const liveTurn = !directEcho && latestTurn?.info.state === "running" && preview === null ? latestTurn : undefined;
   const hasFinal = liveTurn?.blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
   // SessionPane receives this render's transcript in an effect. Check the current
   // frame too, so a final reply and the local indicator never overlap.
@@ -1534,7 +1555,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const awaitingCodex = engine === "codex" && known && !hasNewAgentItem(transcript.items, known, engine);
   const tail = transcript.items.at(-1);
   const pendingTurn = awaitingCodex && tail && !known.has(tail.id) ? latestTurn : undefined;
-  const showWorking = displayWorking && (awaitingCodex || (!hasFinal && (
+  const showWorking = displayWorking && (awaitingCodex || directEcho || (!hasFinal && (
     (engine !== "codex" && known) || liveTurn || !latestTurn || preview !== null
   )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
@@ -1697,6 +1718,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const settled = sameSource && (keptClosed || translatable.has(block.id) || (!turn.legacyDetails && turn.info.state === "ended"));
 
     const hasCore = sameSource && translationEnabled === true && !localOnly;
+    const autoCore = hasCore && translationAuto;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
     const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
     const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" ? "待确认"
@@ -1716,10 +1738,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         guideStatus={guideStatus}
         coreKey={hasCore ? sessionKey : undefined}
         coreGeneration={hasCore ? translationGeneration : undefined}
-        coreAuto={hasCore ? settled : undefined}
-        coreDebounce={hasCore ? (!settled && displayRunning) : undefined}
-        coreVerdict={hasCore ? translationVerdicts[block.id] : undefined}
+        coreAuto={autoCore ? settled : false}
+        coreDebounce={autoCore ? (!settled && displayRunning) : false}
+        coreVerdict={autoCore ? translationVerdicts[block.id] : undefined}
         local={translationEnabled === null && settled}
+        localAuto={translationEnabled === null && translationAuto}
         selected={block.kind === "user" && !selected?.edit && selected?.id === block.id}
         selectMessage={block.kind === "user" && !selected?.edit ? selectMessage : undefined}
         editableEpoch={!localOnly && target?.id === block.id && turn.info.state === "running" ? transcript.epoch : undefined}

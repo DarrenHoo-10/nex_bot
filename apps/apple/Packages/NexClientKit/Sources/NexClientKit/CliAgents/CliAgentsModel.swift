@@ -30,6 +30,7 @@ public final class CliAgentsModel {
         public var loadingOlder = false
         public var olderError: String?
         public var translationEnabled = false
+        public var translationAuto = false
         public var translationVerdicts: [String: CliTranslationVerdict] = [:]
         public var error: String?
         public init() {}
@@ -275,6 +276,7 @@ public final class CliAgentsModel {
         var items: [CliItem]
         var epoch: Int?
         var translationEnabled: Bool?
+        var translationAuto: Bool? = nil
         var view: String?
         var syncedActivityAt: Int?
         var olderCursors: [String]?
@@ -287,6 +289,7 @@ public final class CliAgentsModel {
             let saved = items.indices.filter { items[$0].kind == .turn || visible.contains(items[$0].id) }
             return StoredTail(marks: marks.count == items.count ? saved.map { marks[$0] } : [],
                               items: saved.map { items[$0] }, epoch: epoch, translationEnabled: translationEnabled,
+                              translationAuto: translationAuto,
                               view: view, syncedActivityAt: syncedActivityAt, olderCursors: olderCursors)
         }
     }
@@ -1419,6 +1422,7 @@ public final class CliAgentsModel {
                 preview.items = cached.items
                 preview.view = cached.view
                 preview.translationEnabled = cached.translationEnabled ?? false
+                preview.translationAuto = cached.translationAuto ?? false
                 transcripts[key] = preview
             }
             let knownMarks = scope == nil ? nil : (cached?.marks.filter { !$0.isEmpty } ?? [])
@@ -1497,6 +1501,7 @@ public final class CliAgentsModel {
                     let items = cached.items
                     let epoch = cached.epoch
                     let translationEnabled = cached.translationEnabled
+                    let translationAuto = cached.translationAuto
                     let view = cached.view
                     let syncedActivityAt = sessionActivity(for: key) ?? prior?.syncedActivityAt
                     let olderCursors = storedOlderCursors(for: key)
@@ -1518,6 +1523,7 @@ public final class CliAgentsModel {
                                 items: items,
                                 epoch: epoch,
                                 translationEnabled: translationEnabled,
+                                translationAuto: translationAuto,
                                 view: view,
                                 syncedActivityAt: syncedActivityAt,
                                 olderCursors: olderCursors
@@ -1557,7 +1563,10 @@ public final class CliAgentsModel {
                 t.reset(items: page.items, more: page.more, epoch: page.epoch, view: page.view)
                 t.nextBefore = page.nextBefore
             }
-            if settingsVersion == translationVersion { t.translationEnabled = page.translationEnabled }
+            if settingsVersion == translationVersion {
+                t.translationEnabled = page.translationEnabled
+                t.translationAuto = page.translationAuto
+            }
             if !page.translationVerdicts.isEmpty {
                 t.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
             }
@@ -1705,6 +1714,7 @@ public final class CliAgentsModel {
                 items: suffix,
                 epoch: next.epoch,
                 translationEnabled: next.translationEnabled,
+                translationAuto: next.translationAuto,
                 view: next.view,
                 syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
                 olderCursors: storedOlderCursors(for: key)
@@ -2180,7 +2190,7 @@ public final class CliAgentsModel {
         return refs
     }
 
-    public func applyTranslationEnabled(_ enabled: Bool, version: Int? = nil) {
+    public func applyTranslationEnabled(_ enabled: Bool, auto: Bool? = nil, version: Int? = nil) {
         guard authorized else { return }
         if let version {
             guard version >= translationVersion else { return }
@@ -2191,9 +2201,13 @@ public final class CliAgentsModel {
             if transcripts[key]?.translationEnabled != enabled {
                 transcripts[key]?.translationEnabled = enabled
             }
+            if let auto, transcripts[key]?.translationAuto != auto {
+                transcripts[key]?.translationAuto = auto
+            }
         }
-        for (key, var tail) in cachedTails where tail.translationEnabled != enabled {
+        for (key, var tail) in cachedTails where tail.translationEnabled != enabled || (auto != nil && tail.translationAuto != auto) {
             tail.translationEnabled = enabled
+            if let auto { tail.translationAuto = auto }
             cachedTails[key] = tail
             if let scope {
                 let persistable = tail.persistable
@@ -2208,7 +2222,7 @@ public final class CliAgentsModel {
     private func refreshTranslationEnabled(_ key: CliSessionKey) async {
         guard authorized, let generation = openGeneration[key], let settings = try? await clientProvider().cliTranslationSettings(),
               authorized, openGeneration[key] == generation else { return }
-        applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version)
+        applyTranslationEnabled(settings.version > 0 && settings.available, auto: settings.auto, version: settings.version)
     }
 
     public func translateReplyOutcome(_ key: CliSessionKey, item: CliItem, manual: Bool = false, settled: Bool = false) async throws -> CliTranslationResponse {
@@ -3184,6 +3198,7 @@ public final class CliAgentsModel {
                     items: combined,
                     epoch: epoch,
                     translationEnabled: prior?.translationEnabled,
+                    translationAuto: prior?.translationAuto,
                     view: view,
                     syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
                     olderCursors: prior?.olderCursors
@@ -3203,12 +3218,14 @@ public final class CliAgentsModel {
             pendingSnapshots.remove(key)
             t.reset(items: combined, more: more, epoch: epoch, view: view, nextBefore: nextBefore)
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
+            t.translationAuto = prior?.translationAuto ?? t.translationAuto
             publishTranscript(t, key: key)
             let tail = StoredTail(
                 marks: snapshot,
                 items: combined,
                 epoch: epoch,
                 translationEnabled: t.translationEnabled,
+                translationAuto: t.translationAuto,
                 view: view,
                 syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
                 olderCursors: storedOlderCursors(for: key) ?? prior?.olderCursors
@@ -3246,6 +3263,7 @@ public final class CliAgentsModel {
                     items: suffix,
                     epoch: epoch,
                     translationEnabled: prior?.translationEnabled,
+                    translationAuto: prior?.translationAuto,
                     view: view,
                     syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
                     olderCursors: prior?.olderCursors

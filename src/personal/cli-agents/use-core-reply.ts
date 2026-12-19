@@ -27,7 +27,7 @@ export function useCoreReply(source: string, core?: CoreReply) {
   const [state, setState] = useState<ReplyState>();
   const current = state?.target === target ? state : undefined;
   const eligible = useMemo(() => !!key && hasCliTranslationText(source), [key, source]);
-  const mode = current?.mode === "manual" ? "manual" : core?.auto !== false ? "auto" : core.debounce ? "debounce" : undefined;
+  const mode = current?.mode === "manual" ? "manual" : core?.auto === true ? "auto" : core?.debounce === true ? "debounce" : undefined;
   const verdict = current ? undefined : core?.verdict;
   useEffect(() => {
     if (!eligible || !key || !id || !mode) return;
