@@ -191,6 +191,7 @@ public final class CliAgentsModel {
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:] {
         didSet { syncTranscriptBoxes() }
     }
+    public private(set) var suggestions: [CliSessionKey: CliSuggestion] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     @ObservationIgnored private var nextCloseToken = 0
     @ObservationIgnored private var closeTokens: [CliSessionKey: Int] = [:]
@@ -1096,7 +1097,7 @@ public final class CliAgentsModel {
         hasServerList = false
         translationVersion = 0
         devices = []; sessions = []; loaded = false; loadError = nil
-        requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll()
+        requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll(); suggestions.removeAll()
         previousRequestIds = nil; previousStates = nil
         deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
@@ -1447,6 +1448,7 @@ public final class CliAgentsModel {
         queueAnchors[key] = nil
         pendingQueuePriorEchoIDs[key] = nil
         telemetries[key] = nil
+        suggestions[key] = nil
         clearDetails(key)
         if let scope = authorizedScope {
             Task { await contentCache.removeAgentSession(scope: scope, sessionKey: key) }
@@ -1535,6 +1537,7 @@ public final class CliAgentsModel {
             pendingQueuePriorEchoIDs[key] = nil
             fragments[key] = nil
             if telemetries[key] != nil { telemetries[key] = nil }
+            if suggestions[key] != nil { suggestions[key] = nil }
             if let stream { Task { await stream.unsubscribeSession(key) } }
         } else { subscribed[key] = count - 1 }
     }
@@ -1879,15 +1882,21 @@ public final class CliAgentsModel {
 
     // MARK: Actions (each throws a CoreError; `CliErrorText.text(for:)` is the line to show)
 
+    public func dismissSuggestion(for key: CliSessionKey) {
+        if suggestions[key] != nil { suggestions[key] = nil }
+    }
+
     @discardableResult public func send(_ key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil, preserveWhitespace: Bool = false) async throws -> CliSendResult? {
         let payload = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !payload.isEmpty else { return nil }
         guard payload.utf8.count <= CoreClient.cliMaxSendBytes else { throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large") }
+        dismissSuggestion(for: key)
         return try await clientProvider().cliSend(key: key, text: payload, revisesMessageId: revisesMessageId, clientMessageId: clientMessageId, requestId: requestId)
     }
 
     public func steer(_ key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
-        try await clientProvider().cliSteer(key: key, text: text, questionId: questionId, interruptWaiting: interruptWaiting)
+        dismissSuggestion(for: key)
+        return try await clientProvider().cliSteer(key: key, text: text, questionId: questionId, interruptWaiting: interruptWaiting)
     }
 
     public func supportsCompact(_ session: CliSession) -> Bool {
@@ -3013,6 +3022,7 @@ public final class CliAgentsModel {
             listBatch = nil
             if status != .open {
                 attention = nil
+                suggestions.removeAll()
                 clearBoard()
                 cancelPrefetch()
             }
@@ -3072,6 +3082,13 @@ public final class CliAgentsModel {
         case .telemetry(let key, let telemetry):
             guard subscribed[key] != nil else { return }
             if telemetries[key] != telemetry { telemetries[key] = telemetry }
+        case .suggestion(let key, let suggestion):
+            guard subscribed[key] != nil else { return }
+            if suggestion.text.isEmpty {
+                if suggestions[key] != nil { suggestions[key] = nil }
+            } else if suggestions[key] != suggestion {
+                suggestions[key] = suggestion
+            }
         case .workbench(let rows):
             workbenchGeneration += 1
             setWorkbench(rows)
@@ -3108,6 +3125,12 @@ public final class CliAgentsModel {
             generation += 1
             if devices != newDevices { devices = newDevices }
             if sessions != newSessions { sessions = newSessions }
+            if !suggestions.isEmpty {
+                let validKeys = Set(newSessions.filter { $0.online && $0.state != .running && !$0.archived && !$0.hidden }.map(\.key))
+                for key in Array(suggestions.keys) where !validKeys.contains(key) {
+                    suggestions[key] = nil
+                }
+            }
             // the requests of every session that has some follow this list
             requests.dropOpen()
             loaded = true; loadError = nil
@@ -3132,6 +3155,9 @@ public final class CliAgentsModel {
                 } else {
                     indexByKey[session.key] = next.count
                     next.append(session)
+                }
+                if (!session.online || session.state == .running || session.archived || session.hidden), suggestions[session.key] != nil {
+                    suggestions[session.key] = nil
                 }
             }
             if !removes.isEmpty {

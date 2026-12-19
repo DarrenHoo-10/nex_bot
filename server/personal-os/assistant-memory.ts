@@ -1,5 +1,5 @@
 import { CoreStore, hash, id, now, text, type Row } from './store.ts';
-import { assistantCompletion, effectiveDailyBudget, jsonObject, MEMORY_BUDGET_EXHAUSTED, tokens, type FallbackModel } from './assistant-model.ts';
+import { assistantCompletion, effectiveDailyBudget, jsonObject, MEMORY_BUDGET_EXHAUSTED, MEMORY_SUMMARY_EXCLUDED_SQL, tokens, type FallbackModel } from './assistant-model.ts';
 import { policyTools } from './policy.ts';
 import { episodeText } from './episodes.ts';
 import { Retrieval, type RetrievalResult } from './retrieval.ts';
@@ -131,7 +131,7 @@ export class AssistantMemory {
     return { model, connectionId: id };
   }
   summary() {
-    const totals = this.store.get("SELECT COALESCE(SUM(COALESCE(u.input_tokens,0)+COALESCE(u.output_tokens,0)),0) tokens,COALESCE(SUM(CASE WHEN u.input_tokens IS NULL OR u.output_tokens IS NULL THEN 1 ELSE 0 END),0) unknown FROM assistant_usage u JOIN bots b ON b.id=u.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND u.purpose NOT IN ('compact','maintain','cli-session-summary')", this.store.workspace, this.store.owner)!;
+    const totals = this.store.get(`SELECT COALESCE(SUM(COALESCE(u.input_tokens,0)+COALESCE(u.output_tokens,0)),0) tokens,COALESCE(SUM(CASE WHEN u.input_tokens IS NULL OR u.output_tokens IS NULL THEN 1 ELSE 0 END),0) unknown FROM assistant_usage u JOIN bots b ON b.id=u.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND u.purpose NOT IN (${MEMORY_SUMMARY_EXCLUDED_SQL})`, this.store.workspace, this.store.owner)!;
     return { ...this.globalSettings(), totalTokens: Number(totals.tokens), incomplete: Number(totals.unknown)>0 };
   }
   saveGlobal(data: Record<string, unknown>) {

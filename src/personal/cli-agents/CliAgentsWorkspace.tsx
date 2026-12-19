@@ -142,7 +142,6 @@ interface SelectedSessionPaneHostProps {
   onTeamAnswer: SessionPaneProps["onTeamAnswer"];
   permissionDetail: SessionPaneProps["permissionDetail"];
   workspaceTelemetry: SessionPaneProps["workspaceTelemetry"];
-  companionsEnabled: boolean;
   autoFocusComposer: boolean;
   onInspectPaste: SessionPaneProps["onInspectPaste"];
   sessionsByKeyRef: MutableRefObject<Map<CliSessionKey, CliSessionView>>;
@@ -171,7 +170,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
     canBranchReply, canOpenFloat, collapsedTabId, sideCount, stream, requests, now,
     echo, onEchoSettled, onBack, backLabel, back, onSelectSession, onTeamPause,
     onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer,
-    permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer,
+    permissionDetail, workspaceTelemetry, autoFocusComposer,
     onInspectPaste, sessionsByKeyRef, handlers,
   } = props;
 
@@ -346,7 +345,6 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
       onTeamAnswer={onTeamAnswer}
       permissionDetail={permissionDetail}
       workspaceTelemetry={workspaceTelemetry}
-      companionsEnabled={companionsEnabled}
       autoFocusComposer={autoFocusComposer}
       onInspectPaste={onInspectPaste}
     />

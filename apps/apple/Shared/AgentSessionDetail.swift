@@ -2646,6 +2646,7 @@ struct AgentSessionDetail: View {
                 onPreviewPastedCard: { openPastedTextPreview($0) },
                 discussionFocusRequest: discussionFocusRequest,
                 editingRevision: revision != nil,
+                hasBlockingModal: activeModalCard != nil,
                 onOpenInSide: !compact && CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil ? { text in
                     sideChatPrefill = text
                     openInspector(.sideChats)
@@ -7975,6 +7976,7 @@ private struct AgentComposer: View {
     let onPreviewPastedCard: (PastedTextCard) -> Void
     let discussionFocusRequest: Int
     let editingRevision: Bool
+    var hasBlockingModal: Bool = false
     var onOpenInSide: ((String) -> Void)? = nil
     var onWillSend: (() -> Void)? = nil
     let shouldFollowRekey: @MainActor (CliSessionKey) -> Bool
@@ -8055,6 +8057,7 @@ private struct AgentComposer: View {
     @FocusState private var composerFocused: Bool
     #endif
     @State private var composerInput = ComposerInput()
+    @State private var dismissedSuggestionToken = ""
 
     private static let draftActiveWindow: TimeInterval = 30
     private static let draftRenewInterval: TimeInterval = 10
@@ -8409,6 +8412,61 @@ private struct AgentComposer: View {
             markProgrammaticDraftInsert()
             draft = next
         }
+    }
+
+    private var currentSuggestion: CliSuggestion? {
+        model.suggestions[session.key]
+    }
+
+    private var rawSuggestion: String {
+        currentSuggestion?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var suggestionToken: String {
+        guard !rawSuggestion.isEmpty, let current = currentSuggestion else { return "" }
+        return "\(session.key)\u{0}\(current.id ?? current.turnId ?? "")\u{0}\(rawSuggestion)"
+    }
+
+    private var activeSuggestion: String? {
+        guard !rawSuggestion.isEmpty,
+              dismissedSuggestionToken != suggestionToken,
+              draft.isEmpty,
+              textCards.isEmpty,
+              images.isEmpty,
+              files.isEmpty,
+              skill.isEmpty,
+              notes.isEmpty,
+              goal == nil,
+              !dictating,
+              session.online,
+              session.state != .running,
+              !CliLaunches.isLaunchKey(session.key),
+              !sending,
+              !takingOver,
+              !editingRevision,
+              !model.compactBlocksMessages(session.key),
+              trayPendingRequests.isEmpty,
+              !hasBlockingModal else { return nil }
+        if case .blocked = composerMode { return nil }
+        return rawSuggestion
+    }
+
+    private func dismissSuggestion() {
+        if !suggestionToken.isEmpty {
+            dismissedSuggestionToken = suggestionToken
+        }
+        model.dismissSuggestion(for: session.key)
+    }
+
+    @discardableResult
+    private func acceptSuggestion() -> Bool {
+        guard let suggestion = activeSuggestion,
+              draft.isEmpty,
+              (AgentDrafts.texts[canonicalSessionKey] ?? "").isEmpty else { return false }
+        setDraftProgrammatically(suggestion)
+        dismissSuggestion()
+        composerFocused = true
+        return true
     }
 
     private func expandPastedCardToInput(_ card: PastedTextCard) {
@@ -8824,6 +8882,7 @@ private struct AgentComposer: View {
         .onChange(of: session.key) { previousKey, nextKey in
             preserveLocalDraftIfSharedEmpty(for: previousKey)
             showingSkills = false
+            dismissedSuggestionToken = ""
             #if os(iOS)
             contextOpen = false
             #endif
@@ -9266,12 +9325,22 @@ private struct AgentComposer: View {
                 VStack(spacing: 0) {
                     #if os(iOS)
                     IOSComposerTextView(
-                        prompt: stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能",
+                        prompt: activeSuggestion == nil ? (stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能") : "",
                         text: $draft,
                         isFocused: $composerFocused,
                         input: composerInput,
+                        lineLimitRange: activeSuggestion != nil ? 2...6 : 1...6,
                         onSubmit: {
                             if !dictating && !composerInput.composing { triggerSend() }
+                        },
+                        onTab: {
+                            guard !showingSkills && !composerInput.composing else { return false }
+                            return acceptSuggestion()
+                        },
+                        onEscape: {
+                            guard activeSuggestion != nil && !showingSkills && !composerInput.composing else { return false }
+                            dismissSuggestion()
+                            return true
                         },
                         onPasteLongText: { longText in
                             textCards.append(PastedTextCard(text: longText))
@@ -9284,6 +9353,37 @@ private struct AgentComposer: View {
                         }
                     )
                         .padding(.horizontal, 14).padding(.vertical, 10)
+                        .overlay(alignment: .topLeading) {
+                            if composerFocused, let suggestion = activeSuggestion {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(suggestion)
+                                        .font(Theme.font(14))
+                                        .foregroundStyle(Theme.nexAgentMuted.opacity(0.78))
+                                        .lineLimit(2)
+                                        .truncationMode(.tail)
+                                        .multilineTextAlignment(.leading)
+                                        .allowsHitTesting(false)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        _ = acceptSuggestion()
+                                    } label: {
+                                        Text("Tab")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(Theme.nexAgentMuted)
+                                            .padding(.horizontal, 9)
+                                            .frame(minWidth: 40, minHeight: 26)
+                                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .strokeBorder(Theme.nexAgentBorder)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("填入下一步建议")
+                                }
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                            }
+                        }
                         .layoutPriority(1)
                         // typing closes the context card, as a click outside does on Web
                         .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
@@ -9293,6 +9393,8 @@ private struct AgentComposer: View {
                             draft: $draft,
                             focused: composerFocused,
                             disabled: sending || state.hasCompact,
+                            suggestion: activeSuggestion,
+                            onAcceptSuggestion: { _ = acceptSuggestion() },
                             onTapToType: { composerFocused = true },
                             onSend: { triggerSend() },
                             onInsert: markProgrammaticDraftInsert,
@@ -9300,9 +9402,42 @@ private struct AgentComposer: View {
                         )
                     #else
                     ChatComposerField(
-                        prompt: stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能",
-                        text: $draft, focus: $composerFocused, input: composerInput
+                        prompt: activeSuggestion == nil ? (stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能") : "",
+                        text: $draft, focus: $composerFocused, input: composerInput,
+                        minHeight: activeSuggestion != nil ? 42 : 24
                     )
+                        .overlay(alignment: .topLeading) {
+                            if let suggestion = activeSuggestion {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(suggestion)
+                                        .font(Theme.font(14.5))
+                                        .foregroundStyle(Theme.nexAgentMuted.opacity(0.78))
+                                        .lineLimit(2)
+                                        .truncationMode(.tail)
+                                        .multilineTextAlignment(.leading)
+                                        .allowsHitTesting(false)
+                                    Button {
+                                        _ = acceptSuggestion()
+                                    } label: {
+                                        Text("Tab")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(Theme.nexAgentMuted)
+                                            .padding(.horizontal, 6)
+                                            .frame(height: 20)
+                                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .strokeBorder(Theme.nexAgentBorder)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("按 Tab 填入建议")
+                                    .accessibilityLabel("填入下一步建议")
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 17).padding(.top, 14).padding(.bottom, 10)
+                            }
+                        }
                         .onSubmit {
                             if !composerInput.composing { triggerSend() }
                         }
@@ -9312,6 +9447,18 @@ private struct AgentComposer: View {
                             triggerSend()
                             return .handled
                         }
+                        .agentMacSuggestionKeys(
+                            active: activeSuggestion != nil && composerFocused && draft.isEmpty && !showingSkills && !composerInput.composing,
+                            onTab: {
+                                guard !showingSkills && !composerInput.composing else { return false }
+                                return acceptSuggestion()
+                            },
+                            onEscape: {
+                                guard activeSuggestion != nil && !showingSkills && !composerInput.composing else { return false }
+                                dismissSuggestion()
+                                return true
+                            }
+                        )
                         .dictationHoldField(
                             controller: dictation,
                             client: client,
@@ -10122,6 +10269,7 @@ private struct AgentComposer: View {
         contextOpen = false
         #endif
         onWillSend?()
+        dismissSuggestion()
         if state.hasCompact, let instructions = compactInstructions {
             let sourceKey = canonicalSessionKey
             let submittedDraft = draft
@@ -11056,6 +11204,216 @@ private struct AgentComposer: View {
         }
     }
 }
+
+#if os(macOS)
+@MainActor
+private final class AgentSuggestionKeyMonitorBox {
+    var active = false
+    weak var hostView: NSView?
+    private weak var observedWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var onTab: (@MainActor () -> Bool)?
+    private var onEscape: (@MainActor () -> Bool)?
+    private var token: Any?
+
+    func update(
+        hostView: NSView?,
+        active: Bool,
+        onTab: @escaping @MainActor () -> Bool,
+        onEscape: @escaping @MainActor () -> Bool
+    ) {
+        self.hostView = hostView
+        self.active = active
+        if active {
+            self.onTab = onTab
+            self.onEscape = onEscape
+        } else {
+            self.onTab = nil
+            self.onEscape = nil
+        }
+        bindWindowObservers(to: hostView?.window)
+        syncMonitor()
+    }
+
+    func handleWindowChange(for view: NSView) {
+        self.hostView = view
+        let detached = observedWindow != nil && view.window == nil
+        bindWindowObservers(to: view.window)
+        if detached {
+            uninstall(clearCallbacks: true)
+        } else {
+            syncMonitor()
+        }
+    }
+
+    func teardown() {
+        active = false
+        hostView = nil
+        removeWindowObservers()
+        uninstall(clearCallbacks: true)
+    }
+
+    private func bindWindowObservers(to window: NSWindow?) {
+        guard observedWindow !== window else { return }
+        removeWindowObservers()
+        observedWindow = window
+        guard let window else { return }
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.willBeginSheetNotification,
+            NSWindow.didEndSheetNotification,
+            NSWindow.willCloseNotification,
+        ]
+        windowObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == NSWindow.willCloseNotification {
+                        self.removeWindowObservers()
+                        self.uninstall(clearCallbacks: true)
+                    } else if name == NSWindow.didResignKeyNotification || name == NSWindow.willBeginSheetNotification {
+                        self.uninstall(clearCallbacks: false)
+                    } else {
+                        self.syncMonitor()
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeWindowObservers() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers.removeAll()
+        observedWindow = nil
+    }
+
+    private func syncMonitor() {
+        guard active else {
+            uninstall(clearCallbacks: true)
+            return
+        }
+        guard onTab != nil,
+              onEscape != nil,
+              let hostView,
+              let window = hostView.window,
+              window.isKeyWindow,
+              window.attachedSheet == nil,
+              !hostView.isHiddenOrHasHiddenAncestor else {
+            uninstall(clearCallbacks: false)
+            return
+        }
+        install()
+    }
+
+    private func install() {
+        guard token == nil else { return }
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let code = event.keyCode
+            guard code == 48 || code == 53, !event.isARepeat else { return event }
+            let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            guard flags.isEmpty else { return event }
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.active,
+                      let hostView = self.hostView,
+                      let hostWindow = hostView.window,
+                      let eventWindow = event.window,
+                      hostWindow === eventWindow,
+                      hostWindow.isKeyWindow,
+                      hostWindow.attachedSheet == nil,
+                      !hostView.isHiddenOrHasHiddenAncestor else { return false }
+                guard let textView = hostWindow.firstResponder as? NSTextView,
+                      textView.window === hostWindow,
+                      textView.string.isEmpty,
+                      !textView.hasMarkedText() else { return false }
+                if let client = hostWindow.firstResponder as? any NSTextInputClient, client.hasMarkedText() {
+                    return false
+                }
+                let hostRect = hostView.convert(hostView.bounds, to: nil)
+                let visibleRect = textView.visibleRect.isEmpty ? textView.bounds : textView.visibleRect
+                let responderRect = textView.convert(visibleRect, to: nil)
+                let center = CGPoint(x: responderRect.midX, y: responderRect.midY)
+                guard !hostRect.isEmpty, hostRect.insetBy(dx: -4, dy: -4).contains(center) else { return false }
+                if code == 48 { return self.onTab?() ?? false }
+                if code == 53 { return self.onEscape?() ?? false }
+                return false
+            }
+            return handled ? nil : event
+        }
+    }
+
+    private func uninstall(clearCallbacks: Bool) {
+        if let token { NSEvent.removeMonitor(token) }
+        token = nil
+        if clearCallbacks {
+            onTab = nil
+            onEscape = nil
+        }
+    }
+}
+
+private struct AgentSuggestionKeyWindowReader: NSViewRepresentable {
+    let box: AgentSuggestionKeyMonitorBox
+    let active: Bool
+    let onTab: @MainActor () -> Bool
+    let onEscape: @MainActor () -> Bool
+
+    func makeNSView(context: Context) -> Reader {
+        let view = Reader()
+        view.box = box
+        box.update(hostView: view, active: active, onTab: onTab, onEscape: onEscape)
+        return view
+    }
+
+    func updateNSView(_ nsView: Reader, context: Context) {
+        nsView.box = box
+        box.update(hostView: nsView, active: active, onTab: onTab, onEscape: onEscape)
+    }
+
+    static func dismantleNSView(_ nsView: Reader, coordinator: ()) {
+        nsView.box?.teardown()
+        nsView.box = nil
+    }
+
+    final class Reader: NSView {
+        weak var box: AgentSuggestionKeyMonitorBox?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            box?.handleWindowChange(for: self)
+        }
+    }
+}
+
+private struct AgentMacSuggestionKeyModifier: ViewModifier {
+    let active: Bool
+    let onTab: @MainActor () -> Bool
+    let onEscape: @MainActor () -> Bool
+    @State private var box = AgentSuggestionKeyMonitorBox()
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                AgentSuggestionKeyWindowReader(box: box, active: active, onTab: onTab, onEscape: onEscape)
+                    .allowsHitTesting(false)
+            )
+            .onDisappear {
+                box.teardown()
+            }
+    }
+}
+
+private extension View {
+    func agentMacSuggestionKeys(
+        active: Bool,
+        onTab: @escaping @MainActor () -> Bool,
+        onEscape: @escaping @MainActor () -> Bool
+    ) -> some View {
+        modifier(AgentMacSuggestionKeyModifier(active: active, onTab: onTab, onEscape: onEscape))
+    }
+}
+#endif
 
 /// How full the session's context is: a ring that fills with the share of the window the last request used (amber from
 /// 70%, red from 90%); dashed while nothing is known. Tapping shows the numbers.

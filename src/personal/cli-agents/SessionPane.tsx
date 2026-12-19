@@ -223,11 +223,40 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   paneVisibleRef.current = paneVisible;
   const pendingStreamTelemetryRef = useRef<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
   const [streamTelemetry, setStreamTelemetry] = useState<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
+  const [streamSuggestion, setStreamSuggestion] = useState<{ key: CliSessionKey; text: string; id?: string; turnId?: string } | null>(null);
   useEffect(() => {
     pendingStreamTelemetryRef.current = null;
     setStreamTelemetry(prev => (prev === null ? prev : null));
+    setStreamSuggestion(prev => (prev === null ? prev : null));
     return stream.on((event) => {
-      if (event.type !== "message" || event.message.type !== "telemetry" || event.message.key !== session.key) return;
+      if (event.type === "status") {
+        if (event.status !== "open") setStreamSuggestion(prev => (prev === null ? prev : null));
+        return;
+      }
+      if (event.type !== "message") return;
+      if (event.message.type === "suggestion" && event.message.key === session.key) {
+        const nextText = event.message.text;
+        if (!nextText) {
+          setStreamSuggestion(prev => (prev === null ? prev : null));
+        } else {
+          const next = {
+            key: session.key,
+            text: nextText,
+            ...(event.message.id ? { id: event.message.id } : {}),
+            ...(event.message.turnId ? { turnId: event.message.turnId } : {}),
+          };
+          setStreamSuggestion(prev => (
+            prev?.key === next.key &&
+            prev.text === next.text &&
+            prev.id === next.id &&
+            prev.turnId === next.turnId
+              ? prev
+              : next
+          ));
+        }
+        return;
+      }
+      if (event.message.type !== "telemetry" || event.message.key !== session.key) return;
       const next = { key: session.key, value: event.message.telemetry };
       if (!paneVisibleRef.current) {
         pendingStreamTelemetryRef.current = next;
@@ -250,6 +279,9 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   useEffect(() => {
     const prev = prevStateRef.current;
     prevStateRef.current = session.state;
+    if (session.state === "running") {
+      setStreamSuggestion(current => (current === null ? current : null));
+    }
     if (prev === "running" && session.state === "idle") {
       setCelebrateNonce((n) => n + 1);
       workspaceTelemetry?.refresh();
@@ -549,6 +581,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
 
   async function send(text:string, delivery?:"send"|"queue"|"steer", retry?: SendRetry) {
     dismissLapsed();
+    setStreamSuggestion(null);
     const known = new Set(itemsRef.current.map((item) => item.id));
     const localId = uploadId.current;
     const echoId = retry?.options.clientMessageId ?? localId ?? crypto.randomUUID();
@@ -680,6 +713,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     features?.includes("regenerate") && (managedTerminal || managedProtocol || shown.sendVia === "daemon" ||
       (shown.engine === "claude" && shown.sendVia === "inbox"));
   async function regenerate(messageId: string, text: string, requestId: string) {
+    setStreamSuggestion(null);
     if (effectiveQueue?.entries.some(entry => entry.revisesMessageId === messageId &&
       ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("发送结果待确认");
     const known = new Set(itemsRef.current.map(item => item.id));
@@ -695,6 +729,38 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     setScrollPinNonce(n => n + 1);
     setAwaiting({ known, resuming: false });
   }
+  const dismissSuggestion = useCallback(() => {
+    setStreamSuggestion(null);
+  }, []);
+  const composerSuggestion = useMemo(
+    () =>
+      streamSuggestion?.key === session.key &&
+      !inTerminal &&
+      shown.online &&
+      shown.state !== "running" &&
+      !projectedRunning &&
+      !awaitingActive &&
+      !compactBlocksMessages &&
+      !startFailure &&
+      pendingRequests.length === 0 &&
+      !activeModalCard
+        ? { text: streamSuggestion.text, id: streamSuggestion.id, turnId: streamSuggestion.turnId }
+        : undefined,
+    [
+      streamSuggestion,
+      session.key,
+      inTerminal,
+      shown.online,
+      shown.state,
+      projectedRunning,
+      awaitingActive,
+      compactBlocksMessages,
+      startFailure,
+      pendingRequests.length,
+      activeModalCard,
+    ],
+  );
+
   const canSteer = shown.online && !compactBlocksMessages && !effectiveQueue?.paused && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) ||
     (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
@@ -891,6 +957,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}
           modelMenuSignal={modelMenuSignal}
+          suggestion={composerSuggestion}
+          onDismissSuggestion={dismissSuggestion}
         />
       </div>
     </>
