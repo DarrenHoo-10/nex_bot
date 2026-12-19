@@ -159,6 +159,9 @@ private struct ConnectedWorkspace: View {
         }
         notifier.connectedWorkspace = workspace
         agents.installNotifier()
+        agents.onSessionRekey = { oldKey, newKey in
+            AgentDrafts.adopt(from: oldKey, to: newKey)
+        }
         agents.onUnauthorized = { [weak agents, weak workspace] in
             Task {
                 guard let workspace else { return }

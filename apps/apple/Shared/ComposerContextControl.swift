@@ -41,11 +41,14 @@ struct ChatEffortChoices: View {
     let tint: Color
     let choose: (String) -> Void
     @State private var preview: Double?
+    @State private var pending: (level: String, token: UUID)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var isDragging: Bool { preview != nil }
     private var selected: Int? { selection.flatMap { levels.firstIndex(of: $0) } }
-    private var position: Double { min(Double(max(0, levels.count - 1)), max(0, preview ?? Double(selected ?? 0))) }
-    private var active: Int? { preview == nil ? selected : Int(position.rounded()) }
+    private var settled: Int? { pending.flatMap { levels.firstIndex(of: $0.level) } ?? selected }
+    private var position: Double { min(Double(max(0, levels.count - 1)), max(0, preview ?? Double(settled ?? 0))) }
+    private var active: Int? { preview == nil ? settled : Int(position.rounded()) }
     private var valueLabel: String { active.flatMap { levels.indices.contains($0) ? label(levels[$0]) : nil } ?? "默认" }
 
     #if os(iOS)
@@ -65,8 +68,16 @@ struct ChatEffortChoices: View {
             if levels.count > 1 {
                 // Web's control rather than the system slider: a 6pt track with the accent fill and a round thumb
                 // that snaps to a level when released. The iOS 26 slider's wide glass thumb overran the short list row.
-                EffortTrack(position: position, last: levels.count - 1, tint: tint,
-                            onPreview: { preview = $0 }, onCommit: { commit($0) })
+                EffortTrack(position: position, last: levels.count - 1, tint: tint, dragging: isDragging, reduceMotion: reduceMotion,
+                            onPreview: { value in
+                                var tx = Transaction(animation: nil)
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    pending = nil
+                                    preview = value
+                                }
+                            },
+                            onCommit: { commit($0) })
                     .frame(height: 38)
                     .accessibilityElement()
                     .accessibilityLabel("思考强度")
@@ -114,14 +125,29 @@ struct ChatEffortChoices: View {
             }
         }
         .accessibilityElement(children: .contain)
+        .onChange(of: selection) { _, _ in pending = nil }
+        .onChange(of: levels) { _, _ in
+            pending = nil
+            preview = nil
+        }
     }
 
     private func commit(_ index: Int) {
         guard !levels.isEmpty else { return }
         let next = levels[min(levels.count - 1, max(0, index))]
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+        if next != selection {
+            // Keep the thumb pinned to `next` until the parent pushes the updated `selection` across a popover boundary.
+            let token = UUID()
+            pending = (next, token)
             preview = nil
-            if next != selection { choose(next) }
+            choose(next)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                if pending?.token == token { pending = nil }
+            }
+        } else {
+            pending = nil
+            preview = nil
         }
     }
 }
@@ -131,9 +157,12 @@ private struct EffortTrack: View {
     let position: Double
     let last: Int
     let tint: Color
+    let dragging: Bool
+    let reduceMotion: Bool
     let onPreview: (Double) -> Void
     let onCommit: (Int) -> Void
     private let thumb: CGFloat = 22
+    private var snapAnimation: Animation? { (dragging || reduceMotion) ? nil : .easeOut(duration: 0.12) }
 
     var body: some View {
         GeometryReader { geo in
@@ -152,11 +181,13 @@ private struct EffortTrack: View {
                 Capsule().fill(tint)
                     .frame(width: usable * progress, height: 6)
                     .offset(x: thumb / 2)
+                    .animation(snapAnimation, value: progress)
                 Circle().fill(Theme.card)
                     .overlay(Circle().strokeBorder(Theme.borderStrong))
                     .shadow(color: .black.opacity(0.16), radius: 2.5, y: 1.5)
                     .frame(width: thumb, height: thumb)
                     .offset(x: usable * progress)
+                    .animation(snapAnimation, value: progress)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
             .contentShape(Rectangle())

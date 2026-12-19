@@ -1710,6 +1710,17 @@ public final class CliAgentsModel {
         return catalog.skills + (catalog.commands ?? []).map { $0.asCommand() }
     }
 
+    /// Synchronous read of a fresh cached model catalog so switching engines or opening a session
+    /// never flashes a previous engine's or default catalog's model.
+    public func cachedModels(deviceId: String, engine: CliEngine, accountId: String? = nil) -> CliModelCatalog? {
+        guard device(deviceId)?.cliAgents?.features.contains("models") == true else {
+            return CliModelCatalog(models: CliLaunches.fallbackModels[engine] ?? [])
+        }
+        let id = "\(deviceId)\n\(engine.rawValue)\n\(accountId ?? "")"
+        guard let cached = catalogs[id], Self.currentMs() - cached.at < 60_000 else { return nil }
+        return cached.catalog
+    }
+
     /// The rows of the CLI's own `/model` picker on a computer: read from it when its executor can list them (once a minute),
     /// else the built-in suggestions. Empty catalogs are not cached so newly available or transiently empty CLIs retry on reopen.
     public func loadModels(deviceId: String, engine: CliEngine, accountId: String? = nil) async throws -> CliModelCatalog {

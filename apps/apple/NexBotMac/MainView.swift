@@ -335,6 +335,7 @@ struct MainView: View {
             agents.installNotifier()
             let store = pinnedSessions
             agents.onSessionRekey = { [weak store] oldKey, newKey in
+                AgentDrafts.adopt(from: oldKey, to: newKey)
                 store?.rekey(from: oldKey, to: newKey)
             }
             agents.onUnauthorized = {

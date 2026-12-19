@@ -7,9 +7,33 @@ import AppKit
 import UIKit
 #endif
 
-/// Drafts survive switching between sessions.
+private struct AgentStoredLaunchChoice: Codable, Equatable, Sendable {
+    var model: String?
+    var effort: String?
+    var appliedModel: String?
+    var appliedEffort: String?
+    var isEmpty: Bool { model == nil && effort == nil && appliedModel == nil && appliedEffort == nil }
+}
+
+private struct AgentPersistedLaunchStore: Codable, Sendable {
+    var order: [CliSessionKey] = []
+    var items: [CliSessionKey: AgentStoredLaunchChoice] = [:]
+}
+
+/// Drafts survive switching between sessions; per-session model/effort choices also persist in UserDefaults.
 @MainActor
 enum AgentDrafts {
+    private static let launchStorageKey = "nexagent.session.launchChoices"
+    private static let maxStoredLaunchChoices = 200
+    private static var suppressLaunchPersist = false
+    private static var persistedLaunchStore: AgentPersistedLaunchStore = {
+        guard let data = UserDefaults.standard.data(forKey: launchStorageKey),
+              let decoded = try? JSONDecoder().decode(AgentPersistedLaunchStore.self, from: data) else {
+            return AgentPersistedLaunchStore()
+        }
+        return decoded
+    }()
+
     static var texts: [CliSessionKey: String] = [:]
     static var editedAt: [CliSessionKey: Date] = [:]
     static var images: [CliSessionKey: [CliImageUpload]] = [:]
@@ -17,12 +41,46 @@ enum AgentDrafts {
     static var textCards: [CliSessionKey: [PastedTextCard]] = [:]
     static var notes: [CliSessionKey: [CliNote]] = [:]
     static var goals: [CliSessionKey: String] = [:]
-    static var models: [CliSessionKey: String] = [:]
-    static var appliedModels: [CliSessionKey: String] = [:]
-    static var efforts: [CliSessionKey: String] = [:]
-    static var appliedEfforts: [CliSessionKey: String] = [:]
+    static var models: [CliSessionKey: String] = persistedLaunchStore.items.compactMapValues(\.model) {
+        didSet { persistDiff(oldValue, models) }
+    }
+    static var appliedModels: [CliSessionKey: String] = persistedLaunchStore.items.compactMapValues(\.appliedModel) {
+        didSet { persistDiff(oldValue, appliedModels) }
+    }
+    static var efforts: [CliSessionKey: String] = persistedLaunchStore.items.compactMapValues(\.effort) {
+        didSet { persistDiff(oldValue, efforts) }
+    }
+    static var appliedEfforts: [CliSessionKey: String] = persistedLaunchStore.items.compactMapValues(\.appliedEffort) {
+        didSet { persistDiff(oldValue, appliedEfforts) }
+    }
     /// The permission mode picked in the + menu, and whether the CLI still has to take it.
     static var permissions: [CliSessionKey: (mode: CliPermissionMode, pending: Bool)] = [:]
+
+    static func recordLaunch(key: CliSessionKey, model: String, effort: String) {
+        suppressLaunchPersist = true
+        if !model.isEmpty {
+            models[key] = model
+            appliedModels[key] = model
+        }
+        if !effort.isEmpty {
+            efforts[key] = effort
+            appliedEfforts[key] = effort
+        }
+        suppressLaunchPersist = false
+        if stageLaunchKey(key) { flushLaunchStore() }
+    }
+
+    static func savedModel(for key: CliSessionKey, launchedFrom: CliSessionKey? = nil) -> String? {
+        if let value = models[key], !value.isEmpty { return value }
+        if let launchedFrom, let value = models[launchedFrom], !value.isEmpty { return value }
+        return nil
+    }
+
+    static func savedEffort(for key: CliSessionKey, launchedFrom: CliSessionKey? = nil) -> String? {
+        if let value = efforts[key], !value.isEmpty { return value }
+        if let launchedFrom, let value = efforts[launchedFrom], !value.isEmpty { return value }
+        return nil
+    }
 
     /// What was typed while a session was being started follows it to the session it became.
     static func adopt(from launch: CliSessionKey?, to key: CliSessionKey) {
@@ -30,8 +88,57 @@ enum AgentDrafts {
         func move<Value>(_ drafts: inout [CliSessionKey: Value]) {
             if let value = drafts.removeValue(forKey: launch), drafts[key] == nil { drafts[key] = value }
         }
+        suppressLaunchPersist = true
         move(&texts); move(&editedAt); move(&images); move(&files); move(&textCards); move(&notes)
-        move(&goals); move(&models); move(&efforts); move(&permissions)
+        move(&goals); move(&models); move(&appliedModels); move(&efforts); move(&appliedEfforts); move(&permissions)
+        suppressLaunchPersist = false
+        let movedFrom = stageLaunchKey(launch)
+        let movedTo = stageLaunchKey(key)
+        if movedFrom || movedTo { flushLaunchStore() }
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
+    private static func persistDiff(_ old: [CliSessionKey: String], _ current: [CliSessionKey: String]) {
+        guard !suppressLaunchPersist else { return }
+        var dirty = false
+        for key in Set(old.keys).union(current.keys) where old[key] != current[key] {
+            if stageLaunchKey(key) { dirty = true }
+        }
+        if dirty { flushLaunchStore() }
+    }
+
+    private static func stageLaunchKey(_ key: CliSessionKey) -> Bool {
+        guard !CliLaunches.isLaunchKey(key) else { return false }
+        let entry = AgentStoredLaunchChoice(
+            model: nonEmpty(models[key]),
+            effort: nonEmpty(efforts[key]),
+            appliedModel: nonEmpty(appliedModels[key]),
+            appliedEffort: nonEmpty(appliedEfforts[key])
+        )
+        let target: AgentStoredLaunchChoice? = entry.isEmpty ? nil : entry
+        guard persistedLaunchStore.items[key] != target else { return false }
+        persistedLaunchStore.order.removeAll { $0 == key }
+        if let target {
+            persistedLaunchStore.items[key] = target
+            persistedLaunchStore.order.append(key)
+            while persistedLaunchStore.order.count > maxStoredLaunchChoices {
+                let evicted = persistedLaunchStore.order.removeFirst()
+                persistedLaunchStore.items.removeValue(forKey: evicted)
+            }
+        } else {
+            persistedLaunchStore.items.removeValue(forKey: key)
+        }
+        return true
+    }
+
+    private static func flushLaunchStore() {
+        if let data = try? JSONEncoder().encode(persistedLaunchStore) {
+            UserDefaults.standard.set(data, forKey: launchStorageKey)
+        }
     }
 }
 
@@ -5931,6 +6038,7 @@ private struct AgentComposer: View {
     @State private var goal: String? = nil
     @State private var effort: String?
     @State private var chosenModel = ""
+    @State private var hydratedKey: CliSessionKey?
     @State private var showingSkills = false
     #if os(iOS)
     /// The context window card, drawn above the box like Web's (Android, Windows) instead of an arrowed popover.
@@ -5948,6 +6056,7 @@ private struct AgentComposer: View {
     @State private var editingNoteId: String?
     @State private var editingNoteBody = ""
     @State private var catalog = CliModelCatalog(models: [])
+    @State private var catalogScope = ""
     @State private var loadingModels = false
     @State private var modelError = ""
     @State private var permission: (mode: CliPermissionMode, pending: Bool)?
@@ -6023,10 +6132,22 @@ private struct AgentComposer: View {
         if case .send(let running) = composerMode { return running }
         return false
     }
+    private var activeAccountID: String? { model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId }
+    private var currentCatalogScope: String { "\(session.deviceId)\n\(session.engine.rawValue)\n\(activeAccountID ?? "")" }
+    private var activeCatalog: CliModelCatalog {
+        if catalogScope == currentCatalogScope { return catalog }
+        return model.cachedModels(deviceId: session.deviceId, engine: session.engine, accountId: activeAccountID) ?? CliModelCatalog(models: [])
+    }
+    private var effectiveEffort: String? {
+        hydratedKey == session.key ? effort : (AgentDrafts.savedEffort(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? effort)
+    }
+    private var effectiveChosenModel: String {
+        hydratedKey == session.key ? chosenModel : (AgentDrafts.savedModel(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? chosenModel)
+    }
     private var canSetOnSend: Bool { session.engine == .claude && session.liveIn == .nexbot && session.terminal != nil }
     private var offered: [String] {
-        let effectiveModel = chosenModel.isEmpty ? session.model ?? catalog.current ?? "" : chosenModel
-        let explicit = catalog.models.first { $0.id == effectiveModel }?.efforts
+        let effectiveModel = effectiveChosenModel.isEmpty ? session.model ?? activeCatalog.current ?? "" : effectiveChosenModel
+        let explicit = activeCatalog.models.first { $0.id == effectiveModel }?.efforts
         if session.engine == .agy || session.engine == .zcode {
             return explicit ?? []
         }
@@ -6034,7 +6155,13 @@ private struct AgentComposer: View {
         return CliLaunches.efforts[session.engine] ?? []
     }
     private var effortLevels: [String] { session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
-    private var selectedEffort: String { CliLaunches.reasoningChoice(effort ?? catalog.currentEffort) }
+    private var selectedEffort: String {
+        let preferred = effectiveEffort ?? activeCatalog.currentEffort
+        if session.engine == .agy || session.engine == .zcode {
+            return CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: preferred ?? "high") ?? ""
+        }
+        return CliLaunches.reasoningChoice(preferred)
+    }
     private var resolvedEffort: String? { CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: selectedEffort) }
 
     private var effectivePermission: CliPermissionMode? {
@@ -6293,6 +6420,11 @@ private struct AgentComposer: View {
         composerMainStack
         .onAppear {
             AgentDrafts.adopt(from: model.launchedFrom[session.key], to: session.key)
+            let scope = currentCatalogScope
+            if catalogScope != scope {
+                catalog = model.cachedModels(deviceId: session.deviceId, engine: session.engine, accountId: activeAccountID) ?? CliModelCatalog(models: [])
+                catalogScope = scope
+            }
             setDraftProgrammatically(AgentDrafts.texts[session.key] ?? "")
             textCards = AgentDrafts.textCards[session.key] ?? []
             effort = AgentDrafts.efforts[session.key]
@@ -6301,6 +6433,7 @@ private struct AgentComposer: View {
             files = AgentDrafts.files[session.key] ?? []
             goal = AgentDrafts.goals[session.key]
             permission = AgentDrafts.permissions[session.key]
+            hydratedKey = session.key
             if autoFocus { composerFocused = true }
         }
         .onChange(of: session.key) { _, nextKey in
@@ -6310,7 +6443,10 @@ private struct AgentComposer: View {
             contextOpen = false
             #endif
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
+            effort = AgentDrafts.efforts[nextKey]
+            chosenModel = AgentDrafts.models[nextKey] ?? ""
             permission = AgentDrafts.permissions[nextKey]
+            hydratedKey = nextKey
             pendingSendRetry = nil
         }
         .onChange(of: expandPastedCardRequest) { _, requested in
@@ -6374,7 +6510,10 @@ private struct AgentComposer: View {
                 guides.removeAll { $0.key == session.key && dropped.contains($0.id) }
             }
         }
-        .onChange(of: chosenModel) { _, name in AgentDrafts.models[session.key] = name }
+        .onChange(of: chosenModel) { _, name in
+            guard hydratedKey == session.key else { return }
+            AgentDrafts.models[session.key] = name.isEmpty ? nil : name
+        }
         .onChange(of: notes.isEmpty) { _, empty in
             if empty {
                 showingNotesPopover = false
@@ -6403,7 +6542,7 @@ private struct AgentComposer: View {
                 composerFocused = true
             }
         }
-        .task(id: "\(canSetOnResume || canSetOnSend)\n\(model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId ?? "")") {
+        .task(id: "\(session.deviceId)\n\(session.engine.rawValue)\n\(canSetOnResume || canSetOnSend)\n\(activeAccountID ?? "")") {
             await reloadModels()
         }
         .onChange(of: draftPresence, initial: true) { _, state in
@@ -6436,7 +6575,7 @@ private struct AgentComposer: View {
                     .accessibilityHidden(true)
                 AgentTelemetryPopover(
                     usage: session.context,
-                    modelName: chosenModel.isEmpty ? session.model : chosenModel,
+                    modelName: effectiveChosenModel.isEmpty ? session.model : effectiveChosenModel,
                     telemetry: telemetry,
                     selectedAccountID: $contextAccountID,
                     refreshQuotas: refreshQuotas,
@@ -6460,16 +6599,18 @@ private struct AgentComposer: View {
 
     /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
     private var modelOptions: some View {
-        VStack(spacing: 0) {
+        let regular = horizontalSizeClass == .regular
+        return VStack(spacing: 0) {
             AgentInspectorAccountRow(model: model, session: session)
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
             AgentComposerModelOptions(
-                catalog: catalog,
+                catalog: activeCatalog,
                 model: $chosenModel,
                 levels: effortLevels,
                 selection: selectedEffort,
                 chooseEffort: setEffort,
+                isPopover: regular,
                 loading: loadingModels,
                 error: modelError,
                 disabled: modelChipBlocked,
@@ -6477,6 +6618,7 @@ private struct AgentComposer: View {
                 onRetry: { Task { await reloadModels() } }
             )
         }
+        .frame(width: regular ? 316 : nil, alignment: .leading)
     }
     #endif
 
@@ -6720,7 +6862,7 @@ private struct AgentComposer: View {
                         Spacer(minLength: 8)
                         AgentTelemetryControl(
                             usage: session.context,
-                            modelName: chosenModel.isEmpty ? session.model : chosenModel,
+                            modelName: effectiveChosenModel.isEmpty ? session.model : effectiveChosenModel,
                             telemetry: telemetry,
                             onPulse: { localCelebrate += 1 },
                             refreshQuotas: refreshQuotas,
@@ -6902,9 +7044,9 @@ private struct AgentComposer: View {
     }
 
     private var modelTitle: String {
-        let id = chosenModel.isEmpty ? (session.model ?? catalog.current ?? "") : chosenModel
+        let id = effectiveChosenModel.isEmpty ? (session.model ?? activeCatalog.current ?? "") : effectiveChosenModel
         guard !id.isEmpty else { return "默认模型" }
-        return CliLaunches.modelDisplayLabel(catalog.models, id: id)
+        return CliLaunches.modelDisplayLabel(activeCatalog.models, id: id)
     }
 
     private var modelChipBlocked: Bool {
@@ -6920,32 +7062,36 @@ private struct AgentComposer: View {
         guard canSetOnResume || canSetOnSend else { return }
         let targetDevice = session.deviceId
         let targetEngine = session.engine
-        let targetAccount = model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId
+        let targetAccount = activeAccountID
+        let scope = "\(targetDevice)\n\(targetEngine.rawValue)\n\(targetAccount ?? "")"
+        if catalogScope != scope {
+            catalog = model.cachedModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount) ?? CliModelCatalog(models: [])
+            catalogScope = scope
+        }
         loadingModels = true
         modelError = ""
         defer {
-            if session.deviceId == targetDevice && session.engine == targetEngine &&
-                (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount {
+            if session.deviceId == targetDevice && session.engine == targetEngine && activeAccountID == targetAccount {
                 loadingModels = false
             }
         }
         do {
             let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine,
-                  (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount else { return }
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine, activeAccountID == targetAccount else { return }
             catalog = options
+            catalogScope = scope
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine,
-                  (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount else { return }
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine, activeAccountID == targetAccount else { return }
             catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
+            catalogScope = scope
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
     }
 
     private func retryModelsIfNeeded() {
-        if !loadingModels && (!modelError.isEmpty || catalog.models.isEmpty) {
+        if !loadingModels && (!modelError.isEmpty || activeCatalog.models.isEmpty) {
             Task { await reloadModels() }
         }
     }
@@ -6978,7 +7124,7 @@ private struct AgentComposer: View {
                 .chatPress()
                 .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
             #else
-            let effortText = canChangeEffort ? CliLaunches.effortLabel(selectedEffort) : nil
+            let effortText = (canChangeEffort && !selectedEffort.isEmpty) ? CliLaunches.effortLabel(selectedEffort) : nil
             MaxWidthCap(maxWidth: 280) {
                 Button {
                     showingModels.toggle()
@@ -6989,9 +7135,9 @@ private struct AgentComposer: View {
                 .buttonStyle(.plain)
                 .popover(isPresented: $showingModels, arrowEdge: .bottom) {
                     AgentMacModelPopover(
-                        catalog: catalog,
+                        catalog: activeCatalog,
                         selection: $chosenModel,
-                        fallback: session.model ?? catalog.current ?? "",
+                        fallback: session.model ?? activeCatalog.current ?? "",
                         levels: canChangeEffort ? effortLevels : [],
                         selectedEffort: selectedEffort,
                         chooseEffort: setEffort,
@@ -7015,7 +7161,7 @@ private struct AgentComposer: View {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
             // Web shows the effort beside the model on wide screens and only the name on phones.
-            if interactive && horizontalSizeClass == .regular && canChangeEffort {
+            if interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
                 Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
             }
             if interactive && (canSetOnResume || canSetOnSend) {
@@ -7192,17 +7338,24 @@ private struct AgentComposer: View {
         do {
             // Auto-continue stopped session on send!
             if wasStopped {
-                let level = canSetOnResume ? resolvedEffort : nil
-                let requestedModel = canSetOnResume && !chosenModel.isEmpty ? chosenModel : nil
+                let activeEffort = effectiveEffort
+                let activeModel = effectiveChosenModel
+                let level = (canSetOnResume && activeEffort != nil) ? resolvedEffort : nil
+                let requestedModel = canSetOnResume && !activeModel.isEmpty ? activeModel : nil
                 let mode = pendingPermission
                 let continued = try await model.continueSessionDetailed(session.key, effort: level, model: requestedModel, permissions: mode)
                 targetKey = continued.key
+                if targetKey != session.key {
+                    AgentDrafts.adopt(from: session.key, to: targetKey)
+                }
                 if continued.pendingHandoff != true {
                     if let mode { tookPermission(targetKey, mode) }
-                    AgentDrafts.efforts[targetKey] = effort
-                    AgentDrafts.appliedEfforts[targetKey] = level
-                    AgentDrafts.models[targetKey] = requestedModel
-                    AgentDrafts.appliedModels[targetKey] = requestedModel
+                    if let activeEffort { AgentDrafts.efforts[targetKey] = activeEffort }
+                    if let level { AgentDrafts.appliedEfforts[targetKey] = level }
+                    if let requestedModel {
+                        AgentDrafts.models[targetKey] = requestedModel
+                        AgentDrafts.appliedModels[targetKey] = requestedModel
+                    }
                 }
                 if let g = goal { AgentDrafts.goals[targetKey] = g }
             }
@@ -7216,8 +7369,9 @@ private struct AgentComposer: View {
 
             if ((canDispatchQueued && session.managedProtocol) || session.canTakeOverProtocol) && !wasStopped && canConfigureProtocol {
                 let previousModel = AgentDrafts.appliedModels[targetKey]
-                let requestedModel = chosenModel.isEmpty ? (previousModel == nil ? nil : catalog.current) : chosenModel
-                let level = effort == nil ? nil : resolvedEffort
+                let activeModel = effectiveChosenModel
+                let requestedModel = activeModel.isEmpty ? (previousModel == nil ? nil : activeCatalog.current) : activeModel
+                let level = effectiveEffort == nil ? nil : resolvedEffort
                 let mode = pendingPermission
                 if (requestedModel != nil && requestedModel != previousModel) || (level != nil && level != AgentDrafts.appliedEfforts[targetKey]) || mode != nil {
                     let continued = try await model.continueSessionDetailed(targetKey, effort: level, model: requestedModel, permissions: mode)
@@ -7230,9 +7384,10 @@ private struct AgentComposer: View {
             }
             if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.hasCompact(targetKey) {
                 let applied = AgentDrafts.appliedModels[targetKey]
-                let wanted = chosenModel.isEmpty ? (applied == nil ? nil : catalog.current) : chosenModel
+                let activeModel = effectiveChosenModel
+                let wanted = activeModel.isEmpty ? (applied == nil ? nil : activeCatalog.current) : activeModel
                 let needModel = wanted != nil && wanted != applied
-                let needEffort = effort != nil && resolvedEffort != nil && AgentDrafts.appliedEfforts[targetKey] != resolvedEffort
+                let needEffort = effectiveEffort != nil && resolvedEffort != nil && AgentDrafts.appliedEfforts[targetKey] != resolvedEffort
                 if model.workbenchMeta[targetKey]?.hasPendingHandoff == true && (needModel || needEffort || pendingPermission != nil) {
                     let continued = try await model.continueSessionDetailed(
                         targetKey,

@@ -1078,6 +1078,8 @@ struct AgentSessionList: View {
             Text(title)
                 .font(.footnote.weight(active ? .semibold : .medium))
                 .foregroundStyle(active ? Theme.ink : Theme.muted)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(active ? Theme.canvas : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .contentShape(Rectangle())
@@ -1160,24 +1162,31 @@ struct AgentSessionList: View {
         // Match the Agent tab's attention count. Open tasks can include the same sessions.
         let waiting = model.attention?.needsYou ?? model.waitingCount
         let open = waiting == 0 ? model.openTaskCount : 0
+        let count = waiting > 0 ? waiting : open
+        let detail = waiting > 0 ? "\(waiting) 待处理" : "\(open) 进行中"
         return Button(action: action) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Image(systemName: "checklist").accessibilityHidden(true)
-                Text("任务").fixedSize(horizontal: true, vertical: false)
-                if waiting > 0 || open > 0 {
-                    Text(waiting > 0 ? "\(waiting) 待处理" : "\(open) 进行中")
-                        .font(.footnote.weight(.medium)).monospacedDigit()
-                        .foregroundStyle(waiting > 0 ? Theme.nexAgentWarn : Theme.muted)
+                Text("任务").lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                if count > 0 {
+                    ViewThatFits(in: .horizontal) {
+                        Text(detail).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        Text(String(count)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.footnote.weight(.medium)).monospacedDigit()
+                    .foregroundStyle(waiting > 0 ? Theme.nexAgentWarn : Theme.muted)
                 }
                 Image(systemName: "chevron.right").font(.caption2.bold())
                     .foregroundStyle(Theme.muted).accessibilityHidden(true)
             }
+            .lineLimit(1)
             .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
-            .padding(.horizontal, 12).padding(.vertical, 7)
+            .padding(.horizontal, 11).padding(.vertical, 7)
             .background(Theme.secondary, in: Capsule())
             .frame(minHeight: 44).contentShape(Rectangle())
         }
         .chatPress(.row)
+        .accessibilityLabel(count > 0 ? "任务，\(detail)" : "任务")
     }
 
     private func shortcut(_ label: String, _ icon: String, count: Int, action: @escaping () -> Void) -> some View {
