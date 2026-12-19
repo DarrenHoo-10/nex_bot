@@ -5929,7 +5929,6 @@ private struct AgentComposer: View {
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
     @State private var goal: String? = nil
-    @State private var showingEffort = false
     @State private var effort: String?
     @State private var chosenModel = ""
     @State private var showingSkills = false
@@ -6701,12 +6700,7 @@ private struct AgentComposer: View {
                         }
                         #endif
 
-                    #if os(iOS)
-                    let toolSpacing: CGFloat = 2
-                    #else
-                    let toolSpacing: CGFloat = 6
-                    #endif
-                    HStack(spacing: toolSpacing) {
+                    HStack(spacing: 2) {
                         AgentComposerAdd(
                             images: $images,
                             files: $files,
@@ -6722,11 +6716,6 @@ private struct AgentComposer: View {
                             #if os(iOS)
                             .popover(isPresented: $showingModels, arrowEdge: .bottom) { modelOptions }
                             #endif
-                        #if os(macOS)
-                        if (canSetOnSend || canConfigureProtocol || (stopped && canSetOnResume)) && !effortLevels.isEmpty && catalog.models.count <= 8 {
-                            effortButton
-                        }
-                        #endif
                         if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
                         Spacer(minLength: 8)
                         AgentTelemetryControl(
@@ -6757,11 +6746,14 @@ private struct AgentComposer: View {
                             if showStop { Task { await interrupt() } }
                             else { Task { await send() } }
                         }
+                        #if os(macOS)
+                        .padding(.leading, 4)
+                        #endif
                     }
                     #if os(iOS)
                     .padding(.horizontal, 5).padding(.bottom, 3)
                     #else
-                    .padding(.horizontal, 10).padding(.bottom, 8)
+                    .padding(.horizontal, 10).padding(.bottom, 9)
                     #endif
                 }
             }
@@ -6771,7 +6763,7 @@ private struct AgentComposer: View {
         .overlay(alignment: .topTrailing) {
             if showCompanions {
                 AgentPixelCompanions(running: running, celebrateNonce: celebrateNonce + localCelebrate)
-                    .offset(x: -16, y: -22)
+                    .offset(x: -18, y: -22)
             }
         }
     }
@@ -6958,6 +6950,10 @@ private struct AgentComposer: View {
         }
     }
 
+    private var canChangeEffort: Bool {
+        (canSetOnSend || canConfigureProtocol || (session.state == .stopped && canSetOnResume)) && !effortLevels.isEmpty
+    }
+
     @ViewBuilder private var modelChip: some View {
         if modelChipBlocked {
             #if os(iOS)
@@ -6967,9 +6963,11 @@ private struct AgentComposer: View {
                 .chatPress()
                 .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
             #else
-            modelChipLabel(interactive: false)
-                .help(modelChipBlockedNote)
-                .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
+            MaxWidthCap(maxWidth: 260) {
+                ComposerModelTriggerLabel(title: modelTitle, interactive: false)
+            }
+            .help(modelChipBlockedNote)
+            .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
             #endif
         } else if canSetOnResume || canSetOnSend {
             #if os(iOS)
@@ -6980,99 +6978,62 @@ private struct AgentComposer: View {
                 .chatPress()
                 .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
             #else
-            if catalog.models.count > 8 {
+            let effortText = canChangeEffort ? CliLaunches.effortLabel(selectedEffort) : nil
+            MaxWidthCap(maxWidth: 280) {
                 Button {
                     showingModels.toggle()
                     if showingModels { retryModelsIfNeeded() }
-                } label: { modelChipLabel(interactive: true) }
-                    .buttonStyle(.plain)
-                    .popover(isPresented: $showingModels, arrowEdge: .bottom) {
-                        AgentMacModelPopover(
-                            catalog: catalog,
-                            selection: $chosenModel,
-                            fallback: session.model ?? catalog.current ?? "",
-                            levels: (canSetOnSend || canConfigureProtocol || (session.state == .stopped && canSetOnResume)) ? effortLevels : [],
-                            selectedEffort: selectedEffort,
-                            chooseEffort: setEffort,
-                            onDismiss: { showingModels = false },
-                            loading: loadingModels,
-                            error: modelError,
-                            onRetry: { Task { await reloadModels() } }
-                        )
-                    }
-                    .frame(maxWidth: 190)
-                    .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
-            } else {
-                Menu {
-                    AgentMacModelMenuContent(
+                } label: {
+                    ComposerModelTriggerLabel(title: modelTitle, effort: effortText, open: showingModels)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showingModels, arrowEdge: .bottom) {
+                    AgentMacModelPopover(
                         catalog: catalog,
                         selection: $chosenModel,
                         fallback: session.model ?? catalog.current ?? "",
+                        levels: canChangeEffort ? effortLevels : [],
+                        selectedEffort: selectedEffort,
+                        chooseEffort: setEffort,
+                        onDismiss: { showingModels = false },
                         loading: loadingModels,
                         error: modelError,
                         onRetry: { Task { await reloadModels() } }
                     )
-                } label: { modelChipLabel(interactive: true) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                    .frame(maxWidth: 180)
-                    .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
+                }
             }
+            .help(effortText.map { "\(modelTitle) · \($0)" } ?? modelTitle)
+            .accessibilityLabel("模型设置")
+            .accessibilityValue(effortText.map { "\(modelTitle) \($0)" } ?? modelTitle)
             #endif
         }
     }
 
+    #if os(iOS)
     private func modelChipLabel(interactive: Bool) -> some View {
         HStack(spacing: 4) {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
-            #if os(iOS)
             // Web shows the effort beside the model on wide screens and only the name on phones.
-            if interactive && horizontalSizeClass == .regular && !effortLevels.isEmpty
-                && (canSetOnSend || canConfigureProtocol || (session.state == .stopped && canSetOnResume)) {
+            if interactive && horizontalSizeClass == .regular && canChangeEffort {
                 Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
             }
-            #endif
             if interactive && (canSetOnResume || canSetOnSend) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
         }
-        #if os(iOS)
         .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
         .padding(.horizontal, 8)
         .frame(height: 34)
         .background(showingModels ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-        #else
-        .padding(.horizontal, 8).frame(height: 32)
-        #endif
         .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
     }
+    #endif
 
     private func setEffort(_ level: String) {
         effort = level
         AgentDrafts.efforts[session.key] = level
     }
-
-    #if os(macOS)
-    private var effortButton: some View {
-        Button { showingEffort.toggle() } label: {
-            HStack(spacing: 3) {
-                Text(CliLaunches.effortLabel(selectedEffort))
-                Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
-            }
-            .font(Theme.font(12))
-            .foregroundStyle(Theme.nexAgentMuted)
-            .padding(.horizontal, 7).frame(height: 28)
-            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("思考强度")
-        .accessibilityValue(CliLaunches.effortLabel(selectedEffort))
-        .popover(isPresented: $showingEffort, arrowEdge: .bottom) {
-            ChatEffortChoices(levels: effortLevels, selection: selectedEffort, label: CliLaunches.effortLabel, tint: Theme.nexAgentAccent, choose: setEffort)
-                .padding(12).frame(width: 305)
-        }
-    }
-    #endif
 
     private func uploadFiles(_ list: [CliFileUpload], to targetKey: CliSessionKey) async throws -> [String] {
         guard !list.isEmpty else { return [] }

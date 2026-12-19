@@ -654,6 +654,7 @@ struct DictationButton: View {
             else { Image(systemName: "mic") }
         }
         #if os(macOS)
+        .font(.system(size: 14.5, weight: .regular))
         .frame(width: 32, height: 32)
         .foregroundStyle(controller.isActive ? Theme.brand : (hovering ? Theme.foreground : Theme.muted))
         .background(hovering ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))

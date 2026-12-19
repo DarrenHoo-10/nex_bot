@@ -89,12 +89,24 @@ struct ChatEffortChoices: View {
             }
             HStack(spacing: 2) {
                 ForEach(Array(levels.enumerated()), id: \.element) { index, level in
+                    #if os(macOS)
+                    if index > 0 { Spacer(minLength: 2) }
+                    #endif
                     Button { commit(index) } label: {
+                        #if os(macOS)
+                        Text(label(level)).font(Theme.font(11, weight: index == active ? .semibold : .regular))
+                            .foregroundStyle(index == active ? tint : Theme.muted)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 3)
+                            .frame(minHeight: stopHeight)
+                            .contentShape(Rectangle())
+                        #else
                         Text(label(level)).font(Theme.font(12, weight: index == active ? .semibold : .regular))
                             .foregroundStyle(index == active ? tint : Theme.muted)
                             .fixedSize(horizontal: true, vertical: false)
                             .frame(maxWidth: .infinity, minHeight: stopHeight)
                             .contentShape(Rectangle())
+                        #endif
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(index == active ? .isSelected : [])
@@ -128,9 +140,15 @@ private struct EffortTrack: View {
             let usable = max(1, geo.size.width - thumb)
             let progress = last > 0 ? CGFloat(position / Double(last)) : 0
             ZStack(alignment: .leading) {
+                #if os(macOS)
+                Capsule().fill(Theme.nexAgentInset)
+                    .frame(width: usable, height: 6)
+                    .offset(x: thumb / 2)
+                #else
                 Capsule().fill(Theme.borderStrong)
                     .frame(width: usable, height: 6)
                     .offset(x: thumb / 2)
+                #endif
                 Capsule().fill(tint)
                     .frame(width: usable * progress, height: 6)
                     .offset(x: thumb / 2)

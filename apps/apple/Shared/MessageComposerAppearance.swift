@@ -26,9 +26,9 @@ struct ChatComposerField: View {
     var body: some View {
         TextField(prompt, text: $text, axis: .vertical)
             .textFieldStyle(.plain)
-            .font(Theme.font(14))
             .focused(focus)
             #if os(iOS)
+            .font(Theme.font(14))
             // The vertical field scrolls its own text past line six. Keep room
             // for the idle dictation overlay without forcing two lines of text.
             .lineLimit(1...6)
@@ -42,9 +42,10 @@ struct ChatComposerField: View {
                 input.responder = note.object as? UITextField
             }
             #else
-            .lineLimit(2...6)
-            .frame(minHeight: 34, alignment: .topLeading)
-            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+            .font(Theme.font(14.5))
+            .lineLimit(1...6)
+            .frame(minHeight: 24, alignment: .topLeading)
+            .padding(.horizontal, 17).padding(.top, 14).padding(.bottom, 10)
             #endif
     }
 }
@@ -61,17 +62,22 @@ private struct MessageComposerSurface: ViewModifier {
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous)
+        #if os(iOS)
+        let radius = ToneRadius.xl
+        #else
+        let radius: CGFloat = 18
+        #endif
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let dark = scheme == .dark
         content
             .background(Theme.card, in: shape)
             .overlay(
-                shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
+                shape.strokeBorder(Theme.borderStrong, lineWidth: dark ? 0.75 : 1)
                     .allowsHitTesting(false)
             )
-            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
-            .shadow(color: Theme.shadowInk.opacity(dark ? 0.42 : 0.08), radius: 14, y: 6)
-            .shadow(color: Theme.shadowInk.opacity(dark ? 0.28 : 0.04), radius: 1.5, y: 1)
+            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: radius)
+            .shadow(color: Theme.shadowInk.opacity(dark ? 0.44 : 0.06), radius: dark ? 14 : 10, y: dark ? 6 : 4)
+            .shadow(color: Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
     }
 }
 
@@ -80,10 +86,11 @@ struct ComposerAddIcon: View {
 
     var body: some View {
         Image(systemName: "plus")
-            .font(.system(size: 16, weight: .medium))
             #if os(iOS)
+            .font(.system(size: 16, weight: .medium))
             .frame(width: 44, height: 44)
             #else
+            .font(.system(size: 15, weight: .medium))
             .frame(width: 32, height: 32)
             .background(hovering ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .onHover { hovering = $0 }
@@ -123,7 +130,7 @@ struct ComposerSendButton: View {
         let active = mode != .disabled
         Button(action: action) {
             ZStack {
-                shape.fill(active ? Theme.ink : Theme.secondary)
+                shape.fill(active ? Theme.ink : Theme.ink.opacity(scheme == .dark ? 0.09 : 0.06))
                 if active && scheme != .dark {
                     shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                 }
@@ -135,8 +142,8 @@ struct ComposerSendButton: View {
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                     } else {
                         Image(systemName: "arrow.up")
-                            .font(.system(size: dimension * 0.44, weight: .semibold))
-                            .foregroundStyle(active ? Theme.onInk : Theme.muted)
+                            .font(.system(size: dimension * 0.42, weight: .semibold))
+                            .foregroundStyle(active ? Theme.onInk : Theme.muted.opacity(0.68))
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                     }
                 }
@@ -169,22 +176,65 @@ struct ComposerContextIndicator: View {
                         .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 } else {
-                    Circle().stroke(Theme.nexAgentMuted, style: StrokeStyle(lineWidth: 1.4, dash: [2, 2]))
+                    Circle().stroke(Theme.nexAgentMuted.opacity(0.62), style: StrokeStyle(lineWidth: 1.35, dash: [2, 2.2]))
                 }
             }
             .frame(width: 15, height: 15)
             if let share = fraction {
                 Text("\(Int((share * 100).rounded()))%")
+                    #if os(macOS)
+                    .font(Theme.font(11.5, weight: .medium).monospacedDigit())
+                    #else
                     .font(Theme.font(12, weight: .semibold).monospacedDigit())
+                    #endif
                     .foregroundStyle(Theme.nexAgentInk)
             }
         }
-        .padding(.horizontal, 7)
-        .frame(height: 32)
-        .background(open || hovering ? Theme.wash : Color.clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+        .padding(.horizontal, fraction == nil ? 0 : 8)
+        .frame(minWidth: 32, height: 32)
+        .background(open ? Theme.nexAgentSoft : (hovering ? Theme.wash : .clear), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         #if os(macOS)
         .onHover { hovering = $0 }
         #endif
         .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
     }
 }
+
+#if os(macOS)
+struct ComposerModelTriggerLabel: View {
+    let title: String
+    var effort: String? = nil
+    var interactive = true
+    var open = false
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        let highlighted = interactive && (open || hovering)
+        HStack(spacing: 5) {
+            Text(title)
+                .font(Theme.font(13, weight: .medium))
+                .foregroundStyle(Theme.nexAgentInk.opacity(interactive ? (highlighted ? 1 : 0.86) : 0.45))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if let effort, !effort.isEmpty {
+                Text(effort)
+                    .font(Theme.font(11.5))
+                    .foregroundStyle(Theme.nexAgentMuted.opacity(interactive ? 0.9 : 0.45))
+                    .fixedSize()
+            }
+            if interactive {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentMuted.opacity(highlighted ? 0.95 : 0.72))
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .background(highlighted ? (open ? Theme.nexAgentSoft : Theme.wash) : .clear, in: shape)
+        .contentShape(shape)
+        .onHover { hovering = $0 }
+    }
+}
+#endif

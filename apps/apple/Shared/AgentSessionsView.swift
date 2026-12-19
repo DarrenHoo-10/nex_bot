@@ -533,6 +533,7 @@ struct AgentSessionList: View {
     @State private var hoveredFolder: String?
     @State private var peekAnchor: PeekAnchor?
     @State private var fallbackPeek: AgentPeekTarget?
+    @State private var listWidth: CGFloat = 0
     @FocusState private var focusedListTarget: ListFocusTarget?
     #else
     @State private var peekSheetTarget: AgentPeekTarget?
@@ -701,9 +702,7 @@ struct AgentSessionList: View {
     /// A delegation belongs to its run's lead even if a restored workbench
     /// still points at a previous checkout. Ordinary forks keep their lineage.
     private func directoryParent(_ session: CliSession) -> CliSessionKey? {
-        #if os(iOS)
         if let lead = model.teamIndex.workerBySession[session.key]?.run.leadKey, !lead.isEmpty { return lead }
-        #endif
         return model.parentKey(of: session)
     }
 
@@ -1400,12 +1399,27 @@ struct AgentSessionList: View {
                     }
                     #else
                     let showDev = !single && activeDeviceID == nil
-                    ForEach(flat) { session in
-                        let binding = model.teamIndex.workerBySession[session.key]
-                        let devName = showDev ? model.device(session.deviceId)?.name : nil
-                        let baseCtx = binding.map { b in b.worker.role.map { "协作 · \($0)" } ?? "协作" } ?? CliSessions.projectLabel(session)
-                        let ctx = [baseCtx, devName].compactMap { $0 }.joined(separator: " · ")
-                        row(session, asked: pending[session.key] ?? 0, context: ctx, snippet: contentHits[session.key], depth: 0, hasChildren: false, section: "flat")
+                    let hasHierarchy = outline.contains { $0.childCount > 0 || $0.depth > 0 }
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(outline) { node in
+                            if let session = sessionsByKey[node.id] {
+                                let asked = pending[node.id] ?? 0
+                                let binding = model.teamIndex.workerBySession[node.id]
+                                row(
+                                    session,
+                                    asked: asked,
+                                    context: node.depth == 0 ? flatContext(for: session, asked: asked, showDevice: showDev) : nil,
+                                    snippet: contentHits[node.id],
+                                    depth: node.depth,
+                                    hasChildren: node.childCount > 0,
+                                    childCount: node.childCount,
+                                    guides: node.guides,
+                                    historyStyle: node.depth > 0 && binding?.isActiveRun == false,
+                                    reserveDisclosure: hasHierarchy,
+                                    section: "flat"
+                                )
+                            }
+                        }
                     }
                     #endif
                 }
@@ -1652,6 +1666,14 @@ struct AgentSessionList: View {
             return RenderedDevice(group: group, nodeId: deviceNodeId, folders: folders)
         }
         #if os(macOS)
+        let outline: [CliSessionOutline] = byTime && !flat.isEmpty
+            ? CliSessionOutline.rows(
+                ranked: flat.map(\.key),
+                eligible: Set(sessionsByKey.keys),
+                parent: { key in sessionsByKey[key].flatMap { directoryParent($0) } },
+                closed: { key in effectiveFilter == nil && isClosed("branch:\(key)") }
+            )
+            : []
         let visibleAnchors: [PeekAnchor] = {
             var anchors: [PeekAnchor] = []
             var seen = Set<CliSessionKey>()
@@ -1662,7 +1684,7 @@ struct AgentSessionList: View {
                 for s in displayedActive { add(s.key, section: "active") }
             }
             if byTime {
-                for s in flat { add(s.key, section: "flat") }
+                for item in outline { add(item.id, section: "flat") }
             } else if !collapsesDirectory {
                 for dev in renderedDevices where single || activeDeviceID != nil || !isClosed(dev.nodeId) {
                     for f in dev.folders where !isClosed(f.nodeId) {
@@ -1710,10 +1732,9 @@ struct AgentSessionList: View {
                                totalListedCount: totalListedCount, sessionsByKey: sessionsByKey, attention: attentionResult,
                                nextPin: nextSelectionPin, single: single, flat: flat, devices: renderedDevices,
                                visibleOrder: visibleOrder, archivedCount: archivedCount, projectSignature: signature)
+        result.outline = outline
         #if os(macOS)
         result.visibleAnchors = visibleAnchors
-        #else
-        result.outline = outline
         #endif
         cache.key = input
         cache.builtAt = now
@@ -1774,6 +1795,10 @@ struct AgentSessionList: View {
         .scrollIndicators(.never)
         #if os(iOS)
         .refreshable { [model] in await model.refresh() }
+        #else
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { next in
+            if next > 0 && abs(next - listWidth) > 1 { listWidth = next }
+        }
         #endif
         let observed = scroll
         .onChange(of: list.projectSignature, initial: true) { _, _ in
@@ -3011,6 +3036,21 @@ struct AgentSessionList: View {
     }
 
     #endif
+    #if os(macOS)
+    private func flatContext(for session: CliSession, asked: Int, showDevice: Bool) -> String? {
+        if let binding = model.teamIndex.workerBySession[session.key] {
+            let role = binding.worker.role ?? ""
+            let waiting = asked > 0 || CliSessions.tone(session) == .waiting || binding.worker.status == .waiting
+            let showsRoleBadge = !role.isEmpty && !waiting && binding.worker.status != .failed
+            return (showsRoleBadge || role.isEmpty) ? "协作" : "协作 · \(role)"
+        }
+        let project = CliSessions.projectLabel(session)
+        let devName = showDevice ? model.device(session.deviceId)?.name : nil
+        let parts = [project.isEmpty ? nil : project, devName].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+    #endif
+
     private func row(
         _ session: CliSession,
         asked: Int,
@@ -3024,6 +3064,7 @@ struct AgentSessionList: View {
         activeSection: Bool = false,
         forceOpen: Bool = false,
         teamSummary: TeamActivity? = nil,
+        reserveDisclosure: Bool = true,
         section: String = "list"
     ) -> some View {
         let bots = workspace?.state?.bots ?? []
@@ -3115,6 +3156,15 @@ struct AgentSessionList: View {
         let isSelected = selected == session.key
         let isHovered = hoveredSession == session.key
         let showMenu = isHovered || isSelected
+        let showDisclosureGutter = hasChildren || depth > 0 || reserveDisclosure
+        let hasTrailingChip: Bool = {
+            if case .tag = badge { return attentionView != nil }
+            if let ts = teamSummary, ts.working > 0 || ts.paused { return true }
+            return waiting || failedWorker
+        }()
+        let mainWidth = max(0, (listWidth > 0 ? listWidth : 232) - CGFloat(min(depth, 6) * 14) - (showDisclosureGutter ? 60 : 41))
+        let showContext = mainWidth > (hasTrailingChip ? 224 : 148)
+        let contextMaxWidth = max(48, floor(mainWidth * 0.34))
         let rowAnchor = PeekAnchor(key: session.key, section: section)
         let styled = VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
@@ -3127,8 +3177,9 @@ struct AgentSessionList: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(!query.isEmpty)
                     .accessibilityLabel(isClosed(branchNodeId) ? "展开子会话" : "收起子会话")
-                } else {
+                } else if showDisclosureGutter {
                     Color.clear.frame(width: 16, height: 16)
                 }
 
@@ -3163,7 +3214,14 @@ struct AgentSessionList: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
-                        if let context { Text(context).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1) }
+                        if let context, showContext {
+                            MaxWidthCap(maxWidth: contextMaxWidth) {
+                                Text(context)
+                                    .font(Theme.font(11))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .lineLimit(1)
+                            }
+                        }
                         if let attentionView, badge != nil {
                             AgentAttentionBadgeView(view: attentionView, asked: asked).fixedSize()
                         } else if let ts = teamSummary, ts.working > 0 {
@@ -3207,10 +3265,10 @@ struct AgentSessionList: View {
                     .font(Theme.font(11))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(2)
-                    .padding(.leading, 40)
+                    .padding(.leading, showDisclosureGutter ? 40 : 25)
             }
         }
-        .padding(.leading, CGFloat(min(depth, 6) * 14) + 6)
+        .padding(.leading, CGFloat(min(depth, 6) * 14) + (showDisclosureGutter ? 6 : 8))
         .padding(.trailing, 6)
         .padding(.vertical, 5.5)
         .background {
@@ -3223,10 +3281,18 @@ struct AgentSessionList: View {
         }
         .overlay(alignment: .leading) {
             if depth > 0 {
-                Rectangle()
-                    .fill(Theme.nexAgentBorderStrong.opacity(0.75))
-                    .frame(width: 1)
-                    .padding(.leading, CGFloat(min(depth, 6) * 14) - 2)
+                let currentLevel = min(depth, 6)
+                let levels = Array(Set(guides.filter { $0 > 0 && $0 < currentLevel }).union([currentLevel])).sorted()
+                ZStack(alignment: .leading) {
+                    ForEach(levels, id: \.self) { level in
+                        Rectangle()
+                            .fill(Theme.nexAgentBorderStrong.opacity(0.75))
+                            .frame(width: 1)
+                            .padding(.leading, CGFloat(level * 14) - 2)
+                    }
+                }
+                .padding(.vertical, -1)
+                .allowsHitTesting(false)
             }
         }
         .onHover { inside in
