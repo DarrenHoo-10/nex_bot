@@ -129,7 +129,7 @@ class Rpc {
     this.ended = true;
     for (const [id, entry] of this.waiting) {
       clearTimeout(entry.timer);
-      const submitted = entry.method === "turn/steer" || entry.method === "turn/start";
+      const submitted = entry.method === "turn/steer" || entry.method === "turn/start" || entry.method === "thread/compact/start";
       entry.reject(submitted ? new DaemonError("unknown", "消息的投递结果待确认") : new DaemonError("stopped", "会话已停止"));
       this.waiting.delete(id);
     }
@@ -166,6 +166,10 @@ class Rpc {
       return;
     }
     const detail = str(failure.message) ?? "request failed";
+    if (entry.method === "thread/compact/start" && failure.code === -32601) {
+      entry.reject(new DaemonError("read_only", "Codex 不支持原生压缩"));
+      return;
+    }
     // Only an explicit rejection is safe to convert to a second submission.
     const ended = entry.method === "turn/steer" && /^no active turn to steer\b/i.test(detail);
     const replaced = entry.method === "turn/steer" && /^expected active turn id .* but found /i.test(detail);
@@ -688,6 +692,42 @@ export class CodexDaemons {
     } finally {
       state.submissions.delete(threadId);
     }
+  }
+
+  /** Never load/resume a thread to compact it. Only a missing method permits
+   * terminal fallback after submission. The rollout is still the final receipt. */
+  async compactLoaded(home: string, threadId: string, beforeStart: () => Promise<void>): Promise<boolean> {
+    const state = this.homes.get(home);
+    const rpc = state?.rpc;
+    if (!state || !rpc?.open || !state.threads?.has(threadId)) return false;
+    return this.submit(state, threadId, async submission => {
+      const check = () => {
+        if (!rpc.open || state.rpc !== rpc || !state.threads?.has(threadId) || submission.changed ||
+            state.active.has(threadId) || this.hasPendingFor(threadId)) throw new DaemonError("busy", "Codex 会话状态已变化");
+      };
+      check();
+      const timeout = Math.min(this.options.rpcTimeoutMs ?? RPC_TIMEOUT_MS, 2000);
+      const [loaded, queue, turns] = await Promise.all([
+        this.listLoaded(rpc, threadId),
+        rpc.request("thread/queue/list", { threadId, limit: 1 }, timeout),
+        rpc.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" }, timeout),
+      ]).catch(() => { throw new DaemonError("busy", "无法核对 Codex 状态"); });
+      const last = Array.isArray(turns.data) && turns.data.length === 1 ? rec(turns.data[0]) : null;
+      if (!loaded.has(threadId) || !Array.isArray(queue.data) || queue.data.length || queue.nextCursor != null ||
+          !last || !["completed", "interrupted", "failed"].includes(String(last.status))) {
+        throw new DaemonError("busy", "Codex 会话尚未就绪");
+      }
+      check();
+      await beforeStart();
+      check();
+      try {
+        await rpc.request("thread/compact/start", { threadId }, this.options.rpcTimeoutMs);
+        return true;
+      } catch (error) {
+        if (error instanceof DaemonError && error.code === "read_only") return false;
+        throw new DaemonError("unknown", "压缩结果待确认");
+      }
+    });
   }
 
   /** Interrupt the verified active turn, then submit the prepared guidance once

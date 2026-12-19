@@ -198,6 +198,13 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
     };
     return {
       close: () => rollout.close(),
+      /** Stronger than unchangedAtEof: even a newly started turn without
+       * user-message content rules out retrying an idle submission. */
+      unchangedSinceSubmit(): boolean {
+        if (settled || pos !== start) return false;
+        const current = statSync(file, { throwIfNoEntry: false });
+        return !!current && current.dev === dev && current.ino === ino && current.size === start;
+      },
       // The final key guard must not yield between checking for new records and writing.
       unchangedAtEof(): boolean {
         if (settled || !cleanEof) return false;

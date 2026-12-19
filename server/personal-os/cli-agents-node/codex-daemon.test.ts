@@ -331,6 +331,37 @@ describe("sending through the daemon", () => {
   });
 });
 
+describe("native compaction on the connected daemon", () => {
+  it("only uses an already loaded idle thread and never starts a second writer", async () => {
+    const { daemons, server, connect } = track(setup());
+    const guard = vi.fn(async () => {});
+    expect(await daemons.compactLoaded(HOME, THREAD, guard)).toBe(false);
+    expect(connect).not.toHaveBeenCalled();
+    server.latestTurn = { id: "turn-7", status: "completed" };
+    server.events.on("thread/compact/start", ({ id }) => server.push({ id, result: {} }));
+    await daemons.refresh(HOME);
+    expect(await daemons.compactLoaded(HOME, THREAD, guard)).toBe(true);
+    expect(guard).toHaveBeenCalledOnce();
+    expect(server.find("thread/compact/start")?.params).toEqual({ threadId: THREAD });
+    expect(server.methods()).not.toContain("thread/resume");
+    expect(server.methods()).not.toContain("turn/start");
+  });
+
+  it("does not submit after the thread changes or fall back after a lost reply", async () => {
+    const { daemons, server } = track(setup());
+    server.latestTurn = { id: "turn-7", status: "completed" };
+    await daemons.refresh(HOME);
+    await expect(daemons.compactLoaded(HOME, THREAD, async () => {
+      server.push({ method: "thread/queue/changed", params: { threadId: THREAD } });
+    })).rejects.toMatchObject({ code: "busy" });
+    expect(server.find("thread/compact/start")).toBeUndefined();
+    // The fake peer reports method-not-found until a handler is installed.
+    expect(await daemons.compactLoaded(HOME, THREAD, async () => {})).toBe(false);
+    server.events.on("thread/compact/start", () => server.drop());
+    await expect(daemons.compactLoaded(HOME, THREAD, async () => {})).rejects.toMatchObject({ code: "unknown" });
+  });
+});
+
 describe("regenerating on the connected daemon", () => {
   const prompt = { type: "userMessage", content: [{ type: "text", text: "原文" }] };
   const running = { id: "turn-7", status: "inProgress", itemsView: "full", items: [prompt, { type: "agentMessage", text: "部分回答" }] };

@@ -628,7 +628,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const stopOnly = mode.kind==="send" && mode.running && !sending && !(hasBody || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
-  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding || Boolean(queueBusy));
+  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || Boolean(queueBusy));
   const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
   const takeover = async () => {
     if (!onTakeover || syncedKeyRef.current !== key || submitting.current || floatPending.has(key) || failedDraft || floatFailures.has(key) || busy || sending || takingOver || draft?.busy) return;

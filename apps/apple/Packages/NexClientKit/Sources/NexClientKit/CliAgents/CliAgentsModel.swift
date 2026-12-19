@@ -1290,6 +1290,12 @@ public final class CliAgentsModel {
         compactRequests[key] != nil || queues[key]?.compactEntry != nil
     }
 
+    public func compactBlocksMessages(_ key: CliSessionKey) -> Bool {
+        if compactRequests[key] != nil { return true }
+        guard let entry = queues[key]?.compactEntry else { return false }
+        return entry.status != "failed"
+    }
+
     public func compactBlocker(_ session: CliSession, instructions: String, retry: CliQueuedEntry? = nil) -> String? {
         guard supportsCompact(session) else { return "当前会话不支持压缩上下文" }
         if session.engine == .codex && !instructions.isEmpty { return "Codex 压缩不接受参数" }
@@ -1786,7 +1792,7 @@ public final class CliAgentsModel {
     // MARK: Workbench mutations, Git & Notes
 
     public func sendIdempotent(_ key: CliSessionKey, text: String, clientMessageId: String, requestId: String) async throws -> CliSendResult {
-        try await clientProvider().cliSendIdempotent(key: key, text: text, clientMessageId: clientMessageId, requestId: requestId, queued: hasCompact(key))
+        try await clientProvider().cliSendIdempotent(key: key, text: text, clientMessageId: clientMessageId, requestId: requestId, queued: compactBlocksMessages(key))
     }
 
     public func renameWorkbenchSession(_ session: CliSession, title: String, expectedId: String? = nil, expectedVersion: Int? = nil) async throws {

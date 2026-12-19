@@ -1174,6 +1174,19 @@ describe("session pane", () => {
     expect(transcript().textContent).not.toContain("/compact");
   });
 
+  it("keeps manual compact retry available without queueing the next idle send", async () => {
+    const row = session({ state: "idle" });
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
+    const failed = queueEntry({ id: "compact", seq: 0, command: "compact", text: "/compact", status: "failed", errorCode: "busy" });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ sessionKey: row.key, entries: [failed], paused: false }));
+    await mount({ devices: [computer], sessions: [row] }, row.key);
+    expect(button("重试", container.querySelector(".na-compact-status")!)).not.toBeNull();
+    await typeText(container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!, "继续");
+    await click(button("发送"));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "继续", expect.objectContaining({ delivery: "send" }));
+    expect(fixture.compactSession).not.toHaveBeenCalled();
+  });
+
   it("retries a failed compact by version and dismisses an uncertain result without resending it", async () => {
     const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
     const failed = queueEntry({ id: "compact", command: "compact", text: "/compact focus", status: "failed", version: 3 });

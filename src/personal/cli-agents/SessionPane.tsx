@@ -310,8 +310,10 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   const compactLock = useRef(false);
   const [compactBusy, setCompactBusy] = useState(false);
   const compactOutstanding = compactBusy || !!compactEntry;
+  const compactBlocksMessages = compactBusy || (!!compactEntry && compactEntry.status !== "failed");
   const compactClaimed = compactEntry?.status === "claimed";
-  const compactPaused = (compactEntry?.status === "failed" || compactEntry?.status === "uncertain") && queue?.pauseReason === compactEntry.status;
+  const compactPaused = (compactEntry?.status === "uncertain" && queue?.pauseReason === "uncertain") ||
+    (compactEntry?.status === "failed" && queue?.pauseReason === "failed" && !queue.entries.some(isVisibleQueueEntry));
   const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number; previousIds: ReadonlySet<string> }>>([]);
   const effectiveQueue = useMemo<CliQueue | null>(() => {
     if (!optimisticQueue.length) return queue;
@@ -567,7 +569,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     if (localId) showUploadPreview(null);
     const canQueue = !review && composerMode(shown).kind === "send" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox"));
     const hasPendingQueue = Boolean(effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
-    const shouldQueue = delivery === "queue" || (!delivery && canQueue && Boolean(shown.state === "running" || shown.state === "waiting" || projectedRunning || awaitingActive || compactOutstanding || hasPendingQueue));
+    const shouldQueue = delivery === "queue" || (!delivery && canQueue && Boolean(shown.state === "running" || shown.state === "waiting" || projectedRunning || awaitingActive || compactBlocksMessages || hasPendingQueue));
     if (shouldQueue) {
       // The stream and HTTP receipt may arrive in either order; place directly in the tray without flashing in the transcript.
       const tempId = echoId;
@@ -688,7 +690,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   // The inline editor owns in-flight revisions. Uncertain ones still need a withdrawal control.
   const chatEntries = useMemo(() => effectiveQueue?.entries.filter(entry =>
     !entry.revisesMessageId || entry.status === "pending" || entry.status === "failed" || entry.status === "uncertain"), [effectiveQueue]);
-  const canRegenerate = !compact && !review && !compactOutstanding && !effectiveQueue?.paused && shown.online &&
+  const canRegenerate = !compact && !review && !compactBlocksMessages && !effectiveQueue?.paused && shown.online &&
     features?.includes("regenerate") && (managedTerminal || managedProtocol || shown.sendVia === "daemon" ||
       (shown.engine === "claude" && shown.sendVia === "inbox"));
   async function regenerate(messageId: string, text: string, requestId: string) {
@@ -707,7 +709,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     setScrollPinNonce(n => n + 1);
     setAwaiting({ known, resuming: false });
   }
-  const canSteer = shown.online && !compactOutstanding && !effectiveQueue?.paused && (
+  const canSteer = shown.online && !compactBlocksMessages && !effectiveQueue?.paused && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) ||
     (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
   );
@@ -883,6 +885,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           draftStream={reportDraft ? stream : undefined}
           onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
           compactOutstanding={compactOutstanding}
+          queueBusy={compactBlocksMessages}
           features={features} launch={launch} onLaunch={chooseLaunch}
           permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
           onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}

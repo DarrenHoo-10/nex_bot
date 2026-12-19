@@ -837,10 +837,10 @@ export interface CliError {
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -858,6 +858,13 @@ export function canCompactSession(session: CliSessionView, features?: readonly s
   return features?.includes("compact") === true && session.online && session.state !== "stopped" && !session.archived && !session.hidden &&
     session.liveIn === "nexbot" && !!session.terminal && (session.engine === "claude" || session.engine === "codex");
 }
+
+/** Safe to show in the queue. Never forward raw terminal diagnostics. */
+export const CLI_COMPACT_BUSY_HINTS = {
+  blocked: "终端有待处理的提示，未执行压缩",
+  changed: "终端状态已变化，未执行压缩",
+  settling: "终端尚未就绪，未执行压缩",
+} as const;
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
@@ -1217,7 +1224,8 @@ export interface CliOpArgs {
   };
   /** `permissions` absent: the CLI keeps its own settings */
   continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode; accountId?: string };
-  send: { ref: CliSessionRef; text: string; regenerateFrom?: string };
+  /** Core pins recovery of a human message to the managed terminal it was composed for. */
+  send: { ref: CliSessionRef; text: string; regenerateFrom?: string; recoverTerminal?: string };
   compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
    * while the session has an active turn (workbench plan section 3) */
@@ -2465,7 +2473,8 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   send: (o) => {
     const text = str(o.text, MAX_SEND_TEXT, 1);
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
-    return pick({ ref: ref(o.ref), text, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1) });
+    return pick({ ref: ref(o.ref), text, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1),
+      recoverTerminal: optStr(o, "recoverTerminal", CLI_LIMITS.terminal, 1) });
   },
   compact: (o) => {
     const session = ref(o.ref);

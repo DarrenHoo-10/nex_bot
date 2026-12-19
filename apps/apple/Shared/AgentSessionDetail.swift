@@ -3349,7 +3349,7 @@ private struct AgentTranscript: View {
     }
     private var interruptWaiting: Bool { canSetOnSend && session.state == .waiting && pendingRequests.isEmpty }
     private var canSteer: Bool {
-        guard session.online, !model.hasCompact(key) else { return false }
+        guard session.online, !model.compactBlocksMessages(key) else { return false }
         if steerQuestionId != nil || interruptWaiting { return true }
         guard pendingRequests.isEmpty else { return false }
         guard session.state == .running else { return false }
@@ -3465,7 +3465,7 @@ private struct AgentTranscript: View {
 
     private func availableTarget(_ target: AgentRevisionTarget?, for session: CliSession) -> AgentRevisionTarget? {
         guard let target, target.key == key, target != lastRegenerated, editing == nil,
-              model.connected, model.isSessionOpen(key), session.online, !model.hasCompact(key),
+              model.connected, model.isSessionOpen(key), session.online, !model.compactBlocksMessages(key),
               model.queues[key]?.paused != true,
               model.device(session.deviceId)?.cliAgents?.features.contains("regenerate") == true,
               (session.liveIn == .nexbot && session.terminal?.isEmpty == false) || session.sendVia == "daemon" ||
@@ -6323,8 +6323,7 @@ private struct AgentComposer: View {
     }
     private var queuePausedNotice: Bool {
         guard let queue = queueSnapshot, queue.paused else { return false }
-        let compactPaused = queue.compactEntry != nil && queue.compactEntry?.status == queue.pauseReason
-        guard !compactPaused else { return false }
+        if queue.compactEntry?.status == "uncertain" && queue.pauseReason == "uncertain" { return false }
         if queue.pauseReason == "uncertain" {
             return trayMessages.contains { $0.entry == nil || $0.entry?.status == "pending" } || queue.compactEntry?.status == "pending"
         }
@@ -6342,7 +6341,7 @@ private struct AgentComposer: View {
     }
     private var trayInterruptWaiting: Bool { canSetOnSend && session.state == .waiting && trayPendingRequests.isEmpty }
     private var trayCanSteer: Bool {
-        guard session.online, !model.hasCompact(session.key), queueSnapshot?.paused != true else { return false }
+        guard session.online, !model.compactBlocksMessages(session.key), queueSnapshot?.paused != true else { return false }
         if traySteerQuestionId != nil || trayInterruptWaiting { return true }
         guard trayPendingRequests.isEmpty, session.state == .running else { return false }
         let claudeInbox = session.engine == .claude && session.sendVia == "inbox" && features.contains("inboxSteer")
@@ -7473,7 +7472,7 @@ private struct AgentComposer: View {
         let preserveWS = !submittedTextCards.isEmpty
         let wasStopped = session.state == .stopped
         let canDispatchQueued = showsQueue
-        let compactPending = model.hasCompact(session.key)
+        let compactPending = model.compactBlocksMessages(session.key)
         let queued = canDispatchQueued && !wasStopped
             && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || pending.contains(where: { !$0.queueSubmission && !$0.waitCancelled }))
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
@@ -7534,7 +7533,7 @@ private struct AgentComposer: View {
                     }
                 }
             }
-            if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.hasCompact(targetKey) {
+            if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.compactBlocksMessages(targetKey) {
                 let applied = AgentDrafts.appliedModels[targetKey]
                 let wanted = chosenModel.isEmpty ? (applied == nil ? nil : catalog.current) : chosenModel
                 let needModel = wanted != nil && wanted != applied
@@ -7572,7 +7571,7 @@ private struct AgentComposer: View {
                 }
             }
             // Another client may have requested compaction while these files were uploaded.
-            let compactNow = model.hasCompact(targetKey)
+            let compactNow = model.compactBlocksMessages(targetKey)
             if let index = pending.firstIndex(where: { $0.id == entry.id }) {
                 pending[index].text = message
                 pending[index].localImages = []

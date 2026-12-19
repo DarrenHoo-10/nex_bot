@@ -1270,6 +1270,35 @@ describe("send and interrupt", () => {
     expect(hc.terminals.get(address)!.interrupts).toBe(1);
   });
 
+  it.each([0, 1])("recovers only a pinned abnormal exit (%i) before sending once", async code => {
+    const { t, address, ref } = await running();
+    hc.onRun = term => { term.status = { state: "idle" }; term.screen = "❯ \n────────\n  ? for shortcuts"; };
+    hc.exit(address, code);
+    await until(() => t.sessions().find(row => row.nativeId === CID(1))?.state === "stopped");
+    const send = { ref, text: "human follow-up", recoverTerminal: address };
+    expect(await t.call("send", { ...send, recoverTerminal: "another" })).toMatchObject({ ok: false });
+    const reply = await t.call("send", send, "one-send", 70_000);
+    expect(reply.ok).toBe(code !== 0);
+    expect(hc.terminals.get(address)?.sent).toHaveLength(0);
+    expect(hc.runs).toHaveLength(code ? 2 : 1);
+    if (code) {
+      expect(hc.last().labels["nexbot.native"]).toBe(CID(1));
+      expect(hc.last().sent.map(p => p.text)).toEqual(["human follow-up"]);
+    }
+  });
+
+  it("does not type into a permission dialog on the replacement terminal", async () => {
+    const { t, address, ref } = await running();
+    hc.onRun = term => { term.status = { state: "blocked" }; };
+    hc.exit(address, 1);
+    await until(() => t.sessions().find(row => row.nativeId === CID(1))?.state === "stopped");
+    const reply = await t.call("send", { ref, text: "continue", recoverTerminal: address }, "blocked", 70_000);
+    expect(reply.ok).toBe(false);
+    expect(hc.runs).toHaveLength(2);
+    expect(hc.last().sent).toHaveLength(0);
+    expect(hc.last().pressed).toHaveLength(0);
+  });
+
   it("learns that the terminal ended and then reports stopped", async () => {
     const { t, address, ref } = await running();
     hc.exit(address, 0);
@@ -1326,6 +1355,103 @@ describe("native context compaction", () => {
     expect(term.sent).toEqual([{ terminal: term.address, text: "/compact", if: "idle" }]);
     append({ type: "event_msg", payload: { type: "item_completed", item: { type: "ContextCompaction" } } });
     expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(term.pressed).toEqual([]);
+  });
+
+  it("recovers a persistent done/idle mismatch only for the verified closed Codex turn", async () => {
+    const { call, term, args, append } = await idle("codex");
+    const { HcError } = await import("./hc.ts");
+    append({ type: "event_msg", payload: { type: "task_complete" } });
+    term.status = { state: "done" };
+    term.turn = 7;
+    const submit = hc.sendGuarded.bind(hc);
+    const predicates: unknown[] = [];
+    hc.sendGuarded = async (params, options) => {
+      await options?.beforeSend?.();
+      predicates.push(params.if);
+      if (params.if) throw new HcError("status_mismatch", "done");
+      return submit(params);
+    };
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    append({ type: "compacted", payload: {} });
+    expect(await pending).toMatchObject({ ok: true });
+    expect(predicates).toEqual(["idle", "idle", undefined]);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact" }]);
+    expect(term.interrupts).toBe(0);
+  });
+
+  it.each(["match", "edited", "new turn"])("finishes only the exact stuck user paste (%s)", async scenario => {
+    const { call, term, args, append } = await idle("codex");
+    term.turn = 8;
+    const text = "one user message";
+    const send = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const result = await send(params, options);
+      term.screen = "› " + text + (scenario === "edited" ? " changed" : "") + "\n  ? for shortcuts";
+      if (scenario === "new turn") append({ type: "event_msg", payload: { type: "task_started" } });
+      return result;
+    };
+    hc.onKeys = () => append({ type: "event_msg", payload: { type: "user_message", message: text } });
+    const result = await call("send", { ref: args.ref, text, recoverTerminal: term.address });
+    expect(result).toMatchObject({ ok: true, result: { delivery: scenario === "match" ? "confirmed" : "unconfirmed" } });
+    expect(term.sent).toHaveLength(1);
+    expect(term.pressed).toEqual(scenario === "match" ? ["enter"] : []);
+  }, 10_000);
+
+  it("finishes an unsubmitted /compact with Enter once and waits for its native receipt", async () => {
+    const { call, term, args, append } = await idle("codex");
+    term.turn = 9;
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    term.screen = "› /compact\n  ? for shortcuts";
+    hc.onKeys = () => append({ type: "compacted", payload: {} });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(term.sent).toHaveLength(1);
+    expect(term.pressed).toEqual(["enter"]);
+  });
+
+  it("rechecks the completed turn on a definite refusal, then sends the native command once", async () => {
+    const { call, term, args, append } = await idle("codex");
+    const { HcError } = await import("./hc.ts");
+    term.status = { state: "done" };
+    const submit = hc.sendGuarded.bind(hc);
+    let attempts = 0;
+    hc.sendGuarded = async (params, options) => {
+      await options?.beforeSend?.();
+      if (++attempts === 1) {
+        term.status = { state: "idle" };
+        throw new HcError("status_mismatch", "nothing was typed");
+      }
+      return submit(params);
+    };
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    append({ type: "compacted", payload: {} });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(attempts).toBe(2);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact", if: "idle" }]);
+    expect(term.interrupts).toBe(0);
+  });
+
+  it.each(["blocked", "ambiguous", "draft", "already compacted", "persistent"])("handles a %s compact refusal without a blind resend", async scenario => {
+    const { call, term, args, append } = await idle("codex");
+    const { HcError } = await import("./hc.ts");
+    let writes = 0;
+    hc.sendGuarded = async (_params, options) => {
+      await options?.beforeSend?.();
+      writes++;
+      if (scenario === "blocked") throw new HcError("blocked", "dialog");
+      if (scenario === "ambiguous") throw new HcError("hc_draft", "timeout");
+      if (scenario === "draft") term.screen = "› local draft\n  ? for shortcuts";
+      if (scenario === "already compacted") append({ type: "compacted", payload: {} });
+      throw new HcError("unavailable", "not ready", "nothing was typed");
+    };
+    const reply = await call("compact", args);
+    if (scenario === "already compacted") expect(reply).toMatchObject({ ok: true, result: { skipped: true } });
+    else expect(reply).toMatchObject({ ok: false, error: { code: scenario === "ambiguous" ? "unknown" : scenario === "draft" ? "read_only" : "busy" } });
+    expect(writes).toBe(scenario === "persistent" ? 3 : 1);
+    expect(term.interrupts).toBe(0);
     expect(term.pressed).toEqual([]);
   });
 
@@ -1766,7 +1892,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
