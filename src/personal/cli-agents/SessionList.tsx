@@ -320,7 +320,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   // Leave room for the project gutter. Rows and the guides for their
   // siblings use the same offsets, including the capped deeper levels.
   const treeIndent = (depth: number) => {
-    const secondStep = byTime ? 35 : 20;
+    const secondStep = byTime ? 35 : 33;
     return 35 + (depth > 1 ? secondStep : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11;
   };
   type SessionOrderCtx={deviceId:string;projectKey:string};
@@ -625,7 +625,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       <ListChecks size={narrow ? 17 : 15} aria-hidden/><span>任务</span>
       {narrow && attention && attention.needsYou > 0
         ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou}<span> 待处理</span></small>
-        : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{narrow ? `${tasks.count} 项进行中` : tasks.count}</small>}
+        : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{tasks.count}{narrow && <span> 项进行中</span>}</small>}
       {narrow && <ChevronRight size={16} aria-hidden/>}
     </button>;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">

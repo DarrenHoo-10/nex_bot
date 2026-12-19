@@ -1121,7 +1121,7 @@ struct AgentSessionDetail: View {
         .navigationTitle(pagedExecution ? "执行详情" : model.displayTitle(for: session))
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(pagedExecution)
-        .toolbarRole(regular ? .automatic : .editor)
+        .toolbar(.visible, for: .navigationBar)
         .agentSessionNavigationBar()
         .onChange(of: horizontalSizeClass) { _, size in
             // a file panel has no iPhone form; the workspace and pasted text fall back to their sheets

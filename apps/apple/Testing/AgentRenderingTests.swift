@@ -69,6 +69,18 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
 
 final class AgentRenderingTests: XCTestCase {
     #if os(iOS)
+    @MainActor func testPhoneTabDragFollowsSegmentPositions() {
+        let right = CGSize(width: 48, height: 4)
+        let left = CGSize(width: -48, height: 4)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(right, layoutDirection: .leftToRight), .agent)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(left, layoutDirection: .leftToRight), .bot)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(right, layoutDirection: .rightToLeft), .bot)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(left, layoutDirection: .rightToLeft), .agent)
+        XCTAssertNil(PhoneWorkspaceSwitch.dragTarget(.zero, layoutDirection: .leftToRight))
+        XCTAssertNil(PhoneWorkspaceSwitch.dragTarget(CGSize(width: 20, height: 1), layoutDirection: .leftToRight))
+        XCTAssertNil(PhoneWorkspaceSwitch.dragTarget(CGSize(width: 45, height: 40), layoutDirection: .leftToRight))
+    }
+
     @MainActor func testAgentSwitcherKeepsOldDetailCoveredUntilPeerSelection() {
         var picker = AgentTeamSwitchState()
         XCTAssertFalse(picker.coversDetail)

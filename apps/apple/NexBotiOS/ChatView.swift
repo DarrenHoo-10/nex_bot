@@ -266,7 +266,9 @@ struct ChatView: View {
     private func chatShell(_ conv: ConversationStore) -> some View {
         VStack(spacing: 0) {
             // Keep assistant selection in the same place when a chat opens a topic.
-            if isPhone { titleView }
+            if isPhone {
+                titleView.frame(maxWidth: .infinity, minHeight: 44).padding(.horizontal, 16)
+            }
             if let topicID = openTopicID {
                 FinanceTopicsView(
                     workspace: workspace,
@@ -325,7 +327,8 @@ struct ChatView: View {
         }
         .background(Theme.canvas.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarRole(.editor)
+        .toolbarRole(isPhone ? .automatic : .editor)
+        .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .sheet(item: activeSheetPromptBinding, onDismiss: {
@@ -348,25 +351,7 @@ struct ChatView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                Button { nav.openAgentDetail(botID) } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Theme.foreground)
-                        .frame(width: 34, height: 34)
-                        .overlay(alignment: .topTrailing) {
-                            if hasOpenJobs {
-                                Circle()
-                                    .fill(Theme.brand)
-                                    .frame(width: 7, height: 7)
-                                    .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
-                                    .offset(x: -4, y: 5)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
-                }
-                .chatPress(.icon)
-                .accessibilityLabel("助手详情")
+                BotDetailButton(workspace: workspace, botID: botID) { nav.openAgentDetail(botID) }
             }
             ToolbarItem(placement: .principal) {
                 if isPhone {
@@ -927,49 +912,8 @@ struct ChatView: View {
 
     // MARK: Header
 
-    /// Assistant selection belongs to this conversation, independently of the workspace tabs.
-    @ViewBuilder private var titleView: some View {
-        let title = Button { switchingAssistant.toggle() } label: {
-            HStack(spacing: 6) {
-                if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 24) }
-                nameText
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Theme.muted)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
-        }
-        .chatPress(.button)
-        .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
-        if isPhone {
-            title
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .padding(.horizontal, 16)
-                .sheet(isPresented: $switchingAssistant) {
-                    assistantPicker.modifier(PhoneWorkspaceSheet())
-                }
-        } else {
-            title.popover(isPresented: $switchingAssistant, arrowEdge: .top) {
-                assistantPicker
-                    .frame(minWidth: 260, minHeight: 220)
-                    .presentationCompactAdaptation(.popover)
-            }
-        }
-    }
-
-    private var assistantPicker: some View {
-        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-            switchingAssistant = false
-            if id != botID { nav.openChat(id) }
-        }
-    }
-
-    private var nameText: some View {
-        Text(bot?.name ?? "会话")
-            .font(Theme.font(14, weight: .semibold))
-            .foregroundStyle(Theme.foreground)
-            .lineLimit(1)
+    private var titleView: some View {
+        AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: isPhone, switchingAssistant: $switchingAssistant)
     }
 
     // MARK: Banners

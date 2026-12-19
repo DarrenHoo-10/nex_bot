@@ -1,4 +1,5 @@
 import SwiftUI
+import NexClientKit
 
 /// The phone's workspace control lives in the header, leaving the keyboard
 /// and composer side by side with their content. Swipe only inside the switch:
@@ -10,7 +11,15 @@ struct PhoneWorkspaceSwitch: View {
     let onSelect: (Navigation.RootTab) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.layoutDirection) private var layoutDirection
     @Namespace private var selection
+
+    static func dragTarget(_ translation: CGSize, layoutDirection: LayoutDirection) -> Navigation.RootTab? {
+        let x = translation.width
+        guard abs(x) > 30, abs(x) > 2 * abs(translation.height) else { return nil }
+        let towardsTrailing = layoutDirection == .leftToRight ? x > 0 : x < 0
+        return towardsTrailing ? .agent : .bot
+    }
 
     var body: some View {
         HStack(spacing: 1) {
@@ -24,11 +33,11 @@ struct PhoneWorkspaceSwitch: View {
                 .overlay(Capsule().strokeBorder(Theme.border.opacity(0.45)))
         }
         .fixedSize(horizontal: false, vertical: true)
-        .simultaneousGesture(DragGesture(minimumDistance: 22).onEnded { drag in
-            let x = drag.translation.width
-            guard abs(x) > 30, abs(x) > 2 * abs(drag.translation.height) else { return }
-            let target: Navigation.RootTab = x < 0 ? .agent : .bot
-            if target != active { onSelect(target) }
+        // Once a drag wins it must not also retap the current tab and pop its stack.
+        .highPriorityGesture(DragGesture(minimumDistance: 16).onEnded { drag in
+            guard let target = Self.dragTarget(drag.translation, layoutDirection: layoutDirection),
+                  target != active else { return }
+            onSelect(target)
         })
         .chatFeedback(.selection, trigger: active)
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: active)
@@ -128,4 +137,84 @@ struct RootSidebarModeSwitch: View {
 private func rootTabAccessibilityLabel(_ tab: Navigation.RootTab, badge: Int) -> String {
     guard badge > 0 else { return tab.rawValue }
     return tab == .bot ? "Bot，\(badge) 条未读" : "Agent，\(badge) 个等你处理"
+}
+
+/// Shared by ordinary Bot conversations and the standalone topics list.
+struct BotDetailButton: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    let action: () -> Void
+
+    var body: some View {
+        let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+        Button(action: action) {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Theme.foreground)
+                .frame(width: 34, height: 34)
+                .overlay(alignment: .topTrailing) {
+                    if hasOpenJobs {
+                        Circle()
+                            .fill(Theme.brand)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
+                            .offset(x: -4, y: 5)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+        }
+        .chatPress(.icon)
+        .accessibilityLabel("助手详情")
+    }
+}
+
+struct AssistantTitleButton: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    let nav: Navigation
+    let isPhone: Bool
+    @Binding var switchingAssistant: Bool
+    private var bot: Bot? { workspace.bot(botID) }
+
+    var body: some View {
+        let title = Button { switchingAssistant.toggle() } label: {
+            HStack(spacing: 6) {
+                if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 24) }
+                nameText
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+        }
+        .chatPress(.button)
+        .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
+        if isPhone {
+            title
+                .sheet(isPresented: $switchingAssistant) {
+                    assistantPicker.modifier(PhoneWorkspaceSheet())
+                }
+        } else {
+            title.popover(isPresented: $switchingAssistant, arrowEdge: .top) {
+                assistantPicker
+                    .frame(minWidth: 260, minHeight: 220)
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
+    }
+
+    private var assistantPicker: some View {
+        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
+            switchingAssistant = false
+            if id != botID { nav.openChat(id) }
+        }
+    }
+
+    private var nameText: some View {
+        Text(bot?.name ?? "会话")
+            .font(Theme.font(14, weight: .semibold))
+            .foregroundStyle(Theme.foreground)
+            .lineLimit(1)
+    }
 }

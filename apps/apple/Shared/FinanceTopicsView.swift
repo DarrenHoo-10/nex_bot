@@ -150,6 +150,13 @@ struct FinanceTopicsView: View {
     @State private var atBottom = true
     #if os(iOS)
     @State private var previewFile: TopicPreviewFile?
+    @State private var switchingAssistant = false
+    @Environment(Navigation.self) private var phoneNavigation: Navigation?
+
+    private var standaloneNavigation: Navigation? {
+        guard !embeddedInChat, onClose == nil, let phoneNavigation, !phoneNavigation.regularWidth else { return nil }
+        return phoneNavigation
+    }
     #endif
 
     private var bot: Bot? { workspace.bot(botID) }
@@ -329,7 +336,7 @@ struct FinanceTopicsView: View {
         .fullScreenCover(item: $videoPreview) { preview in
             ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
-        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, showWorkspaceSwitch: !embeddedInChat && onClose == nil, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
+        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, nav: standaloneNavigation, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
         #endif
     }
 
@@ -368,6 +375,13 @@ struct FinanceTopicsView: View {
         .frame(maxWidth: .infinity)
     }
 
+    @ViewBuilder private var topicOwner: some View {
+        Text(bot?.name ?? "话题").font(Theme.font(15, weight: .semibold)).lineLimit(1)
+        if let bot {
+            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
+        }
+    }
+
     private var topHeader: some View {
         HStack(spacing: 10) {
             if let current {
@@ -391,10 +405,15 @@ struct FinanceTopicsView: View {
                     Text(current.contextSubtitle).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             } else {
-                Text(bot?.name ?? "话题").font(Theme.font(15, weight: .semibold)).lineLimit(1)
-                if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
+                #if os(iOS)
+                if let nav = standaloneNavigation {
+                    AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: true, switchingAssistant: $switchingAssistant)
+                } else {
+                    topicOwner
                 }
+                #else
+                topicOwner
+                #endif
             }
             Spacer(minLength: 8)
             Button("模型") { modelOpen = true }
@@ -955,18 +974,16 @@ private struct TopicImageThumbnail: View {
 #if os(iOS)
 private struct StandaloneTopicToolbar: ViewModifier {
     let enabled: Bool
-    let showWorkspaceSwitch: Bool
+    let nav: Navigation?
     let workspace: WorkspaceStore
     let botID: String
     let onOpenDetail: (() -> Void)?
-    @Environment(Navigation.self) private var phoneNavigation: Navigation?
 
     @ViewBuilder func body(content: Content) -> some View {
         if enabled {
-            let nav = showWorkspaceSwitch ? phoneNavigation.flatMap { $0.regularWidth ? nil : $0 } : nil
             content
                 .toolbar(.visible, for: .navigationBar)
-                .toolbarRole(nav != nil ? .editor : .automatic)
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     if let nav {
                         ToolbarItem(placement: .principal) {
@@ -977,8 +994,12 @@ private struct StandaloneTopicToolbar: ViewModifier {
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         if let onOpenDetail {
-                            let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                            RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)
+                            if nav != nil {
+                                BotDetailButton(workspace: workspace, botID: botID, action: onOpenDetail)
+                            } else {
+                                let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                                RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)
+                            }
                         }
                     }
                 }

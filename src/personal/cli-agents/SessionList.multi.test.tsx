@@ -38,13 +38,14 @@ const row = (nativeId: string, title: string, extra: Parameters<typeof session>[
 
 async function mount(
   sessions: ReturnType<typeof session>[],
-  options: Partial<Pick<SessionListProps, "attention" | "selectedKey" | "onSelect" | "onVisibleOrder" | "onPeek" | "onPin" | "canSpacePeek">> = {},
+  options: Partial<Pick<SessionListProps, "tasks" | "attention" | "selectedKey" | "onSelect" | "onVisibleOrder" | "onPeek" | "onPin" | "canSpacePeek">> = {},
 ) {
   await act(async () => {
     root.render(createElement(SessionList, {
       groups: groupSessions([device()], sessions, true),
       selectedKey: options.selectedKey ?? null,
       attention: options.attention,
+      tasks: options.tasks,
       onSelect: options.onSelect ?? onSelect,
       onVisibleOrder: options.onVisibleOrder,
       onPeek: options.onPeek,
@@ -81,6 +82,27 @@ afterEach(async () => {
 });
 
 describe("the list with an attention snapshot", () => {
+  it("keeps both phone task counts separate from their collapsible labels", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const item = row("task", "检查进度");
+      const tasks = { count: 128, selected: false, open: vi.fn() };
+      await mount([item], { tasks, attention: snapshotOf(view(item, "working")) });
+      const count = () => container.querySelector(".na-nav-tools .na-tasks-count")!;
+      expect(count().firstChild?.textContent).toBe("128");
+      expect(count().textContent).toBe("128 项进行中");
+      await mount([item], { tasks, attention: snapshotOf(view(item, "needs_you")) });
+      expect(count().firstChild?.textContent).toBe("1");
+      expect(count().textContent).toBe("1 待处理");
+      await click(count());
+      expect(tasks.open).toHaveBeenCalledOnce();
+    } finally {
+      match.mockRestore();
+    }
+  });
+
   it("has no 进行中 section, phase filters or Bot marks; keyboard order follows the tree", async () => {
     const failed = row("a", "失败会话", { lastActivityAt: recent - 1 });
     const done = row("b", "新结果", { lastActivityAt: recent - 2 });

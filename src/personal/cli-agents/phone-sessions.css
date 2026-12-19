@@ -188,7 +188,7 @@
     inset-inline-start: calc(var(--tree-indent) - 11px);
     top: 0;
     height: var(--tree-joint);
-    width: 16px;
+    width: 11px;
     border-inline-start: 1.5px solid var(--guide);
     border-bottom: 1.5px solid var(--guide);
     border-end-start-radius: 8px;
