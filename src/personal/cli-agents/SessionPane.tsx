@@ -281,7 +281,6 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   const inlineCards = visibleCards.filter((record) => record !== activeModalCard);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
   const [scrollPillVisible, setScrollPillVisible] = useState(false);
-  useEffect(() => { setScrollPillVisible(false); }, [session.key]);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
   const phone = usePhoneWidth();

@@ -6149,7 +6149,7 @@ private struct AgentComposer: View {
     let onKeyChange: (CliSessionKey) -> Void
 
     @State private var localCelebrate = 0
-    @State private var composerWideEnough = true
+    @State private var composerWideEnough = false
     @State private var editedQueueText = ""
     @State private var queueError = ""
     @State private var draft = ""

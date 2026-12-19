@@ -722,10 +722,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const [showScrollPill, setShowScrollPill] = useState(false);
   const onScrollPillChangeRef = useRef(onScrollPillChange);
   onScrollPillChangeRef.current = onScrollPillChange;
-  const handleScrollPillChange = useCallback((next: boolean) => {
-    setShowScrollPill(next);
-    onScrollPillChangeRef.current?.(next);
-  }, []);
+  useEffect(() => {
+    onScrollPillChangeRef.current?.(showScrollPill);
+  }, [showScrollPill]);
   useEffect(() => () => { onScrollPillChangeRef.current?.(false); }, []);
   const scheduleActiveTurnOnResizeRef = useRef<(viewportChanged: boolean, following: boolean) => void>(() => {});
   const scroll = useTranscriptScroll({
@@ -734,7 +733,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     observeKey: paneVisible && !hidden ? sessionKey : null,
     pillShowDistance: compact ? 280 : SCROLL_TO_BOTTOM_THRESHOLD,
     pillHideDistance: compact ? 120 : SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
-    onPillChange: handleScrollPillChange,
+    onPillChange: setShowScrollPill,
     onResize: ({ viewportChanged, following }) => scheduleActiveTurnOnResizeRef.current(viewportChanged, following),
   });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);

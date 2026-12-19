@@ -248,7 +248,7 @@ struct ChatComposerCompanions: ViewModifier {
     let state: CompanionState
     var hidden: Bool = false
     @State private var celebrations = 0
-    @State private var wideEnough = true
+    @State private var wideEnough = false
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
