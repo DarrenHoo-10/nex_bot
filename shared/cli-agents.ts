@@ -106,6 +106,7 @@ export const CLI_LIMITS = {
   devices: 200,
   /** rows in a browser `list` across all of the user's devices */
   listSessions: 5000,
+  /** Default wire limit. Long operations also accept their configured timeout. */
   deadlineMs: 120_000,
   /** pending permission / question requests (cli.request) */
   requestId: 128,
@@ -837,10 +838,10 @@ export interface CliError {
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -3023,7 +3024,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           opId: str(o.opId, CLI_LIMITS.opId, 1),
           op,
           args,
-          deadlineMs: int(o.deadlineMs, 1, op === "compact" ? CLI_OP_TIMEOUT_MS.compact : CLI_LIMITS.deadlineMs),
+          deadlineMs: int(o.deadlineMs, 1, Math.max(CLI_LIMITS.deadlineMs, CLI_OP_TIMEOUT_MS[op])),
         } as CoreCliMessage;
       }
       case "cli.term.open":

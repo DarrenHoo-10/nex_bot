@@ -406,49 +406,28 @@ export class CliAgentRoutes {
       if (!existing && !key) return cliErrorResult("not_found");
       if (existing && expected !== undefined && Number(existing.version) !== expected) return cliErrorResult("conflict");
       const sessionKey = existing?.session_key ? String(existing.session_key) : key;
+      if (!existing && sessionKey && !this.hub.session(sessionKey)) return cliErrorResult("not_found");
+      if (action === "delete") {
+        const leadKeys = existing ? workbench.allSessionKeysFor(String(existing.id)) : sessionKey ? [sessionKey] : [];
+        const teams = this.extras.teams;
+        const remove = () => workbench.deleteWithWorkers(request.sessionId, existing, leadKeys,
+          leadKeys.flatMap(lead => teams?.workerKeysForLead(lead) ?? []));
+        const body = teams ? await teams.withLeadDeletion(request.sessionId, leadKeys, remove) : await remove();
+        return { status: 200, body };
+      }
       if (sessionKey) {
-        if (!existing && !this.hub.session(sessionKey)) return cliErrorResult("not_found");
-        if (action === "delete") {
-          const devId = parseCliKey(sessionKey)?.deviceId;
-          if (!devId || !this.hub.isDeviceOnline(devId)) return cliErrorResult("device_offline");
-        }
         this.store.audit(`cli.${action}`, "cli_session", sessionKey, { sessionId: request.sessionId });
         // Process older folded segments FIRST so if one fails, the representative key remains intact for retries.
         if (existing) {
           for (const segKey of workbench.allSessionKeysFor(String(existing.id))) {
             if (segKey === sessionKey) continue;
-            const run = action === "archive"
-              ? this.hub.archive(request.sessionId, segKey, true)
-              : action === "restore"
-                ? this.hub.archive(request.sessionId, segKey, false)
-                : this.hub.deleteSession(request.sessionId, segKey);
-            await run.catch((err) => {
-              if (err instanceof CliOpError && err.code === "not_found") {
-                if (action === "delete") this.hub.purgeSessionCache(segKey);
-                return;
-              }
+            await this.hub.archive(request.sessionId, segKey, action === "archive").catch((err) => {
+              if (err instanceof CliOpError && err.code === "not_found") return;
               throw err;
             });
           }
         }
-        if (action === "archive") await this.hub.archive(request.sessionId, sessionKey, true);
-        else if (action === "restore") await this.hub.archive(request.sessionId, sessionKey, false);
-        else {
-          await this.hub.deleteSession(request.sessionId, sessionKey).catch((err) => {
-            if (existing && err instanceof CliOpError && err.code === "not_found") {
-              this.hub.purgeSessionCache(sessionKey);
-              return;
-            }
-            throw err;
-          });
-        }
-      }
-      if (action === "delete") {
-        if (!existing) return { status: 200, body: { session: null, deleted: true } };
-        const latest = workbench.find(String(existing.id));
-        if (!latest) return { status: 200, body: { session: null, deleted: true } };
-        const row = workbench.remove(String(latest.id), Number(latest.version));
-        return { status: 200, body: { session: workbench.viewOf(row) } };
+        await this.hub.archive(request.sessionId, sessionKey, action === "archive");
       }
       const wantArchived = action === "archive";
       const current = existing ? (workbench.find(String(existing.id)) ?? existing) : workbench.resolve(ref);

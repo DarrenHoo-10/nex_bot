@@ -681,8 +681,8 @@ final class CliAgentsTests: XCTestCase {
         // Blocked non-stopped sessions (offline, external desktop/terminal without channel, empty terminal, launch placeholder)
         // must send directly without outbox contract even if compactBlocks/queued are set.
         let blockedCases: [CliSession] = [
-            cliSession(online: false, state: .idle),
-            cliSession(online: false, state: .running),
+            cliSession(state: .idle, online: false),
+            cliSession(state: .running, online: false),
             cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .claude),
             cliSession(state: .idle, liveIn: .desktop, terminal: nil, engine: .codex),
             cliSession(state: .running, liveIn: .desktop, terminal: nil, engine: .zcode),
@@ -1206,6 +1206,34 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/cli-agents/sessions/archive").first?.json["key"] as? String, "d1:codex:act")
         XCTAssertEqual(core.recorded("/api/cli-agents/sessions/restore").first?.json["key"] as? String, "d1:codex:act")
         XCTAssertEqual(core.recorded("/api/cli-agents/sessions/delete").first?.json["key"] as? String, "d1:codex:act")
+    }
+
+    @MainActor
+    func testDeletingLeadClearsConfirmedWorkerSelectionAndDraftsOnly() async throws {
+        let suite = "cli-cascade-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let lead = "d1:claude:lead", worker = "d1:claude:worker", other = "d1:claude:other"
+        let core = StubCore()
+        core.handle { request in
+            switch request.path {
+            case "/api/cli-agents/sessions/delete":
+                return .json(["deletedKeys": [worker, lead]])
+            case "/api/cli-agents":
+                return .json(["devices": [], "sessions": [cliSessionJSON(other)], "requests": [],
+                              "workbench": [], "teams": [], "deletedKeys": [lead, worker]])
+            default: return .json(["error": "unhandled"], status: 404)
+            }
+        }
+        let model = CliAgentsModel(client: { core.client() }, defaults: defaults)
+        var discarded: [String] = []
+        model.onSessionDeleted = { discarded.append($0) }
+        model.select(worker)
+        try await model.deleteWorkbenchSession(cliSession(lead))
+        XCTAssertNil(model.selectedKey)
+        XCTAssertEqual(discarded.sorted(), [lead, worker].sorted())
+        XCTAssertEqual(model.sessions.map(\.key), [other])
+        XCTAssertEqual(core.recorded("/api/cli-agents/sessions/delete").count, 1)
     }
 
     func testParseSentAnnotations() {

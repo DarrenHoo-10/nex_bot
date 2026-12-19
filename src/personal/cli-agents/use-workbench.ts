@@ -181,7 +181,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
   // the underlying sessions, and a rejected deletion must not evict a cached transcript.
   const removeFromDirectory = useCallback(async (action: "archive" | "delete", key: CliSessionKey, ref: WorkbenchRef, title: string) => {
     const pending = changing.current;
-    const workers = action === "archive" ? teams.index.workerKeysByLead.get(key) ?? [] : [];
+    const workers = teams.index.workerKeysByLead.get(key) ?? [];
     const keys = [key, ...workers];
     if (keys.some(k => pending.has(k))) {
       setActionError(`「${title}」有会话操作正在处理`);
@@ -190,18 +190,23 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     for (const k of keys) pending.add(k);
     setPendingRemoval(new Set(pending));
     try {
-      // Core cascades a lead archive to its workers; only the lead needs a request.
+      // The local team index can be stale. Only remove cached transcripts
+      // for keys confirmed by Core, falling back to the lead on older Cores.
+      const removed = new Set([key]);
       if (action === "archive") await archiveWorkbenchSession(ref, true);
-      else await deleteWorkbenchSession(ref);
+      else {
+        const result = await deleteWorkbenchSession(ref);
+        for (const deleted of result.deletedKeys ?? []) removed.add(deleted);
+      }
       if (pending !== changing.current) return false;
       versions.current.list++;
       if (action === "delete") {
-        forgetTranscript(stream, key);
-        setSessions(rows => rows.filter(row => row.key !== key));
+        for (const deleted of removed) forgetTranscript(stream, deleted);
+        setSessions(rows => rows.filter(row => !removed.has(row.key)));
       } else {
         setSessions(rows => rows.map(row => row.key === key ? { ...row, archived: true } : row));
       }
-      return true;
+      return removed;
     } catch (cause) {
       if (pending === changing.current) setActionError(`${action === "archive" ? "归档" : "删除"}「${title}」：${cliErrorText(cause)}`);
       return false;

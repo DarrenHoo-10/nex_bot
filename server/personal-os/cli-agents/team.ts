@@ -309,6 +309,7 @@ export class CliAgentTeamScheduler {
   private readonly detach = new Set<() => void>();
   private readonly userInputAt = new Map<string, number>();
   private readonly leadDispatchedAt = new Map<string, number>();
+  private readonly deletingLeads = new Set<string>();
   private readonly scriptInjectedLeads = new Map<string, string>();
   private readonly statusPolls = new Map<string, number[]>();
   private readonly nudgeTimers = new Map<string, NodeJS.Timeout>();
@@ -677,7 +678,7 @@ export class CliAgentTeamScheduler {
     return row ? this.runViewFromRow(row) : null;
   }
 
-  /** All worker session keys (active and historical) spawned by `leadKey`, for cascade archive/restore. */
+  /** All worker session keys (active and historical) spawned by `leadKey`. */
   workerKeysForLead(leadKey: string): string[] {
     const rows = this.store.all(
       `SELECT DISTINCT w.session_key FROM cli_team_workers w
@@ -686,6 +687,29 @@ export class CliAgentTeamScheduler {
       leadKey,
     );
     return rows.map((row) => String(row.session_key));
+  }
+
+  /** Freeze new launches while the device removes a lead and its workers. An
+   * unresolved start may still return a new key, so leave that group intact. */
+  async withLeadDeletion<T>(actor: string, keys: string[], remove: () => Promise<T>): Promise<T> {
+    for (const key of keys) {
+      if (this.deletingLeads.has(key) || this.store.get(
+        `SELECT 1 FROM cli_team_runs r JOIN cli_team_workers w ON w.run_id=r.id
+         JOIN cli_team_dispatches d ON d.worker_id=w.id
+         WHERE r.lead_key=? AND d.status IN ('starting','unknown') LIMIT 1`, key,
+      )) throw new CliOpError("busy", "协作会话正在启动或删除，请稍后重试");
+    }
+    for (const key of keys) this.deletingLeads.add(key);
+    try {
+      const result = await remove();
+      for (const key of keys) {
+        const run = this.activeRunRow(key);
+        if (run) await this.cancelRun(actor, String(run.id), true);
+      }
+      return result;
+    } finally {
+      for (const key of keys) this.deletingLeads.delete(key);
+    }
   }
 
   private runViewFromRow(row: Row): CliTeamRunView {
@@ -887,7 +911,7 @@ export class CliAgentTeamScheduler {
     return this.runView(runId)!;
   }
 
-  async cancelRun(actor: string, runId: string): Promise<CliTeamRunView> {
+  async cancelRun(actor: string, runId: string, sessionsDeleted = false): Promise<CliTeamRunView> {
     const row = this.requireRun(runId);
     if (!isRunLive(String(row.status) as CliTeamRunStatus)) return this.runView(runId)!;
     const ts = this.clock();
@@ -899,7 +923,7 @@ export class CliAgentTeamScheduler {
       if (worker.session_key) {
         const key = String(worker.session_key);
         this.withdrawTeamOutboxEntries(key);
-        if (worker.status === "active" || worker.status === "starting") {
+        if (!sessionsDeleted && (worker.status === "active" || worker.status === "starting")) {
           void this.stopWorkerSession(`team:${runId}:user`, key, "协作已结束");
         }
       }
@@ -1406,6 +1430,7 @@ export class CliAgentTeamScheduler {
 
     const effectivePermissions = this.workerPermissions(deviceId, engine, role ?? "");
 
+    if (this.deletingLeads.has(leadKey)) return { ok: false, error: "主会话正在删除" };
     const leadSession = this.hub.session(leadKey);
     if (!leadSession) return { ok: false, error: "找不到当前主会话信息，请稍后重试" };
 
@@ -1716,6 +1741,9 @@ export class CliAgentTeamScheduler {
       }
       if (run.status !== "active") {
         return { ok: false, error: "当前协作未处于进行中，未启动工人", deferred: run.status === "paused" };
+      }
+      if (this.deletingLeads.has(String(run.lead_key))) {
+        return { ok: false, error: "主会话正在删除", deferred: true };
       }
       if (this.hub.automationPaused()) {
         return { ok: false, error: AUTOMATION_PAUSED_ERROR, deferred: true };

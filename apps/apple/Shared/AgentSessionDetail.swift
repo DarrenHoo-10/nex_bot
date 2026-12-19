@@ -1890,7 +1890,7 @@ struct AgentSessionDetail: View {
             defer {
                 AgentSendStore.shared.releaseSendLock(lockToken, sourceState: activeState, targetKey: targetKey)
             }
-            func refreshPendingBaselineIfRekeyed(_ nextKey: CliSessionKey) {
+            @MainActor func refreshPendingBaselineIfRekeyed(_ nextKey: CliSessionKey) {
                 guard !sendDispatched, nextKey != baselineKey else { return }
                 baselineKey = nextKey
                 let nextTranscript = model.transcript(nextKey)
@@ -1910,7 +1910,7 @@ struct AgentSessionDetail: View {
                     live.pending[idx].priorUnfinishedTurnUserID = nextUnfinished
                 }
             }
-            func isLapsedAlive(for checkKey: CliSessionKey? = nil) -> Bool {
+            @MainActor func isLapsedAlive(for checkKey: CliSessionKey? = nil) -> Bool {
                 let live = AgentSendStore.shared.resolveLiveState(activeState)
                 activeState = live
                 guard AgentSendStore.shared.isValid(live, expectedEpoch: capturedEpoch),
@@ -2951,11 +2951,12 @@ struct AgentSessionDetail: View {
 
                 card()
                     .frame(width: cardWidth)
-                    .frame(maxHeight: maxCardHeight, alignment: .top)
+                    // Decorate the measured card, not the available height below it.
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder))
                     .shadow(color: Color.black.opacity(0.10), radius: 18, y: 8)
                     .shadow(color: Color.black.opacity(0.05), radius: 3, y: 1)
+                    .frame(maxHeight: maxCardHeight, alignment: .top)
                     .padding(.top, topInset)
                     .padding(.trailing, trailingInset)
             }

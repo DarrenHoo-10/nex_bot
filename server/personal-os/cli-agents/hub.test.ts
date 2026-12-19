@@ -17,7 +17,7 @@ import { CliAgentHub, type CliLink, type StreamSink } from "./hub.ts";
 import { CliTranslation } from "./translation.ts";
 import { flushDeciderLog } from "../../decider/log.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
-import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, type CoreCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, parseCoreCliMessage, type CoreCliMessage } from "../../../shared/cli-agents.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -831,6 +831,23 @@ describe("transcript cache", () => {
 });
 
 describe("operations", () => {
+  it.each([
+    { engine: "claude", features: ["harnesses"], deadlineMs: 120_000 },
+    { engine: "agy", features: ["harnesses", "harnessUpgrade5m"], deadlineMs: 300_000 },
+  ])("sends a single $engine upgrade with a compatible $deadlineMs ms deadline", async ({ engine, features, deadlineMs }) => {
+    const f = await fixture();
+    const device = await connectDevice(f, "upgrade", { cap: { ...CAP, engines: [engine], features } });
+    device.onOp = (message) => message.op === "harness_upgrade"
+      ? { ok: true, result: { engine, ok: true, upgraded: false } }
+      : defaultOp(message);
+
+    const response = await f.call("cli-agents/harnesses/upgrade", { deviceId: device.id, engine });
+    expect(response).toMatchObject({ status: 200, data: { engine, ok: true, upgraded: false } });
+    const upgrades = device.ops("harness_upgrade");
+    expect(upgrades).toHaveLength(1);
+    expect(parseCoreCliMessage(upgrades[0])).toMatchObject({ args: { engine }, deadlineMs });
+  });
+
   it("returns the device result and maps a device error to its code", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "ops");

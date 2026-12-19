@@ -776,7 +776,7 @@ extension CoreClient {
 
     /// Permanently deletes a native session on its computer via Core.
     public func cliDeleteSession(key: CliSessionKey) async throws {
-        try await post(Self.cliBase + "/sessions/delete", body: CliKeyBody(key: key))
+        try await cliDeleteWorkbenchSession(key: key)
     }
 
     // MARK: Workbench sessions, Git & Notes
@@ -796,9 +796,12 @@ extension CoreClient {
         try await post(Self.cliBase + (archived ? "/sessions/archive" : "/sessions/restore"), body: Body(id: id, expectedVersion: expectedVersion, key: id == nil ? key : nil))
     }
 
-    public func cliDeleteWorkbenchSession(id: String? = nil, expectedVersion: Int? = nil, key: CliSessionKey? = nil) async throws {
+    @discardableResult
+    public func cliDeleteWorkbenchSession(id: String? = nil, expectedVersion: Int? = nil, key: CliSessionKey? = nil) async throws -> [CliSessionKey] {
         struct Body: Encodable { let id: String?; let expectedVersion: Int?; let key: String? }
-        try await post(Self.cliBase + "/sessions/delete", body: Body(id: id, expectedVersion: expectedVersion, key: id == nil ? key : nil))
+        struct Reply: Decodable, Sendable { let deletedKeys: [CliSessionKey]? }
+        let result: Reply = try await post(Self.cliBase + "/sessions/delete", body: Body(id: id, expectedVersion: expectedVersion, key: id == nil ? key : nil), timeout: 120)
+        return result.deletedKeys ?? []
     }
 
     public func cliGit(key: CliSessionKey) async throws -> CliGitInfo {
