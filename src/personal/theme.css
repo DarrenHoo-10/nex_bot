@@ -1138,6 +1138,190 @@
     padding: 2px 8px;
     white-space: nowrap;
   }
+  .rk-workspace .group-chats-section {
+    margin-bottom: 18px;
+  }
+  .rk-workspace .group-chats-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 10px 0 8px;
+  }
+  .rk-workspace .group-chats-heading h2 {
+    margin: 0 0 0 2px;
+  }
+  .rk-workspace .group-chats-heading span {
+    font-size: 11.5px;
+    color: var(--muted-foreground);
+    font-variant-numeric: tabular-nums;
+  }
+  .rk-workspace .group-chat-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .rk-workspace .group-chat-entry {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .rk-workspace .group-chat-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--card);
+    color: var(--foreground);
+    box-shadow: var(--surface-shadow);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+  }
+  .rk-workspace .group-chat-row:hover {
+    border-color: var(--border-hover);
+    background: var(--secondary);
+  }
+  .rk-workspace .group-chat-row.is-active {
+    border-color: color-mix(in srgb, var(--brand) 48%, transparent);
+    background: var(--brand-soft);
+  }
+  .rk-workspace .group-chat-row.has-active {
+    border-color: color-mix(in srgb, var(--brand) 30%, var(--border));
+  }
+  .rk-workspace .group-chat-icon {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    background: var(--secondary);
+    color: var(--muted-foreground);
+  }
+  .rk-workspace .group-chat-icon.channel-feishu {
+    background: color-mix(in srgb, var(--brand) 12%, transparent);
+    color: var(--brand);
+  }
+  .rk-workspace .group-chat-icon.channel-wecom {
+    background: color-mix(in srgb, #10b981 14%, transparent);
+    color: #059669;
+  }
+  [data-dark="1"] .rk-workspace .group-chat-icon.channel-wecom {
+    color: #34d399;
+  }
+  .rk-workspace .group-chat-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .rk-workspace .group-chat-name {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.35;
+  }
+  .rk-workspace .group-chat-row:hover .group-chat-name,
+  .rk-workspace .group-chat-row.is-active .group-chat-name {
+    color: var(--brand-ink);
+  }
+  .rk-workspace .group-chat-meta {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--muted-foreground);
+  }
+  .rk-workspace .group-chat-trail {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--muted-foreground);
+  }
+  .rk-workspace .group-chat-time {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+  .rk-workspace .group-chat-chevron {
+    opacity: 0.72;
+  }
+  .rk-workspace .group-chat-subtopics {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding-left: 12px;
+    margin-left: 14px;
+    border-left: 1.5px solid var(--border);
+  }
+  .rk-workspace .group-chat-subtopic {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    padding: 7px 9px;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--foreground);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+  .rk-workspace .group-chat-subtopic:hover {
+    background: var(--secondary);
+  }
+  .rk-workspace .group-chat-subtopic.is-active {
+    background: var(--brand-soft);
+    border-color: color-mix(in srgb, var(--brand) 38%, transparent);
+  }
+  .rk-workspace .group-chat-kind {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--secondary);
+    color: var(--muted-foreground);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.45;
+  }
+  .rk-workspace .group-chat-kind.is-inline {
+    background: color-mix(in srgb, var(--brand) 12%, transparent);
+    color: var(--brand-ink);
+  }
+  .rk-workspace .group-chat-subtopic-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .rk-workspace .group-chat-subtopic.is-active .group-chat-subtopic-title {
+    color: var(--brand-ink);
+    font-weight: 600;
+  }
+  .rk-workspace .group-chat-subtopic-meta {
+    flex: none;
+    font-size: 11px;
+    color: var(--muted-foreground);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
   .rk-workspace .job-row .job-stage:is(.approval, .question, .review) {
     background: color-mix(in srgb, var(--warning) 14%, transparent);
     color: var(--warning-ink);

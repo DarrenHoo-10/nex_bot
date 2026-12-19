@@ -73,6 +73,17 @@ final class UIState {
     var statsFocusNonce = 0
     /// Optional `document:<id>` / `memory:<id>` deep-link when opening the knowledge library from a reply reference card.
     var libraryItemID: String?
+    /// Active in-place topic / external group conversation per Bot, shared between `ConversationView` and `InspectorWorkTab`.
+    var openTopics: [String: String] = [:]
+
+    func openTopic(botID: String, topicID: String) {
+        page = .conversation
+        openTopics[botID] = topicID
+    }
+
+    func closeTopic(botID: String) {
+        openTopics.removeValue(forKey: botID)
+    }
 
     /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
     func openLibrary(itemID: String? = nil) {
@@ -254,7 +265,7 @@ struct RootView: View {
 extension WorkspaceStore {
     /// What an Agent's avatar and status line show.
     func companionState(_ botID: String) -> CompanionState {
-        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID }, connected: connection == .connected)
+        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection == .connected)
     }
     func appearance(_ bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
 }

@@ -152,6 +152,8 @@ public struct Job: RowBacked {
     public var archivedAt: Date? { dateFromMilliseconds(row.double("archivedAt")) }
     public var canArchive: Bool { row["canArchive"]?.boolValue == true }
     public var canRestore: Bool { row["canRestore"]?.boolValue == true }
+    /// True when this job originated inside a silent external group chat (Feishu / WeCom group).
+    public var isExternalGroup: Bool { row.bool("externalGroup") ?? (row.int("externalGroup") == 1) }
     public var stageText: String { Job.stageText(stage) }
     public static func stageText(_ stage: String) -> String {
         switch stage {
@@ -430,12 +432,12 @@ extension WorkspaceState {
     /// Port of the web "waiting on a peer" lookup: bots reachable from `botID`'s unfinished tasks through up to three
     /// delegation levels that have a pending approval. Returns the peer bot ids.
     public func peersAwaitingApproval(for botID: String) -> [String] {
-        var tasks = Set(unfinishedTasks(botID: botID).map(\.id)), peers: [String] = []
+        var tasks = Set(unfinishedTasks(botID: botID).filter { !$0.isExternalGroup }.map(\.id)), peers: [String] = []
         for _ in 0..<3 {
             var next = Set<String>()
             for d in delegations where tasks.contains(d.parentTaskID) {
                 if let child = d.childTaskID { next.insert(child) }
-                if let child = d.childTaskID, approvals.contains(where: { $0.taskID == child }), !peers.contains(d.receiverBotID) { peers.append(d.receiverBotID) }
+                if let child = d.childTaskID, approvals.contains(where: { $0.taskID == child && !$0.isExternalGroup }), !peers.contains(d.receiverBotID) { peers.append(d.receiverBotID) }
             }
             if next.isEmpty { break }
             tasks = next

@@ -8,6 +8,7 @@ import { apnsFromEnvironment, providerToken, type ApnsProvider, type ApnsRequest
 import { ClientIdentity } from "./clients.ts";
 import { createPersonalApp } from "./index.ts";
 import { pushLine } from "./push.ts";
+import { hash, id } from "./store.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -138,6 +139,85 @@ describe("APNs", () => {
     expect(sent).toHaveLength(2);
     expect(JSON.parse(sent[1].payload)).toMatchObject({ botID, pushSession: client.sessionId, aps: { alert: { body: "结果 完成" } } });
     expect(Array.from(pushLine("😀".repeat(200), ""))).toHaveLength(140);
+  });
+
+  it("does not push replies or approvals originating inside external group topics", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botID = app.store.createBot("开发专家");
+    const peerBotID = app.store.createBot("协作专家");
+    await post("register", { ...registration, cliEnabled: false, replyBotIds: [botID, peerBotID] });
+    const groupTopic = app.agents.createTopic(botID, {
+      title: "群聊话题",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_feedback", chatName: "反馈群", inline: true },
+    });
+    app.agents.publish(botID, "assistant", "message", "群聊回复不应推送", "answer:group-1", null, null, undefined, groupTopic.conversationId);
+    // Cross-bot delegated reply inside Bot A's external group must also stay silent.
+    app.agents.publish(peerBotID, "assistant", "message", "跨 Bot 群聊回复不应推送", "answer:group-peer-1", null, null, undefined, groupTopic.conversationId);
+
+    const makePendingApproval = (conversationId: string, targetBotID: string) => {
+      const taskId = app.store.accept(conversationId, "触发审批", `ap-${id()}`, app.store.session);
+      const runtimeId = String(app.store.get("SELECT id FROM runtime_sessions WHERE conversation_id=?", conversationId)!.id);
+      const conn = app.store.defaultConnection()!;
+      const runId = id(), callId = id(), approvalId = id(), args = JSON.stringify({ action: "skill.delete" }), digest = hash(args);
+      const scope = { ...app.store.scope(), task_id: taskId, conversation_id: conversationId, bot_id: targetBotID, runtime_session_id: runtimeId };
+      app.store.insert("task_runs", { ...scope, id: runId, run_no: 1, worker_instance_id: "fixture", model_connection_id: conn.id, model_connection_version: conn.version, model_id: "fake", status: "active", started_at: Date.now() });
+      app.store.insert("tool_calls", { ...scope, id: callId, run_id: runId, assistant_entry_id: id(), provider_tool_call_id: id(), tool_name: "skill.delete", tool_version: "1", target_kind: "memory", target_id: targetBotID, arguments_json: args, canonical_envelope: args, argument_hash: digest, status: "awaiting_approval", created_at: Date.now() });
+      app.store.insert("approvals", { ...app.store.scope(), id: approvalId, tool_call_id: callId, argument_hash: digest, bot_policy_version: app.store.get("SELECT version FROM bot_policies WHERE bot_id=?", targetBotID)!.version, status: "pending", created_at: Date.now(), expires_at: Date.now() + 60_000 });
+      return callId;
+    };
+
+    const groupApprovalCallId = makePendingApproval(groupTopic.conversationId, botID);
+    app.push!.approval(groupApprovalCallId);
+
+    // Cross-bot delegated child conversation inside Bot A's external group must stay silent
+    // and expose root_bot_id / root_conversation_id / external_group in state().
+    const delegatedChildConv = app.store.createConversation(peerBotID, "跨 Bot 群内委派");
+    app.store.run("INSERT OR IGNORE INTO agent_topic_children VALUES(?,?)", delegatedChildConv, groupTopic.conversationId);
+    const delegatedApprovalCallId = makePendingApproval(delegatedChildConv, peerBotID);
+    app.push!.approval(delegatedApprovalCallId);
+
+    const privateTopic = app.agents.createTopic(botID, {
+      title: "私人话题",
+      audience: "private",
+      sourceContext: { channel: "nexbot" },
+    });
+    const privateApprovalCallId = makePendingApproval(privateTopic.conversationId, botID);
+    app.push!.approval(privateApprovalCallId);
+    app.agents.publish(botID, "assistant", "message", "私密话题回复照常推送", "answer:private-1", null, null, undefined, privateTopic.conversationId);
+
+    const snapshot = app.store.state();
+    const snapshotApprovals = snapshot.approvals;
+    expect(snapshotApprovals.find((row) => row.call_id === groupApprovalCallId)).toEqual(expect.objectContaining({
+      bot_id: botID,
+      root_bot_id: botID,
+      root_conversation_id: groupTopic.conversationId,
+      external_group: 1,
+    }));
+    expect(snapshotApprovals.find((row) => row.call_id === delegatedApprovalCallId)).toEqual(expect.objectContaining({
+      bot_id: peerBotID,
+      root_bot_id: botID,
+      root_conversation_id: groupTopic.conversationId,
+      external_group: 1,
+    }));
+    expect(snapshotApprovals.find((row) => row.call_id === privateApprovalCallId)).toEqual(expect.objectContaining({
+      bot_id: botID,
+      root_bot_id: botID,
+      external_group: 0,
+    }));
+    expect(snapshot.tasks.find((row) => row.conversation_id === delegatedChildConv)).toEqual(expect.objectContaining({
+      bot_id: peerBotID,
+      root_conversation_id: groupTopic.conversationId,
+      external_group: 1,
+    }));
+
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent.map((req) => JSON.parse(req.payload))).toEqual(expect.arrayContaining([
+      expect.objectContaining({ botID, kind: "approval" }),
+      expect.objectContaining({ botID, kind: "reply", aps: expect.objectContaining({ alert: expect.objectContaining({ body: "私密话题回复照常推送" }) }) }),
+    ]));
   });
 
   it("skips the initial snapshot and deduplicates waiting, repeated cards and unchanged attention", async () => {

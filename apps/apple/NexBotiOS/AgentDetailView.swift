@@ -25,7 +25,7 @@ struct AgentDetailView: View {
     }
 
     private var bot: Bot? { workspace.bot(botID) }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
 
     var body: some View {
         ScrollView {
@@ -165,6 +165,15 @@ struct AgentDetailView: View {
         AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
 
         JobWorkPanel(workspace: workspace, botID: botID) { sheet = .job($0) }.id(botID)
+
+        InspectorGroupChatsView(
+            workspace: workspace,
+            botID: botID,
+            activeTopicID: nav.openTopics[botID]
+        ) { topicID in
+            nav.openTopic(botID: botID, topicID: topicID)
+        }
+        .id("groups:\(botID)")
 
         let routines = state?.routines(botID: botID) ?? []
         if !routines.isEmpty {

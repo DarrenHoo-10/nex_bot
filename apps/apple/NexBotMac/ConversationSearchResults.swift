@@ -123,6 +123,7 @@ struct ConversationSearchResults: View {
     }
 
     private func open(_ match: ConversationMatch) {
+        ui.closeTopic(botID: match.botID)
         ui.page = .conversation
         workspace.openSearchResult(match)
     }

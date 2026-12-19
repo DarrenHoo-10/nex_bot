@@ -42,6 +42,7 @@ public struct CoreError: Error, LocalizedError, Sendable, Equatable {
     /// True when the request may have reached Core before the connection dropped or timed out,
     /// so the outcome is uncertain and retrying must reuse the same `clientId`.
     public var isDeliveryUncertain: Bool {
+        if kind == .decoding { return true }
         if let status, status == 408 || status == 504 { return true }
         guard let urlErrorCode else { return false }
         switch urlErrorCode {

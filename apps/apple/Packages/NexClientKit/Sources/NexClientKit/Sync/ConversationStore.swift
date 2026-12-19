@@ -81,8 +81,20 @@ public final class ConversationStore {
 
     init(botID: String, workspace: WorkspaceStore) { self.botID = botID; self.workspace = workspace }
 
-    /// Main timeline merging regular messages with inline Feishu/private topic cards chronologically
+    /// Private topics rendered chronologically inside the main chat transcript.
+    public var inlineTopics: [FinanceTopic] { topics.filter { !$0.isExternalGroup } }
+
+    /// External group chats (Feishu / WeCom groups) grouped for the right-hand inspector.
+    public var externalGroups: [ExternalGroupChat] { FinanceTopic.groupExternalTopics(topics) }
+
+    /// Replaces the bot's full topic catalog (used by workspace-level directory refreshes).
+    public func setTopics(_ nextTopics: [FinanceTopic]) {
+        if topics != nextTopics { topics = nextTopics }
+    }
+
+    /// Main timeline merging regular messages with inline private topic cards chronologically
     /// (mirroring `topicTimeline()` in `src/personal/FinanceTopics.tsx`).
+    /// External group chats are excluded from the main timeline and shown in the inspector.
     public var timelineItems: [ChatTimelineItem] {
         guard focusedMessageID == nil, !topics.isEmpty else {
             return messages.map { .message($0) }
@@ -91,13 +103,19 @@ public final class ConversationStore {
         var items: [ChatTimelineItem] = messages
             .filter { msg in msg.conversationID.map { !topicIDs.contains($0) } ?? true }
             .map { .message($0) }
-        items.append(contentsOf: topics.map { .topic($0) })
+        items.append(contentsOf: inlineTopics.map { .topic($0) })
         items.sort { $0.timestampMs < $1.timestampMs }
         return items
     }
 
     /// `timelineItems.isEmpty` without building the merged list on every render.
-    public var timelineIsEmpty: Bool { messages.isEmpty && (focusedMessageID != nil || topics.isEmpty) }
+    public var timelineIsEmpty: Bool {
+        if focusedMessageID != nil { return messages.isEmpty }
+        if !inlineTopics.isEmpty { return false }
+        if topics.isEmpty { return messages.isEmpty }
+        let topicIDs = Set(topics.map(\.id))
+        return !messages.contains { msg in msg.conversationID.map { !topicIDs.contains($0) } ?? true }
+    }
 
     /// Task IDs currently executing inside sub-conversations (topics), excluded from main-chat typing dots.
     public var topicActiveTaskIDs: Set<String> {
@@ -107,7 +125,7 @@ public final class ConversationStore {
     /// The bot's newest unfinished main-chat task, if any.
     public var activeTask: AgentTask? {
         let excluded = topicActiveTaskIDs
-        return workspace.state?.unfinishedTasks(botID: botID).first { !excluded.contains($0.id) }
+        return workspace.state?.unfinishedTasks(botID: botID).first { !$0.isExternalGroup && !excluded.contains($0.id) }
     }
     public var canStop: Bool { activeTask.map { $0.status != "cancelling" } ?? false }
 
@@ -374,7 +392,11 @@ public final class ConversationStore {
             else { feed = try await workspace.client.feed(bot: botID, before: first, at: oldest.row.int("created_at")) }
             guard gen == generation else { return }
             let validSync = cached != nil ? feed.sync.sameDurableStore(as: sync) : feed.sync.sameGeneration(as: sync)
-            guard validSync else { workspace.clearContent(); await workspace.refresh(); return }
+            guard validSync else {
+                workspace.clearContent(invalidateDisk: !feed.sync.sameDurableStore(as: sync))
+                await workspace.refresh()
+                return
+            }
             messages = feed.messages.filter { $0.seq < first } + messages
             hasOlder = feed.hasOlder ?? (feed.messages.count >= 100)
             if cached == nil, let scope {

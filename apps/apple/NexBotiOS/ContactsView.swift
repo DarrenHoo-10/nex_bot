@@ -371,8 +371,21 @@ struct ContactsView: View {
                 ?? workspace.bots.first?.id
             if let id = targetID {
                 if id == workspace.financeBotID {
-                    FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { nav.openAgentDetail(id) })
-                        .id(id)
+                    if let topicID = nav.openTopics[id] {
+                        FinanceTopicsView(
+                            workspace: workspace,
+                            botID: id,
+                            conversationID: topicID,
+                            embeddedInChat: true,
+                            onOpenDetail: { nav.openAgentDetail(id) },
+                            onBackToChat: { nav.closeTopic(botID: id) },
+                            onSelectTopic: { nav.openTopic(botID: id, topicID: $0) }
+                        )
+                        .id("\(id):\(topicID)")
+                    } else {
+                        FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { nav.openAgentDetail(id) })
+                            .id(id)
+                    }
                 } else {
                     ChatView(workspace: workspace, botID: id)
                         .id(id)
@@ -481,6 +494,7 @@ struct ContactsView: View {
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
+                    nav.closeTopic(botID: match.botID)
                     workspace.openSearchResult(match)
                     nav.openChat(match.botID)
                 }
@@ -506,6 +520,7 @@ struct ContactsView: View {
         ForEach(bots) { bot in
             Button {
                 preferences.selectedAgentID = bot.id
+                nav.closeTopic(botID: bot.id)
                 workspace.showLatest(botID: bot.id)
                 workspace.select(bot.id)
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }

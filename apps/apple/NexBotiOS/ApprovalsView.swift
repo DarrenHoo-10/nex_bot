@@ -126,9 +126,15 @@ struct ApprovalsView: View {
                 selectedApproval = nil
             }
             if decision == .discuss {
-                workspace.select(approval.botID)
-                nav.composerFocusBotID = approval.botID
-                nav.openChat(approval.botID)
+                if approval.isExternalGroup, let rootID = approval.rootConversationID {
+                    let targetBotID = approval.rootBotID
+                    workspace.select(targetBotID)
+                    nav.openTopic(botID: targetBotID, topicID: rootID)
+                } else {
+                    workspace.select(approval.botID)
+                    nav.composerFocusBotID = approval.botID
+                    nav.openChat(approval.botID)
+                }
             }
         } catch {
             let text = (error as? CoreError)?.message ?? error.localizedDescription

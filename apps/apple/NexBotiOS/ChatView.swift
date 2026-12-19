@@ -26,8 +26,9 @@ struct ChatView: View {
     @State private var jobSheet: JobSheetItem?
     /// iPad: the file open beside the chat, as on Web; iPhone pushes the file page.
     @State private var reader: ChatFileTarget?
-    @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
+
+    private var openTopicID: String? { nav.openTopics[botID] }
     @State private var imagePreview: ImagePreview?
     @State private var computerPreviewTarget: ComputerPreviewSessionTarget?
     #if DEBUG
@@ -72,12 +73,18 @@ struct ChatView: View {
         isTopChat && scenePhase == .active && !showMemory && memoryDetail == nil && editingMemory == nil && jobSheet == nil && imagePreview == nil
             && !switchingAssistant && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
     }
-    private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
+    private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal && !$0.isExternalGroup } }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
     private var livePlans: [NexBotPlan] {
-        var list = botPlans.filter(\.isLive)
+        let stateTasks = workspace.state?.tasks ?? []
+        var list = botPlans.filter { plan in
+            guard plan.isLive else { return false }
+            if stateTasks.first(where: { $0.id == plan.taskID })?.isExternalGroup == true { return false }
+            if let approvalID = plan.approvalID, workspace.approvals.first(where: { $0.id == approvalID })?.isExternalGroup == true { return false }
+            return true
+        }
         let covered = Set(list.compactMap(\.approvalID))
-        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !covered.contains(approval.id) {
+        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !approval.isExternalGroup && !covered.contains(approval.id) {
             if let fallback = NexBotPlan.fromApproval(approval) { list.append(fallback) }
         }
         return list
@@ -106,7 +113,7 @@ struct ChatView: View {
     }
     private var tasks: [AgentTask] {
         let excluded = conversation.topicActiveTaskIDs
-        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
+        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup && !excluded.contains($0.id) }
     }
     private var processing: Bool {
         workspace.connection == .connected && !conversation.hasStreamingReplies && approvals.isEmpty && livePlans.isEmpty
@@ -271,7 +278,8 @@ struct ChatView: View {
                     botID: botID,
                     conversationID: topicID,
                     embeddedInChat: true,
-                    onBackToChat: { openTopicID = nil }
+                    onBackToChat: { nav.closeTopic(botID: botID) },
+                    onSelectTopic: { nav.openTopic(botID: botID, topicID: $0) }
                 )
                 .id(topicID)
             } else {
@@ -346,7 +354,7 @@ struct ChatView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
                 Button { nav.openAgentDetail(botID) } label: {
                     Image(systemName: "sidebar.right")
                         .font(.system(size: 16, weight: .medium))
@@ -377,6 +385,7 @@ struct ChatView: View {
                         AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                             switchingAssistant = false
                             if id != botID { nav.openChat(id) }
+                            else { nav.closeTopic(botID: id) }
                         }
                         .modifier(PhoneWorkspaceSheet())
                     }
@@ -855,7 +864,7 @@ struct ChatView: View {
                     fontSize: 15,
                     highlighted: focusedID == nil && topic.id == conv.unreadTopicAnchorID
                 ) {
-                    openTopicID = topic.id
+                    nav.openTopic(botID: botID, topicID: topic.id)
                 }
                 .padding(.top, 14)
             }
@@ -955,6 +964,7 @@ struct ChatView: View {
             AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                 switchingAssistant = false
                 if id != botID { nav.openChat(id) }
+                else { nav.closeTopic(botID: id) }
             }
             .frame(minWidth: 260, minHeight: 220)
             .presentationCompactAdaptation(.popover)

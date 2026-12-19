@@ -168,7 +168,7 @@ struct MainView: View {
                     Group {
                         switch ui.page {
                         case .todos:
-                            TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
+                            TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) }
                         case .library:
                             MemoryLibraryView(workspace: workspace, initialItemID: ui.libraryItemID) {
                                 ui.libraryItemID = nil
@@ -176,11 +176,24 @@ struct MainView: View {
                             }
                             .background(Theme.card)
                         case .agents:
-                            AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                            AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) }
                         case .conversation:
                             if let id = workspace.selectedBotID, workspace.bot(id) != nil {
-                                if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                                else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
+                                if id == workspace.financeBotID {
+                                    if let topicID = ui.openTopics[id] {
+                                        FinanceTopicsView(
+                                            workspace: workspace,
+                                            botID: id,
+                                            conversationID: topicID,
+                                            embeddedInChat: true,
+                                            onBackToChat: { ui.closeTopic(botID: id) },
+                                            onSelectTopic: { ui.openTopic(botID: id, topicID: $0) }
+                                        )
+                                        .id("\(id):\(topicID)")
+                                    } else {
+                                        FinanceTopicsView(workspace: workspace, botID: id).id(id)
+                                    }
+                                } else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
                             } else if workspace.bots.isEmpty && workspace.state != nil {
                                 NoAgentsWelcome()
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -254,7 +267,7 @@ struct MainView: View {
                     store: pinnedSessions,
                     mainSessionKey: mainAgentSessionKey,
                     existingKeys: visibleAgentSessionKeys,
-                    openAssistant: { id in ui.page = .conversation; workspace.select(id) },
+                    openAssistant: { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) },
                     openInMain: { key in
                         ui.page = .agents
                         ui.agentTimeline = false
@@ -330,6 +343,7 @@ struct MainView: View {
             FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
             await device.stop(revoke: true)
+            ui.openTopics.removeAll()
             await model.logout()
             return model.workspace == nil
         }
@@ -356,6 +370,7 @@ struct MainView: View {
             }
             AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
             AgentNotifier.shared.onOpenBot = { botID in
+                ui.closeTopic(botID: botID)
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
@@ -402,6 +417,7 @@ struct MainView: View {
         .onChange(of: workspace.contentCacheScope) { old, new in
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
+            if old != new { ui.openTopics.removeAll() }
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
         .task(id: workspace.connection) { if workspace.connection == .connected, workspace.contentCacheScope != nil { agents.start() } }
@@ -413,6 +429,7 @@ struct MainView: View {
         }
         .onChange(of: model.credential?.token) { old, new in
             if new == nil {
+                ui.openTopics.removeAll()
                 FloatingPanelController.shared.close()
                 agents.stop()
                 return
