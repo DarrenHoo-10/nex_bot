@@ -34,6 +34,7 @@ import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
+import { isPrivateHostname } from "./net-guard.ts";
 
 export type Row = Record<string, string | number | null>;
 export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
@@ -46,8 +47,14 @@ export const id = () => randomUUID();
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 export const now = () => Date.now();
 /** A provider's base URL: HTTPS, or HTTP on this machine for local models; no credentials, query or fragment. */
-export function connectionEndpoint(value: unknown) {
+export function connectionEndpoint(value: unknown, options?: { allowPrivate?: boolean }) {
+  const allowPrivate = options?.allowPrivate !== false;
   const endpoint = new URL(text(value, 2048));
+  if (!allowPrivate) {
+    if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.protocol !== "https:") throw new Error("API 地址须为公网 HTTPS 地址");
+    if (isPrivateHostname(endpoint.hostname)) throw new Error("不允许访问本机或私有网络地址");
+    return endpoint.toString().replace(/\/+$/, "");
+  }
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || (endpoint.protocol !== "https:" && !(endpoint.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)))) throw new Error("API 地址须为 HTTPS；本地模型可使用 HTTP localhost");
   return endpoint.toString().replace(/\/+$/, "");
 }
@@ -91,6 +98,10 @@ CREATE TABLE a2a_messages(id TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE REFE
 
 export class CoreStore {
   attachmentObjects?: AttachmentObjects;
+  /** False only for non-admin hosted tenant workspaces (never inherits server-level paid decision keys). */
+  isAdmin = true;
+  /** True only for non-admin production hosted tenant workspaces (blocks outbound private/loopback endpoints). */
+  restrictPrivateNetwork = false;
   readonly attachmentJobs = new Map<string, Promise<void>>();
   private transactionDepth = 0;
   readonly db: DatabaseSync;
@@ -1166,7 +1177,7 @@ CREATE TABLE personal_connector_deliveries (
   }
   /** The legacy single-connection form: provider, endpoint, key, default model and its limits, for the default provider. */
   saveConfig(value: Record<string, unknown>) {
-    const endpoint = connectionEndpoint(value.endpoint), provider = connectionProvider(value.provider);
+    const endpoint = connectionEndpoint(value.endpoint, { allowPrivate: !this.restrictPrivateNetwork }), provider = connectionProvider(value.provider);
     const model = text(value.model, 200);
     const scope = modelLimitScope({ provider, endpoint, model });
     const previous = this.modelLimitSettings(scope).manual;
@@ -1193,7 +1204,7 @@ CREATE TABLE personal_connector_deliveries (
     const enabled = value.enabled !== false;
     if (existing?.is_default && !enabled) throw new Error("默认供应商不能停用，请先把其他供应商设为默认");
     return this.transaction(() => {
-      const connectionId = this.writeConnection(existing, { name, provider: connectionProvider(value.provider), endpoint: connectionEndpoint(value.endpoint), apiKey: value.apiKey, defaultModel: value.defaultModel, enabled });
+      const connectionId = this.writeConnection(existing, { name, provider: connectionProvider(value.provider), endpoint: connectionEndpoint(value.endpoint, { allowPrivate: !this.restrictPrivateNetwork }), apiKey: value.apiKey, defaultModel: value.defaultModel, enabled });
       this.audit(existing ? "model.connection.update" : "model.connection.create", "connection", connectionId, { provider: value.provider, enabled });
       return connectionId;
     });

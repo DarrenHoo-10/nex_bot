@@ -55,7 +55,25 @@ export class ChatFiles {
     return file;
   }
   pruneUnbound() {
-    this.store.run("DELETE FROM chat_attachments WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0) AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)", now() - 86400_000);
+    const cutoff = now() - 86400_000;
+    const where = "bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0) AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)";
+    const keys: string[] = [];
+    this.store.transaction(() => {
+      const candidates = this.store.all(`SELECT id FROM chat_attachments WHERE ${where}`, cutoff)
+        .map((row) => String(row.id))
+        .filter((fileId) => !this.store.attachmentJobs.has(fileId));
+      for (const fileId of candidates) {
+        const obj = this.store.get("SELECT object_key FROM attachment_objects WHERE attachment_id=?", fileId);
+        if (typeof obj?.object_key === "string" && obj.object_key) keys.push(obj.object_key);
+        this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+      }
+    });
+    const objects = this.store.attachmentObjects;
+    if (objects?.delete && keys.length) {
+      void Promise.all(keys.map((key) => objects.delete!(key).catch((error: unknown) => {
+        console.warn("Failed to delete expired unbound attachment object", key, error instanceof Error ? error.message : String(error));
+      })));
+    }
   }
   references(botId: string, ids: unknown, sessionId: string) {
     if (!Array.isArray(ids) || ids.length > 5 || new Set(ids).size !== ids.length) throw new Error("最多添加 5 个附件");

@@ -10,6 +10,16 @@ const AUDIO_LIMIT = DICTATION_SAMPLE_RATE * 2 * DICTATION_MAX_MS / 1000;
 const IDLE_TIMEOUT = 15_000;
 const FINAL_TIMEOUT = 8_000;
 
+export interface DictationConcurrencyLimit {
+  active: number;
+  max: number;
+}
+
+export interface DictationStreamLimits {
+  maxPerWorkspace?: number;
+  globalLimit?: DictationConcurrencyLimit;
+}
+
 interface DictationAccess extends Pick<OwnerSocketAccess, "hostAllowed" | "originFor"> {
   session(token: string): { ok: true; sessionId: string; expiresAt: number } | { ok: false; status: 401 | 403 };
 }
@@ -17,8 +27,13 @@ interface DictationAccess extends Pick<OwnerSocketAccess, "hostAllowed" | "origi
 export class DictationStream {
   private readonly server = new WebSocketServer({ noServer: true, maxPayload: FRAME_LIMIT, perMessageDeflate: false });
   private readonly sessions = new Map<WebSocket, { id: string; end: (code?: DictationErrorCode) => void }>();
+  private pendingUpgrades = 0;
   private closed = false;
-  constructor(private readonly access: DictationAccess, readonly provider?: DictationProvider) {}
+  constructor(
+    private readonly access: DictationAccess,
+    readonly provider?: DictationProvider,
+    private readonly limits?: DictationStreamLimits,
+  ) {}
 
   readonly handleUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
     socket.on("error", () => socket.destroy());
@@ -28,12 +43,30 @@ export class DictationStream {
       if (!credentials.ok) return refuseUpgrade(socket, credentials.status);
       const session = this.access.session(credentials.token);
       if (!session.ok) return refuseUpgrade(socket, session.status);
-      if (this.sessions.size >= 4) return refuseUpgrade(socket, 429);
-      this.server.handleUpgrade(request, socket, head, ws => this.attach(ws, session.sessionId, session.expiresAt));
+      const maxPerWorkspace = this.limits?.maxPerWorkspace ?? 4;
+      const globalLimit = this.limits?.globalLimit;
+      if (this.sessions.size + this.pendingUpgrades >= maxPerWorkspace) return refuseUpgrade(socket, 429);
+      if (globalLimit && globalLimit.active >= globalLimit.max) return refuseUpgrade(socket, 429);
+      this.pendingUpgrades++;
+      if (globalLimit) globalLimit.active++;
+      let handedOff = false;
+      try {
+        this.server.handleUpgrade(request, socket, head, ws => {
+          handedOff = true;
+          this.pendingUpgrades--;
+          this.attach(ws, session.sessionId, session.expiresAt, Boolean(globalLimit));
+        });
+      } catch (error) {
+        if (!handedOff) {
+          this.pendingUpgrades--;
+          if (globalLimit) globalLimit.active = Math.max(0, globalLimit.active - 1);
+        }
+        throw error;
+      }
     } catch { refuseUpgrade(socket, 503); }
   };
 
-  private attach(ws: WebSocket, id: string, expiresAt: number) {
+  private attach(ws: WebSocket, id: string, expiresAt: number, countedGlobal: boolean) {
     let phase: "new" | "starting" | "listening" | "finishing" | "closed" = "new";
     let upstream: RecognitionSession | undefined;
     let received = 0;
@@ -45,6 +78,9 @@ export class DictationStream {
     const end = (code?: DictationErrorCode) => {
       if (phase === "closed") return;
       phase = "closed";
+      if (countedGlobal && this.limits?.globalLimit) {
+        this.limits.globalLimit.active = Math.max(0, this.limits.globalLimit.active - 1);
+      }
       clearTimeout(deadline);
       clearTimeout(idle);
       clearTimeout(expiry);

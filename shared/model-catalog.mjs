@@ -6,11 +6,84 @@ export function openAiBase(endpoint) {
   try { return new URL(trimmed).pathname.replace(/\/+$/, "") === "" ? trimmed + "/v1" : trimmed; } catch { return trimmed; }
 }
 
-export function catalogSettings(input, saved) {
+function isPrivateIpv4Octets(a, b, c) {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function isPrivateHostLiteral(hostname) {
+  const bare = String(hostname ?? "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!bare || bare.includes("%")) return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (ipv4) {
+    const octets = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])];
+    if (octets.some((n) => n > 255)) return true;
+    return isPrivateIpv4Octets(octets[0], octets[1], octets[2]);
+  }
+  if (bare.includes(":")) {
+    const dc = bare.indexOf("::");
+    const parseSide = (s) => {
+      if (!s) return [];
+      const parts = s.split(":");
+      const out = [];
+      for (const p of parts) {
+        if (p.includes(".")) {
+          const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(p);
+          if (!m) return null;
+          const o = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+          if (o.some((n) => n > 255)) return null;
+          out.push((o[0] << 8) | o[1], (o[2] << 8) | o[3]);
+        } else {
+          if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+          out.push(Number.parseInt(p, 16));
+        }
+      }
+      return out;
+    };
+    let words;
+    if (dc === -1) {
+      words = parseSide(bare);
+      if (!words || words.length !== 8) return true;
+    } else {
+      const left = parseSide(bare.slice(0, dc));
+      const right = parseSide(bare.slice(dc + 2));
+      if (!left || !right || left.length + right.length >= 8) return true;
+      words = [...left, ...Array.from({ length: 8 - left.length - right.length }, () => 0), ...right];
+    }
+    if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0xffff) {
+      return isPrivateIpv4Octets(words[6] >> 8, words[6] & 0xff, words[7] >> 8);
+    }
+    if ((words[0] & 0xe000) !== 0x2000) return true;
+    if (words[0] === 0x2001 && (words[1] === 0x0db8 || words[1] === 0x0000 || (words[1] === 0x0002 && words[2] === 0) || (words[1] & 0xfff0) === 0x0010 || (words[1] & 0xfff0) === 0x0020)) return true;
+    if (words[0] === 0x2002 || (words[0] === 0x3fff && (words[1] & 0xf000) === 0)) return true;
+    return false;
+  }
+  const host = bare.replace(/\.+$/, "");
+  if (!host || !host.includes(".")) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa") || host.endsWith(".localdomain")) return true;
+  return false;
+}
+
+export function catalogSettings(input, saved, options) {
+  const allowPrivate = options?.allowPrivate !== false;
   if (!input || !["openai", "anthropic"].includes(input.provider)) throw new Error("请选择 API 协议");
   let url;
   try { url = new URL(input.endpoint); } catch { throw new Error("请输入有效的 API 基础地址"); }
-  if (url.username || url.password || url.search || url.hash || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) throw new Error("请使用 HTTPS 地址，本机服务可使用 HTTP");
+  if (!allowPrivate) {
+    if (url.username || url.password || url.search || url.hash || url.protocol !== "https:") throw new Error("请使用公网 HTTPS 地址");
+    if (isPrivateHostLiteral(url.hostname)) throw new Error("不允许访问本机或私有网络地址");
+  } else if (url.username || url.password || url.search || url.hash || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
+    throw new Error("请使用 HTTPS 地址，本机服务可使用 HTTP");
+  }
   const endpoint = url.toString().replace(/\/+$/, "");
   const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
   const retained = saved && saved.provider === input.provider && saved.endpoint.replace(/\/+$/, "") === endpoint ? saved.apiKey : "";
@@ -19,8 +92,8 @@ export function catalogSettings(input, saved) {
   return { provider: input.provider, endpoint, apiKey: apiKey || retained };
 }
 
-export async function fetchModelCatalog(input, fetcher = fetch) {
-  const { provider, endpoint, apiKey } = catalogSettings(input);
+export async function fetchModelCatalog(input, fetcher = fetch, options) {
+  const { provider, endpoint, apiKey } = catalogSettings(input, undefined, options);
   const address = provider === "anthropic" ? endpoint + (endpoint.endsWith("/v1") ? "/models" : "/v1/models") : openAiBase(endpoint) + "/models";
   const headers = provider === "anthropic" ? { "x-api-key": apiKey, "anthropic-version": "2023-06-01" } : { Authorization: `Bearer ${apiKey}` };
   // Anthropic-style lists give each model a display_name; some proxies rewrite the id and keep the real name there.

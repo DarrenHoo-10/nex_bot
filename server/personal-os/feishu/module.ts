@@ -396,6 +396,8 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
   otherChannelGroup?: (taskId: string) => boolean;
   jevDecider?: JevDeciderFn;
   files?: ChatFiles;
+  isAdmin?: boolean;
+  sharedAppId?: string;
 }
 
 /**
@@ -687,6 +689,7 @@ export class FeishuModule {
         signal: job.controller.signal,
       });
       if (job.controller.signal.aborted || this.closed) return;
+      if (this.options.isAdmin === false && this.options.sharedAppId && result.client_id === this.options.sharedAppId) throw new Error("共享飞书应用由主工作区统一管理，不能在此工作区单独添加");
       if (this.store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", result.client_id)) throw new Error("该应用已添加");
       const currentProfile = this.assistantProfile(job.botId);
       if (!currentProfile) throw new Error("助手不存在");
@@ -710,6 +713,7 @@ export class FeishuModule {
     const appId = text(data.appId, 100), appSecret = text(data.appSecret, 300), botId = text(data.botId, 100);
     const brand: Brand = data.brand === "lark" ? "lark" : "feishu";
     if (!appId.startsWith("cli_")) throw new Error("App ID 无效");
+    if (this.options.isAdmin === false && this.options.sharedAppId && appId === this.options.sharedAppId) throw new Error("共享飞书应用由主工作区统一管理，不能在此工作区单独添加");
     if (this.store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", appId)) throw new Error("该应用已添加");
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", botId, this.store.workspace, this.store.owner)) throw new Error("Agent 不存在");
     const connectorId = this.persistApp({ appId, appSecret, brand, ownerOpenId: null, botId });

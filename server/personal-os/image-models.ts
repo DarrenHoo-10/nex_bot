@@ -2,6 +2,7 @@ import { normalizeImageGenerationUrl } from '../../shared/image-generation.ts';
 import { decodeGeneratedImage } from '../generated-image.ts';
 import { attachmentLimit } from './chat-files.ts';
 import { text, type CoreStore } from './store.ts';
+import { assertPublicUrl } from './net-guard.ts';
 
 export class ImageModels {
   constructor(readonly store: CoreStore) {}
@@ -40,6 +41,9 @@ export class ImageModels {
     const size = args.size === undefined ? '1024x1024' : text(args.size, 30);
     if (!['1024x1024', '1536x1024', '1024x1536', 'auto'].includes(size)) throw new Error('不支持的图片尺寸');
     const endpoint = normalizeImageGenerationUrl(connection.endpoint);
+    if (this.store.restrictPrivateNetwork) {
+      await assertPublicUrl(endpoint, { allowHttp: false });
+    }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     headers.Authorization = `Bearer ${connection.apiKey}`;
     const timeout = AbortSignal.timeout(180000), combined = AbortSignal.any([signal, timeout]);

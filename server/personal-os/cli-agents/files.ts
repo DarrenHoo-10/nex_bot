@@ -166,6 +166,17 @@ export class CliFiles {
     return { url: SITE_PREFIX + token + "/" + relative.split("/").map(encodeURIComponent).join("/"), path: read.path };
   }
 
+  /** True when this workspace issued the active capability token in a site preview path. */
+  ownsSite(pathname: string): boolean {
+    if (!pathname.startsWith(SITE_PREFIX)) return false;
+    const rest = pathname.slice(SITE_PREFIX.length);
+    const slash = rest.indexOf("/");
+    const token = slash < 0 ? rest : rest.slice(0, slash);
+    if (!token) return false;
+    this.prune();
+    return this.sites.has(token);
+  }
+
   /** `GET /api/cli-agents/site/<token>/<path>`: a file of a previewed page. No cookie; the token is the credential. */
   async serveSite(pathname: string): Promise<FileBytes> {
     const notFound: FileBytes = { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }, body: "Not found" };

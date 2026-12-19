@@ -3,7 +3,10 @@ import { DICTATION_PATH } from "../../shared/dictation.ts";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createPersonalApp, type AppOptions } from "./index.ts";
+import { SITE_PREFIX } from "./cli-agents/files.ts";
+import type { DictationConcurrencyLimit } from "./dictation/stream.ts";
 import { hash } from "./store.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { requestBody } from "./http-body.ts";
@@ -19,8 +22,10 @@ type App = Awaited<ReturnType<typeof createPersonalApp>>;
 /** One endpoint, separate Core databases. The original database stays in place. */
 export async function createWorkspaceService(options: AppOptions) {
   if (options.identity === false) throw new Error("账号工作区必须启用 NexorAI 登录");
-  const primary = await createPersonalApp({ ...options, hostDevice: false, accountWorkspaces: true, isAdmin: true });
+  const dictationGlobalLimit: DictationConcurrencyLimit = { active: 0, max: 8 };
+  const primary = await createPersonalApp({ ...options, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
   const workspaces = new Map<string, App>(), pending = new Map<string, Promise<App>>();
+  const deleting = new Set<string>(), retiring = new Set<Promise<void>>();
   const directory = path.join(options.dir, "account-workspaces");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   // Deleted accounts: `<key>.json` is the deletion intent, `<key>/` the moved workspace awaiting removal.
@@ -63,8 +68,61 @@ export async function createWorkspaceService(options: AppOptions) {
   function existingSubject(app: App) {
     return app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id WHERE e.issuer=? AND e.status='active'", issuer)?.subject;
   }
+  type Intent = { key: string; subject?: string; at: number; objects?: string[] };
+  const intentFile = (key: string) => path.join(trash, key + ".json");
+  const writeIntent = (intent: Intent) => writeFileSync(intentFile(intent.key), JSON.stringify(intent), { mode: 0o600 });
+  function readIntent(key: string): Intent | undefined {
+    try {
+      if (!existsSync(intentFile(key))) return undefined;
+      return JSON.parse(readFileSync(intentFile(key), "utf8")) as Intent;
+    } catch { return undefined; }
+  }
+  function mergeObjects(...lists: Array<readonly string[] | undefined>): string[] {
+    const merged = new Set<string>();
+    for (const list of lists) {
+      if (!list) continue;
+      for (const item of list) if (typeof item === "string" && item) merged.add(item);
+    }
+    return [...merged];
+  }
+  function collectObjectsFromStore(store: App["store"]): string[] {
+    const keys: string[] = [];
+    for (const table of ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects"]) {
+      try {
+        for (const row of store.all(`SELECT object_key FROM ${table} WHERE object_key IS NOT NULL AND object_key<>''`)) {
+          keys.push(String(row.object_key));
+        }
+      } catch { /* table may not exist in older workspace schema */ }
+    }
+    return mergeObjects(keys);
+  }
+  function collectObjectsFromClosedDb(workspaceDir: string): string[] {
+    const dbPath = path.join(workspaceDir, "core.db");
+    if (!existsSync(dbPath)) return [];
+    const keys: string[] = [];
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      for (const table of ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects"]) {
+        try {
+          const rows = db.prepare(`SELECT object_key FROM ${table} WHERE object_key IS NOT NULL AND object_key<>''`).all() as Array<{ object_key?: unknown }>;
+          for (const row of rows) if (typeof row.object_key === "string" && row.object_key) keys.push(row.object_key);
+        } catch { /* table may not exist */ }
+      }
+    } catch { /* database may already be unreadable */ }
+    finally { try { db?.close(); } catch { /* ignore */ } }
+    return mergeObjects(keys);
+  }
+  function moveToTrash(key: string) {
+    const source = path.join(directory, key);
+    if (!existsSync(source)) return;
+    let destination = path.join(trash, key);
+    if (existsSync(destination)) destination = path.join(trash, `${key}.${Date.now()}.${randomBytes(4).toString("hex")}`);
+    renameSync(source, destination);
+  }
   async function load(key: string) {
     if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
+    if (deleting.has(key) || existsSync(intentFile(key))) throw new IdentityError(410, "该账号正在注销，请稍后重试");
     const existing = workspaces.get(key); if (existing) return existing;
     const inFlight = pending.get(key); if (inFlight) return inFlight;
     if (options.maxWorkspaces && workspaces.size + pending.size >= options.maxWorkspaces) throw new IdentityError(503, "工作区容量已满，请联系服务管理员");
@@ -73,63 +131,108 @@ export async function createWorkspaceService(options: AppOptions) {
       // Subject-derived directory names are server-owned; never accept a path from HTTP.
       const keyMaterial = createHmac("sha256", options.key).update("nexbot-workspace-v1:" + key).digest();
       // Every workspace has its own authenticated stream handler and borrows the Core's recognizer.
-      const app = await createPersonalApp({ ...options, dictationProvider: primary.dictation.provider ?? null, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
+      const app = await createPersonalApp({ ...options, dictationProvider: primary.dictation.provider ?? null, dictationGlobalLimit, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
         listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false, accountWorkspaces: true, isAdmin: false });
       const subject = existingSubject(app);
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
+      if (deleting.has(key) || existsSync(intentFile(key))) { await app.close(); throw new IdentityError(410, "该账号正在注销，请稍后重试"); }
       // Only additional accounts can be deleted from a client; the owner's workspace has no hook and refuses.
+      app.identity!.prepareAccountDelete = (deletingSubject) => {
+        if (deleting.has(key)) throw new IdentityError(409, "该账号正在注销，请勿重复操作");
+        deleting.add(key);
+        const prev = readIntent(key);
+        const objects = mergeObjects(prev?.objects, collectObjectsFromStore(app.store));
+        writeIntent({ key, subject: deletingSubject || prev?.subject, at: Date.now(), objects });
+      };
+      app.identity!.cancelAccountDelete = (keepIntent = false) => {
+        if (!keepIntent) rmSync(intentFile(key), { force: true });
+        deleting.delete(key);
+      };
       app.identity!.onAccountDeleted = () => retire(key, app);
-      workspaces.set(key, app); installChannels(app); app.feishu.start(); if (channelsReady) app.wecom.start(); return app;
+      workspaces.set(key, app); installChannels(app);
+      if (channelsReady) { app.feishu.start(); app.wecom.start(); }
+      return app;
     })();
     pending.set(key, promise);
     try { return await promise; } finally { pending.delete(key); }
   }
-  type Intent = { key: string; subject?: string; at: number; objects?: string[] };
-  const intentFile = (key: string) => path.join(trash, key + ".json");
-  const writeIntent = (intent: Intent) => writeFileSync(intentFile(intent.key), JSON.stringify(intent), { mode: 0o600 });
-  /** Turns off this account's bindings to the shared Feishu app; no other account inherits them. */
+  /** Turns off this account's bindings, group claims and pending bind codes for the shared Feishu app. */
   function forgetFeishu(subject: string | undefined) {
-    try { if (subject) primary.store.run("UPDATE feishu_account_bindings SET enabled=0,version=version+1 WHERE issuer=? AND subject=? AND enabled=1", issuer, subject); }
-    catch { /* best effort: the workspace that served these bindings is closing anyway */ }
+    if (!subject) return;
+    try {
+      primary.store.transaction(() => {
+        primary.store.run("UPDATE feishu_account_bindings SET enabled=0,version=version+1 WHERE issuer=? AND subject=? AND enabled=1", issuer, subject);
+        primary.store.run("DELETE FROM feishu_group_claims WHERE issuer=? AND subject=?", issuer, subject);
+        primary.store.run("DELETE FROM feishu_account_codes WHERE issuer=? AND subject=? AND consumed_at IS NULL", issuer, subject);
+      });
+    } catch { /* best effort: the workspace that served these bindings is closing anyway */ }
   }
   /**
    * After the user center deleted the account (its sessions are already revoked):
    * record the intent first so a restart finishes the job, then revoke what only the
-   * open workspace can (connector grants, Feishu bindings), close it, move its
-   * directory aside and remove the data in the background.
+   * open workspace can (connector grants, Feishu bindings), close it, re-harvest any
+   * newly flushed objects, move its directory aside and remove the data in the background.
    */
   function retire(key: string, app: App) {
-    const subject = app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id")?.subject as string | undefined;
-    const intent: Intent = { key, subject, at: Date.now() };
+    deleting.add(key);
+    const prev = readIntent(key);
+    const subject = (app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id")?.subject as string | undefined) ?? prev?.subject;
+    const intent: Intent = { key, subject, at: prev?.at ?? Date.now(), objects: mergeObjects(prev?.objects, collectObjectsFromStore(app.store)) };
     writeIntent(intent);
     forgetFeishu(subject);
     workspaces.delete(key);
     for (const [digest, target] of sessionRoutes) if (target === app) sessionRoutes.delete(digest);
-    // Let the deletion reply leave the workspace before it closes.
-    // Each cleanup step is best effort; closing and moving the workspace always happen.
-    setImmediate(() => void (async () => {
-      try { intent.objects = app.store.all("SELECT object_key FROM attachment_objects").map((row) => String(row.object_key)); writeIntent(intent); } catch { /* objects stay in storage */ }
-      try { for (const row of app.store.all("SELECT * FROM personal_connectors WHERE provider IN ('gmail','github') AND credential IS NOT NULL")) await app.connectors.oauth.disconnect(row).catch(() => {}); } catch { /* grants expire upstream */ }
+    // Let the deletion reply leave the workspace before it closes, while tracking retirement for clean shutdown.
+    const task = (async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      try {
+        intent.objects = mergeObjects(intent.objects, collectObjectsFromStore(app.store));
+        writeIntent(intent);
+      } catch { /* objects stay in storage */ }
+      try {
+        for (const row of app.store.all("SELECT * FROM personal_connectors WHERE provider IN ('gmail','github') AND credential IS NOT NULL")) {
+          await app.connectors.oauth.disconnect(row).catch(() => {});
+        }
+      } catch { /* grants expire upstream */ }
       await app.close().catch(() => {});
-      if (existsSync(path.join(directory, key))) renameSync(path.join(directory, key), path.join(trash, key));
+      try {
+        intent.objects = mergeObjects(intent.objects, collectObjectsFromClosedDb(path.join(directory, key)));
+        writeIntent(intent);
+      } catch { /* keep previously collected objects */ }
+      try { moveToTrash(key); } catch { /* startup recovery will finish moving it */ }
+      deleting.delete(key);
       await sweep();
-    })().catch(() => {}));
+    })().catch(() => {
+      deleting.delete(key);
+    }).finally(() => {
+      retiring.delete(task);
+    });
+    retiring.add(task);
   }
   let sweeping: Promise<void> | undefined;
+  let sweepAgain = false;
   /** Removes moved workspaces and their stored objects; anything that fails stays for the next sweep. */
   function sweep() {
-    sweeping ??= (async () => {
-      for (const name of readdirSync(trash)) {
-        const key = name.slice(0, 64);
-        if (!/^[a-f0-9]{64}\.json$/.test(name) || workspaces.has(key) || pending.has(key) || existsSync(path.join(directory, key))) continue;
-        let intent: Intent;
-        try { intent = JSON.parse(readFileSync(intentFile(key), "utf8")) as Intent; } catch { intent = { key, at: Date.now() }; }
-        const remaining: string[] = [];
-        for (const object of intent.objects ?? []) { try { await options.attachmentObjects?.delete?.(object); } catch { remaining.push(object); } }
-        if (remaining.length) { writeIntent({ ...intent, objects: remaining }); continue; }
-        rmSync(path.join(trash, key), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-        rmSync(intentFile(key), { force: true });
-      }
+    if (sweeping) { sweepAgain = true; return sweeping; }
+    sweeping = (async () => {
+      do {
+        sweepAgain = false;
+        for (const name of readdirSync(trash)) {
+          const key = name.slice(0, 64);
+          if (!/^[a-f0-9]{64}\.json$/.test(name) || workspaces.has(key) || pending.has(key) || deleting.has(key) || existsSync(path.join(directory, key))) continue;
+          let intent: Intent;
+          try { intent = JSON.parse(readFileSync(intentFile(key), "utf8")) as Intent; } catch { intent = { key, at: Date.now() }; }
+          const remaining: string[] = [];
+          for (const object of intent.objects ?? []) { try { await options.attachmentObjects?.delete?.(object); } catch { remaining.push(object); } }
+          if (remaining.length) { writeIntent({ ...intent, objects: remaining }); continue; }
+          for (const trashEntry of readdirSync(trash)) {
+            if (trashEntry === key || (trashEntry.startsWith(key + ".") && trashEntry !== key + ".json")) {
+              rmSync(path.join(trash, trashEntry), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+            }
+          }
+          rmSync(intentFile(key), { force: true });
+        }
+      } while (sweepAgain && !closing);
     })().catch(() => {}).finally(() => { sweeping = undefined; });
     return sweeping;
   }
@@ -140,7 +243,10 @@ export async function createWorkspaceService(options: AppOptions) {
     clearInterval(feishuRecovery); clearInterval(sweeper);
     shutdown = (async () => {
       await Promise.allSettled(pending.values());
+      await Promise.allSettled(retiring);
       const closed = await Promise.allSettled([...workspaces.values()].map(app => app.close()));
+      await Promise.allSettled(retiring);
+      if (sweeping) await sweeping.catch(() => {});
       // The primary owns the configured transport. Drain all the borrowing workspaces first.
       await primary.close();
       const failed = closed.find(result => result.status === "rejected");
@@ -149,19 +255,32 @@ export async function createWorkspaceService(options: AppOptions) {
     return shutdown;
   }
   try {
-    // A restart after an account deletion: never reopen that workspace; finish moving it aside.
+    // A restart after an account deletion: never reopen that workspace; finish harvesting objects and moving it aside.
     for (const name of readdirSync(trash)) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const key = name.slice(0, 64);
-      try { forgetFeishu((JSON.parse(readFileSync(intentFile(key), "utf8")) as Intent).subject); } catch { /* the binding cleanup is best effort */ }
-      if (existsSync(path.join(directory, key)) && !existsSync(path.join(trash, key))) renameSync(path.join(directory, key), path.join(trash, key));
+      const existingIntent = readIntent(key) ?? { key, at: Date.now() };
+      forgetFeishu(existingIntent.subject);
+      const liveDir = path.join(directory, key);
+      if (existsSync(liveDir)) {
+        const objects = mergeObjects(existingIntent.objects, collectObjectsFromClosedDb(liveDir));
+        writeIntent({ ...existingIntent, objects });
+        moveToTrash(key);
+      }
     }
     void sweep();
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       if (!/^[a-f0-9]{64}$/.test(entry.name) || !entry.isDirectory() || lstatSync(path.join(directory, entry.name)).isSymbolicLink()) throw new Error("工作区目录无效");
+      if (existsSync(intentFile(entry.name))) {
+        moveToTrash(entry.name);
+        continue;
+      }
       await load(entry.name);
     }
-    primary.feishu.start(); channelsReady = true; for (const app of apps()) app.wecom.start();
+    primary.feishu.start();
+    channelsReady = true;
+    for (const app of workspaces.values()) app.feishu.start();
+    for (const app of apps()) app.wecom.start();
     primary.finance.routeGrant = async (grant) => {
       if (closing || grant.issuer !== issuer) throw new IdentityError(403, "金融账号的签发方不匹配");
       const target = existingSubject(primary) === grant.subject ? primary : await load(workspaceKey(grant.subject));
@@ -204,6 +323,11 @@ export async function createWorkspaceService(options: AppOptions) {
         const target = apps().find((app) => app.store.get("SELECT id FROM cli_agent_images WHERE id=? AND published=1", fileId));
         if (target && target !== primary) { await target.handleRequest(request, response); return true; }
       }
+      if ((request.method === "GET" || request.method === "HEAD") && route.startsWith(SITE_PREFIX)) {
+        const target = apps().find((app) => app.cliRoutes.files.ownsSite(route));
+        if (!target || target === primary) return false;
+        await target.handleRequest(request, response); return true;
+      }
       if (route === "/api/devices/claim" && request.method === "POST") {
         // A Linux pairing code is spent in the workspace that issued it; the claim carries no session.
         const code = (await requestBody(request)).code;
@@ -211,7 +335,7 @@ export async function createWorkspaceService(options: AppOptions) {
         if (!target || target === primary) return false;
         await target.handleRequest(request, response); return true;
       }
-      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback"].includes(route) || !route.startsWith("/api/")) return false;
+      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
       if (route === "/api/session" && request.method === "POST") token = String((await requestBody(request)).token ?? "");
       const target = workspaceForSession(token);

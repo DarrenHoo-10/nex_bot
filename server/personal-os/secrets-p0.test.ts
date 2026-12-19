@@ -126,6 +126,7 @@ describe("P0-1: web.fetch cross-origin redirect must not leak secrets", () => {
           },
           undefined,
           { material: resolved.material, mask: resolved.mask },
+          { allowPrivateNetwork: true },
         ),
       ).rejects.toThrow(/跨源重定向/);
     }
@@ -141,6 +142,7 @@ describe("P0-1: web.fetch cross-origin redirect must not leak secrets", () => {
       },
       undefined,
       { material: resolved.material, mask: resolved.mask },
+      { allowPrivateNetwork: true },
     );
     expect(sameRes.ok).toBe(true);
     expect(sameRes.text).toContain("[密钥:Redirect API·API Key]");
@@ -709,6 +711,7 @@ describe("P0-7: streaming masking before truncation in web.fetch and DeviceNode.
       { url: `${srv.origin}/char-boundary`, maxChars: 100 },
       undefined,
       { material: resolved.material, mask: resolved.mask },
+      { allowPrivateNetwork: true },
     );
     expect(charRes.text).not.toContain(prefix);
     expect(charRes.text).not.toContain(canary);
@@ -718,6 +721,7 @@ describe("P0-7: streaming masking before truncation in web.fetch and DeviceNode.
       { url: `${srv.origin}/byte-boundary`, maxChars: 100_000 },
       undefined,
       { material: resolved.material, mask: resolved.mask },
+      { allowPrivateNetwork: true },
     );
     expect(byteRes.truncated).toBe(true);
     expect(byteRes.text).not.toContain(prefix);

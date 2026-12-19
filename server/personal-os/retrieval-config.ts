@@ -1,6 +1,7 @@
 import { CoreStore, hash, now, text, type Row } from './store.ts';
 import { embedTexts, type EmbeddingSettings } from './embeddings.ts';
 import { rerankDocuments, type RerankFormat, type RerankSettings } from './rerank.ts';
+import { assertPublicUrl, isPrivateHostname } from './net-guard.ts';
 
 // Where memory retrieval gets its embedding and rerank models. The two are configured independently. Per item:
 // the user's own settings (this Core's database, API key encrypted in `secrets`) win; otherwise the server default
@@ -36,10 +37,16 @@ export function retrievalDefaultsFromEnvironment(env: NodeJS.ProcessEnv = proces
   return defaults;
 }
 
-function checkedBaseUrl(value: unknown) {
+export function checkedBaseUrl(value: unknown, options?: { allowPrivate?: boolean }) {
+  const allowPrivate = options?.allowPrivate !== false;
   if (typeof value !== 'string' || !value.trim() || value.length > 2048) throw new Error('请填写服务地址');
   let url: URL;
   try { url = new URL(value.trim()); } catch { throw new Error('服务地址无效'); }
+  if (!allowPrivate) {
+    if (url.username || url.password || url.search || url.hash || url.protocol !== 'https:') throw new Error('服务地址须为公网 HTTPS 地址');
+    if (isPrivateHostname(url.hostname)) throw new Error('不允许访问本机或私有网络地址');
+    return url.toString().replace(/\/+$/, '');
+  }
   if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) throw new Error('服务地址须为 HTTPS；本地服务可使用 HTTP localhost');
   return url.toString().replace(/\/+$/, '');
 }
@@ -48,7 +55,10 @@ const origin = (value: unknown) => { try { return new URL(String(value)).origin;
 export class RetrievalConfig {
   /** Server defaults; set once at startup (service.ts reads them from the environment). */
   defaults: RetrievalDefaults = {};
-  constructor(readonly store: CoreStore) {}
+  restrictPrivateNetwork: boolean;
+  constructor(readonly store: CoreStore, options?: { restrictPrivateNetwork?: boolean }) {
+    this.restrictPrivateNetwork = options?.restrictPrivateNetwork ?? store.restrictPrivateNetwork ?? false;
+  }
 
   private custom(kind: RetrievalKind): Row | undefined { return this.store.get('SELECT * FROM memory_retrieval_settings WHERE kind=?', kind); }
   private key(kind: RetrievalKind): string | undefined {
@@ -125,7 +135,10 @@ export class RetrievalConfig {
     const enabled = data.enabled;
     // A switched-off item may be saved half-filled; one that is on must work.
     const blank = !enabled && (typeof data.baseUrl !== 'string' || !data.baseUrl.trim());
-    const baseUrl = blank ? '' : checkedBaseUrl(data.baseUrl);
+    const baseUrl = blank ? '' : checkedBaseUrl(data.baseUrl, { allowPrivate: !this.restrictPrivateNetwork });
+    if (!blank && this.restrictPrivateNetwork) {
+      await assertPublicUrl(baseUrl, { allowHttp: false });
+    }
     const format: RerankFormat = data.format === undefined || data.format === null || data.format === '' ? 'cohere' : data.format as RerankFormat;
     if (kind === 'rerank' && format !== 'cohere' && format !== 'tei') throw new Error('重排格式无效');
     const model = typeof data.model === 'string' ? data.model.trim() : '';
@@ -157,6 +170,9 @@ export class RetrievalConfig {
     this.store.audit('memory.retrieval.configure', 'retrieval', kind, { kind, ...details });
   }
   private async test(kind: RetrievalKind, settings: { baseUrl: string; model: string; dimensions: number | null; format: RerankFormat; apiKey?: string }) {
+    if (this.restrictPrivateNetwork) {
+      await assertPublicUrl(settings.baseUrl, { allowHttp: false });
+    }
     const signal = AbortSignal.timeout(TEST_TIMEOUT_MS);
     try {
       if (kind === 'embedding') {

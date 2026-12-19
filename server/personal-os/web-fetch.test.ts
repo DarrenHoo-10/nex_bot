@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { htmlToReadableText, validateWebFetchArgs, webFetch } from "./web-fetch.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -20,7 +20,7 @@ it("validates URL scheme, HTTP method, headers and maxChars", () => {
   });
 });
 
-it("fetches JSON and HTML over HTTP, follows redirects and truncates to maxChars", async () => {
+it("fetches JSON and HTML over HTTP, follows redirects and truncates to maxChars when private network is allowed", async () => {
   const server = createServer((req, res) => {
     if (req.url === "/redirect") { res.writeHead(302, { Location: "/release" }); res.end(); return; }
     if (req.url === "/release") {
@@ -35,12 +35,50 @@ it("fetches JSON and HTML over HTTP, follows redirects and truncates to maxChars
   cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  const page = await webFetch({ url: `${base}/redirect` });
+  const page = await webFetch({ url: `${base}/redirect` }, undefined, undefined, { allowPrivateNetwork: true });
   expect(page).toMatchObject({ url: `${base}/release`, status: 200, ok: true, truncated: false });
   expect(page.text).toContain("v0.2.52");
   expect(page.text).toContain("macOS 重启更新弹窗已修复");
 
-  const api = await webFetch({ url: `${base}/api`, maxChars: 120 });
+  const api = await webFetch({ url: `${base}/api`, maxChars: 120 }, undefined, undefined, { allowPrivateNetwork: true });
   expect(api).toMatchObject({ status: 200, ok: true, truncated: true });
   expect(api.text).toHaveLength(120);
+});
+
+it("blocks loopback, private IPs, DNS rebinding results and 302 redirects to loopback by default", async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("local-secret");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  await expect(webFetch({ url: `${base}/secret` })).rejects.toThrow(/不允许访问本机或私有网络地址/);
+  await expect(webFetch({ url: "http://10.0.0.1/admin" })).rejects.toThrow(/不允许访问本机或私有网络地址/);
+  await expect(webFetch({ url: "http://169.254.169.254/latest/meta-data/" })).rejects.toThrow(/不允许访问本机或私有网络地址/);
+  await expect(webFetch({ url: "http://[::ffff:127.0.0.1]/admin" })).rejects.toThrow(/不允许访问本机或私有网络地址/);
+
+  await expect(
+    webFetch({ url: "https://rebind.example/test" }, undefined, undefined, {
+      lookup: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "::ffff:127.0.0.1", family: 6 },
+      ],
+    }),
+  ).rejects.toThrow(/不允许访问本机或私有网络地址/);
+
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    new Response(null, { status: 302, headers: { Location: `${base}/secret` } }),
+  );
+  try {
+    await expect(
+      webFetch({ url: "https://public.example/jump" }, undefined, undefined, {
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      }),
+    ).rejects.toThrow(/不允许访问本机或私有网络地址/);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

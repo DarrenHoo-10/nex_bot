@@ -13,7 +13,7 @@ import { networkInterfaces } from "node:os";
 import os from "node:os";
 import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
+import { CoreStore, connectionEndpoint, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
@@ -48,7 +48,8 @@ import { BotLinks } from "./cli-agents/bot-links.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
 import { ComputerPreviewHub } from "./computer-preview.ts";
-import { DictationStream } from "./dictation/stream.ts";
+import { DictationStream, type DictationConcurrencyLimit } from "./dictation/stream.ts";
+import { assertPublicUrl, canonicalIp, rateLimitIpKey } from "./net-guard.ts";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
 import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
@@ -99,6 +100,8 @@ export interface AppOptions {
   apns?: ApnsProvider;
   /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
   dictationProvider?: DictationProvider | null;
+  /** Shared cross-workspace dictation concurrency cap in multi-workspace hosting mode. */
+  dictationGlobalLimit?: DictationConcurrencyLimit;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
   groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
@@ -106,10 +109,19 @@ export interface AppOptions {
 
 export async function createPersonalApp(options: AppOptions) {
   if (options.publicOrigin) { const publicUrl = new URL(options.publicOrigin); if (publicUrl.protocol !== "https:" || publicUrl.username || publicUrl.password || publicUrl.pathname !== "/" || publicUrl.search || publicUrl.hash) throw new Error("公共 Core 地址须为 HTTPS 根地址"); }
+  const hostedMultiTenant = options.accountWorkspaces === true || options.isAdmin === false;
+  const isFixture = options.identity === false || Boolean(options.identity && typeof options.identity === "object" && options.identity.fixtureOrigin);
+  const allowPrivateWebFetch = !hostedMultiTenant || isFixture;
+  const restrictPrivateNetwork = options.isAdmin === false && !isFixture;
   const store = new CoreStore(options.dir, options.key, options.token, options.modelCatalog);
   store.attachmentObjects = options.attachmentObjects;
+  store.isAdmin = options.isAdmin !== false;
+  store.restrictPrivateNetwork = restrictPrivateNetwork;
   const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
-  const finance = new StockFinance(store, clients, options.stock ?? stockConnectionFromEnv());
+  const rawStock = options.stock ?? stockConnectionFromEnv();
+  const stockConfig = rawStock && options.isAdmin === false ? { ...rawStock, managedAppId: undefined } : rawStock;
+  const sharedFeishuAppId = options.sharedFeishuAppId ?? rawStock?.managedAppId ?? (process.env.NEX_CORE_STOCK_FEISHU_APP_ID?.trim() || undefined);
+  const finance = new StockFinance(store, clients, stockConfig);
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
   const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin, { userServiceSecret: options.userServiceSecret });
   const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
@@ -164,6 +176,7 @@ export async function createPersonalApp(options: AppOptions) {
   const push = options.apns ? new WorkspacePush(store, options.apns, vault, async sessionId =>
     identity ? identity.authorizeClient(sessionId) : !!clients.authenticateTokenSession(sessionId)) : undefined;
   const runtime = new TaskRuntime(store, changed);
+  runtime.allowPrivateWebFetch = allowPrivateWebFetch;
   if (push) runtime.onApproval = callId => push.approval(callId);
   runtime.vault = vault;
   runtime.piExtensionPaths = options.piExtensions;
@@ -187,7 +200,7 @@ export async function createPersonalApp(options: AppOptions) {
     }
   };
   runtime.memory.retrieval.config.defaults = options.retrieval ?? {};
-  const connectors = new ConnectorModule(store, changed, options.gmail, options.github, options.publicOrigin);
+  const connectors = new ConnectorModule(store, changed, options.gmail, options.github, options.publicOrigin, restrictPrivateNetwork);
   runtime.connectorExecutor = (call, args, authorize) => finance.handles(args) ? finance.execute(call, args, authorize, runtime.isTopicTask(String(call.task_id))?.audience === "public" || wecom?.isGroupTask(String(call.task_id)) ? "public" : "private") : feishu?.handles(args) ? feishu.execute(call, args, authorize) : connectors.execute(call, args, authorize);
   runtime.connectorDirectory = (botId) => connectors.directory(botId);
   runtime.isStockAssistant = (botId) => finance.connectedAssistantId() === botId;
@@ -252,7 +265,7 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
   // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
   // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
-  const bridge = bridgeFromEnvironment();
+  const bridge = options.isAdmin === false ? undefined : bridgeFromEnvironment();
   runtime.projectMemory = async (project, query) => {
     const localProjectKey = normalizeProjectKey(project, { fromPath: true });
     if (localProjectKey) {
@@ -298,6 +311,8 @@ export async function createPersonalApp(options: AppOptions) {
   wecom = new WecomModule(store, changed, agents, runtime, files, vault, options.wecom);
   feishu = new FeishuModule(store, changed, agents, runtime, {
     ...(options.feishu ?? { registerApp: sdkRegisterApp, transport: wsTransportFactory }),
+    isAdmin: options.isAdmin,
+    sharedAppId: sharedFeishuAppId,
     otherChannelGroup: taskId => wecom.isGroupTask(taskId),
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
@@ -532,7 +547,10 @@ export async function createPersonalApp(options: AppOptions) {
   const ownedDictationProvider = options.dictationProvider === undefined ? configuredDictationProvider() : undefined;
   const dictation = new DictationStream({
     hostAllowed, originFor, session: token => ownerSocketSession(localSession(token)),
-  }, options.dictationProvider ?? ownedDictationProvider);
+  }, options.dictationProvider ?? ownedDictationProvider, {
+    maxPerWorkspace: options.accountWorkspaces ? 2 : 4,
+    globalLimit: options.dictationGlobalLimit,
+  });
   async function closeDictation() {
     dictation.close();
     await ownedDictationProvider?.close?.();
@@ -637,28 +655,49 @@ export async function createPersonalApp(options: AppOptions) {
       ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
       ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar() } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
-      dataDir: store.dir,
+      dataDir: options.isAdmin === false ? "" : store.dir,
       runtime: "Pi 1.0.4",
       address: requestOrigin,
       lanEnabled: options.host === "0.0.0.0",
     };
   }
   const loginAttempts = new Map<string, { count: number; at: number }>();
+  const pollAttempts = new Map<string, { count: number; at: number }>();
+  const RATE_LIMIT_WINDOW_MS = 60_000;
+  const RATE_LIMIT_MAX_BUCKETS = 1000;
+  function consumeRateLimit(buckets: Map<string, { count: number; at: number }>, remoteAddress: string, limit: number, message: string) {
+    const address = rateLimitIpKey(remoteAddress), at = Date.now();
+    for (const [key, attempt] of buckets) if (at - attempt.at > RATE_LIMIT_WINDOW_MS) buckets.delete(key);
+    const existing = buckets.get(address);
+    if (existing) {
+      if (existing.count >= limit) throw new IdentityError(429, message);
+      existing.count++;
+      buckets.delete(address);
+      buckets.set(address, existing);
+      return;
+    }
+    while (buckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+      const oldest = buckets.keys().next().value;
+      if (oldest === undefined) break;
+      buckets.delete(oldest);
+    }
+    buckets.set(address, { count: 1, at });
+  }
   /** One budget for every credential exchange: password login and session
    * refresh both spend from it, because both are attempts to turn a secret on
    * the wire into a session. */
   function throttleLogin(remoteAddress: string) {
-    const address = remoteAddress || "unknown", at = Date.now();
-    for (const [key, attempt] of loginAttempts) if (at - attempt.at > 60_000) loginAttempts.delete(key);
-    const attempt = loginAttempts.get(address) ?? { count: 0, at };
-    if (attempt.count >= 20 || (!loginAttempts.has(address) && loginAttempts.size >= 1000)) throw new IdentityError(429, "登录尝试过多，请稍后重试");
-    attempt.count++; loginAttempts.set(address, attempt);
+    consumeRateLimit(loginAttempts, remoteAddress, 20, "登录尝试过多，请稍后重试");
+  }
+  function throttlePoll(remoteAddress: string) {
+    consumeRateLimit(pollAttempts, remoteAddress, 120, "轮询请求过多，请稍后重试");
   }
   let checkingSessions = false;
   let heartbeatJob: Promise<void> | undefined;
   void lifecycle.sweep();
   const heartbeat = setInterval(() => {
     void lifecycle.sweep();
+    if (!closing) identity?.prune();
     broadcast(); if (!identity || checkingSessions || closing) return;
     checkingSessions = true;
     heartbeatJob = (async () => {
@@ -814,6 +853,7 @@ export async function createPersonalApp(options: AppOptions) {
     // A NexAgent page preview: the capability token in the path is the only credential (files.ts).
     if (isReadMethod && url.pathname.startsWith(SITE_PREFIX)) { sendFileBytes(await cliRoutes.files.serveSite(url.pathname)); return; }
     if (url.pathname === "/api/finance/exchange" && request.method === "POST") {
+      if (options.isAdmin === false) throw new IdentityError(403, "仅主工作区可以交换金融会话");
       if (request.headers.origin || request.headers["sec-fetch-site"]) throw new IdentityError(403, "金融会话交换仅供服务端使用");
       const exchange = await finance.exchange(request.headers.authorization, await body(request), () => agents.finance().botId);
       changed(); json(response, 200, exchange); return;
@@ -846,13 +886,37 @@ export async function createPersonalApp(options: AppOptions) {
     }
     if (url.pathname.startsWith("/api/connectors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
     if (url.pathname.startsWith("/api/connector-monitors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
-    const socketAddress = (request.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+    const socketAddress = canonicalIp(request.socket.remoteAddress ?? "") ?? "";
     // Behind a local reverse proxy every socket is loopback. Only when the operator declares that proxy trusted
-    // do we read the last X-Forwarded-For hop it appended; otherwise the header is attacker-controlled.
-    const forwarded = options.trustProxy && ["127.0.0.1", "::1"].includes(socketAddress) ? String(request.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim().replace(/^::ffff:/, "") : undefined;
+    // do we read the configured proxy header, X-Real-IP, or the last valid X-Forwarded-For hop; otherwise proxy headers
+    // are attacker-controlled. Any proxied request is never treated as local loopback or granted private-LAN HTTPS exemption.
+    const fromTrustedProxy = options.trustProxy === true && (socketAddress === "127.0.0.1" || socketAddress === "::1");
+    const configuredProxyHeader = process.env.NEX_CORE_TRUST_PROXY_HEADER?.trim().toLowerCase() || "";
+    const headerString = (name: string) => {
+      if (!name) return "";
+      const raw = request.headers[name];
+      return Array.isArray(raw) ? raw.join(",") : typeof raw === "string" ? raw : "";
+    };
+    const configuredRaw = fromTrustedProxy ? headerString(configuredProxyHeader) : "";
+    const realIpRaw = fromTrustedProxy ? headerString("x-real-ip") : "";
+    const xffRaw = fromTrustedProxy ? headerString("x-forwarded-for") : "";
+    const hasProxyHeaders = fromTrustedProxy && Boolean(configuredRaw.trim() || realIpRaw.trim() || xffRaw.trim());
+    const lastCanonicalFromList = (raw: string) => {
+      const parts = raw.split(",");
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const ip = canonicalIp(parts[i] ?? "");
+        if (ip) return ip;
+      }
+      return undefined;
+    };
+    const forwarded = fromTrustedProxy
+      ? (configuredProxyHeader ? canonicalIp(configuredRaw) ?? lastCanonicalFromList(configuredRaw) : undefined)
+        ?? canonicalIp(realIpRaw)
+        ?? lastCanonicalFromList(xffRaw)
+      : undefined;
     const remoteAddress = forwarded || socketAddress;
-    const loopback = ["127.0.0.1", "::1"].includes(remoteAddress);
-    const privateRemote = loopback || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(remoteAddress);
+    const loopback = !hasProxyHeaders && (socketAddress === "127.0.0.1" || socketAddress === "::1");
+    const privateRemote = !hasProxyHeaders && (loopback || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(socketAddress));
     const bootstrap = loopback ? clients.authenticate(cookieValue("nex-bootstrap")) : undefined;
     if (url.pathname.startsWith("/api/auth/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid login request" }); return; }
     // The OSS mirror, when configured, replaces GitHub links: installers download reliably in China.
@@ -899,13 +963,13 @@ export async function createPersonalApp(options: AppOptions) {
       setCookie(response, login.token, requestOrigin, login.expiresAt); changed(); json(response, 200, login); return;
     }
     if (identity && ["/api/auth/start", "/api/auth/respond"].includes(url.pathname) && request.method === "POST") {
-      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
       throttleLogin(remoteAddress);
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
       const data = await body(request);
       // The user center rate-limits logins per client; Core signs the address it saw.
       if (url.pathname.endsWith("/start")) {
         const client = { ip: remoteAddress };
-        json(response, 200, data.method === "sms" ? await identity.startSms(data, client) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin) : data.method === "apple" ? await identity.startApple(data) : identity.start(data, bootstrap));
+        json(response, 200, data.method === "sms" ? await identity.startSms(data, client) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin, client) : data.method === "apple" ? await identity.startApple(data, client) : identity.start(data, bootstrap, client));
         return;
       }
       const login = await identity.respondLogin(data, bootstrap, { ip: remoteAddress });
@@ -913,9 +977,10 @@ export async function createPersonalApp(options: AppOptions) {
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
     }
     if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
-      // Polling only reads a transaction this client holds the binding token for; it does not spend the login budget.
+      // Polling only reads a transaction this client holds the binding token for; it uses its own lighter budget.
+      throttlePoll(remoteAddress);
       if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
-      const result = await identity.pollBrowser(await body(request));
+      const result = await identity.pollBrowser(await body(request), { ip: remoteAddress });
       if ("pending" in result) { json(response, 202, { status: "pending" }); return; }
       if ("status" in result.login) { json(response, 200, result.login); return; }
       setCookie(response, result.login.token, requestOrigin, result.login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, result.login); return;
@@ -942,17 +1007,15 @@ export async function createPersonalApp(options: AppOptions) {
     }
     if (identity && url.pathname === "/api/account/delete" && request.method === "POST") {
       if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
+      throttleLogin(remoteAddress);
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号注销须使用 HTTPS Core 地址");
       if ((await body(request)).confirm !== "DELETE") { json(response, 400, { error: "请确认注销" }); return; }
       await identity.deleteAccount(token, { ip: remoteAddress });
       response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 202, { status: "deleting" }); return;
     }
     if (url.pathname === "/api/client/login" && request.method === "POST") {
       if (identity) throw new IdentityError(410, "请使用 NexorAI 账号登录");
-      const address = remoteAddress || "unknown", at = Date.now();
-      for (const [key, attempt] of loginAttempts) if (at - attempt.at > 60_000) loginAttempts.delete(key);
-      const attempt = loginAttempts.get(address) ?? { count: 0, at };
-      if (attempt.count >= 10 || (!loginAttempts.has(address) && loginAttempts.size >= 1000)) { json(response, 429, { error: "连接尝试过多，请稍后重试" }); return; }
-      attempt.count++; loginAttempts.set(address, attempt);
+      consumeRateLimit(loginAttempts, remoteAddress, 10, "连接尝试过多，请稍后重试");
       const data = await body(request), session = clients.login(data.code, data.name);
       setCookie(response, session.token, requestOrigin, session.expiresAt); changed(); json(response, 200, session); return;
     }
@@ -1018,6 +1081,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, {botId, version: profile?.version, selection: store.botModelSelection(botId), connections: store.connections()}); return;
       }
       if (url.pathname === "/api/finance/channel") {
+        if (options.isAdmin === false) throw new IdentityError(403, "仅主工作区可以管理受管飞书通道");
         const appId = finance.config?.managedAppId;
         if (!appId || !store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", appId) || session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "仅受管飞书应用的工作区主人可以移交通道");
         if (request.method === "GET") {
@@ -1581,7 +1645,13 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;
       }
       if (url.pathname === "/api/connectors/oauth/cancel") { json(response, 200, connectors.oauth.cancel(text(data.id, 100), String(session.id))); return; }
-      if (url.pathname === "/api/connectors/save") { json(response, 200, connectors.save(data)); return; }
+      if (url.pathname === "/api/connectors/save") {
+        if (restrictPrivateNetwork) {
+          await connectors.verifySaveUrl(data);
+          if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
+        }
+        json(response, 200, connectors.save(data)); return;
+      }
       if (url.pathname === "/api/connectors/test") {
         const authorize = async () => { if (!await authenticate(token)) throw new IdentityError(401, "登录已失效"); };
         const result = finance.handles({connectorId: data.id})
@@ -1759,7 +1829,15 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有修改模型配置的权限" }); return; }
         // Changing a provider under a running model request would mix keys or endpoints within one task.
         if (url.pathname !== "/api/connections/model" && runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
-        if (url.pathname === "/api/connections/save") { const connectionId = store.saveConnection(data); cliHub.summaryConnectionChanged(connectionId); changed(); json(response, 200, { id: connectionId }); return; }
+        if (url.pathname === "/api/connections/save") {
+          if (restrictPrivateNetwork) {
+            const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
+            await assertPublicUrl(ep, { allowHttp: false });
+            if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
+            if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
+          }
+          const connectionId = store.saveConnection(data); cliHub.summaryConnectionChanged(connectionId); changed(); json(response, 200, { id: connectionId }); return;
+        }
         if (url.pathname === "/api/connections/default") { store.setDefaultConnection(data); changed(); json(response, 200, { ok: true }); return; }
         if (url.pathname === "/api/connections/remove") { store.removeConnection(data); cliHub.summaryConnectionChanged(data.id); changed(); json(response, 200, { ok: true }); return; }
         if (url.pathname === "/api/connections/model") { const options = store.saveModelOptions(data); changed(); json(response, 200, options); return; }
@@ -1770,13 +1848,23 @@ export async function createPersonalApp(options: AppOptions) {
         const saved = data.connectionId === undefined ? (store.config()?.configured ? store.modelConfig() : undefined) : store.connectionSecret(text(data.connectionId, 100));
         if (data.connectionId !== undefined && !saved && !(typeof data.apiKey === "string" && data.apiKey.trim())) throw new Error("请先填写这个供应商的 API Key");
         const connection = data.connectionId === undefined ? undefined : store.connection(text(data.connectionId, 100));
-        const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved);
-        const result = await fetchModelCatalog(settings);
+        const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved, { allowPrivate: !restrictPrivateNetwork });
+        if (restrictPrivateNetwork) await assertPublicUrl(settings.endpoint, { allowHttp: false });
+        const result = await fetchModelCatalog(settings, fetch, { allowPrivate: !restrictPrivateNetwork });
         store.saveModelNames(settings.provider, settings.endpoint, result.models, result.names ?? {}, !result.hasMore);
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
         json(response, 200, result); return;
       }
-      if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/config") {
+        if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型");
+        if (restrictPrivateNetwork) {
+          const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
+          await assertPublicUrl(ep, { allowHttp: false });
+          if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
+          if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型");
+        }
+        store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return;
+      }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
       if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {

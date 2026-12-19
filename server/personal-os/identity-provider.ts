@@ -1,7 +1,7 @@
 // A first-party bridge for the existing nex_user service. It is deliberately
 // separate from Core's identity mapping and from the future native-v1 adapter.
 import { createHmac } from "node:crypto";
-import { isIP } from "node:net";
+import { canonicalIp } from "./net-guard.ts";
 
 export const NEX_USER_ORIGIN = "https://user.nexorai.com.cn";
 const NEXBOT_COOKIE_NAME = "nexbot_session";
@@ -36,12 +36,7 @@ export function identityBase(value: unknown, allowFixtureHttp = false) {
 }
 /** The canonical text form nex_user expects (Go netip), or undefined when the address is unusable. */
 export function clientAddress(value: string | undefined) {
-  let ip = value?.trim() ?? "";
-  if (/^::ffff:\d{1,3}(?:\.\d{1,3}){3}$/i.test(ip)) ip = ip.slice(7);
-  const family = isIP(ip);
-  if (family === 4) return ip;
-  if (family !== 6 || ip.includes("%")) return undefined;
-  try { return new URL(`http://[${ip}]/`).hostname.slice(1, -1); } catch { return undefined; }
+  return canonicalIp(value);
 }
 /**
  * nex_user sees every NexBot login arrive from this Core. Core vouches for the
@@ -97,8 +92,17 @@ function failure(route: string, status: number, code: string) {
     if (status === 410 || code === "invalid_grant") return new IdentityError(410, code === "authorization_cancelled" ? "已取消授权" : "验证已过期，请重试");
     if (status === 409) return new IdentityError(409, code === "email_in_use" ? "该邮箱已关联其他账号" : "该登录方式已绑定，不能重复绑定或合并账号");
     if (status === 401 && route === CHOICE_ROUTE) return new IdentityError(400, "原邮箱或密码不正确");
+    if (status === 401 && route.startsWith(ACCOUNT_PREFIX)) {
+      if (code === "wrong_password") return new IdentityError(400, "当前账号密码不正确");
+      if (code === "wrong_code") return new IdentityError(400, "验证码错误或已过期");
+      return new IdentityError(401, "登录已失效，请重新登录");
+    }
     if (status === 400) return new IdentityError(400, code === "wrong_password" ? "当前账号密码不正确" : code === "wrong_code" ? "验证码错误或已过期" : code === "unsupported_phone_region" ? "目前仅支持中国大陆手机号" : "请检查填写的信息");
-    if (status === 403 || status === 404) return new IdentityError(503, "账号绑定暂未开放");
+    if (status === 403 || status === 404) {
+      if (route === CHOICE_ROUTE) return new IdentityError(503, "当前暂不支持完成账号注册或绑定，请稍后重试");
+      if (status === 403 && code === "client_attestation_required") return new IdentityError(503, "服务认证配置异常，请稍后重试");
+      return new IdentityError(503, "账号绑定暂未开放");
+    }
   }
   if (route === DELETE_ROUTE) {
     if (status === 403 && code === "admin_cannot_delete") return new IdentityError(403, "管理员账号不能注销");
@@ -201,8 +205,12 @@ export class NexUserProvider implements IdentityProvider {
     if (action === "link/start") {
       const ticket = bounded(data.ticket), expiresAt = Number(data.expiresAt);
       if (!/^[\w-]{43}$/.test(ticket) || !Number.isSafeInteger(expiresAt)) throw new IdentityError(502, "无效的绑定事务");
-      if (!data.authorizeUrl) return { ticket, expiresAt, resendAfterSeconds: 60 };
-      const url = new URL(bounded(data.authorizeUrl, 4096));
+      if (!data.authorizeUrl) {
+        const resend = Number(data.resendAfterSeconds);
+        return { ticket, expiresAt, resendAfterSeconds: Number.isSafeInteger(resend) && resend > 0 && resend <= 600 ? resend : 60 };
+      }
+      let url: URL;
+      try { url = new URL(bounded(data.authorizeUrl, 4096)); } catch { throw new IdentityError(502, "无效的授权地址"); }
       if (url.origin !== this.base || url.pathname !== "/nexbot/authorize" || url.username || url.password || url.searchParams.get("intent") !== "bind") throw new IdentityError(502, "无效的授权地址");
       return { ticket, expiresAt, authorizeUrl: url.href };
     }
@@ -217,7 +225,10 @@ export class NexUserProvider implements IdentityProvider {
     try {
       const { data } = await this.request(PROVIDERS_ROUTE);
       return { phone: data.phone === true, google: data.google === true, apple: data.apple === true, appleNative: data.appleNative === true };
-    } catch (error) { if (error instanceof IdentityError && error.status === 503) throw error; return none; }
+    } catch (error) {
+      if (error instanceof IdentityError && error.status === 404) return none;
+      throw error;
+    }
   }
   /** The user-center page a browser opens; it returns to redirectUri with a one-time code bound to the PKCE challenge. */
   authorizeUrl(provider: BrowserProvider, state: string, codeChallenge: string, redirectUri: string) {

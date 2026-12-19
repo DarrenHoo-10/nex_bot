@@ -18,8 +18,14 @@ function account(store: CoreStore, scene: PersonalDecisionScene) {
   const translationProxy = process.env.NEX_TRANSLATION_JEV_PROXY?.trim();
   if (scene === "agentTranslation") {
     const allowed = process.env.NEX_TRANSLATION_JEV_CORE_ID?.trim();
-    if (!primary || !allowed || allowed !== store.get("SELECT core_id FROM workspaces WHERE id=?", store.workspace)?.core_id) return;
+    const coreId = typeof store.get === "function" ? store.get("SELECT core_id FROM workspaces WHERE id=?", store.workspace)?.core_id : undefined;
+    if (!primary || !allowed || allowed !== coreId) return;
     return { key: primary, proxy: translationProxy };
+  }
+  if (store.isAdmin === false) {
+    const allowlist = process.env.NEX_JEV_ALLOWED_CORE_IDS?.split(",").map((entry) => entry.trim()).filter(Boolean) ?? [];
+    const coreId = typeof store.get === "function" ? String(store.get("SELECT core_id FROM workspaces WHERE id=?", store.workspace)?.core_id ?? "") : "";
+    if (!allowlist.length || !coreId || !allowlist.includes(coreId)) return;
   }
   const key = primary || process.env.OMB_JEV_API_KEY?.trim();
   if (key) return { key, proxy: process.env.TYPESAFE_JEV_PROXY?.trim() || translationProxy };

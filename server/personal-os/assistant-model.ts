@@ -4,6 +4,7 @@ import { toAnthropic, fromAnthropic } from './anthropic-messages.ts';
 import { dayStart, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { tokens } from './token-estimate.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
+import { assertPublicUrl } from './net-guard.ts';
 export { tokens } from './token-estimate.ts';
 export function jsonObject(value: string): Record<string, unknown> {
   const result = JSON.parse(value.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
@@ -78,6 +79,9 @@ function sameModel(store: CoreStore, botId: string, a: { connectionId?: string; 
 async function completeWith(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }, use: { connectionId?: string; model?: string }): Promise<string | { text: string; truncated: boolean }> {
   // Memory and tidy-up name their provider and model; without them the assistant's chat model is used.
   const model = store.modelConfig(args.botId, use);
+  if (store.restrictPrivateNetwork) {
+    await assertPublicUrl(model.endpoint, { allowHttp: false });
+  }
   const limits = store.modelLimitSettings(model);
   const maximum = Math.min(args.maxOutput ?? 4096, limits.maxOutputTokens, Math.floor(limits.contextWindow / 4));
   const reserved = tokens(args.instruction + args.content) + 128 + maximum;

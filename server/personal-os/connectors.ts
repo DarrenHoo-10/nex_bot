@@ -2,6 +2,7 @@ import { publicFailureText } from "../../shared/public-errors.ts";
 import { githubMonitorCapability } from "./github-monitor-capability.ts";
 import type { GithubMonitorModule } from "./github-monitor.ts";
 import { isIP } from "node:net";
+import { assertPublicUrl, isPrivateHostname } from "./net-guard.ts";
 import { RemoteMcpClient, McpHttpError } from "../mcp-http.ts";
 import { id, now, text, type CoreStore, type Row } from "./store.ts";
 import { ConnectorOAuth } from "./connector-oauth.ts";
@@ -17,9 +18,15 @@ function redactValue(value: unknown, redact: (text: string) => string): unknown 
   if (object(value)) return Object.fromEntries(Object.entries(value).map(([key, entry]) => [redact(key), redactValue(entry, redact)]));
   return value;
 }
-export function connectorUrl(value: unknown): string {
+export function connectorUrl(value: unknown, options?: { allowPrivate?: boolean }): string {
+  const allowPrivate = options?.allowPrivate !== false;
   const url = new URL(text(value, 2048));
   const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!allowPrivate) {
+    if (url.username || url.password || url.hash || url.search || url.protocol !== "https:") throw new Error("请使用公网 HTTPS 地址；令牌请填写在独立字段。");
+    if (isPrivateHostname(host)) throw new Error("不允许连接本机或私有网络地址");
+    return url.href;
+  }
   const privateHost = host === "localhost" || host === "::1" || (isIP(host) === 4 && /^127\.|^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(host));
   if (url.username || url.password || url.hash || url.search || !["http:", "https:"].includes(url.protocol) || (url.protocol === "http:" && !privateHost)) throw new Error("请使用 HTTPS 地址；本机或私有网络可使用 HTTP。令牌请填写在独立字段。");
   if (host === "0.0.0.0" || host === "::" || host.startsWith("169.254.") || (isIP(host) === 6 && /^fe[89ab]/i.test(host))) throw new Error("不能连接未指定地址或链路本地地址");
@@ -51,7 +58,7 @@ export class ConnectorModule {
   private closed = false;
   readonly oauth: ConnectorOAuth;
   monitors?: GithubMonitorModule;
-  constructor(readonly store: CoreStore, readonly changed: () => void, gmail?: GmailConfiguration, github?: GithubConfiguration, private readonly publicOrigin?: string) {
+  constructor(readonly store: CoreStore, readonly changed: () => void, gmail?: GmailConfiguration, github?: GithubConfiguration, private readonly publicOrigin?: string, private readonly restrictPrivateNetwork = false) {
     this.oauth = new ConnectorOAuth(store, changed, gmail ? new GmailProvider(gmail) : undefined, new GithubProvider(github ?? {}));
     const catalog = JSON.stringify(this.oauth.github!.tools);
     store.run("UPDATE personal_connectors SET tools_json=?,version=version+1 WHERE provider='github' AND tools_json!='[]' AND tools_json!=?", catalog, catalog);
@@ -78,6 +85,16 @@ export class ConnectorModule {
       grants: [],
     }));
   }
+  async verifySaveUrl(data: Record<string, unknown>) {
+    if (!this.restrictPrivateNetwork) return;
+    const previous = data.id ? this.row(text(data.id, 100)) : undefined;
+    if (previous?.kind === "stock-finance" || previous?.provider === "gmail") return;
+    const requested = data.provider === "github" ? "github" : data.provider === "mcp" ? "mcp" : undefined;
+    const github = requested ? requested === "github" : previous?.provider === "github";
+    if (github) return;
+    const url = connectorUrl(data.url, { allowPrivate: false });
+    await assertPublicUrl(url, { allowHttp: false });
+  }
   save(data: Record<string, unknown>) {
     const previous = data.id ? this.row(text(data.id, 100)) : undefined;
     if (previous?.kind === "stock-finance") throw new Error("金融服务地址和凭据由已绑定的 Stock 实例管理");
@@ -87,7 +104,7 @@ export class ConnectorModule {
     if (previous && github !== (previous.provider === "github")) throw new Error(github ? "MCP 连接器不支持改为 GitHub，请移除后重新添加" : "GitHub 连接不支持改为自定义 MCP 服务");
     if (previous && previous.version !== data.version) throw new Error("连接器已被修改，请刷新后重试");
     const name = github && data.name === undefined ? "GitHub" : text(data.name, 80);
-    const url = github ? GITHUB_API : connectorUrl(data.url);
+    const url = github ? GITHUB_API : connectorUrl(data.url, { allowPrivate: !this.restrictPrivateNetwork });
     const transport = github ? "http" as const : data.transport === "sse" ? "sse" as const : "http" as const;
     if (data.token !== undefined && (typeof data.token !== "string" || data.token.length > 4096 || /[\r\n\0]/.test(data.token))) throw new Error("令牌格式无效");
     const token = typeof data.token === "string" ? data.token.trim() : "";
@@ -118,6 +135,9 @@ export class ConnectorModule {
   }
   private async session<T>(row: Row, taskId: string | undefined, operation: (client: RemoteMcpClient, signal: AbortSignal, redact: (value: string) => string) => Promise<T>): Promise<T> {
     if (this.closed) throw new Error("连接器正在关闭");
+    if (this.restrictPrivateNetwork && row.provider === "mcp") {
+      await assertPublicUrl(String(row.url), { allowHttp: false });
+    }
     const controller = new AbortController(); this.active.set(controller, { connectorId: String(row.id), taskId });
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(taskId ? 60_000 : 15_000)]);
     const token = row.credential ? this.store.decrypt(String(row.credential)) : "";
@@ -126,6 +146,9 @@ export class ConnectorModule {
       fetch: async (input, init) => {
         const destination = new URL(input instanceof Request ? input.url : String(input));
         if (destination.origin !== new URL(String(row.url)).origin) throw new Error("连接器不能转发凭据到其他站点");
+        if (this.restrictPrivateNetwork && row.provider === "mcp") {
+          await assertPublicUrl(destination.href, { allowHttp: false });
+        }
         return fetch(input, { ...init, redirect: "error" });
       },
     });

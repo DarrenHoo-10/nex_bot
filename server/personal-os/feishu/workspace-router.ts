@@ -78,7 +78,8 @@ export class FeishuWorkspaceRouter {
   async startBinding(target:Target,data:Record<string,unknown>) {
     const identity=this.identity(target),appId=text(data.appId,100);
     if(appId!==this.sharedAppId)throw new Error("application_not_shared");
-    if(!await target.feishu.channelAvailable(appId,"bind"))throw new Error("channel_not_transferred");
+    const source=this.source(appId);
+    if(!source||!await source.feishu.channelAvailable(appId,"bind"))throw new Error("channel_not_transferred");
     if(!identity||!this.app(appId))throw new Error('application_or_identity_unavailable');
     const code='NEX-'+randomBytes(18).toString('base64url'),expiresAt=now()+10*60_000;
     this.central.insert('feishu_account_codes',{code_hash:hash(code),app_id:appId,issuer:identity.issuer,subject:identity.subject,expires_at:expiresAt,consumed_at:null});
@@ -92,8 +93,9 @@ export class FeishuWorkspaceRouter {
     return {ok:true};
   }
   async claim(target:Target,data:Record<string,unknown>) {
-    if(!await target.feishu.channelAvailable(text(data.appId,100),"bind"))throw new Error("channel_not_transferred");
-    const binding=this.binding(target,text(data.appId,100)),chatId=text(data.chatId,200);
+    const appId=text(data.appId,100),source=this.source(appId);
+    if(!source||!await source.feishu.channelAvailable(appId,"bind"))throw new Error("channel_not_transferred");
+    const binding=this.binding(target,appId),chatId=text(data.chatId,200);
     if(!binding)throw new Error('binding_required');
     // Only a verified inbound event is sufficient membership evidence; arbitrary chat ids cannot claim a group.
     if(!this.central.get("SELECT message_id FROM feishu_router_inbox WHERE app_id=? AND tenant_key=? AND chat_id=? AND json_extract(payload,'$.sender.sender_id.open_id')=? AND json_extract(payload,'$.message.chat_type')='group'",binding.app_id,binding.tenant_key,chatId,binding.open_id))throw new Error('verified_group_membership_required');
@@ -128,8 +130,8 @@ export class FeishuWorkspaceRouter {
         const target=this.target(code);if(!target||!await this.authorized(target))throw new Error('account_session_required');
         if(binding&&(binding.issuer!==code.issuer||binding.subject!==code.subject))throw new Error('actor_already_bound');
         this.central.transaction(()=>{
-          this.central.run('DELETE FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND issuer=? AND subject=? AND enabled=0',appId,tenant,code.issuer,code.subject);
-          this.central.run('INSERT INTO feishu_account_bindings(app_id,tenant_key,open_id,issuer,subject) VALUES(?,?,?,?,?) ON CONFLICT(app_id,tenant_key,open_id) DO UPDATE SET enabled=1,version=version+1',appId,tenant,actor,code.issuer,code.subject);
+          this.central.run('DELETE FROM feishu_account_bindings WHERE app_id=? AND tenant_key=? AND issuer=? AND subject=? AND enabled=0 AND open_id<>?',appId,tenant,code.issuer,code.subject,actor);
+          this.central.run('INSERT INTO feishu_account_bindings(app_id,tenant_key,open_id,issuer,subject) VALUES(?,?,?,?,?) ON CONFLICT(app_id,tenant_key,open_id) DO UPDATE SET issuer=excluded.issuer,subject=excluded.subject,enabled=1,version=version+1',appId,tenant,actor,code.issuer,code.subject);
           this.central.run('UPDATE feishu_account_codes SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL',now(),code.code_hash);
         });
         target.changed();
