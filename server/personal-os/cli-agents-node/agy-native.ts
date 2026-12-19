@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { CLI_LIMITS, MAX_SESSIONS, isCliModel, type CliItem } from "../../../shared/cli-agents.ts";
 import { buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, type LocalSession } from "./items.ts";
+import { getEnvVar } from "./account-env.ts";
 import { defaultRunner, type CommandRunner } from "./liveness.ts";
 import { systemProxyEnvironment } from "./system-proxy.ts";
 
@@ -24,9 +25,14 @@ export const agyString = (value: unknown): string => typeof value === "string" ?
 export const agyArray = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 export const isAgyId = (value: unknown): value is string => typeof value === "string" && SAFE_NATIVE_ID.test(value);
 
-export function agyConfigDir(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string {
-  const configured = env.ANTIGRAVITY_CLI_CONFIG_DIR;
-  return configured && path.isAbsolute(configured) ? configured : path.join(home, ".gemini", "antigravity-cli");
+export function agyConfigDir(
+  env: NodeJS.ProcessEnv = process.env,
+  home = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const api = platform === "win32" ? path.win32 : path.posix;
+  const configured = getEnvVar(env, "ANTIGRAVITY_CLI_CONFIG_DIR", platform)?.trim();
+  return configured && api.isAbsolute(configured) ? api.resolve(configured) : api.join(home, ".gemini", "antigravity-cli");
 }
 
 export function supportsAgyAcp(version: string | null): boolean {

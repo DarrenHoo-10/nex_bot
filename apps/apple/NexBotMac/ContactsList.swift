@@ -62,6 +62,7 @@ struct ContactsList: View {
                             ui.page = .library
                         }
                     }
+                    .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
                     .disabled(workspace.state == nil)
                 } else {
                     macBotToolbar
@@ -95,6 +96,7 @@ struct ContactsList: View {
                                 .frame(maxWidth: .infinity).padding(.top, 28)
                             }
                         }
+                        .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: collapsed ? ToneRadius.lg : ToneRadius.md, border: Theme.hoverLensEdge)
                     }
                     .scrollIndicators(.never)
                     .padding(.horizontal, collapsed ? -8 : 0)
@@ -575,14 +577,13 @@ private struct WorkspaceRailButton: View {
             .background {
                 if active {
                     shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
-                } else if hovering {
-                    shape.fill(Theme.hoverLens)
                 }
             }
             .contentShape(shape)
         }
         .buttonStyle(TonePressStyle(.row))
         .onHover { hovering = $0 }
+        .toneGlideItem(id: title, suppressed: active)
         .help(collapsed ? title : "")
         .accessibilityLabel(count > 0 ? "\(title)，\(count) 项需要处理" : title)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -652,11 +653,13 @@ struct ContactRow: View {
                                 .foregroundStyle(Theme.muted)
                                 .fixedSize()
                                 .opacity(hovering && hasLifecycleMenu ? 0 : 1)
+                                .animation(.easeOut(duration: 0.14), value: hovering)
                         }
                         if hasLifecycleMenu {
                             AssistantActionsMenu(workspace: workspace, bot: bot)
                                 .frame(height: 18)
                                 .opacity(hovering ? 1 : 0)
+                                .animation(.easeOut(duration: 0.14), value: hovering)
                                 .allowsHitTesting(hovering)
                         }
                     }
@@ -683,13 +686,12 @@ struct ContactRow: View {
         .background {
             if selected {
                 shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
-            } else if hovering {
-                shape.fill(Theme.hoverLens)
             }
         }
-        .padding(.vertical, 1)
         .contentShape(shape)
+        .toneGlideItem(id: "bot:\(bot.id)", suppressed: selected)
         .onHover { hovering = $0 }
+        .padding(.vertical, 1)
     }
 
     /// Port of the web contact preview: last message, else the instructions, else 开始一段对话.
@@ -710,7 +712,6 @@ struct DockRow: View {
     let state: CompanionState
     let selected: Bool
     @Environment(ContactPreferences.self) private var preferences
-    @State private var hovering = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous)
@@ -719,8 +720,6 @@ struct DockRow: View {
             .background {
                 if selected {
                     shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
-                } else if hovering {
-                    shape.fill(Theme.hoverLens)
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -731,10 +730,10 @@ struct DockRow: View {
                         .accessibilityLabel("\(bot.unreadCount) 条未读")
                 }
             }
+            .contentShape(shape)
+            .toneGlideItem(id: "bot:\(bot.id)", suppressed: selected)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
-            .contentShape(shape)
-            .onHover { hovering = $0 }
     }
 }
 

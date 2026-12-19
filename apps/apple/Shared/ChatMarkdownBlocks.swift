@@ -8,6 +8,147 @@ import AppKit
 import UIKit
 #endif
 
+/// Byte-exact `String` key and comparator so canonically equivalent UTF-8 strings
+/// (e.g. precomposed `é` vs `e` + U+0301) never collide in caches, memos, or task IDs.
+struct UTF8StringKey: Hashable, Sendable {
+    let raw: String
+
+    init(_ raw: String) {
+        self.raw = raw
+    }
+
+    static func equals(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.count == rhs.utf8.count && lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    static func equals(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): true
+        case (let a?, let b?): equals(a, b)
+        default: false
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        equals(lhs.raw, rhs.raw)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(raw.utf8.count)
+        let hashed = raw.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+            return true
+        }
+        if hashed == nil {
+            Array(raw.utf8).withUnsafeBytes { hasher.combine(bytes: $0) }
+        }
+    }
+}
+
+private enum ChatUTF8 {
+    static func inlinesEqual(_ lhs: [ChatInline], _ rhs: [ChatInline]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) {
+            switch (a, b) {
+            case (.text(let x), .text(let y)), (.code(let x), .code(let y)):
+                if !UTF8StringKey.equals(x, y) { return false }
+            case (.emphasis(let x), .emphasis(let y)),
+                 (.strong(let x), .strong(let y)),
+                 (.strikethrough(let x), .strikethrough(let y)):
+                if !inlinesEqual(x, y) { return false }
+            case (.link(let d1, let c1), .link(let d2, let c2)):
+                if !UTF8StringKey.equals(d1, d2) || !inlinesEqual(c1, c2) { return false }
+            case (.image(let s1, let a1), .image(let s2, let a2)):
+                if !UTF8StringKey.equals(s1, s2) || !UTF8StringKey.equals(a1, a2) { return false }
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    static func blocksEqual(_ lhs: ChatBlock, _ rhs: ChatBlock) -> Bool {
+        switch (lhs, rhs) {
+        case (.paragraph(let a), .paragraph(let b)):
+            return inlinesEqual(a, b)
+        case (.heading(let l1, let a), .heading(let l2, let b)):
+            return l1 == l2 && inlinesEqual(a, b)
+        case (.code(let l1, let t1), .code(let l2, let t2)):
+            return UTF8StringKey.equals(l1, l2) && UTF8StringKey.equals(t1, t2)
+        case (.quote(let a), .quote(let b)):
+            return a.count == b.count && zip(a, b).allSatisfy { blocksEqual($0, $1) }
+        case (.list(let s1, let i1), .list(let s2, let i2)):
+            return s1 == s2 && i1.count == i2.count && zip(i1, i2).allSatisfy { x, y in
+                x.checked == y.checked && x.blocks.count == y.blocks.count && zip(x.blocks, y.blocks).allSatisfy { blocksEqual($0, $1) }
+            }
+        case (.table(let t1), .table(let t2)):
+            guard t1.rows.count == t2.rows.count, t1.header.count == t2.header.count,
+                  t1.alignments == t2.alignments else { return false }
+            for index in t1.rows.indices.reversed() {
+                let a = t1.rows[index], b = t2.rows[index]
+                guard a.count == b.count, zip(a, b).allSatisfy({ inlinesEqual($0, $1) }) else { return false }
+            }
+            return zip(t1.header, t2.header).allSatisfy { inlinesEqual($0, $1) }
+        case (.rule, .rule):
+            return true
+        case (.literal(let a), .literal(let b)):
+            return UTF8StringKey.equals(a, b)
+        default:
+            return false
+        }
+    }
+}
+
+/// Main-actor bounded LRU cache for derived view values (attributed lines, patches, table metrics).
+@MainActor final class BoundedValueCache<Key: Hashable, Value> {
+    private struct Entry {
+        let value: Value
+        let cost: Int
+        var tick: UInt64
+    }
+
+    private let countLimit: Int
+    private let maxEntryCost: Int
+    private let maxTotalCost: Int
+    private var entries: [Key: Entry] = [:]
+    private var clock: UInt64 = 0
+    private var totalCost = 0
+
+    init(countLimit: Int, maxEntryCost: Int, maxTotalCost: Int) {
+        self.countLimit = max(1, countLimit)
+        self.maxEntryCost = max(1, maxEntryCost)
+        self.maxTotalCost = max(1, maxTotalCost)
+    }
+
+    func get(_ key: Key) -> Value? {
+        guard let entry = entries[key] else { return nil }
+        clock &+= 1
+        entries[key]?.tick = clock
+        return entry.value
+    }
+
+    func set(_ value: Value, for key: Key, cost: Int) {
+        let clampedCost = max(1, cost)
+        guard clampedCost <= maxEntryCost else { return }
+        clock &+= 1
+        if let existing = entries[key] {
+            totalCost -= existing.cost
+        }
+        entries[key] = Entry(value: value, cost: clampedCost, tick: clock)
+        totalCost += clampedCost
+        guard entries.count > countLimit || (totalCost > maxTotalCost && entries.count > 1) else { return }
+        let targetCount = max(1, countLimit - max(1, countLimit / 4))
+        let targetCost = max(1, maxTotalCost - max(1, maxTotalCost / 4))
+        let ordered = entries.sorted { $0.value.tick < $1.value.tick }
+        for (victim, _) in ordered {
+            guard entries.count > targetCount || (totalCost > targetCost && entries.count > 1) else { break }
+            if let removed = entries.removeValue(forKey: victim) {
+                totalCost -= removed.cost
+            }
+        }
+    }
+}
+
 /// URL schemes used by native Markdown blocks for previewable file paths and inline Core attachments.
 enum ChatLinks {
     static let scheme = "nexbot-file"
@@ -122,6 +263,10 @@ struct ChatMarkdownBlocks: View {
     var listDepth: Int = 0
     var unorderedDepth: Int = 0
     var inList: Bool = false
+    #if os(macOS)
+    var blockPath: [Int] = []
+    @Environment(\.markdownBlockExpansions) private var expansions
+    #endif
 
     private var blockSpacing: CGFloat {
         inList ? max(5, fontSize * 0.42) : max(8, fontSize * 0.66)
@@ -130,6 +275,17 @@ struct ChatMarkdownBlocks: View {
     var body: some View {
         VStack(alignment: .leading, spacing: blockSpacing) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                #if os(macOS)
+                ChatMarkdownBlock(
+                    block: block,
+                    fontSize: fontSize,
+                    index: index,
+                    listDepth: listDepth,
+                    unorderedDepth: unorderedDepth,
+                    blockPath: expansions != nil ? (blockPath + [index]) : []
+                )
+                .equatable()
+                #else
                 ChatMarkdownBlock(
                     block: block,
                     fontSize: fontSize,
@@ -137,19 +293,33 @@ struct ChatMarkdownBlocks: View {
                     listDepth: listDepth,
                     unorderedDepth: unorderedDepth
                 )
+                .equatable()
+                #endif
             }
         }
     }
 }
 
-private struct ChatMarkdownBlock: View {
+private struct ChatMarkdownBlock: View, Equatable {
     let block: ChatBlock
     let fontSize: CGFloat
     let index: Int
     let listDepth: Int
     let unorderedDepth: Int
+    #if os(macOS)
+    let blockPath: [Int]
+    #endif
     @Environment(\.chatInk) private var ink
     @Environment(\.chatOnAccent) private var onAccent
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        #if os(macOS)
+        guard lhs.blockPath == rhs.blockPath else { return false }
+        #endif
+        return lhs.fontSize == rhs.fontSize && lhs.index == rhs.index
+            && lhs.listDepth == rhs.listDepth && lhs.unorderedDepth == rhs.unorderedDepth
+            && ChatUTF8.blocksEqual(lhs.block, rhs.block)
+    }
 
     @ViewBuilder var body: some View {
         switch block {
@@ -158,35 +328,60 @@ private struct ChatMarkdownBlock: View {
         case .heading(let level, let content):
             headingView(level: level, content: content)
         case .code(let language, let text):
+            #if os(macOS)
+            ChatMarkdownCodeBlock(language: language, text: text, fontSize: fontSize, blockPath: blockPath)
+                .padding(.vertical, 3)
+            #else
             ChatMarkdownCodeBlock(language: language, text: text, fontSize: fontSize)
                 .padding(.vertical, 3)
+            #endif
         case .quote(let blocks):
-            ChatMarkdownBlocks(
+            #if os(macOS)
+            let quoted = ChatMarkdownBlocks(
+                blocks: blocks,
+                fontSize: fontSize,
+                listDepth: listDepth,
+                unorderedDepth: unorderedDepth,
+                blockPath: blockPath
+            )
+            #else
+            let quoted = ChatMarkdownBlocks(
                 blocks: blocks,
                 fontSize: fontSize,
                 listDepth: listDepth,
                 unorderedDepth: unorderedDepth
             )
-            .environment(\.chatInk, onAccent ? ink.opacity(0.9) : Theme.muted)
-            .padding(.leading, 13)
-            .padding(.trailing, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: onAccent ? nil : .infinity, alignment: .leading)
-            .background(
-                onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.wash,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(onAccent ? ink.opacity(0.55) : Theme.borderStrong)
-                    .frame(width: 3)
-            }
-            .padding(.vertical, 2)
+            #endif
+            quoted
+                .environment(\.chatInk, onAccent ? ink.opacity(0.9) : Theme.muted)
+                .padding(.leading, 13)
+                .padding(.trailing, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: onAccent ? nil : .infinity, alignment: .leading)
+                .background(
+                    onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.wash,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(onAccent ? ink.opacity(0.55) : Theme.borderStrong)
+                        .frame(width: 3)
+                }
+                .padding(.vertical, 2)
         case .list(let start, let items):
             listView(start: start, items: items)
         case .table(let table):
+            #if os(macOS)
+            ChatMarkdownTable(
+                table: table,
+                fontSize: fontSize,
+                blockKey: blockPath.isEmpty ? nil : MarkdownBlockKey(path: blockPath, subIndex: 0)
+            )
+            .padding(.vertical, 4)
+            #else
             ChatMarkdownTable(table: table, fontSize: fontSize)
                 .padding(.vertical, 4)
+            #endif
         case .rule:
             Rectangle()
                 .fill(onAccent ? ink.opacity(0.32) : Theme.border)
@@ -282,6 +477,16 @@ private struct ChatMarkdownBlock: View {
                             .foregroundStyle(markerColor)
                             .frame(width: 12, alignment: .center)
                     }
+                    #if os(macOS)
+                    ChatMarkdownBlocks(
+                        blocks: item.blocks,
+                        fontSize: fontSize,
+                        listDepth: listDepth + 1,
+                        unorderedDepth: nextUnorderedDepth,
+                        inList: true,
+                        blockPath: blockPath.isEmpty ? [] : (blockPath + [itemIndex])
+                    )
+                    #else
                     ChatMarkdownBlocks(
                         blocks: item.blocks,
                         fontSize: fontSize,
@@ -289,6 +494,7 @@ private struct ChatMarkdownBlock: View {
                         unorderedDepth: nextUnorderedDepth,
                         inList: true
                     )
+                    #endif
                 }
             }
         }
@@ -305,30 +511,81 @@ private struct ChatMarkdownBlock: View {
 }
 
 private struct ChatMarkdownCodeBlock: View {
+    private struct PatchKey: Hashable {
+        let explicitDiff: Bool
+        let text: UTF8StringKey
+    }
+
+    private static let patchCache = BoundedValueCache<PatchKey, [DiffFile]>(
+        countLimit: 128,
+        maxEntryCost: 200_000,
+        maxTotalCost: 2_000_000
+    )
+
     let language: String?
     let text: String
     let fontSize: CGFloat
+    #if os(macOS)
+    var blockPath: [Int] = []
+    #endif
     @Environment(\.chatOnAccent) private var onAccent
 
     private var langLabel: String {
         (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func parsedPatch(_ text: String, explicitDiff: Bool) -> [DiffFile] {
+        let key = PatchKey(explicitDiff: explicitDiff, text: UTF8StringKey(text))
+        if let hit = patchCache.get(key) { return hit }
+        let files: [DiffFile] = (explicitDiff || TextDiff.looksLikePatch(text)) ? TextDiff.parsePatch(text) : []
+        patchCache.set(files, for: key, cost: text.utf8.count)
+        return files
+    }
+
     var body: some View {
         let lower = langLabel.lowercased()
-        if !onAccent && (lower == "diff" || lower == "patch" || (lower.isEmpty && TextDiff.looksLikePatch(text))) {
-            let files = TextDiff.parsePatch(text)
+        let explicitDiff = lower == "diff" || lower == "patch"
+        if !onAccent && (explicitDiff || lower.isEmpty) {
+            let files = Self.parsedPatch(text, explicitDiff: explicitDiff)
             if !files.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                    ForEach(Array(files.enumerated()), id: \.offset) { fileIndex, file in
+                        #if os(macOS)
+                        DiffBlockView(
+                            file: file,
+                            fontSize: fontSize,
+                            blockKey: blockPath.isEmpty ? nil : MarkdownBlockKey(path: blockPath, subIndex: fileIndex)
+                        )
+                        #else
                         DiffBlockView(file: file, fontSize: fontSize)
+                        #endif
                     }
                 }
             } else {
+                #if os(macOS)
+                CodeBlockView(
+                    code: text,
+                    language: langLabel,
+                    fontSize: fontSize,
+                    onAccent: onAccent,
+                    blockKey: blockPath.isEmpty ? nil : MarkdownBlockKey(path: blockPath, subIndex: 0)
+                )
+                #else
                 CodeBlockView(code: text, language: langLabel, fontSize: fontSize, onAccent: onAccent)
+                #endif
             }
         } else {
+            #if os(macOS)
+            CodeBlockView(
+                code: text,
+                language: langLabel,
+                fontSize: fontSize,
+                onAccent: onAccent,
+                blockKey: blockPath.isEmpty ? nil : MarkdownBlockKey(path: blockPath, subIndex: 0)
+            )
+            #else
             CodeBlockView(code: text, language: langLabel, fontSize: fontSize, onAccent: onAccent)
+            #endif
         }
     }
 }
@@ -351,34 +608,98 @@ private enum ChatTableLayout {
     private static let maxScrollColWidth: CGFloat = 220
     #endif
 
-    static func columnCount(for table: ChatTable) -> Int {
-        max(table.header.count, table.rows.map(\.count).max() ?? 0)
+    static let liveMeasureRowLimit = 80
+    static let maxCachedRowCount = 400
+
+    private struct MetricsKey: Hashable {
+        let table: ChatTable
+        let fontSizeBits: UInt64
     }
 
-    static func columnWidths(table: ChatTable, fontSize: CGFloat, availableWidth: CGFloat) -> [CGFloat] {
-        let count = columnCount(for: table)
-        guard count > 0 else { return [] }
+    struct Metrics {
+        let count: Int
+        let natural: [CGFloat]
+        let headerFloor: [CGFloat]
+    }
 
-        let targetWidth = max(200, floor(availableWidth) - 2)
+    @MainActor private static let metricsCache = BoundedValueCache<MetricsKey, Metrics>(
+        countLimit: 64,
+        maxEntryCost: 100_000,
+        maxTotalCost: 500_000
+    )
+
+    static func columnCount(for table: ChatTable) -> Int {
+        // The GFM parser emits one alignment per column, including unaligned columns.
+        max(table.header.count, table.alignments.count)
+    }
+
+    @MainActor static func columnWidths(
+        table: ChatTable,
+        fontSize: CGFloat,
+        availableWidth: CGFloat,
+        maxMeasureRows: Int,
+        cacheable: Bool
+    ) -> [CGFloat] {
+        let metrics: Metrics
+        if cacheable {
+            metrics = cachedMetrics(table: table, fontSize: fontSize)
+        } else {
+            metrics = computeMetrics(table: table, fontSize: fontSize, maxRows: maxMeasureRows).metrics
+        }
+        return columnWidths(metrics: metrics, availableWidth: availableWidth)
+    }
+
+    @MainActor private static func cachedMetrics(table: ChatTable, fontSize: CGFloat) -> Metrics {
+        let key = MetricsKey(table: table, fontSizeBits: Double(fontSize).bitPattern)
+        if let hit = metricsCache.get(key) { return hit }
+        let computed = computeMetrics(table: table, fontSize: fontSize, maxRows: table.rows.count)
+        if computed.metrics.count > 0 {
+            metricsCache.set(computed.metrics, for: key, cost: computed.cost)
+        }
+        return computed.metrics
+    }
+
+    private static func computeMetrics(table: ChatTable, fontSize: CGFloat, maxRows: Int) -> (metrics: Metrics, cost: Int) {
+        let count = columnCount(for: table)
+        guard count > 0 else { return (Metrics(count: 0, natural: [], headerFloor: []), 0) }
+
         var natural = Array(repeating: minNarrowWidth, count: count)
         var headerFloor = Array(repeating: minNarrowWidth, count: count)
+        let sampleCount = min(table.rows.count, max(0, maxRows))
+        var cost = 16
 
         for col in 0..<count {
             let headerW: CGFloat
             if col < table.header.count {
-                headerW = estimateCellWidth(table.header[col], fontSize: fontSize, strong: true) + cellPaddingH * 2
+                let est = estimateCellWidth(table.header[col], fontSize: fontSize, strong: true)
+                headerW = est.width + cellPaddingH * 2
+                cost += est.cost
             } else {
                 headerW = minNarrowWidth
             }
             headerFloor[col] = max(minNarrowWidth, min(ceil(headerW), 160))
 
             var maxW = headerW
-            for row in table.rows where col < row.count {
-                let w = estimateCellWidth(row[col], fontSize: fontSize, strong: false) + cellPaddingH * 2
+            for rowIndex in 0..<sampleCount {
+                let row = table.rows[rowIndex]
+                guard col < row.count else { continue }
+                let est = estimateCellWidth(row[col], fontSize: fontSize, strong: false)
+                let w = est.width + cellPaddingH * 2
+                cost += est.cost
                 if w > maxW { maxW = w }
             }
             natural[col] = max(minNarrowWidth, ceil(maxW))
         }
+
+        return (Metrics(count: count, natural: natural, headerFloor: headerFloor), cost)
+    }
+
+    private static func columnWidths(metrics: Metrics, availableWidth: CGFloat) -> [CGFloat] {
+        let count = metrics.count
+        guard count > 0 else { return [] }
+        let natural = metrics.natural
+        let headerFloor = metrics.headerFloor
+        let targetWidth = max(200, floor(availableWidth) - 2)
 
         let minCol: [CGFloat] = (0..<count).map { col in
             if natural[col] <= 80 {
@@ -444,9 +765,9 @@ private enum ChatTableLayout {
         }
     }
 
-    private static func estimateCellWidth(_ nodes: [ChatInline], fontSize: CGFloat, strong: Bool) -> CGFloat {
+    private static func estimateCellWidth(_ nodes: [ChatInline], fontSize: CGFloat, strong: Bool) -> (width: CGFloat, cost: Int) {
         let plain = ChatMarkdownInline.plainText(nodes)
-        guard !plain.isEmpty else { return 0 }
+        guard !plain.isEmpty else { return (0, 2) }
         let codeSpans = countCodeSpans(nodes)
         var maxLine: CGFloat = 0
         for line in plain.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -460,11 +781,16 @@ private enum ChatTableLayout {
                 default:
                     width += isWideScalar(scalar) ? fontSize * 1.03 : fontSize * 0.58
                 }
+                if width >= 4096 {
+                    width = 4096
+                    break
+                }
             }
             if width > maxLine { maxLine = width }
+            if maxLine >= 4096 { break }
         }
         let weightFactor: CGFloat = strong ? 1.06 : 1.0
-        return maxLine * weightFactor + CGFloat(codeSpans) * 4 + 4
+        return (maxLine * weightFactor + CGFloat(codeSpans) * 4 + 4, plain.utf8.count + 4)
     }
 
     private static func countCodeSpans(_ nodes: [ChatInline]) -> Int {
@@ -500,9 +826,21 @@ private enum ChatTableLayout {
 }
 
 private struct ChatMarkdownTable: View {
+    #if os(macOS)
+    private static let previewRowLimit = 80
+    private static let expandPageSize = 120
+    #endif
+
     let table: ChatTable
     let fontSize: CGFloat
+    #if os(macOS)
+    var blockKey: MarkdownBlockKey? = nil
+    @Environment(\.transcriptContentResize) private var contentResize
+    @Environment(\.markdownBlockExpansions) private var expansions
+    @State private var visibleRowLimit: Int?
+    #endif
     @Environment(\.chatOnAccent) private var onAccent
+    @Environment(\.markdownIsLive) private var isLive
     @State private var availableWidth: CGFloat = 0
 
     private var tableFontSize: CGFloat {
@@ -514,7 +852,20 @@ private struct ChatMarkdownTable: View {
     }
 
     var body: some View {
-        let widths = ChatTableLayout.columnWidths(table: table, fontSize: tableFontSize, availableWidth: effectiveWidth)
+        let totalRows = table.rows.count
+        #if os(macOS)
+        let currentLimit = visibleRowLimit ?? blockKey.flatMap { expansions?.limit(for: $0) } ?? Self.previewRowLimit
+        let shownRows = min(totalRows, currentLimit)
+        #else
+        let shownRows = totalRows
+        #endif
+        let widths = ChatTableLayout.columnWidths(
+            table: table,
+            fontSize: tableFontSize,
+            availableWidth: effectiveWidth,
+            maxMeasureRows: isLive ? min(shownRows, ChatTableLayout.liveMeasureRowLimit) : totalRows,
+            cacheable: !isLive && totalRows <= ChatTableLayout.maxCachedRowCount
+        )
         let totalWidth = widths.reduce(0, +)
         let needsScroll = totalWidth > effectiveWidth + 1
 
@@ -530,18 +881,69 @@ private struct ChatMarkdownTable: View {
                 )
 
             if !widths.isEmpty {
-                let card = tableCard(columnWidths: widths, totalWidth: totalWidth)
+                let card = tableCard(columnWidths: widths, totalWidth: totalWidth, shownRows: shownRows)
                 if needsScroll {
                     ScrollView(.horizontal, showsIndicators: true) {
                         card
                             .padding(.bottom, 2)
                     }
+                    #if os(macOS)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    #endif
                 } else {
                     card
                 }
+                #if os(macOS)
+                if totalRows > Self.previewRowLimit {
+                    let remaining = totalRows - shownRows
+                    let expanded = currentLimit > Self.previewRowLimit
+                    let ink = onAccent ? Theme.onUserBubble.opacity(0.76) : Theme.foreground.opacity(0.58)
+                    HStack(spacing: 12) {
+                        Text("\(shownRows) / \(totalRows) 行")
+                            .font(Theme.font(11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(ink)
+                        Spacer(minLength: 8)
+                        if remaining > 0 {
+                            let step = remaining <= Self.expandPageSize + 40 ? remaining : Self.expandPageSize
+                            Button(step == remaining ? "展开剩余 \(remaining) 行" : "再显示 \(step) 行") {
+                                contentResize?(.expand)
+                                let next = currentLimit + step
+                                visibleRowLimit = next
+                                if let blockKey { expansions?.setLimit(next, for: blockKey) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(Theme.font(11.5, weight: .medium))
+                            .foregroundStyle(onAccent ? Theme.onUserBubble : Theme.brandInk)
+                            .contentShape(Rectangle())
+                        }
+                        if expanded {
+                            Button("收起") {
+                                contentResize?(.collapse)
+                                visibleRowLimit = Self.previewRowLimit
+                                if let blockKey { expansions?.clear(for: blockKey) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(Theme.font(11.5, weight: .medium))
+                            .foregroundStyle(ink)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.top, 5)
+                }
+                #endif
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        #if os(macOS)
+        .onChange(of: totalRows) { _, count in
+            if count <= Self.previewRowLimit && currentLimit != Self.previewRowLimit {
+                visibleRowLimit = Self.previewRowLimit
+                if let blockKey { expansions?.clear(for: blockKey) }
+            }
+        }
+        #endif
         .accessibilityLabel("表格")
     }
 
@@ -551,17 +953,19 @@ private struct ChatMarkdownTable: View {
         availableWidth = rounded
     }
 
-    private func tableCard(columnWidths: [CGFloat], totalWidth: CGFloat) -> some View {
+    private func tableCard(columnWidths: [CGFloat], totalWidth: CGFloat, shownRows: Int) -> some View {
         let borderColor = onAccent ? Theme.onUserBubble.opacity(0.28) : Theme.borderStrong
         let headerDivider = onAccent ? Theme.onUserBubble.opacity(0.26) : Theme.borderStrong
         let rowDivider = onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.border
+        let columnDivider = onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.border
         let cardBackground = onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.card
 
         return VStack(alignment: .leading, spacing: 0) {
             if !table.header.isEmpty {
                 tableRow(table.header, columnWidths: columnWidths, isHeader: true, rowIndex: -1)
             }
-            ForEach(Array(table.rows.enumerated()), id: \.offset) { rowIndex, cells in
+            ForEach(0..<shownRows, id: \.self) { rowIndex in
+                let cells = table.rows[rowIndex]
                 if rowIndex > 0 || !table.header.isEmpty {
                     Rectangle()
                         .fill(rowIndex == 0 && !table.header.isEmpty ? headerDivider : rowDivider)
@@ -570,44 +974,6 @@ private struct ChatMarkdownTable: View {
                 tableRow(cells, columnWidths: columnWidths, isHeader: false, rowIndex: rowIndex)
             }
         }
-        .frame(width: totalWidth, alignment: .leading)
-        .background(cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: 1)
-        )
-    }
-
-    private func tableRow(_ cells: [[ChatInline]], columnWidths: [CGFloat], isHeader: Bool, rowIndex: Int) -> some View {
-        let padH = ChatTableLayout.cellPaddingH
-        let padV: CGFloat = isHeader ? 10 : 9
-        let columnDivider = onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.border
-        let rowFill: Color = if isHeader {
-            onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.secondary
-        } else if rowIndex % 2 == 1 {
-            onAccent ? Theme.onUserBubble.opacity(0.05) : Theme.secondary.opacity(0.38)
-        } else {
-            .clear
-        }
-
-        return HStack(alignment: .top, spacing: 0) {
-            ForEach(Array(columnWidths.enumerated()), id: \.offset) { column, colWidth in
-                let content = column < cells.count ? cells[column] : []
-                ChatMarkdownInline(
-                    content: content,
-                    fontSize: tableFontSize,
-                    strong: isHeader,
-                    boldWeight: .semibold,
-                    lineSpacingFactor: 0.36
-                )
-                .multilineTextAlignment(textAlignment(column))
-                .frame(width: max(1, colWidth - padH * 2), alignment: alignment(column))
-                .padding(.horizontal, padH)
-                .padding(.vertical, padV)
-            }
-        }
-        .background(rowFill)
         .overlay(alignment: .topLeading) {
             if columnWidths.count > 1 {
                 GeometryReader { geo in
@@ -624,6 +990,44 @@ private struct ChatMarkdownTable: View {
                 .allowsHitTesting(false)
             }
         }
+        .frame(width: totalWidth, alignment: .leading)
+        .background(cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+    }
+
+    private func tableRow(_ cells: [[ChatInline]], columnWidths: [CGFloat], isHeader: Bool, rowIndex: Int) -> some View {
+        let padH = ChatTableLayout.cellPaddingH
+        let padV: CGFloat = isHeader ? 10 : 9
+        let rowFill: Color = if isHeader {
+            onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.secondary
+        } else if rowIndex % 2 == 1 {
+            onAccent ? Theme.onUserBubble.opacity(0.05) : Theme.secondary.opacity(0.38)
+        } else {
+            .clear
+        }
+
+        return HStack(alignment: .top, spacing: 0) {
+            ForEach(0..<columnWidths.count, id: \.self) { column in
+                let colWidth = columnWidths[column]
+                let content = column < cells.count ? cells[column] : []
+                ChatMarkdownInline(
+                    content: content,
+                    fontSize: tableFontSize,
+                    strong: isHeader,
+                    boldWeight: .semibold,
+                    lineSpacingFactor: 0.36
+                )
+                .multilineTextAlignment(textAlignment(column))
+                .frame(width: max(1, colWidth - padH * 2), alignment: alignment(column))
+                .padding(.horizontal, padH)
+                .padding(.vertical, padV)
+            }
+        }
+        .background(rowFill)
     }
 
     private func alignment(_ column: Int) -> Alignment {
@@ -651,6 +1055,46 @@ private struct ChatMarkdownInline: View {
         let target: String
     }
 
+    private struct CacheKey: Hashable {
+        let content: [ChatInline]
+        let sizeBits: UInt64
+        let bold: Bool
+        let boldWeightTag: Int
+        let onAccent: Bool
+        let files: Bool
+        let isDark: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.sizeBits == rhs.sizeBits && lhs.bold == rhs.bold && lhs.boldWeightTag == rhs.boldWeightTag
+                && lhs.onAccent == rhs.onAccent && lhs.files == rhs.files && lhs.isDark == rhs.isDark
+                && ChatUTF8.inlinesEqual(lhs.content, rhs.content)
+        }
+
+        func hash(into hasher: inout Hasher) {
+            // Canonical hash is strictly coarser than byte-exact `==`, preserving `Hashable`.
+            hasher.combine(content)
+            hasher.combine(sizeBits)
+            hasher.combine(bold)
+            hasher.combine(boldWeightTag)
+            hasher.combine(onAccent)
+            hasher.combine(files)
+            hasher.combine(isDark)
+        }
+    }
+
+    private struct Rendered {
+        let attributed: AttributedString
+        #if os(macOS)
+        let links: [CopyableLink]
+        #endif
+    }
+
+    private static let cache = BoundedValueCache<CacheKey, Rendered>(
+        countLimit: 512,
+        maxEntryCost: 50_000,
+        maxTotalCost: 1_500_000
+    )
+
     let content: [ChatInline]
     let fontSize: CGFloat
     var strong = false
@@ -659,16 +1103,26 @@ private struct ChatMarkdownInline: View {
     @Environment(\.chatInk) private var ink
     @Environment(\.chatOnAccent) private var onAccent
     @Environment(\.chatLocalFileLinks) private var localFiles
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let textView = Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent, files: localFiles))
+        let rendered = Self.cachedRender(
+            content,
+            size: fontSize,
+            bold: strong,
+            boldWeight: boldWeight,
+            onAccent: onAccent,
+            files: localFiles,
+            isDark: colorScheme == .dark
+        )
+        let textView = Text(rendered.attributed)
             .font(Theme.font(fontSize))
             .foregroundStyle(ink)
             .lineSpacing(fontSize * lineSpacingFactor)
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
         #if os(macOS)
-        let links = Self.extractLinks(content, files: localFiles)
+        let links = rendered.links
         if links.isEmpty {
             textView
         } else {
@@ -701,6 +1155,72 @@ private struct ChatMarkdownInline: View {
         #endif
     }
 
+    private static func weightTag(_ weight: Font.Weight) -> Int {
+        switch weight {
+        case .ultraLight: 100
+        case .thin: 200
+        case .light: 300
+        case .medium: 500
+        case .semibold: 600
+        case .bold: 700
+        case .heavy: 800
+        case .black: 900
+        default: 400
+        }
+    }
+
+    private static func inlineCost(_ nodes: [ChatInline]) -> Int {
+        var total = 0
+        for node in nodes {
+            switch node {
+            case .text(let s), .code(let s): total += s.utf8.count + 4
+            case .emphasis(let c), .strong(let c), .strikethrough(let c): total += 4 + inlineCost(c)
+            case .link(let dest, let c): total += (dest?.utf8.count ?? 0) + 8 + inlineCost(c)
+            case .image(let src, let alt): total += (src?.utf8.count ?? 0) + alt.utf8.count + 8
+            }
+        }
+        return total
+    }
+
+    private static func cachedRender(
+        _ nodes: [ChatInline],
+        size: CGFloat,
+        bold: Bool,
+        boldWeight: Font.Weight,
+        onAccent: Bool,
+        files: Bool,
+        isDark: Bool
+    ) -> Rendered {
+        let key = CacheKey(
+            content: nodes,
+            sizeBits: Double(size).bitPattern,
+            bold: bold,
+            boldWeightTag: weightTag(boldWeight),
+            onAccent: onAccent,
+            files: files,
+            isDark: isDark
+        )
+        if let hit = cache.get(key) { return hit }
+        #if os(macOS)
+        var links: [CopyableLink] = []
+        var seen = Set<String>()
+        let attr = attributed(
+            nodes, size: size, bold: bold, boldWeight: boldWeight,
+            onAccent: onAccent, linkFiles: files, extractFiles: files,
+            links: &links, seen: &seen
+        )
+        let rendered = Rendered(attributed: attr, links: links)
+        #else
+        let attr = attributed(
+            nodes, size: size, bold: bold, boldWeight: boldWeight,
+            onAccent: onAccent, linkFiles: files
+        )
+        let rendered = Rendered(attributed: attr)
+        #endif
+        cache.set(rendered, for: key, cost: inlineCost(nodes))
+        return rendered
+    }
+
     #if os(macOS)
     private static func copyToPasteboard(_ text: String) {
         NSPasteboard.general.clearContents()
@@ -711,43 +1231,6 @@ private struct ChatMarkdownInline: View {
         let raw = link.label.isEmpty ? link.target : link.label
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.count > 40 ? String(cleaned.prefix(39)) + "…" : cleaned
-    }
-
-    private static func extractLinks(_ nodes: [ChatInline], files: Bool) -> [CopyableLink] {
-        var out: [CopyableLink] = []
-        var seen = Set<String>()
-        func add(label: String, target: String) {
-            guard !target.isEmpty, seen.insert(target).inserted else { return }
-            out.append(CopyableLink(label: label, target: target))
-        }
-        func walk(_ list: [ChatInline]) {
-            for node in list {
-                switch node {
-                case .code(let text):
-                    let matched = files ? (CliFileRefs.parse(text) != nil) : FilePathMatcher.isFilePath(text)
-                    if matched { add(label: text, target: text) }
-                case .emphasis(let children), .strong(let children), .strikethrough(let children):
-                    walk(children)
-                case .link(let destination, let children):
-                    let label = plainText(children)
-                    if let destination {
-                        if AttachmentLink.inlineID(from: destination) != nil {
-                            add(label: label, target: destination)
-                        } else if let url = URL(string: destination), Markdown.isOpenable(url) {
-                            add(label: label, target: url.absoluteString)
-                        } else if files, let ref = CliFileRefs.parse(destination, loose: true) {
-                            let target = destination.trimmingCharacters(in: .whitespacesAndNewlines)
-                            add(label: label, target: target.isEmpty ? ref.path : target)
-                        }
-                    }
-                    walk(children)
-                case .text, .image:
-                    break
-                }
-            }
-        }
-        walk(nodes)
-        return out
     }
     #endif
 
@@ -767,8 +1250,19 @@ private struct ChatMarkdownInline: View {
         return ChatLinks.url(for: ref)
     }
 
-    /// Render the parser's inline tree directly: no second parser can lose GFM
-    /// strikethrough, reference links, escaping or formatting inside table cells.
+    /// Render the parser's inline tree directly in a single pass (also collecting
+    /// macOS context-menu links without re-parsing file refs or URLs).
+    #if os(macOS)
+    private static func recordLink(
+        label: String,
+        target: String,
+        into links: inout [CopyableLink],
+        seen: inout Set<String>
+    ) {
+        guard !target.isEmpty, seen.insert(target).inserted else { return }
+        links.append(CopyableLink(label: label, target: target))
+    }
+
     private static func attributed(
         _ nodes: [ChatInline],
         size: CGFloat,
@@ -776,17 +1270,20 @@ private struct ChatMarkdownInline: View {
         boldWeight: Font.Weight = .semibold,
         italic: Bool = false,
         onAccent: Bool = false,
-        files: Bool = false
+        linkFiles: Bool = false,
+        extractFiles: Bool = false,
+        links: inout [CopyableLink],
+        seen: inout Set<String>
     ) -> AttributedString {
         var result = AttributedString()
         for node in nodes {
             var part: AttributedString
             switch node {
             case .text(let text):
-                part = files ? ChatLinks.linkedText(text, matches: CliFileRefs.find(in: text), color: onAccent ? Theme.onUserBubble : Theme.brandInk) : AttributedString(text)
+                part = linkFiles ? ChatLinks.linkedText(text, matches: CliFileRefs.find(in: text), color: onAccent ? Theme.onUserBubble : Theme.brandInk) : AttributedString(text)
             case .image(let destination, let alt):
                 part = AttributedString(alt.isEmpty ? "图片" : alt)
-                if files, let destination, let url = fileLink(destination, label: alt) {
+                if linkFiles, let destination, let url = fileLink(destination, label: alt) {
                     part.link = url
                     part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
                     part.underlineStyle = .single
@@ -794,7 +1291,108 @@ private struct ChatMarkdownInline: View {
             case .code(let text):
                 part = AttributedString(text)
                 part.font = .system(size: max(11, size * 0.87), weight: bold ? boldWeight : .regular, design: .monospaced)
-                let fileURL: URL? = files
+                let fileURL: URL?
+                if linkFiles {
+                    let parsed = CliFileRefs.parse(text)
+                    fileURL = parsed.flatMap { ChatLinks.url(for: $0) }
+                    if extractFiles ? (parsed != nil) : FilePathMatcher.isFilePath(text) {
+                        recordLink(label: text, target: text, into: &links, seen: &seen)
+                    }
+                } else {
+                    let isPath = FilePathMatcher.isFilePath(text)
+                    fileURL = isPath ? ChatLinks.url(forPath: text) : nil
+                    if extractFiles ? (CliFileRefs.parse(text) != nil) : isPath {
+                        recordLink(label: text, target: text, into: &links, seen: &seen)
+                    }
+                }
+                if let url = fileURL {
+                    part.link = url
+                    part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
+                    part.backgroundColor = onAccent ? Theme.onUserBubble.opacity(0.18) : Theme.brandSoft
+                } else {
+                    part.backgroundColor = onAccent ? Theme.onUserBubble.opacity(0.16) : Theme.wash
+                }
+            case .emphasis(let children):
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: true, onAccent: onAccent, linkFiles: linkFiles, extractFiles: extractFiles, links: &links, seen: &seen)
+            case .strong(let children):
+                part = attributed(children, size: size, bold: true, boldWeight: boldWeight, italic: italic, onAccent: onAccent, linkFiles: linkFiles, extractFiles: extractFiles, links: &links, seen: &seen)
+            case .strikethrough(let children):
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, linkFiles: linkFiles, extractFiles: extractFiles, links: &links, seen: &seen)
+                part.strikethroughStyle = .single
+            case .link(let destination, let children):
+                var resolvedURL: URL?
+                if let destination {
+                    let label = plainText(children)
+                    let attachmentID = AttachmentLink.inlineID(from: destination)
+                    let openableURL = URL(string: destination).flatMap { Markdown.isOpenable($0) ? $0 : nil }
+                    let parsedRef: CliFileRef? = (openableURL == nil && attachmentID == nil && (extractFiles || linkFiles))
+                        ? CliFileRefs.parse(destination, loose: true)
+                        : nil
+                    // Preserve exact context-menu precedence and pre-order traversal before visiting children.
+                    if attachmentID != nil {
+                        recordLink(label: label, target: destination, into: &links, seen: &seen)
+                    } else if let openableURL {
+                        recordLink(label: label, target: openableURL.absoluteString, into: &links, seen: &seen)
+                    } else if extractFiles, let parsedRef {
+                        let target = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+                        recordLink(label: label, target: target.isEmpty ? parsedRef.path : target, into: &links, seen: &seen)
+                    }
+                    // Preserve exact attributed-link precedence: openable URL, then inline attachment, then local file.
+                    if let openableURL {
+                        resolvedURL = openableURL
+                    } else if let attachmentID {
+                        resolvedURL = ChatLinks.url(forAttachment: attachmentID, name: label)
+                    } else if linkFiles, let parsedRef {
+                        resolvedURL = ChatLinks.url(for: parsedRef)
+                    }
+                }
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, linkFiles: false, extractFiles: extractFiles, links: &links, seen: &seen)
+                // Trust only the destination, never a path in the label or a user-supplied private scheme.
+                part.link = resolvedURL
+                if part.link != nil {
+                    part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
+                    part.underlineStyle = .single
+                }
+            }
+            switch node {
+            case .text, .image:
+                var font = Theme.font(size, weight: bold ? boldWeight : .regular)
+                if italic { font = font.italic() }
+                part.font = font
+            default:
+                break
+            }
+            result.append(part)
+        }
+        return result
+    }
+    #else
+    private static func attributed(
+        _ nodes: [ChatInline],
+        size: CGFloat,
+        bold: Bool = false,
+        boldWeight: Font.Weight = .semibold,
+        italic: Bool = false,
+        onAccent: Bool = false,
+        linkFiles: Bool = false
+    ) -> AttributedString {
+        var result = AttributedString()
+        for node in nodes {
+            var part: AttributedString
+            switch node {
+            case .text(let text):
+                part = linkFiles ? ChatLinks.linkedText(text, matches: CliFileRefs.find(in: text), color: onAccent ? Theme.onUserBubble : Theme.brandInk) : AttributedString(text)
+            case .image(let destination, let alt):
+                part = AttributedString(alt.isEmpty ? "图片" : alt)
+                if linkFiles, let destination, let url = fileLink(destination, label: alt) {
+                    part.link = url
+                    part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
+                    part.underlineStyle = .single
+                }
+            case .code(let text):
+                part = AttributedString(text)
+                part.font = .system(size: max(11, size * 0.87), weight: bold ? boldWeight : .regular, design: .monospaced)
+                let fileURL: URL? = linkFiles
                     ? CliFileRefs.parse(text).flatMap { ChatLinks.url(for: $0) }
                     : (FilePathMatcher.isFilePath(text) ? ChatLinks.url(forPath: text) : nil)
                 if let url = fileURL {
@@ -805,19 +1403,19 @@ private struct ChatMarkdownInline: View {
                     part.backgroundColor = onAccent ? Theme.onUserBubble.opacity(0.16) : Theme.wash
                 }
             case .emphasis(let children):
-                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: true, onAccent: onAccent, files: files)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: true, onAccent: onAccent, linkFiles: linkFiles)
             case .strong(let children):
-                part = attributed(children, size: size, bold: true, boldWeight: boldWeight, italic: italic, onAccent: onAccent, files: files)
+                part = attributed(children, size: size, bold: true, boldWeight: boldWeight, italic: italic, onAccent: onAccent, linkFiles: linkFiles)
             case .strikethrough(let children):
-                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, files: files)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, linkFiles: linkFiles)
                 part.strikethroughStyle = .single
             case .link(let destination, let children):
-                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, files: false)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, linkFiles: false)
                 // Trust only the destination, never a path in the label or a user-supplied private scheme.
                 part.link = nil
                 if let destination {
                     if let url = URL(string: destination), Markdown.isOpenable(url) { part.link = url }
-                    else { part.link = fileLink(destination, label: plainText(children), allowPaths: files) }
+                    else { part.link = fileLink(destination, label: plainText(children), allowPaths: linkFiles) }
                     if part.link != nil {
                         part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
                         part.underlineStyle = .single
@@ -836,4 +1434,5 @@ private struct ChatMarkdownInline: View {
         }
         return result
     }
+    #endif
 }

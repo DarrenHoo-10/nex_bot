@@ -36,6 +36,8 @@ struct ConversationSearchResults: View {
     @State private var activeIndex = -1
     @State private var keyed = false
     @State private var keyboardToken = UUID()
+    @State private var glide = ToneHoverGlideState()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(workspace: WorkspaceStore, query: String, keyboard: ConversationSearchKeyboard? = nil) {
         self.workspace = workspace
@@ -48,10 +50,10 @@ struct ConversationSearchResults: View {
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(Array(search.results.enumerated()), id: \.element.id) { index, match in
-                        Button { open(match) } label: { row(match, active: index == activeIndex) }
-                            .buttonStyle(.plain)
+                        Button { open(match) } label: { row(match) }
+                            .buttonStyle(TonePressStyle(.row))
                             .id(match.id)
-                            .onHover { hovering in
+                            .toneGlideItem(id: match.id, isActive: index == activeIndex) { hovering in
                                 if hovering, activeIndex != index {
                                     activeIndex = index
                                     keyed = false
@@ -102,10 +104,13 @@ struct ConversationSearchResults: View {
                     }
                 }
                 .padding(.horizontal, 12)
+                .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: 10, border: Theme.hoverLensEdge, clearsOnExit: false, state: glide)
             }
             .onChange(of: activeIndex) { _, newIndex in
                 guard keyed, search.results.indices.contains(newIndex) else { return }
-                proxy.scrollTo(search.results[newIndex].id, anchor: nil)
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                    proxy.scrollTo(search.results[newIndex].id, anchor: nil)
+                }
             }
         }
         .accessibilityLabel("会话搜索结果")
@@ -115,6 +120,7 @@ struct ConversationSearchResults: View {
             if count == 0 {
                 activeIndex = -1
                 keyed = false
+                glide.clearImmediately()
             } else if activeIndex >= count {
                 activeIndex = count - 1
             }
@@ -133,10 +139,12 @@ struct ConversationSearchResults: View {
             guard !items.isEmpty else { return false }
             switch action {
             case .down:
+                glide.suppressHoverUntilPointerMoves()
                 activeIndex = min(items.count - 1, activeIndex + 1)
                 keyed = true
                 return true
             case .up:
+                glide.suppressHoverUntilPointerMoves()
                 activeIndex = max(0, activeIndex - 1)
                 keyed = true
                 return true
@@ -148,7 +156,7 @@ struct ConversationSearchResults: View {
         }
     }
 
-    private func row(_ match: ConversationMatch, active: Bool) -> some View {
+    private func row(_ match: ConversationMatch) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(match.botName).font(Theme.font(13, weight: .semibold)).lineLimit(1)
@@ -165,7 +173,6 @@ struct ConversationSearchResults: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(active ? Theme.secondary : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 

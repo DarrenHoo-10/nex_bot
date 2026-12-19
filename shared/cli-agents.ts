@@ -1487,8 +1487,8 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   search: 10_000,
   history_image: 60_000,
   attach: 20_000,
-  // zcode app-server cold-start session/create allows 12 s; agy proxy + CLI allows 8 s
-  models: 16_000,
+  // zcode app-server cold-start allows 12 s; agy models cold-start + proxy fallback can take 15+ s
+  models: 30_000,
   skills: 15_000,
   dirs: 8000,
   branches: 8000,

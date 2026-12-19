@@ -19,6 +19,24 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { execCli } from "../../procs.ts";
 import {
+  HOST_AUTH_STRIP_ENV_VARS,
+  assignEnvVars,
+  getEnvVar,
+  stripEnvVars,
+} from "./account-env.ts";
+import {
+  AGY_CREDENTIAL_FILES,
+  AGY_USAGE_TIMEOUT_MS,
+  agyIsolationEnv,
+  probeAgyUsage,
+  readAgyTokenFile,
+  remainingTimeoutMs,
+  sameAgyDirIdentity,
+  type AgyUsageProbeResult,
+  type AgyVerifiedDirIdentity,
+  type ProbeAgyUsageOptions,
+} from "./agy-profile.ts";
+import {
   CodexShadowHomeError,
   codexShadowLaunchArgs,
   materializeCodexShadowHome,
@@ -27,6 +45,9 @@ import {
   type CodexHomeLayout,
 } from "./codex-shadow-home.ts";
 import type { CliLocalStore, StoredAccountRow } from "./local-store.ts";
+import { systemProxyEnvironment } from "./system-proxy.ts";
+
+export { HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars, sameAgyDirIdentity, type AgyVerifiedDirIdentity };
 
 /** Host Claude Code session env vars that must not leak into spawned Claude accounts. */
 export const CLAUDE_STRIP_ENV_VARS = [
@@ -45,50 +66,14 @@ export const CLAUDE_STRIP_ENV_VARS = [
   "ELECTRON_RUN_AS_NODE",
 ] as const;
 
-/** Host auth override env vars stripped when running a non-built-in isolated account. */
-export const HOST_AUTH_STRIP_ENV_VARS = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "OPENAI_API_KEY",
-  "OPENAI_BASE_URL",
-  "CODEX_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "CLAUDE_CONFIG_DIR",
-  "CODEX_HOME",
-  "ANTIGRAVITY_CLI_CONFIG_DIR",
-  "GEMINI_HOME",
-] as const;
-
 const PRIVATE_CREDENTIAL_FILES = [
   "auth.json",
   ".credentials.json",
   "oauth_creds.json",
   "credentials.json",
+  ...AGY_CREDENTIAL_FILES,
 ] as const;
-
-/** Deletes matching env var names (case-insensitively on Windows). */
-export function stripEnvVars(env: NodeJS.ProcessEnv, names: readonly string[], platform: NodeJS.Platform): void {
-  if (platform === "win32") {
-    const lower = new Set(names.map((n) => n.toLowerCase()));
-    for (const key of Object.keys(env)) {
-      if (lower.has(key.toLowerCase())) delete env[key];
-    }
-    return;
-  }
-  for (const key of names) delete env[key];
-}
-
-/** Assigns `overrides` into `env`, removing any differently-cased collisions on Windows first. */
-export function assignEnvVars(env: Record<string, string | undefined>, overrides: Record<string, string>, platform: NodeJS.Platform): void {
-  const keys = Object.keys(overrides);
-  if (platform === "win32" && keys.length > 0) {
-    stripEnvVars(env, keys, platform);
-  }
-  Object.assign(env, overrides);
-}
+const AGY_CREDENTIAL_FILE_SET = new Set<string>(AGY_CREDENTIAL_FILES);
 
 const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(?:\..*)?$/i;
 const PROBE_CACHE_MS = 5 * 60_000;
@@ -201,7 +186,13 @@ export function expandTilde(value: string, homedir: string, platform: NodeJS.Pla
   return trimmed;
 }
 
-function defaultEngineDir(engine: CliAccountEngine, homedir: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+function defaultEngineDir(
+  engine: CliAccountEngine,
+  homedir: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  defaultAgyDir?: string,
+): string {
   const api = platform === "win32" ? path.win32 : path.posix;
   if (engine === "codex") {
     return env.CODEX_HOME?.trim() ? api.resolve(env.CODEX_HOME.trim()) : api.join(homedir, ".codex");
@@ -209,8 +200,10 @@ function defaultEngineDir(engine: CliAccountEngine, homedir: string, env: NodeJS
   if (engine === "claude") {
     return env.CLAUDE_CONFIG_DIR?.trim() ? api.resolve(env.CLAUDE_CONFIG_DIR.trim()) : api.join(homedir, ".claude");
   }
-  return env.ANTIGRAVITY_CLI_CONFIG_DIR?.trim()
-    ? api.resolve(env.ANTIGRAVITY_CLI_CONFIG_DIR.trim())
+  if (defaultAgyDir?.trim()) return api.resolve(defaultAgyDir.trim());
+  const envAgy = getEnvVar(env, "ANTIGRAVITY_CLI_CONFIG_DIR", platform)?.trim();
+  return envAgy
+    ? api.resolve(envAgy)
     : api.join(homedir, ".gemini", "antigravity-cli");
 }
 
@@ -243,9 +236,20 @@ export interface AccountManagerOptions {
   platform?: NodeJS.Platform;
   homedir?: string;
   env?: NodeJS.ProcessEnv;
+  /** Explicit default directory for built-in Antigravity account (e.g. bridge `options.agyDir`). */
+  defaultAgyDir?: string;
+  /** Additional Antigravity directories reserved against non-built-in accounts (e.g. desktop dir). */
+  reservedAgyDirs?: readonly string[];
   findCli: (engine: CliEngine) => Promise<string | null>;
   onChanged?: (accounts: CliAccountView[]) => void;
-  probeQuota?: (resolved: ResolvedAccount, executable: string | null) => Promise<CliAccountWeeklyWindow[] | undefined>;
+  probeQuota?: (
+    resolved: ResolvedAccount,
+    executable: string | null,
+    deadlineAt?: number,
+  ) => Promise<CliAccountWeeklyWindow[] | undefined>;
+  systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
+  /** Test seam for Antigravity `usage --json` probing. */
+  probeAgyUsage?: (opts: ProbeAgyUsageOptions) => Promise<AgyUsageProbeResult>;
 }
 
 interface CachedRuntime {
@@ -254,6 +258,18 @@ interface CachedRuntime {
   weekly?: CliAccountWeeklyWindow[];
   probedAt?: number;
   lastVerifiedOkAt?: number;
+  tokenKey?: string;
+}
+
+interface AgyCheckResult {
+  status: CliAccountStatus;
+  verified: boolean;
+  statusDetail?: string;
+  weekly?: CliAccountWeeklyWindow[];
+  tokenKey?: string;
+  clearWeekly?: boolean;
+  skipCache?: boolean;
+  quotaHandled: boolean;
 }
 
 export class CliAccountManager {
@@ -266,6 +282,7 @@ export class CliAccountManager {
   private readonly probeSeq = new Map<string, number>();
   private configLock: Promise<unknown> = Promise.resolve();
   private resolvedCache: ResolvedAccount[] | null = null;
+  private disposed = false;
   private readonly pathApi: typeof path.posix | typeof path.win32;
 
   constructor(private readonly options: AccountManagerOptions) {
@@ -276,6 +293,24 @@ export class CliAccountManager {
     for (const engine of CLI_ACCOUNT_ENGINES) {
       this.options.store.ensureBuiltInAccount(engine, defaultCliAccountId(engine), engine === "codex");
     }
+  }
+
+  /** Marks this manager disposed so in-flight probes stop touching SQLite or emitting updates. */
+  dispose(): void {
+    this.disposed = true;
+  }
+
+  /** Execution context shared with auxiliary probes (such as `createAccountQuotaProbe`). */
+  probeContext(): {
+    platform: NodeJS.Platform;
+    env: NodeJS.ProcessEnv;
+    systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
+  } {
+    return {
+      platform: this.platform,
+      env: this.env,
+      systemProxy: this.options.systemProxy,
+    };
   }
 
   private managedRoot(engine: CliAccountEngine, id: string, leaf: "shadow" | "home"): string {
@@ -349,10 +384,11 @@ export class CliAccountManager {
       };
     }
 
-    // Antigravity CLI: 1.5 joins `--app-data-dir` beneath `--gemini-dir`, and requires
-    // SSH_CONNECTION + AGY_ACP_FORCE_FILE_STORAGE=1 for per-profile credential isolation.
+    // Antigravity CLI: 1.5 joins `--app-data-dir` beneath `--gemini-dir`. Non-built-in
+    // profiles set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 (1.5.16+) plus legacy
+    // AGY_ACP_FORCE_FILE_STORAGE=1 and SSH_CONNECTION (1.5.15) to avoid the OS keychain.
     if (row.builtIn) {
-      const effectiveDir = defaultEngineDir("agy", this.homedir, this.env, this.platform);
+      const effectiveDir = defaultEngineDir("agy", this.homedir, this.env, this.platform, this.options.defaultAgyDir);
       return {
         row,
         effectiveDir,
@@ -511,12 +547,7 @@ export class CliAccountManager {
       return { CLAUDE_CONFIG_DIR: resolved.effectiveDir };
     }
     if (engine === "agy" && resolved.agyGeminiDir) {
-      return {
-        GEMINI_HOME: resolved.agyGeminiDir,
-        ANTIGRAVITY_CLI_CONFIG_DIR: resolved.effectiveDir,
-        AGY_ACP_FORCE_FILE_STORAGE: "1",
-        SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
-      };
+      return agyIsolationEnv(resolved.agyGeminiDir, resolved.effectiveDir, baseEnv, this.platform);
     }
     return {};
   }
@@ -532,7 +563,43 @@ export class CliAccountManager {
     return [];
   }
 
+  private collectReservedAgyDirs(): string[] {
+    const candidates: string[] = [];
+    const add = (raw: string | undefined) => {
+      const trimmed = raw?.trim();
+      if (trimmed) candidates.push(this.pathApi.resolve(trimmed));
+    };
+    const homes = new Set<string>();
+    const addHome = (raw: string | undefined) => {
+      const trimmed = raw?.trim();
+      if (trimmed) homes.add(this.pathApi.resolve(trimmed));
+    };
+    addHome(this.homedir);
+    addHome(getEnvVar(this.env, "HOME", this.platform));
+    addHome(getEnvVar(this.env, "USERPROFILE", this.platform));
+    for (const home of homes) {
+      add(this.pathApi.join(home, ".gemini"));
+      add(this.pathApi.join(home, ".gemini", "antigravity-cli"));
+      add(this.pathApi.join(home, ".gemini", "antigravity"));
+    }
+    add(defaultEngineDir("agy", this.homedir, this.env, this.platform, this.options.defaultAgyDir));
+    add(defaultEngineDir("agy", this.homedir, this.env, this.platform));
+    add(this.options.defaultAgyDir);
+    for (const extra of this.options.reservedAgyDirs ?? []) add(extra);
+
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const dir of candidates) {
+      const key = normalizeFsKey(dir, this.platform);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(dir);
+    }
+    return out;
+  }
+
   private async assertUniqueCanonicalDir(resolved: ResolvedAccount, excludeId?: string): Promise<void> {
+    if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
     const targetId = await canonicalDirIdentity(resolved.effectiveDir, this.platform);
     const targetGeminiId = resolved.agyGeminiDir ? await canonicalDirIdentity(resolved.agyGeminiDir, this.platform) : null;
     const targetDirs = resolved.agyGeminiDir ? [resolved.effectiveDir, resolved.agyGeminiDir] : [resolved.effectiveDir];
@@ -554,9 +621,21 @@ export class CliAccountManager {
         if (st.isSymbolicLink()) {
           throw new AccountConfigError("conflict", "账号凭据文件不能是符号链接");
         }
+        if (AGY_CREDENTIAL_FILE_SET.has(file) && st.nlink > 1) {
+          throw new AccountConfigError("conflict", "账号凭据文件不能是硬链接");
+        }
         if (st.ino > 0) targetFileIds.add(`${st.dev}:${st.ino}`);
       }
     }
+    if (resolved.row.engine === "agy" && !resolved.row.builtIn) {
+      for (const reserved of this.collectReservedAgyDirs()) {
+        const reservedId = await canonicalDirIdentity(reserved, this.platform);
+        if (identitiesMatch(reservedId, targetId) || (targetGeminiId && identitiesMatch(reservedId, targetGeminiId))) {
+          throw new AccountConfigError("conflict", "不能使用系统默认 Antigravity 目录");
+        }
+      }
+    }
+    if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
     const allPeers = this.options.store.listAccounts().filter((r) => r.id !== excludeId && isCliAccountEngine(r.engine));
     for (const peer of allPeers) {
       const peerResolved = this.resolveRow(peer);
@@ -590,14 +669,138 @@ export class CliAccountManager {
     }
   }
 
+  /** Read-only validation of a non-built-in account's directory safety and uniqueness (never creates dirs). */
+  async assertAccountDirValid(resolved: ResolvedAccount): Promise<void> {
+    if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
+    if (resolved.row.builtIn) return;
+    assertSafeLocalDir(resolved.effectiveDir, this.homedir, this.platform);
+    if (resolved.agyGeminiDir) assertSafeLocalDir(resolved.agyGeminiDir, this.homedir, this.platform);
+    if (resolved.codexLayout) assertSafeLocalDir(resolved.codexLayout.sharedHomePath, this.homedir, this.platform);
+    await this.assertUniqueCanonicalDir(resolved, resolved.row.id);
+  }
+
+  /** Validates that `dir` uniquely resolves to a non-built-in Antigravity account and passes directory checks. */
+  async assertIsolatedAgyDirValid(dir: string): Promise<void> {
+    if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
+    const matched = this.matchByConfigDirStrict("agy", dir);
+    if (matched.kind !== "unique" || matched.account.row.builtIn) {
+      throw new AccountConfigError("conflict", "账号目录无效或已变更");
+    }
+    await this.assertAccountDirValid(matched.account);
+  }
+
+  private async inspectIsolatedAgyDir(
+    resolved: ResolvedAccount,
+  ): Promise<
+    | { kind: "ok"; identity: AgyVerifiedDirIdentity }
+    | { kind: "missing" }
+    | { kind: "no_app_dir" }
+    | { kind: "conflict"; message: string }
+  > {
+    if (this.disposed) return { kind: "conflict", message: "账号管理器已关闭" };
+    if (resolved.row.builtIn || resolved.row.engine !== "agy" || !resolved.agyGeminiDir) {
+      return { kind: "conflict", message: "账号目录无效或已变更" };
+    }
+    try {
+      await this.assertAccountDirValid(resolved);
+    } catch (err) {
+      return { kind: "conflict", message: err instanceof Error ? err.message : "账号目录无效或发生冲突" };
+    }
+    let geminiLst;
+    try {
+      geminiLst = await lstat(resolved.agyGeminiDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        return resolved.managed ? { kind: "no_app_dir" } : { kind: "missing" };
+      }
+      return { kind: "conflict", message: "账号目录无效或已变更" };
+    }
+    if (geminiLst.isSymbolicLink() || !geminiLst.isDirectory()) {
+      return { kind: "conflict", message: "账号目录无效或已变更" };
+    }
+    let effectiveLst;
+    try {
+      effectiveLst = await lstat(resolved.effectiveDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        return { kind: "no_app_dir" };
+      }
+      return { kind: "conflict", message: "账号目录无效或已变更" };
+    }
+    if (effectiveLst.isSymbolicLink() || !effectiveLst.isDirectory()) {
+      return { kind: "conflict", message: "账号目录无效或已变更" };
+    }
+    let geminiReal: string;
+    let effectiveReal: string;
+    let geminiSt;
+    let effectiveSt;
+    try {
+      geminiReal = await realpath(resolved.agyGeminiDir);
+      effectiveReal = await realpath(resolved.effectiveDir);
+      geminiSt = await stat(geminiReal);
+      effectiveSt = await stat(effectiveReal);
+    } catch {
+      return { kind: "conflict", message: "账号目录不存在或已变更" };
+    }
+    if (!geminiSt.isDirectory() || !effectiveSt.isDirectory()) {
+      return { kind: "conflict", message: "账号目录无效或已变更" };
+    }
+    const parentOfEffective = this.pathApi.dirname(effectiveReal);
+    const baseOfEffective = this.pathApi.basename(effectiveReal);
+    const expectedBase = this.pathApi.basename(resolved.effectiveDir);
+    if (
+      normalizeFsKey(parentOfEffective, this.platform) !== normalizeFsKey(geminiReal, this.platform)
+      || normalizeFsKey(baseOfEffective, this.platform) !== normalizeFsKey(expectedBase, this.platform)
+    ) {
+      return { kind: "conflict", message: "账号目录无效或已变更" };
+    }
+    const gemId = {
+      key: normalizeFsKey(geminiReal, this.platform),
+      ...(geminiSt.ino > 0 ? { fsId: `${geminiSt.dev}:${geminiSt.ino}` } : {}),
+    };
+    const effId = {
+      key: normalizeFsKey(effectiveReal, this.platform),
+      ...(effectiveSt.ino > 0 ? { fsId: `${effectiveSt.dev}:${effectiveSt.ino}` } : {}),
+    };
+    for (const reserved of this.collectReservedAgyDirs()) {
+      const reservedId = await canonicalDirIdentity(reserved, this.platform);
+      if (identitiesMatch(reservedId, gemId) || identitiesMatch(reservedId, effId)) {
+        return { kind: "conflict", message: "不能使用系统默认 Antigravity 目录" };
+      }
+    }
+    return {
+      kind: "ok",
+      identity: {
+        geminiReal,
+        effectiveReal,
+        ...(gemId.fsId ? { geminiFsId: gemId.fsId } : {}),
+        ...(effId.fsId ? { effectiveFsId: effId.fsId } : {}),
+      },
+    };
+  }
+
+  /** Validates an existing non-built-in Antigravity account directory via `lstat` + `realpath` + `stat`,
+   * binding parent (`agyGeminiDir`) and child (`effectiveDir`) against symlink/parent-swap TOCTOU. */
+  async verifyAccountDirIdentity(resolved: ResolvedAccount): Promise<AgyVerifiedDirIdentity> {
+    const inspected = await this.inspectIsolatedAgyDir(resolved);
+    if (inspected.kind === "ok") return inspected.identity;
+    if (inspected.kind === "conflict") throw new AccountConfigError("conflict", inspected.message);
+    throw new AccountConfigError("conflict", "账号目录不存在或已变更");
+  }
+
+  /** Resolves `dir` strictly to a unique non-built-in Antigravity account and returns its verified identity. */
+  async verifyIsolatedAgyDirIdentity(dir: string): Promise<AgyVerifiedDirIdentity> {
+    if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
+    const matched = this.matchByConfigDirStrict("agy", dir);
+    if (matched.kind !== "unique" || matched.account.row.builtIn) {
+      throw new AccountConfigError("conflict", "账号目录无效或已变更");
+    }
+    return this.verifyAccountDirIdentity(matched.account);
+  }
+
   /** Prepare directory/shadow home on disk before launching or logging in. */
   async prepareForUse(resolved: ResolvedAccount): Promise<void> {
-    if (!resolved.row.builtIn) {
-      assertSafeLocalDir(resolved.effectiveDir, this.homedir, this.platform);
-      if (resolved.agyGeminiDir) assertSafeLocalDir(resolved.agyGeminiDir, this.homedir, this.platform);
-      if (resolved.codexLayout) assertSafeLocalDir(resolved.codexLayout.sharedHomePath, this.homedir, this.platform);
-      await this.assertUniqueCanonicalDir(resolved, resolved.row.id);
-    }
+    await this.assertAccountDirValid(resolved);
     if (resolved.row.engine === "codex" && resolved.codexLayout) {
       await materializeCodexShadowHome(resolved.codexLayout, this.platform);
       await mkdir(resolved.effectiveDir, { recursive: true });
@@ -631,10 +834,18 @@ export class CliAccountManager {
   }
 
   emit(): void {
+    if (this.disposed) return;
     this.options.onChanged?.(this.listViews());
   }
 
-  async upsert(input: CliAccountUpsertInput, opts?: { onIdentityChange?: (accountId: string) => Promise<void> | void }): Promise<CliAccountView> {
+  async upsert(
+    input: CliAccountUpsertInput,
+    opts?: {
+      onIdentityChange?: (accountId: string) => Promise<void> | void;
+      assertIdleBeforeCommit?: (accountId: string) => void;
+      deadlineAt?: number;
+    },
+  ): Promise<CliAccountView> {
     return this.withConfigLock(async () => {
       const name = input.name.trim();
       if (!name) throw new AccountConfigError("invalid", "请输入名称");
@@ -727,6 +938,9 @@ export class CliAccountManager {
           throw new AccountConfigError("invalid", "无法准备账号目录");
         }
       }
+      if (identityChanged) {
+        opts?.assertIdleBeforeCommit?.(candidate.id);
+      }
 
       const saved = this.options.store.upsertAccount({
         id: candidate.id,
@@ -739,14 +953,26 @@ export class CliAccountManager {
       });
       if (identityChanged) this.runtime.delete(saved.id);
       this.invalidateCache(saved.id);
-      const view = await this.probeOne(this.resolveRow(saved), false, true);
+      const view = await this.probeOne(this.resolveRow(saved), false, true, opts?.deadlineAt);
       this.emit();
       return view;
     });
   }
 
-  async remove(id: string): Promise<boolean> {
+  async remove(
+    id: string,
+    opts?: {
+      onBeforeRemove?: (accountId: string) => Promise<void> | void;
+      assertIdleBeforeCommit?: (accountId: string) => void;
+    },
+  ): Promise<boolean> {
     return this.withConfigLock(async () => {
+      const existing = this.options.store.getAccount(id);
+      if (!existing || existing.builtIn) {
+        throw new AccountConfigError("not_found", "无法移除默认或不存在的账号");
+      }
+      await opts?.onBeforeRemove?.(id);
+      opts?.assertIdleBeforeCommit?.(id);
       const removed = this.options.store.removeAccount(id);
       if (!removed) throw new AccountConfigError("not_found", "无法移除默认或不存在的账号");
       this.runtime.delete(id);
@@ -767,16 +993,31 @@ export class CliAccountManager {
     });
   }
 
-  markStatus(id: string, status: CliAccountStatus, statusDetail?: string): void {
+  markStatus(
+    id: string,
+    status: CliAccountStatus,
+    statusDetail?: string,
+    opts?: { resetQuota?: boolean },
+  ): void {
+    if (this.disposed) return;
     this.bumpAccountVersion(id);
     const prev = this.runtime.get(id);
     const at = Date.now();
-    this.runtime.set(id, {
-      ...prev,
-      status,
-      ...(statusDetail ? { statusDetail } : {}),
-      ...(status === "ok" ? { probedAt: at, lastVerifiedOkAt: at } : { lastVerifiedOkAt: status === "unknown" ? prev?.lastVerifiedOkAt : undefined }),
-    });
+    const next: CachedRuntime = opts?.resetQuota ? { status } : { ...prev, status };
+    if (statusDetail) {
+      next.statusDetail = statusDetail;
+    } else if (opts?.resetQuota || status === "ok") {
+      delete next.statusDetail;
+    }
+    if (status === "ok") {
+      next.probedAt = at;
+      next.lastVerifiedOkAt = at;
+    } else {
+      const preserved = status === "unknown" ? prev?.lastVerifiedOkAt : undefined;
+      if (preserved !== undefined) next.lastVerifiedOkAt = preserved;
+      else delete next.lastVerifiedOkAt;
+    }
+    this.runtime.set(id, next);
     this.emit();
   }
 
@@ -785,29 +1026,34 @@ export class CliAccountManager {
     this.runtime.set(id, { status: prev?.status ?? "unknown", ...(prev?.statusDetail ? { statusDetail: prev.statusDetail } : {}), ...(weekly ? { weekly } : {}) });
   }
 
-  async probeAll(opts: { id?: string; includeQuota?: boolean; emit?: boolean; force?: boolean } = {}): Promise<CliAccountView[]> {
+  async probeAll(opts: { id?: string; includeQuota?: boolean; emit?: boolean; force?: boolean; deadlineAt?: number } = {}): Promise<CliAccountView[]> {
+    if (this.disposed) return [];
     const targetIds = opts.id
       ? [opts.id]
       : this.allResolved().map((r) => r.row.id);
     let idx = 0;
     const worker = async () => {
       while (idx < targetIds.length) {
+        if (this.disposed) return;
+        if (opts.deadlineAt !== undefined && remainingTimeoutMs(opts.deadlineAt, 1_000) === null) return;
         const targetId = targetIds[idx++];
         const row = this.options.store.getAccount(targetId);
         if (!row || !isCliAccountEngine(row.engine)) continue;
         // Resolve directory and capture per-account version together at execution time.
         const resolved = this.resolveRow(row);
-        await this.probeOne(resolved, opts.includeQuota === true, opts.force === true);
+        await this.probeOne(resolved, opts.includeQuota === true, opts.force === true, opts.deadlineAt);
       }
     };
     const count = Math.min(PROBE_CONCURRENCY, targetIds.length);
     await Promise.all(Array.from({ length: count }, () => worker()));
+    if (this.disposed) return [];
     const views = this.listViews();
     if (opts.emit !== false) this.options.onChanged?.(views);
     return views;
   }
 
-  async probeOne(resolved: ResolvedAccount, includeQuota: boolean, force = false): Promise<CliAccountView> {
+  async probeOne(resolved: ResolvedAccount, includeQuota: boolean, force = false, deadlineAt?: number): Promise<CliAccountView> {
+    if (this.disposed) return this.toView(resolved);
     const id = resolved.row.id;
     const version = this.accountVersion(id);
     const existing = this.inFlightProbes.get(id);
@@ -816,11 +1062,66 @@ export class CliAccountManager {
     }
     const prev = this.runtime.get(id);
     if (!force && prev?.probedAt && Date.now() - prev.probedAt < PROBE_CACHE_MS && (!includeQuota || prev.weekly !== undefined || prev.status !== "ok")) {
-      return this.toView(resolved);
+      if (resolved.row.engine === "agy" && !resolved.row.builtIn) {
+        const seqAtStart = this.probeSeq.get(id) ?? 0;
+        const isCurrentCache = () =>
+          !this.disposed
+          && this.accountVersion(id) === version
+          && (this.probeSeq.get(id) ?? 0) === seqAtStart
+          && this.runtime.get(id) === prev;
+        const inspected = await this.inspectIsolatedAgyDir(resolved);
+        if (!isCurrentCache()) return this.toView(resolved);
+        if (inspected.kind === "missing") {
+          this.runtime.set(id, { status: "missing", statusDetail: "目录不存在", probedAt: Date.now() });
+          return this.toView(resolved);
+        }
+        if (inspected.kind === "conflict") {
+          this.runtime.set(id, { status: "conflict", statusDetail: inspected.message, probedAt: Date.now() });
+          return this.toView(resolved);
+        }
+        if (inspected.kind === "no_app_dir") {
+          if (prev.status === "ok" || prev.status === "conflict" || prev.status === "missing") {
+            this.runtime.set(id, { status: "unauth", probedAt: Date.now() });
+          }
+          return this.toView(resolved);
+        }
+        if (prev.status === "conflict" || prev.status === "missing") {
+          // Directory recovered from conflict/missing: drop stale cache and re-probe.
+          this.runtime.set(id, { status: "unknown" });
+          const concurrent = this.inFlightProbes.get(id);
+          if (concurrent && concurrent.version === version && (!includeQuota || concurrent.includeQuota)) {
+            return concurrent.promise;
+          }
+        } else {
+          const current = await readAgyTokenFile(inspected.identity.effectiveReal, this.env, this.platform);
+          if (!isCurrentCache()) return this.toView(resolved);
+          const currentKey = current ? `${current.fileName}:${current.fingerprint}` : undefined;
+          if (!current) {
+            if (prev.status === "ok") {
+              this.runtime.set(id, { status: "unauth", probedAt: Date.now() });
+            }
+            return this.toView(resolved);
+          }
+          if (prev.status === "ok" && prev.tokenKey === currentKey) {
+            return this.toView(resolved);
+          }
+          // Token appeared or rotated: drop stale weekly/probedAt and re-probe.
+          this.runtime.set(id, {
+            status: prev.status,
+            ...(prev.statusDetail ? { statusDetail: prev.statusDetail } : {}),
+          });
+          const concurrent = this.inFlightProbes.get(id);
+          if (concurrent && concurrent.version === version && (!includeQuota || concurrent.includeQuota)) {
+            return concurrent.promise;
+          }
+        }
+      } else {
+        return this.toView(resolved);
+      }
     }
     const seq = (this.probeSeq.get(id) ?? 0) + 1;
     this.probeSeq.set(id, seq);
-    const promise = this.runProbeOne(resolved, includeQuota, version, seq);
+    const promise = this.runProbeOne(resolved, includeQuota, version, seq, deadlineAt);
     const entry = { version, includeQuota, promise };
     this.inFlightProbes.set(id, entry);
     const cleanup = () => {
@@ -830,9 +1131,15 @@ export class CliAccountManager {
     return promise;
   }
 
-  private async runProbeOne(resolved: ResolvedAccount, includeQuota: boolean, version: number, seq: number): Promise<CliAccountView> {
+  private async runProbeOne(
+    resolved: ResolvedAccount,
+    includeQuota: boolean,
+    version: number,
+    seq: number,
+    deadlineAt?: number,
+  ): Promise<CliAccountView> {
     const id = resolved.row.id;
-    const isStale = () => version !== this.accountVersion(id) || seq !== this.probeSeq.get(id) || !this.options.store.getAccount(id);
+    const isStale = () => this.disposed || version !== this.accountVersion(id) || seq !== this.probeSeq.get(id) || !this.options.store.getAccount(id);
     const commitRuntime = (next: CachedRuntime): CliAccountView => {
       if (!isStale()) this.runtime.set(id, next);
       return this.toView(resolved);
@@ -841,7 +1148,7 @@ export class CliAccountManager {
     const engine = resolved.row.engine as CliAccountEngine;
     const checkDir = resolved.agyGeminiDir ?? resolved.effectiveDir;
     const probedAt = Date.now();
-    if (!resolved.row.builtIn && !resolved.managed && !existsSync(checkDir)) {
+    if (!resolved.row.builtIn && !resolved.managed && engine !== "agy" && !existsSync(checkDir)) {
       return commitRuntime({ status: "missing", statusDetail: "目录不存在", probedAt });
     }
 
@@ -849,14 +1156,30 @@ export class CliAccountManager {
     const executable = await this.options.findCli(engine);
     if (isStale()) return this.toView(resolved);
 
+    let initialAgyIdentity: AgyVerifiedDirIdentity | undefined;
     if (!resolved.row.builtIn) {
-      try {
-        await this.assertUniqueCanonicalDir(resolved, id);
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : "目录冲突";
-        return commitRuntime({ status: "conflict", statusDetail: msg, probedAt });
+      if (engine === "agy") {
+        const inspected = await this.inspectIsolatedAgyDir(resolved);
+        if (isStale()) return this.toView(resolved);
+        if (inspected.kind === "missing") {
+          return commitRuntime({ status: "missing", statusDetail: "目录不存在", probedAt });
+        }
+        if (inspected.kind === "conflict") {
+          return commitRuntime({ status: "conflict", statusDetail: inspected.message, probedAt });
+        }
+        if (inspected.kind === "no_app_dir") {
+          return commitRuntime({ status: "unauth", probedAt });
+        }
+        initialAgyIdentity = inspected.identity;
+      } else {
+        try {
+          await this.assertUniqueCanonicalDir(resolved, id);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : "目录冲突";
+          return commitRuntime({ status: "conflict", statusDetail: msg, probedAt });
+        }
+        if (isStale()) return this.toView(resolved);
       }
-      if (isStale()) return this.toView(resolved);
     }
 
     if (engine === "codex" && resolved.codexLayout?.mode === "authOverlay") {
@@ -869,24 +1192,41 @@ export class CliAccountManager {
     }
 
     let status: CliAccountStatus = "unknown";
+    let statusDetail: string | undefined;
     let verifiedOk = false;
+    let weekly: CliAccountWeeklyWindow[] | undefined;
+    let tokenKey: string | undefined;
+    let clearWeekly = false;
+    let skipCache = false;
+    let quotaHandled = false;
 
     if (engine === "codex") {
-      status = await this.checkCodexAuth(resolved, executable);
+      status = await this.checkCodexAuth(resolved, executable, deadlineAt);
       verifiedOk = status === "ok";
     } else if (engine === "claude") {
-      status = await this.checkClaudeAuth(resolved, executable);
+      status = await this.checkClaudeAuth(resolved, executable, deadlineAt);
       verifiedOk = status === "ok";
     } else {
-      const agyRes = await this.checkAgyAuth(resolved, executable, prev);
+      const agyRes = await this.checkAgyAuth(resolved, executable, includeQuota, prev, isStale, deadlineAt, initialAgyIdentity);
+      if (isStale()) return this.toView(resolved);
       status = agyRes.status;
+      statusDetail = agyRes.statusDetail;
       verifiedOk = agyRes.verified;
+      weekly = agyRes.weekly;
+      tokenKey = agyRes.tokenKey;
+      clearWeekly = agyRes.clearWeekly === true;
+      skipCache = agyRes.skipCache === true;
+      quotaHandled = agyRes.quotaHandled;
     }
 
-    let weekly = status === "ok" ? prev?.weekly : undefined;
-    if (status === "ok" && includeQuota && this.options.probeQuota && !isStale()) {
+    if (status !== "ok" || clearWeekly) {
+      weekly = undefined;
+    } else if (weekly === undefined) {
+      weekly = prev?.weekly;
+    }
+    if (status === "ok" && includeQuota && !quotaHandled && this.options.probeQuota && !isStale()) {
       try {
-        const fresh = await this.options.probeQuota(resolved, executable);
+        const fresh = await this.options.probeQuota(resolved, executable, deadlineAt);
         if (fresh !== undefined) weekly = fresh;
       } catch {
         // Keep previous cached weekly snapshot on transient probe failure.
@@ -895,13 +1235,19 @@ export class CliAccountManager {
 
     return commitRuntime({
       status,
-      probedAt,
+      ...(statusDetail ? { statusDetail } : {}),
+      ...(!skipCache ? { probedAt } : {}),
       ...(verifiedOk ? { lastVerifiedOkAt: probedAt } : status === "ok" && prev?.lastVerifiedOkAt ? { lastVerifiedOkAt: prev.lastVerifiedOkAt } : {}),
-      ...(weekly && weekly.length > 0 ? { weekly } : {}),
+      ...(weekly !== undefined ? { weekly } : {}),
+      ...(tokenKey ? { tokenKey } : {}),
     });
   }
 
-  private async checkCodexAuth(resolved: ResolvedAccount, executable: string | null): Promise<CliAccountStatus> {
+  private async checkCodexAuth(
+    resolved: ResolvedAccount,
+    executable: string | null,
+    deadlineAt?: number,
+  ): Promise<CliAccountStatus> {
     const authFile = this.pathApi.join(resolved.effectiveDir, "auth.json");
     try {
       const text = await readFile(authFile, "utf8");
@@ -913,9 +1259,11 @@ export class CliAccountManager {
       // Fall through to CLI check (supports OS keyring credential storage).
     }
     if (!executable) return resolved.row.builtIn ? "unknown" : "unauth";
+    const timeout = remainingTimeoutMs(deadlineAt, 10_000);
+    if (timeout === null) return resolved.row.builtIn ? "unknown" : "unauth";
     const env = this.buildIsolatedEnv(resolved);
     return new Promise<CliAccountStatus>((resolve) => {
-      execCli(executable, ["login", "status"], { env, timeout: 10_000 }, (err, stdout, stderr) => {
+      execCli(executable, ["login", "status"], { env, timeout }, (err, stdout, stderr) => {
         if (!err) { resolve("ok"); return; }
         const text = `${stdout ?? ""}\n${stderr ?? ""}`.toLowerCase();
         if (text.includes("not logged in") || text.includes("logged out") || text.includes("no credentials") || text.includes("unauthenticated")) {
@@ -927,12 +1275,22 @@ export class CliAccountManager {
     });
   }
 
-  private async checkClaudeAuth(resolved: ResolvedAccount, executable: string | null): Promise<CliAccountStatus> {
+  private async checkClaudeAuth(
+    resolved: ResolvedAccount,
+    executable: string | null,
+    deadlineAt?: number,
+  ): Promise<CliAccountStatus> {
     if (!executable) return resolved.row.builtIn ? "unknown" : "unauth";
+    const credFallback = (): CliAccountStatus => {
+      const cred = this.pathApi.join(resolved.effectiveDir, ".credentials.json");
+      return existsSync(cred) ? "ok" : (resolved.row.builtIn ? "unknown" : "unauth");
+    };
+    const timeout = remainingTimeoutMs(deadlineAt, 12_000);
+    if (timeout === null) return credFallback();
     const env = this.buildIsolatedEnv(resolved);
     try {
       const stdout = await new Promise<string>((resolve, reject) => {
-        execCli(executable, ["auth", "status", "--json"], { env, timeout: 12_000 }, (err, out) => {
+        execCli(executable, ["auth", "status", "--json"], { env, timeout }, (err, out) => {
           if (err) reject(err);
           else resolve(out);
         });
@@ -940,66 +1298,184 @@ export class CliAccountManager {
       const parsed = JSON.parse(stdout) as { loggedIn?: unknown };
       return parsed.loggedIn === true ? "ok" : "unauth";
     } catch {
-      const cred = this.pathApi.join(resolved.effectiveDir, ".credentials.json");
-      return existsSync(cred) ? "ok" : (resolved.row.builtIn ? "unknown" : "unauth");
+      return credFallback();
+    }
+  }
+
+  private async resolveProxyEnv(): Promise<Record<string, string>> {
+    try {
+      return await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, this.env);
+    } catch {
+      return {};
     }
   }
 
   private async checkAgyAuth(
     resolved: ResolvedAccount,
     executable: string | null,
-    prev?: CachedRuntime,
-  ): Promise<{ status: CliAccountStatus; verified: boolean }> {
-    const candidates = [
-      this.pathApi.join(resolved.effectiveDir, "oauth_creds.json"),
-      this.pathApi.join(resolved.effectiveDir, "credentials.json"),
-      ...(resolved.agyGeminiDir ? [this.pathApi.join(resolved.agyGeminiDir, "oauth_creds.json")] : []),
-    ];
-    for (const file of candidates) {
-      if (existsSync(file)) return { status: "ok", verified: true };
-    }
-    const recentOk = resolved.row.builtIn
-      && prev?.lastVerifiedOkAt !== undefined
-      && Date.now() - prev.lastVerifiedOkAt < 10 * 60_000;
-    if (!executable) return recentOk ? { status: "ok", verified: false } : { status: "unknown", verified: false };
-    const env = this.buildIsolatedEnv(resolved);
-    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-    const args = ["usage", "--json", ...this.extraLaunchArgs(resolved)];
-    return new Promise<{ status: CliAccountStatus; verified: boolean }>((resolve) => {
-      execCli(executable, args, { env, timeout: 10_000, maxBuffer: 512 * 1024 }, (err, stdout, stderr) => {
-        if (!err && stdout) {
-          try {
-            const parsed = JSON.parse(stdout) as Record<string, unknown> | null;
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              if (parsed.loggedIn === false || parsed.authenticated === false) {
-                resolve({ status: "unauth", verified: false });
-                return;
-              }
-              if (
-                !parsed.error
-                && (Array.isArray(parsed.windows)
-                  || Array.isArray(parsed.quotas)
-                  || Array.isArray(parsed.buckets)
-                  || parsed.loggedIn === true
-                  || parsed.authenticated === true)
-              ) {
-                resolve({ status: "ok", verified: true });
-                return;
-              }
-            }
-          } catch {
-            // Fall through to error text inspection.
+    includeQuota: boolean,
+    prev: CachedRuntime | undefined,
+    isStale: () => boolean,
+    deadlineAt?: number,
+    initialIdentity?: AgyVerifiedDirIdentity,
+  ): Promise<AgyCheckResult> {
+    const runProbe = this.options.probeAgyUsage ?? probeAgyUsage;
+    if (!resolved.row.builtIn) {
+      const verifyDir = () => this.verifyAccountDirIdentity(resolved);
+      let verifiedId: AgyVerifiedDirIdentity;
+      if (initialIdentity) {
+        verifiedId = initialIdentity;
+      } else {
+        const inspected = await this.inspectIsolatedAgyDir(resolved);
+        if (isStale()) return { status: "unknown", verified: false, quotaHandled: true };
+        if (inspected.kind === "missing") {
+          return { status: "missing", verified: false, statusDetail: "目录不存在", clearWeekly: true, quotaHandled: true };
+        }
+        if (inspected.kind === "conflict") {
+          return {
+            status: "conflict",
+            verified: false,
+            statusDetail: inspected.message,
+            clearWeekly: true,
+            quotaHandled: true,
+          };
+        }
+        if (inspected.kind === "no_app_dir") {
+          return { status: "unauth", verified: false, clearWeekly: true, quotaHandled: true };
+        }
+        verifiedId = inspected.identity;
+      }
+      const token = await readAgyTokenFile(verifiedId.effectiveReal, this.env, this.platform);
+      if (!token) return { status: "unauth", verified: false, clearWeekly: true, quotaHandled: true };
+      const tokenKey = `${token.fileName}:${token.fingerprint}`;
+      const sameIdentity = prev?.tokenKey === tokenKey;
+      if (!includeQuota || !executable || isStale()) {
+        return { status: "ok", verified: true, tokenKey, clearWeekly: !sameIdentity, quotaHandled: true };
+      }
+      if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) {
+        return { status: "ok", verified: false, tokenKey, clearWeekly: !sameIdentity, quotaHandled: true };
+      }
+      const proxyEnv = await this.resolveProxyEnv();
+      if (isStale()) return { status: "ok", verified: true, tokenKey, clearWeekly: !sameIdentity, quotaHandled: true };
+      if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) {
+        return { status: "ok", verified: false, tokenKey, clearWeekly: !sameIdentity, quotaHandled: true };
+      }
+      const res = await runProbe({
+        executable,
+        appDataDir: resolved.effectiveDir,
+        builtIn: false,
+        baseEnv: this.env,
+        platform: this.platform,
+        proxyEnv,
+        verifyDir,
+        initialIdentity: verifiedId,
+        deadlineAt,
+      }).catch((): AgyUsageProbeResult => ({ kind: "failed" }));
+      if (res.kind === "conflict") {
+        return {
+          status: "conflict",
+          verified: false,
+          statusDetail: "账号目录无效或发生冲突",
+          clearWeekly: true,
+          quotaHandled: true,
+        };
+      }
+      let currentKey: string | undefined;
+      if (
+        res.kind !== "no_token"
+        && res.kind !== "changed"
+        && res.postVerified === true
+        && res.tokenKey !== undefined
+      ) {
+        // `withAgyIsolatedHome` already ran post-subprocess `verifyDir` + `sameAgyDirIdentity`
+        // + `readAgyTokenFile` and proved the directory and token still match `res.tokenKey`.
+        currentKey = res.tokenKey;
+      } else {
+        let afterDir = verifiedId.effectiveReal;
+        try {
+          const afterId = await verifyDir();
+          if (!sameAgyDirIdentity(verifiedId, afterId)) {
+            return {
+              status: "conflict",
+              verified: false,
+              statusDetail: "账号目录无效或发生冲突",
+              clearWeekly: true,
+              quotaHandled: true,
+            };
           }
+          afterDir = afterId.effectiveReal;
+        } catch {
+          return {
+            status: "conflict",
+            verified: false,
+            statusDetail: "账号目录无效或发生冲突",
+            clearWeekly: true,
+            quotaHandled: true,
+          };
         }
-        const text = `${stdout ?? ""}\n${stderr ?? ""}`.toLowerCase();
-        if (text.includes("not logged in") || text.includes("logged out") || text.includes("no credentials")
-          || text.includes("unauthenticated") || text.includes("unauthorized") || text.includes("login required")
-          || text.includes("please sign in")) {
-          resolve({ status: "unauth", verified: false });
-        } else {
-          resolve(recentOk ? { status: "ok", verified: false } : { status: resolved.row.builtIn ? "unknown" : "unauth", verified: false });
+        const current = await readAgyTokenFile(afterDir, this.env, this.platform);
+        if (!current) {
+          return {
+            status: "unauth",
+            verified: false,
+            clearWeekly: true,
+            ...(res.kind === "changed" ? { skipCache: true } : {}),
+            quotaHandled: true,
+          };
         }
-      });
-    });
+        currentKey = `${current.fileName}:${current.fingerprint}`;
+      }
+      const usedKey = res.kind === "no_token" ? undefined : (res.tokenKey ?? tokenKey);
+      if (res.kind === "changed" || (usedKey !== undefined && currentKey !== usedKey)) {
+        return {
+          status: "ok",
+          verified: false,
+          tokenKey: currentKey,
+          clearWeekly: true,
+          skipCache: true,
+          quotaHandled: true,
+        };
+      }
+      if (res.kind === "ok") {
+        return { status: "ok", verified: true, weekly: res.weekly, tokenKey: usedKey ?? currentKey, quotaHandled: true };
+      }
+      if (res.kind === "no_token" || res.kind === "unauth") {
+        return { status: "unauth", verified: false, clearWeekly: true, quotaHandled: true };
+      }
+      return {
+        status: "ok",
+        verified: false,
+        tokenKey: usedKey ?? currentKey,
+        clearWeekly: (usedKey ?? currentKey) !== prev?.tokenKey,
+        quotaHandled: true,
+      };
+    }
+
+    const recentOk = prev?.lastVerifiedOkAt !== undefined && Date.now() - prev.lastVerifiedOkAt < 10 * 60_000;
+    const hasLocalToken = (await readAgyTokenFile(resolved.effectiveDir, this.env, this.platform)) !== null;
+    const fallbackStatus: CliAccountStatus = hasLocalToken || recentOk ? "ok" : "unknown";
+    if (!executable || (!includeQuota && hasLocalToken) || isStale()) {
+      return { status: fallbackStatus, verified: hasLocalToken, quotaHandled: true };
+    }
+    if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) {
+      return { status: fallbackStatus, verified: hasLocalToken, quotaHandled: true };
+    }
+    const proxyEnv = await this.resolveProxyEnv();
+    if (isStale()) return { status: fallbackStatus, verified: hasLocalToken, quotaHandled: true };
+    if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) {
+      return { status: fallbackStatus, verified: hasLocalToken, quotaHandled: true };
+    }
+    const res = await runProbe({
+      executable,
+      appDataDir: resolved.effectiveDir,
+      builtIn: true,
+      baseEnv: this.env,
+      platform: this.platform,
+      proxyEnv,
+      deadlineAt,
+    }).catch((): AgyUsageProbeResult => ({ kind: "failed" }));
+    if (res.kind === "ok") return { status: "ok", verified: true, weekly: res.weekly, quotaHandled: true };
+    if (res.kind === "unauth") return { status: "unauth", verified: false, clearWeekly: true, quotaHandled: true };
+    return { status: fallbackStatus, verified: hasLocalToken, quotaHandled: true };
   }
 }

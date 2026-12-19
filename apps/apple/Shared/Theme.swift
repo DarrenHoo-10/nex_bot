@@ -155,6 +155,8 @@ enum Theme {
     static let selectedRow = dynamic(light: 0xFFFFFF, dark: 0x222220)
     /// Hover highlight inside the warm-sand sidebar (`--lens`).
     static let hoverLens = dynamic(light: 0xFFFFFF, dark: 0xFFFFFF, lightAlpha: 0.62, darkAlpha: 0.05)
+    /// Subtle hairline border on the light-mode sidebar hover lens (`motion.css:194`).
+    static let hoverLensEdge = dynamic(light: 0x1A1A17, dark: 0xFFFFFF, lightAlpha: 0.06, darkAlpha: 0)
     /// Brand accent default (`#3569e8`).
     static let defaultAccent: UInt32 = 0x3569E8
 

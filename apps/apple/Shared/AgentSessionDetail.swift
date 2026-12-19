@@ -4568,7 +4568,7 @@ private struct AgentTranscript: View {
         #endif
 
         let lastAssistantItem: CliItem? = t.items.last(where: { $0.kind == .assistant })
-        let lastItemCount: Int? = t.items.last?.text.count
+        let lastItemCount: Int? = t.items.last?.text.utf8.count
         #if os(macOS)
         let activeFindScrollID: String? = findOpen ? activeFindMatch?.scrollID : nil
         let findScrollHits: Set<String> = findOpen ? findMatchedScrollIDs : []
@@ -4792,7 +4792,11 @@ private struct AgentTranscript: View {
         )
         .onChange(of: FollowChange(rowID: displayList.last?.id, messageID: messageID, working: working,
                                    livePreview: livePreview, lastItemCount: lastItemCount)) {
+            #if os(macOS)
+            follow.refreshIfNeeded(proxy)
+            #else
             follow.refresh(proxy)
+            #endif
         }
         .onChange(of: messageID) { previous, _ in
             if let previous { follow.received(newReplies(after: previous, in: display.rows)) }
@@ -4865,7 +4869,7 @@ private struct AgentTranscript: View {
             }
             #else
             ScrollView { stack }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused)
+                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
                 .onTapGesture { selectedMessageID = nil }
                 .onKeyPress(.escape) {
                     guard selectedMessageID != nil else { return .ignored }
@@ -4876,11 +4880,7 @@ private struct AgentTranscript: View {
         }
         .onAppear {
             guard !followPaused, !follow.reading else { return }
-            #if os(iOS)
             follow.refreshIfNeeded(proxy)
-            #else
-            follow.latest(proxy)
-            #endif
         }
         .task(id: "\(t.epoch)|\(t.loaded)|\(!displayList.isEmpty || echo != nil || !sent.isEmpty)") {
             await settleInitialScroll(proxy: proxy, loaded: t.loaded, hasContent: !displayList.isEmpty || echo != nil || !sent.isEmpty)
@@ -4922,18 +4922,17 @@ private struct AgentTranscript: View {
         }
         if loaded && !initialScrollSettled { initialScrollSettled = true }
         #else
-        let delays: [UInt64] = loaded ? [0, 50_000_000, 250_000_000] : [0, 50_000_000]
-        for delay in delays {
-            if delay == 0 {
-                await Task.yield()
-            } else {
-                try? await Task.sleep(nanoseconds: delay)
+        // Rely on the bottom anchor and observed geometry instead of fixed-delay sleeps.
+        for _ in 0..<3 {
+            if !follow.atBottom {
+                follow.refreshIfNeeded(proxy)
             }
+            await follow.waitForFrame()
             // A gesture, search jump or edit owns the position from that point on.
             guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-            follow.refresh(proxy)
+            if follow.hasMeasured && follow.atBottom { break }
         }
-        if loaded { initialScrollSettled = true }
+        if loaded && !initialScrollSettled { initialScrollSettled = true }
         #endif
     }
 
@@ -5037,11 +5036,7 @@ private struct AgentTranscript: View {
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
-        #if os(iOS)
         .transcriptContent(follow, proxy: proxy, anchorSizeChanges: true)
-        #else
-        .transcriptContent(follow, proxy: proxy)
-        #endif
     }
 
     private var claudeInbox: Bool { session.engine == .claude && session.sendVia == "inbox" && model.device(session.deviceId)?.cliAgents?.features.contains("inboxSteer") == true }
@@ -6898,6 +6893,8 @@ struct AgentRequestMinimizedBar: View {
 
 private struct RequestDetailItem: Identifiable {
     let id = UUID()
+    let requestID: String
+    let questionIndex: Int?
     let title: String
     let text: String
     let description: String?
@@ -6919,10 +6916,13 @@ struct AgentRequestCard: View {
     @State private var selection: CliRequestStore.Selection = [:]
     @State private var other: CliRequestStore.OtherAnswers = [:]
     @State private var step = 0
+    @State private var steppingBack = false
+    @State private var advanceTask: Task<Void, Never>?
     @State private var busy: CliDecision?
     @State private var busyAlways = false
     @State private var error = ""
     @State private var detailItem: RequestDetailItem?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @State private var keyMonitor = ToneRequestKeyMonitor()
     #endif
@@ -6948,7 +6948,9 @@ struct AgentRequestCard: View {
         }
         .chatFeedback(.confirmation, trigger: busy != nil) { _, started in started }
         .onChange(of: request.id) { _, _ in
+            cancelPendingAdvance()
             step = 0
+            steppingBack = false
             selection = [:]
             other = [:]
             error = ""
@@ -6957,10 +6959,15 @@ struct AgentRequestCard: View {
             installKeyMonitor()
             #endif
         }
+        .onDisappear {
+            cancelPendingAdvance()
+            #if os(macOS)
+            keyMonitor.remove()
+            #endif
+        }
         #if os(macOS)
         .background(ToneRequestKeyWindow(monitor: keyMonitor))
         .onAppear { installKeyMonitor() }
-        .onDisappear { keyMonitor.remove() }
         #endif
         .sheet(item: $detailItem) { item in
             requestDetailSheet(item)
@@ -6970,9 +6977,16 @@ struct AgentRequestCard: View {
     private func requestDetailSheet(_ item: RequestDetailItem) -> some View {
         let questions = request.questions ?? []
         let multiQ = questions.count > 1
-        let currentStep = min(step, max(0, questions.count - 1))
-        let isLast = currentStep >= questions.count - 1
-        let entry = questions.indices.contains(currentStep) ? questions[currentStep] : nil
+        let targetIndex: Int? = {
+            guard item.requestID == request.id, let idx = item.questionIndex, questions.indices.contains(idx) else { return nil }
+            return idx
+        }()
+        let entry = targetIndex.map { questions[$0] }
+        let validPickLabel: String? = {
+            guard let pickLabel = item.pickLabel, let entry,
+                  entry.options.contains(where: { $0.label == pickLabel }) else { return nil }
+            return pickLabel
+        }()
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text(item.title)
@@ -7020,17 +7034,16 @@ struct AgentRequestCard: View {
                 .padding(16)
             }
 
-            if let pickLabel = item.pickLabel, let entry {
+            if let pickLabel = validPickLabel, let targetIndex, let entry {
                 Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
                 HStack {
                     Spacer()
-                    islandButton("选择此项", role: .primary) {
-                        selection = CliRequestStore.toggle(selection, index: currentStep, label: pickLabel, multi: entry.multiSelect)
+                    islandButton("选择此项", role: .primary, disabled: busy != nil) {
+                        guard busy == nil, item.requestID == request.id else { return }
                         detailItem = nil
-                        if !entry.multiSelect && multiQ && !isLast {
-                            step = min(questions.count - 1, currentStep + 1)
-                        }
+                        selectOption(label: pickLabel, at: targetIndex, question: entry, multiQ: multiQ, total: questions.count)
                     }
+                    .disabled(busy != nil)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
             }
@@ -7190,7 +7203,15 @@ struct AgentRequestCard: View {
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
                     if showSummaryDetail {
                         Button("详情") {
-                            detailItem = RequestDetailItem(title: "\(request.tool) 完整内容", text: request.summary, description: nil, mono: true, pickLabel: nil)
+                            detailItem = RequestDetailItem(
+                                requestID: request.id,
+                                questionIndex: nil,
+                                title: "\(request.tool) 完整内容",
+                                text: request.summary,
+                                description: nil,
+                                mono: true,
+                                pickLabel: nil
+                            )
                         }
                         .font(Theme.font(12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
@@ -7313,6 +7334,12 @@ struct AgentRequestCard: View {
         let currentAnswered = entry.map { CliRequestStore.questionAnswered($0, index: currentStep, selection: selection, other: other) } ?? false
         let canAdvance = currentAnswered || (entry?.optional ?? false)
         let complete = CliRequestStore.answersComplete(questions, selection, other: other)
+        let slideTransition: AnyTransition = reduceMotion
+            ? .opacity
+            : .asymmetric(
+                insertion: .move(edge: steppingBack ? .top : .bottom).combined(with: .opacity),
+                removal: .move(edge: steppingBack ? .bottom : .top).combined(with: .opacity)
+            )
         let bodyContent = VStack(alignment: .leading, spacing: 12) {
             if let entry {
                 questionSection(
@@ -7324,14 +7351,18 @@ struct AgentRequestCard: View {
                     canAdvance: canAdvance,
                     complete: complete
                 )
+                .id("q-\(request.id)-\(currentStep)")
+                .transition(slideTransition)
             } else if !request.summary.isEmpty {
                 Text(request.summary).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Theme.nexAgentInk)
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
         }
+        .clipped()
+        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: currentStep)
         let footerBar = HStack {
             if multiQ && !isFirst {
-                islandButton("上一题", role: .deny) { step = max(0, currentStep - 1) }
+                islandButton("上一题", role: .deny) { goToStep(currentStep - 1, total: questions.count) }
                     .disabled(busy != nil)
             }
             OutlineFlow(spacing: 4, trailing: true) {
@@ -7342,7 +7373,7 @@ struct AgentRequestCard: View {
                 islandButton("拒绝", role: .deny, spinning: busy == .deny) { submit(.deny) }
                 if multiQ && !isLast {
                     islandButton((entry?.optional == true && !currentAnswered) ? "跳过本题" : "下一题", role: .primary, disabled: !canAdvance, keyHint: "↩") {
-                        step = min(questions.count - 1, currentStep + 1)
+                        goToStep(currentStep + 1, total: questions.count)
                     }
                     .disabled(!canAdvance)
                 } else {
@@ -7386,7 +7417,7 @@ struct AgentRequestCard: View {
         let onTextSubmit = {
             guard busy == nil else { return }
             if multiQ && !isLast {
-                if canAdvance { step = min(total - 1, index + 1) }
+                if canAdvance { goToStep(index + 1, total: total) }
             } else if complete {
                 submit(.allow)
             }
@@ -7435,10 +7466,7 @@ struct AgentRequestCard: View {
                         let needsDetail = option.label.count > 26 || (option.description?.count ?? 0) > 26
                         HStack(alignment: .center, spacing: 8) {
                             Button {
-                                selection = CliRequestStore.toggle(selection, index: index, label: option.label, multi: question.multiSelect)
-                                if !question.multiSelect && multiQ && !isLast {
-                                    step = min(total - 1, index + 1)
-                                }
+                                selectOption(label: option.label, at: index, question: question, multiQ: multiQ, total: total)
                             } label: {
                                 HStack(alignment: .center, spacing: 10) {
                                     optionBadge(selected: on, multi: question.multiSelect, marker: letter)
@@ -7459,14 +7487,23 @@ struct AgentRequestCard: View {
                                 .padding(.horizontal, 12).padding(.vertical, 9)
                                 .background(on ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+                                .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: on)
                                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
+                            #if os(iOS)
                             .chatPress(.row)
+                            #else
+                            .buttonStyle(TonePressStyle(.row))
+                            #endif
                             .disabled(busy != nil)
+                            .toneGlideItem(id: option.label, suppressed: busy != nil || on)
 
                             if needsDetail {
                                 Button("详情") {
+                                    cancelPendingAdvance()
                                     detailItem = RequestDetailItem(
+                                        requestID: request.id,
+                                        questionIndex: index,
                                         title: "选项 \(letter) 完整内容",
                                         text: option.label,
                                         description: option.description,
@@ -7479,7 +7516,11 @@ struct AgentRequestCard: View {
                                 .padding(.horizontal, 11).padding(.vertical, 10)
                                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                                #if os(iOS)
                                 .chatPress(.row)
+                                #else
+                                .buttonStyle(TonePressStyle(.row))
+                                #endif
                                 .disabled(busy != nil)
                                 .accessibilityLabel("查看选项 \(letter) 详情")
                             }
@@ -7489,7 +7530,10 @@ struct AgentRequestCard: View {
                     if allowOther {
                         VStack(alignment: .leading, spacing: 8) {
                             Button {
-                                selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: question.multiSelect)
+                                cancelPendingAdvance()
+                                withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                                    selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: question.multiSelect)
+                                }
                             } label: {
                                 HStack(spacing: 10) {
                                     optionBadge(selected: otherOn, multi: question.multiSelect, marker: "…")
@@ -7500,7 +7544,11 @@ struct AgentRequestCard: View {
                                 }
                                 .contentShape(Rectangle())
                             }
+                            #if os(iOS)
                             .chatPress(.row)
+                            #else
+                            .buttonStyle(TonePressStyle(.row))
+                            #endif
                             .disabled(busy != nil)
 
                             if otherOn {
@@ -7518,8 +7566,11 @@ struct AgentRequestCard: View {
                         .padding(.horizontal, 12).padding(.vertical, 9)
                         .background(otherOn ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(otherOn ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: otherOn)
+                        .toneGlideItem(id: "__other__", suppressed: busy != nil || otherOn)
                     }
                 }
+                .toneGlideContainer(fill: Theme.wash, cornerRadius: 14)
             }
         }
     }
@@ -7537,9 +7588,11 @@ struct AgentRequestCard: View {
                     .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(selected ? Theme.nexAgentSolid : Theme.nexAgentBorderStrong, lineWidth: 1.5))
                 if selected {
                     Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.onInk)
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.5).combined(with: .opacity))
                 }
             }
             .frame(width: 17, height: 17)
+            .animation(ToneAnimation.tactile(reduceMotion: reduceMotion), value: selected)
         } else {
             ZStack {
                 Circle().fill(selected ? Theme.nexAgentSolid : Theme.nexAgentInset)
@@ -7548,6 +7601,7 @@ struct AgentRequestCard: View {
                     .foregroundStyle(selected ? Theme.onInk : Theme.nexAgentMuted)
             }
             .frame(width: 24, height: 24)
+            .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: selected)
         }
     }
 
@@ -7623,7 +7677,7 @@ struct AgentRequestCard: View {
             let canAdvance = currentAnswered || (entry?.optional ?? false)
             if multiQ && !isLast {
                 guard canAdvance else { return false }
-                step = min(questions.count - 1, currentStep + 1)
+                goToStep(currentStep + 1, total: questions.count)
                 return true
             }
             guard CliRequestStore.answersComplete(questions, selection, other: other) else { return false }
@@ -7635,8 +7689,55 @@ struct AgentRequestCard: View {
     }
     #endif
 
+    private func cancelPendingAdvance() {
+        advanceTask?.cancel()
+        advanceTask = nil
+    }
+
+    private func goToStep(_ next: Int, total: Int) {
+        cancelPendingAdvance()
+        let clamped = max(0, min(total - 1, next))
+        guard clamped != step else { return }
+        steppingBack = clamped < step
+        withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+            step = clamped
+        }
+    }
+
+    private func selectOption(label: String, at index: Int, question: CliQuestion, multiQ: Bool, total: Int) {
+        guard busy == nil else { return }
+        withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+            selection = CliRequestStore.toggle(selection, index: index, label: label, multi: question.multiSelect)
+        }
+        if !question.multiSelect {
+            if other[index]?.isEmpty == false { other[index] = "" }
+            if multiQ && index < total - 1 {
+                scheduleAutoAdvance(from: index, total: total)
+            }
+        }
+    }
+
+    private func scheduleAutoAdvance(from index: Int, total: Int) {
+        cancelPendingAdvance()
+        let target = min(total - 1, index + 1)
+        guard target > index else { return }
+        advanceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(360))
+            guard !Task.isCancelled,
+                  model.cardState(record) == .pending,
+                  step == index,
+                  busy == nil,
+                  detailItem == nil else { return }
+            steppingBack = false
+            withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                step = target
+            }
+        }
+    }
+
     private func submit(_ decision: CliDecision, always: Bool = false) {
         guard busy == nil else { return }
+        cancelPendingAdvance()
         busy = decision
         busyAlways = always
         error = ""

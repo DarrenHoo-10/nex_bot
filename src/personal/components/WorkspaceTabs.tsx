@@ -115,7 +115,7 @@ export function WorkspaceTabs({
       </button>
 
       {showAgent ? (
-        <strong className="workspace-top-heading">{active === "agent" ? "Agent" : active === "me" ? "我的" : "Bot"}</strong>
+        active === "me" ? <strong className="workspace-top-heading">我的</strong> : null
       ) : (
         <div className="workspace-top-title">
           <PlushTabMark variant="bot" size={24} />

@@ -323,6 +323,9 @@ private struct MessageList: View {
     /// top row must not page in older history: on a cold start the lazy stack first lays
     /// out from the top, and loading older messages there left the view on unmeasured rows.
     @State private var settled = false
+    @State private var expandHold = false
+    @State private var scrollCoalescer = BotScrollCoalescer()
+    @State private var streamHandoff = MarkdownStreamHandoff()
     @Environment(\.colorScheme) private var scheme
 
     private var botID: String { conversation.botID }
@@ -339,11 +342,6 @@ private struct MessageList: View {
         let excluded = conversation.topicActiveTaskIDs
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
     }
-    private var processing: Bool {
-        workspace.connection == .connected && conversation.streaming.isEmpty && livePlans.isEmpty
-            && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
-    }
-
     private var focusedID: String? { conversation.focusedMessageID }
 
     /// Changes when a search-result view finishes loading, so the target is scrolled to once per opening and not on each poll.
@@ -353,16 +351,16 @@ private struct MessageList: View {
     private var livePlansKey: String {
         livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
     }
-    private var tailKey: String {
-        "\(conversation.messages.last?.seq ?? 0)|\(conversation.topics.count)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(livePlansKey)|\(conversation.activeTask?.id ?? "")|\(processing)"
-    }
 
     /// Centers the searched message. Row heights are estimated until laid out, so the jump is repeated once they are known.
     private func scrollToFocused(_ proxy: ScrollViewProxy) async {
         guard let id = focusedID, conversation.isLoaded else { return }
+        expandHold = false
+        scrollCoalescer.cancel()
         for delay in [50, 300] {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, conversation.messages.contains(where: { $0.id == id }) else { return }
+            scrollCoalescer.cancel()
             proxy.scrollTo("msg:\(id)", anchor: .center)
         }
     }
@@ -370,6 +368,8 @@ private struct MessageList: View {
     /// Scrolls to the earliest unread message or unread topic card when entering an unread chat, otherwise stays at the end.
     private func settleAtBottom(_ proxy: ScrollViewProxy) async {
         settled = false
+        expandHold = false
+        scrollCoalescer.cancel()
         guard conversation.isLoaded else { return }
         if focusedID == nil {
             if let unreadID = conversation.unreadAnchorID,
@@ -377,17 +377,20 @@ private struct MessageList: View {
                 atBottom = false
                 await Task.yield()
                 guard !Task.isCancelled else { return }
+                scrollCoalescer.cancel()
                 proxy.scrollTo("msg:\(unreadID)", anchor: .top)
             } else if let unreadTopicID = conversation.unreadTopicAnchorID,
                       conversation.topics.contains(where: { $0.id == unreadTopicID }) {
                 atBottom = false
                 await Task.yield()
                 guard !Task.isCancelled else { return }
+                scrollCoalescer.cancel()
                 proxy.scrollTo("topic:\(unreadTopicID)", anchor: .top)
             } else {
                 atBottom = true
                 await Task.yield()
                 guard !Task.isCancelled, atBottom else { return }
+                scrollCoalescer.markScrolled()
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
@@ -536,6 +539,7 @@ private struct MessageList: View {
                                 Text("回复后台任务：\(title)").font(Theme.font(11)).foregroundStyle(Theme.muted)
                             }
                             ChatMarkdown(source: optimistic.text, hug: true)
+                                .equatable()
                                 .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                                 .padding(.horizontal, 16).padding(.vertical, 9)
                                 .background(Theme.userBubble, in: Bubble.user)
@@ -545,9 +549,7 @@ private struct MessageList: View {
                         .padding(.leading, 56).padding(.top, 14)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    ForEach(conversation.streaming, id: \.taskId) { stream in
-                        StreamingReply(workspace: workspace, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
-                    }
+                    BotStreamingRows(workspace: workspace, conversation: conversation, bot: bot, livePlans: livePlans)
                     ForEach(livePlans) { plan in
                         NexBotPlanCard(
                             plan: plan,
@@ -561,13 +563,7 @@ private struct MessageList: View {
                         )
                         .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
                     }
-                    if processing {
-                        NexBotThinkingRow(
-                            bot: bot, bots: workspace.bots,
-                            phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
-                        )
-                        .padding(.top, 14)
-                    }
+                    BotProcessingRow(workspace: workspace, conversation: conversation, bot: bot, livePlans: livePlans, tasks: tasks)
                     if let error = conversation.sendError {
                         HStack(spacing: 8) {
                             Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -584,19 +580,33 @@ private struct MessageList: View {
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
-                        .onAppear { atBottom = true; unseenCount = 0 }
-                        .onDisappear { atBottom = false }
+                        .onAppear { atBottom = true; unseenCount = 0; expandHold = false }
+                        .onDisappear { atBottom = false; scrollCoalescer.cancel() }
                 }
                 .frame(maxWidth: Theme.readingWidth)
                 .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 20)
                 .frame(maxWidth: .infinity)
             }
-            .defaultScrollAnchor(.bottom)
+            .modifier(BotScrollAnchorModifier(anchorSize: atBottom && !expandHold) { exact in
+                let rechecking = scrollCoalescer.recordMeasuredBottom(exact)
+                if exact && expandHold && !rechecking {
+                    expandHold = false
+                    if !atBottom {
+                        atBottom = true
+                        unseenCount = 0
+                    }
+                }
+            })
+            .environment(\.markdownStreamHandoff, streamHandoff)
+            .environment(\.transcriptContentResize) { handleContentResize($0) }
             .onTapGesture { actionMessageID = nil }
             .onChange(of: messageSelection != nil) { actionMessageID = nil }
             .onChange(of: isActive) { actionMessageID = nil }
             .onChange(of: actionMessageID) {
-                if actionMessageID != nil && atBottom && focusedID == nil { proxy.scrollTo("bottom", anchor: .bottom) }
+                if actionMessageID != nil && atBottom && focusedID == nil {
+                    scrollCoalescer.markScrolled()
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
             // The transcript fades out at both edges instead of ending in a hard line.
             .mask {
@@ -607,12 +617,7 @@ private struct MessageList: View {
                 }
             }
             .overlay {
-                if !conversation.isLoaded {
-                    VStack(spacing: 10) {
-                        ProgressView().controlSize(.large)
-                        Text("正在载入历史会话…").font(Theme.font(12)).foregroundStyle(Theme.muted)
-                    }
-                } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && livePlans.isEmpty && !processing {
+                BotEmptyOverlay(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
                     welcome
                 }
             }
@@ -621,7 +626,13 @@ private struct MessageList: View {
                     let showBadge = focusedID == nil && unseenCount > 0
                     Button {
                         if focusedID != nil { workspace.showLatest(botID: botID) }
-                        else { atBottom = true; unseenCount = 0; withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        else {
+                            atBottom = true
+                            unseenCount = 0
+                            expandHold = false
+                            scrollCoalescer.markScrolled()
+                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
@@ -673,6 +684,8 @@ private struct MessageList: View {
             .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
                 guard findOpen, let hit = activeFindMatch else { return }
                 atBottom = false
+                expandHold = false
+                scrollCoalescer.cancel()
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(hit.scrollID, anchor: .center)
                 }
@@ -682,6 +695,9 @@ private struct MessageList: View {
                 findOpen = false
                 findQuery = ""
                 findSelectedID = nil
+                expandHold = false
+                scrollCoalescer.cancel()
+                streamHandoff.clear()
             }
             .onReceive(NotificationCenter.default.publisher(for: .nexSessionFind)) { _ in
                 guard isActive else { return }
@@ -696,13 +712,29 @@ private struct MessageList: View {
                 }
                 lastObservedSeq = max(lastObservedSeq, nextSeq)
             }
-            .onChange(of: tailKey) {
-                guard focusedID == nil else { return }
-                if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
+            .modifier(BotFollowObserver(
+                workspace: workspace,
+                conversation: conversation,
+                livePlans: livePlans,
+                livePlansKey: livePlansKey,
+                tasks: tasks,
+                streamHandoff: streamHandoff
+            ) {
+                guard focusedID == nil, atBottom, !expandHold else { return }
+                scrollCoalescer.schedule(proxy) { atBottom && !expandHold && focusedID == nil }
+            })
             .onChange(of: conversation.sendRevision) {
                 actionMessageID = nil
-                atBottom = true; unseenCount = 0; proxy.scrollTo("bottom", anchor: .bottom)
+                atBottom = true
+                unseenCount = 0
+                expandHold = false
+                scrollCoalescer.markScrolled()
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .onDisappear {
+                expandHold = false
+                scrollCoalescer.cancel()
+                streamHandoff.clear()
             }
             .task(id: loadKey) {
                 lastObservedSeq = conversation.messages.last?.seq ?? 0
@@ -833,11 +865,41 @@ private struct MessageList: View {
         .buttonStyle(.plain)
     }
 
+    private func handleContentResize(_ kind: TranscriptContentResize) {
+        switch kind {
+        case .expand:
+            guard atBottom, focusedID == nil else { return }
+            scrollCoalescer.cancel()
+            expandHold = true
+            scrollCoalescer.scheduleResizeRecheck({ stillAtBottom in
+                if stillAtBottom {
+                    expandHold = false
+                } else if atBottom {
+                    atBottom = false
+                }
+            }, fallbackAtBottom: { atBottom })
+        case .collapse:
+            guard expandHold || !atBottom else { return }
+            scrollCoalescer.scheduleResizeRecheck({ stillAtBottom in
+                if stillAtBottom {
+                    expandHold = false
+                    if !atBottom {
+                        atBottom = true
+                        unseenCount = 0
+                    }
+                }
+            }, fallbackAtBottom: { atBottom })
+        }
+    }
+
     private func loadOlder(_ proxy: ScrollViewProxy) {
         guard conversation.hasOlder, !conversation.isLoadingOlder, let firstID = conversation.messages.first?.id else { return }
         let anchor = "msg:\(firstID)"
+        expandHold = false
+        scrollCoalescer.cancel()
         Task {
             await conversation.loadOlder()
+            scrollCoalescer.cancel()
             proxy.scrollTo(anchor, anchor: .top)
         }
     }
@@ -1030,6 +1092,7 @@ private struct MessageRow: View {
             }
             if !parsed.body.isEmpty {
                 ChatMarkdown(source: parsed.body, hug: true)
+                    .equatable()
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(Theme.userBubble, in: Bubble.user)
@@ -1095,8 +1158,9 @@ private struct MessageRow: View {
                         .chatActionTrigger(message.id, active: $actionMessageID)
                 } else {
                     let media = AttachmentLink.embeddedImages(message.content)
-                    let body = AttachmentLink.stripped(message.content)
-                    if !body.isEmpty { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
+                    // Markdown indentation and blank lines inside code must survive the streaming handoff.
+                    let body = message.role == "assistant" && media.isEmpty ? message.content : AttachmentLink.stripped(message.content)
+                    if !body.allSatisfy(\.isWhitespace) { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
                     if !media.isEmpty {
                         mediaQueueView(media, trailing: false)
                     }
@@ -1124,10 +1188,14 @@ private struct MessageRow: View {
 
     /// A long reply (headings, or many lines) becomes a document card; anything else a card bubble.
     @ViewBuilder private func replyCard(_ body: String) -> some View {
+        let taskID = message.role == "assistant" ? message.taskID : nil
         if message.role == "assistant", ReplyLayout.of(body).document {
-            DocumentCard(outline: ReplyLayout.outline(body), tail: groupEnd) { ChatMarkdown(source: body) }
+            DocumentCard(outline: ReplyLayout.outline(body), tail: groupEnd) {
+                ChatMarkdown(source: body, handoffTaskID: taskID).equatable()
+            }
         } else {
-            ChatMarkdown(source: body, hug: true)
+            ChatMarkdown(source: body, hug: true, handoffTaskID: taskID)
+                .equatable()
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(Theme.assistantBubble, in: Bubble.assistant(tail: groupEnd && message.role == "assistant"))
         }
@@ -1209,7 +1277,12 @@ private struct MessageRow: View {
         AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
-                FoldedReply(content: message.content, recipient: peer?.name ?? "Agent", pending: false)
+                FoldedReply(
+                    content: message.content,
+                    recipient: peer?.name ?? "Agent",
+                    pending: false,
+                    handoffTaskID: message.role == "assistant" ? message.taskID : nil
+                )
                 if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(Theme.font(10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4) }
             }
         }
@@ -1221,24 +1294,45 @@ private struct FoldedReply: View {
     let content: String
     let recipient: String
     let pending: Bool
-    @State private var open = false
+    var handoffTaskID: String? = nil
+    @Environment(\.markdownStreamHandoff) private var streamHandoff
+    @State private var open: Bool?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button { open.toggle() } label: {
+        let handedOpen = !pending && open == nil && handoffTaskID.map {
+            streamHandoff?.peekFoldedOpen(taskID: $0, source: content) == true
+        } == true
+        let isOpen = open ?? handedOpen
+        if pending, isOpen, let tid = handoffTaskID {
+            streamHandoff?.recordFolded(taskID: tid, source: content, open: true)
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                let next = !isOpen
+                open = next
+                if pending, let tid = handoffTaskID {
+                    streamHandoff?.recordFolded(taskID: tid, source: content, open: next)
+                }
+            } label: {
                 HStack(spacing: 6) {
                     Text("\(pending ? "正在回复给" : "已回复给")\(recipient)").font(Theme.font(12, weight: .medium))
                     Text("·")
-                    Text(open ? "收起" : "展开")
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0))
+                    Text(isOpen ? "收起" : "展开")
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(isOpen ? 180 : 0))
                 }
                 .font(Theme.font(12)).foregroundStyle(Theme.foreground).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if open { ChatMarkdown(source: content, pending: pending) }
+            if isOpen { ChatMarkdown(source: content, pending: pending, handoffTaskID: handoffTaskID).equatable() }
         }
         .padding(.horizontal, 14).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onAppear {
+            if !pending, open == nil, let tid = handoffTaskID,
+               streamHandoff?.claimFoldedOpen(taskID: tid, source: content) == true {
+                open = true
+            }
+        }
     }
 }
 
@@ -1256,13 +1350,14 @@ private struct StreamingReply: View {
                 AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, avatarLift: 0, state: bot.map { workspace.companionState($0.id) } ?? .idle) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
-                        FoldedReply(content: stream.text, recipient: peer?.name ?? "Agent", pending: true)
+                        FoldedReply(content: stream.text, recipient: peer?.name ?? "Agent", pending: true, handoffTaskID: stream.taskId)
                     }
                 }
             } else {
                 AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, state: bot.map { workspace.companionState($0.id) } ?? .idle) {
                     VStack(alignment: .leading, spacing: 4) {
-                        ChatMarkdown(source: stream.text, hug: true, pending: true)
+                        ChatMarkdown(source: stream.text, hug: true, pending: true, handoffTaskID: stream.taskId)
+                            .equatable()
                             .padding(.horizontal, 16).padding(.vertical, 10)
                             .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                         if showStatus {
@@ -1292,6 +1387,220 @@ private struct TypingDots: View {
                 }
             }
         }
+    }
+}
+
+@MainActor private func isBotProcessing(
+    workspace: WorkspaceStore,
+    conversation: ConversationStore,
+    livePlans: [NexBotPlan],
+    tasks: [AgentTask]
+) -> Bool {
+    workspace.connection == .connected && !conversation.hasStreamingReplies && livePlans.isEmpty
+        && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
+}
+
+private struct BotScrollAnchorModifier: ViewModifier {
+    let anchorSize: Bool
+    let onMeasuredBottom: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.bottom, for: .alignment)
+                .defaultScrollAnchor(anchorSize ? .bottom : nil, for: .sizeChanges)
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let visible = geo.containerSize.height - geo.contentInsets.bottom
+                    return geo.contentSize.height - geo.contentOffset.y - visible <= 1
+                } action: { _, exactAtBottom in
+                    onMeasuredBottom(exactAtBottom)
+                }
+        } else {
+            content.defaultScrollAnchor(anchorSize ? .bottom : nil)
+        }
+    }
+}
+
+/// Coalesces repeated automatic bottom-follow scrolls to at most once per display frame.
+@MainActor private final class BotScrollCoalescer {
+    private var task: Task<Void, Never>?
+    private var resizeTask: Task<Void, Never>?
+    private var lastScrollAt: ContinuousClock.Instant?
+    private var pendingProxy: ScrollViewProxy?
+    private var shouldScroll: (@MainActor () -> Bool)?
+    private var hasMeasuredBottom = false
+    private var exactAtBottom = true
+    private var measureEpoch: UInt64 = 0
+
+    func recordMeasuredBottom(_ value: Bool) -> Bool {
+        hasMeasuredBottom = true
+        exactAtBottom = value
+        measureEpoch &+= 1
+        return resizeTask != nil
+    }
+
+    func scheduleResizeRecheck(
+        _ finish: @escaping @MainActor (Bool) -> Void,
+        fallbackAtBottom: @escaping @MainActor () -> Bool
+    ) {
+        resizeTask?.cancel()
+        let startEpoch = measureEpoch
+        resizeTask = Task { @MainActor [weak self] in
+            let interval = max(Duration.milliseconds(16), TranscriptFollow.macFrameInterval)
+            for step in 0..<6 {
+                do { try await Task.sleep(for: interval, clock: .continuous) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if self.hasMeasuredBottom, (self.measureEpoch != startEpoch || step == 5) {
+                    self.resizeTask = nil
+                    finish(self.exactAtBottom)
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.resizeTask = nil
+            finish(self.hasMeasuredBottom ? self.exactAtBottom : fallbackAtBottom())
+        }
+    }
+
+    func schedule(_ proxy: ScrollViewProxy, shouldScroll: @escaping @MainActor () -> Bool) {
+        pendingProxy = proxy
+        self.shouldScroll = shouldScroll
+        guard task == nil else { return }
+        let delay: Duration
+        if let last = lastScrollAt {
+            let elapsed = last.duration(to: .now)
+            let interval = TranscriptFollow.macFrameInterval
+            delay = elapsed < interval ? interval - elapsed : .zero
+        } else {
+            delay = .zero
+        }
+        task = Task { @MainActor [weak self] in
+            if delay > .zero {
+                do { try await Task.sleep(for: delay, clock: .continuous) } catch { return }
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.task = nil
+            let target = self.pendingProxy
+            let check = self.shouldScroll
+            self.pendingProxy = nil
+            self.shouldScroll = nil
+            guard let target, check?() == true else { return }
+            self.lastScrollAt = .now
+            target.scrollTo("bottom", anchor: .bottom)
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        resizeTask?.cancel()
+        resizeTask = nil
+        pendingProxy = nil
+        shouldScroll = nil
+    }
+
+    func markScrolled() {
+        cancel()
+        lastScrollAt = .now
+    }
+}
+
+/// Keeps streaming text reads out of `MessageList.body` so deltas do not rebuild historical rows.
+private struct BotStreamingRows: View {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let bot: Bot?
+    let livePlans: [NexBotPlan]
+
+    var body: some View {
+        ForEach(conversation.streaming, id: \.taskId) { stream in
+            StreamingReply(workspace: workspace, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
+        }
+    }
+}
+
+private struct BotProcessingRow: View {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let bot: Bot?
+    let livePlans: [NexBotPlan]
+    let tasks: [AgentTask]
+
+    var body: some View {
+        if isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+            NexBotThinkingRow(
+                bot: bot, bots: workspace.bots,
+                phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
+            )
+            .padding(.top, 14)
+        }
+    }
+}
+
+private struct BotEmptyOverlay<Welcome: View>: View {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let livePlans: [NexBotPlan]
+    let tasks: [AgentTask]
+    @ViewBuilder let welcome: () -> Welcome
+
+    var body: some View {
+        if !conversation.isLoaded {
+            VStack(spacing: 10) {
+                ProgressView().controlSize(.large)
+                Text("正在载入历史会话…").font(Theme.font(12)).foregroundStyle(Theme.muted)
+            }
+        } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty
+                    && !conversation.hasStreamingReplies && livePlans.isEmpty
+                    && !isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+            welcome()
+        }
+    }
+}
+
+private struct BotFollowObserver: ViewModifier {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let livePlans: [NexBotPlan]
+    let livePlansKey: String
+    let tasks: [AgentTask]
+    let streamHandoff: MarkdownStreamHandoff
+    let onTailChange: () -> Void
+
+    private struct Trigger: Equatable {
+        let lastSeq: Int
+        let topicCount: Int
+        let optimisticCount: Int
+        let streamingCount: Int
+        let streamingBytes: Int
+        let approvalCount: Int
+        let livePlansKey: String
+        let activeTaskID: String
+        let processing: Bool
+    }
+
+    func body(content: Content) -> some View {
+        let streaming = conversation.streaming
+        let bytes = streaming.reduce(0) { $0 + $1.text.utf8.count }
+        let trigger = Trigger(
+            lastSeq: conversation.messages.last?.seq ?? 0,
+            topicCount: conversation.topics.count,
+            optimisticCount: conversation.optimisticMessages.count,
+            streamingCount: streaming.count,
+            streamingBytes: bytes,
+            approvalCount: workspace.approvals.count,
+            livePlansKey: livePlansKey,
+            activeTaskID: conversation.activeTask?.id ?? "",
+            processing: isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks)
+        )
+        content
+            .onChange(of: trigger) { onTailChange() }
+            .onChange(of: streaming.map(\.taskId)) { _, ids in
+                streamHandoff.syncActiveTasks(Set(ids))
+            }
     }
 }
 

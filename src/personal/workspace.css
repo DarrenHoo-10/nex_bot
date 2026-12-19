@@ -84,7 +84,7 @@
 .rk-workspace .markdown pre { background: var(--secondary); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow: auto; max-width: 100%; color: var(--foreground); }
 .rk-workspace .markdown code { font-size: 12px; }.rk-workspace .markdown table { display: block; overflow-x: auto; max-width: 100%; border-collapse: collapse; }
 .rk-workspace .markdown td, .rk-workspace .markdown th { padding: 8px 12px; border: 1px solid var(--input); }
-.rk-workspace .a2a-marker { font-size: 11px; gap: 7px; margin: 14px 0; color: var(--muted-foreground); flex-wrap: wrap; }
+.rk-workspace .a2a-marker { font-size: 11px; gap: 7px; margin: 14px auto; color: var(--muted-foreground); flex-wrap: wrap; }
 .rk-workspace .a2a-contact { background: transparent; border: 0; padding: 2px; }
 .rk-workspace .a2a-reply details { border-left: 2px solid var(--input); padding-left: 10px; }
 .rk-workspace .processing-dots { min-height: 28px; padding: 6px 0; }.rk-workspace .processing-dots > span { background: var(--foreground); height: 4px; width: 4px; }

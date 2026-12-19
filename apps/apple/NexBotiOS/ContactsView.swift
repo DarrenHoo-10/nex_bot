@@ -563,9 +563,11 @@ struct ContactsView: View {
             }
             .iosTonePress(.icon)
             .accessibilityLabel("我的")
-            Text(tab == .agent ? "Agent" : tab == .me ? "我的" : "Bot")
-                .font(.system(size: 19, weight: .bold))
-                .padding(.leading, 2)
+            if tab == .me {
+                Text("我的")
+                    .font(.system(size: 19, weight: .bold))
+                    .padding(.leading, 2)
+            }
             Spacer(minLength: 0)
             Group {
                 if tab == .bot {

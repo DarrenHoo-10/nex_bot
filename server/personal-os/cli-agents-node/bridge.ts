@@ -35,6 +35,7 @@ import {
   clampTermSize,
   cliModelEfforts,
   cliRef,
+  isCliAccountEngine,
   isCliEngine,
   parseCliOpResult,
   parseCliRef,
@@ -75,7 +76,7 @@ import {
 } from "../../../shared/cli-images.ts";
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { killCliTree, spawnCli } from "../../procs.ts";
-import { AgyError, AgyRuntime } from "./agy.ts";
+import { AgyError, AgyRuntime, type AgyAccountTarget } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
@@ -500,24 +501,33 @@ export class CliAgentBridge {
   constructor(private readonly options: CliAgentBridgeOptions) {
     this.platform = options.platform ?? process.platform;
     this.store = new CliLocalStore(path.join(options.dir, "cli-agents.db"));
+    const agyDir = options.agyDir ?? agyConfigDir(options.env, options.homedir, this.platform);
+    const defaultGeminiDir = path.join(options.homedir ?? os.homedir(), ".gemini");
+    const desktopDir = options.agyDesktopDir ?? (!options.claudeDirs && !options.agyDir && agyDir === path.join(defaultGeminiDir, "antigravity-cli")
+      ? path.join(defaultGeminiDir, "antigravity") : undefined);
+    const reservedAgyDirs = [agyDir, desktopDir].filter((dir): dir is string => Boolean(dir));
+    const accountProxy = (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => this.resolveAccountProxyEnv(platform, env);
     this.accounts = new CliAccountManager({
       store: this.store,
       dataDir: options.dir,
       platform: this.platform,
       homedir: options.homedir,
       env: options.env,
+      defaultAgyDir: agyDir,
+      reservedAgyDirs,
       findCli: (engine) => this.findCli(engine),
+      systemProxy: accountProxy,
       onChanged: (accounts) => {
         this.sendJson({ type: "cli.accounts", accounts });
       },
-      probeQuota: (resolved, executable) => createAccountQuotaProbe(this.accounts, options.env)(resolved, executable),
+      probeQuota: (resolved, executable, deadlineAt) => createAccountQuotaProbe(this.accounts, options.env, accountProxy)(resolved, executable, deadlineAt),
     });
     this.accountAuth = new CliAccountAuth({
       accounts: this.accounts,
       findCli: (engine) => this.findCli(engine),
       env: options.env,
       platform: this.platform,
-      systemProxy: options.systemProxy,
+      systemProxy: accountProxy,
       onUpdate: (flow) => {
         this.sendJson({ type: "cli.auth", flow });
       },
@@ -536,18 +546,33 @@ export class CliAgentBridge {
     });
     // Sessions that outlived the previous client call the relay at once, so it does not wait for a launch.
     void this.streamObserver.listen().then(() => this.scheduleStaleSweep());
-    const agyDir = options.agyDir ?? agyConfigDir(options.env, options.homedir);
-    const defaultGeminiDir = path.join(options.homedir ?? os.homedir(), ".gemini");
-    const desktopDir = options.agyDesktopDir ?? (!options.claudeDirs && !options.agyDir && agyDir === path.join(defaultGeminiDir, "antigravity-cli")
-      ? path.join(defaultGeminiDir, "antigravity") : undefined);
     this.agy = new AgyRuntime({
       dir: agyDir, desktopDir, platform: this.platform,
+      modelCacheFile: path.join(options.dir, "agy-models-cache.json"),
       writers: options.agyWriters,
       env: options.agyDir ? { ...(options.env ?? process.env), ANTIGRAVITY_CLI_CONFIG_DIR: agyDir } : options.env ?? process.env,
       executable: () => this.cliPath("agy"),
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
+      verifyIsolatedDir: async (dir, accountId) => {
+        if (accountId) {
+          const resolved = this.accounts.resolveById(accountId, "agy");
+          if (!resolved || resolved.row.builtIn) {
+            throw new AccountConfigError("conflict", "账号无效或已变更");
+          }
+          if (normalizeFsKey(resolved.effectiveDir, this.platform) !== normalizeFsKey(dir, this.platform)) {
+            throw new AccountConfigError("conflict", "账号目录已变更，请重试");
+          }
+          return this.accounts.verifyAccountDirIdentity(resolved);
+        }
+        return this.accounts.verifyIsolatedAgyDirIdentity(dir);
+      },
+      assertCanConnectDir: (dir) => {
+        if (this.accountAuth.hasActiveForDir(dir, this.platform)) {
+          throw new AgyError("conflict", "该 Antigravity 账号正在登录，请完成后重试");
+        }
+      },
       ended: (id, turn, reason, error) => {
         this.regenerationStops.get(cliRef("agy", id))?.(reason);
         this.streamObserver.finishExternalStream(cliRef("agy", id), { persistToDisk: true });
@@ -698,11 +723,25 @@ export class CliAgentBridge {
       setAgyNeedsUpdate: (value) => { this.agyNeedsUpdate = value; },
       resolveAccountDir: (engine, accountId) => {
         const resolved = this.accounts.resolveById(accountId, engine);
+        if (accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
         return resolved?.effectiveDir;
       },
+      resolveAccountTarget: (engine, accountId) => {
+        const resolved = this.accounts.resolveById(accountId, engine);
+        if (accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
+        if (!resolved) return undefined;
+        return { dir: resolved.effectiveDir, builtIn: resolved.row.builtIn, accountId: resolved.row.id };
+      },
+      prepareAgyResume: (ref, configDir, explicitAccountId, rowAccountId, launch) =>
+        prepareAgyResume(this.accounts, this.store, this.platform, ref, configDir, explicitAccountId, rowAccountId, launch),
     });
     if (accountRoots) this.agy.setExtraDirs(accountRoots.agyDirs);
     for (const driver of options.drivers ?? []) this.drivers.set(driver.id, driver);
+  }
+
+  private resolveAccountProxyEnv(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Promise<Record<string, string>> {
+    if (this.teamConfig.networkProxy === "off") return Promise.resolve({});
+    return (this.options.systemProxy ?? systemProxyEnvironment)(platform, env).catch(() => ({}));
   }
 
   private syncAccountRoots(): void {
@@ -955,6 +994,7 @@ export class CliAgentBridge {
     this.discovery.stop();
     if (this.accountProbeTimer) { clearInterval(this.accountProbeTimer); this.accountProbeTimer = null; }
     await this.accountAuth.dispose().catch(() => {});
+    this.accounts.dispose();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     if (this.expiryTimer) clearTimeout(this.expiryTimer);
     if (this.graceTimer) clearTimeout(this.graceTimer);
@@ -2298,8 +2338,12 @@ export class CliAgentBridge {
       case "models": {
         const query = args as CliOpArgs["models"];
         const engine = query.engine;
+        const deadlineAt = Date.now() + budget;
+        if (query.accountId && (!isCliAccountEngine(engine) || !this.accounts.resolveById(query.accountId, engine))) {
+          throw new OpFailure("not_found", "账号不存在");
+        }
         const custom = this.driver(engine)?.models;
-        if (custom) return custom(query.accountId);
+        if (custom) return custom(query.accountId, deadlineAt);
         const resolved = query.accountId ? this.accounts.resolveById(query.accountId, engine) : this.accounts.resolveById(undefined, engine);
         const env = { ...(this.options.env ?? process.env), ...(resolved ? this.accounts.processEnv(resolved, this.options.env) : {}) };
         return cliModels(engine, { platform: this.platform, env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
@@ -2326,9 +2370,14 @@ export class CliAgentBridge {
       case "account_upsert": {
         try {
           const account = await this.accounts.upsert(args as CliOpArgs["account_upsert"], {
+            deadlineAt: Date.now() + budget,
             onIdentityChange: async (targetId) => {
               this.assertAccountIdle(targetId, "该账号仍有正在运行的会话，无法更改目录配置");
               await this.accountAuth.cancelForAccount(targetId);
+              this.assertAccountIdle(targetId, "该账号仍有正在退出的登录或运行中的会话，无法更改目录配置", { includeActiveAuth: true });
+            },
+            assertIdleBeforeCommit: (targetId) => {
+              this.assertAccountIdle(targetId, "该账号仍有正在退出的登录或运行中的会话，无法更改目录配置", { includeActiveAuth: true });
             },
           });
           this.syncAccountRoots();
@@ -2341,9 +2390,15 @@ export class CliAgentBridge {
       case "account_remove": {
         try {
           const targetId = (args as CliOpArgs["account_remove"]).id;
-          this.assertAccountIdle(targetId, "该账号仍有正在运行的会话，请先停止后再移除");
-          await this.accountAuth.cancelForAccount(targetId);
-          await this.accounts.remove(targetId);
+          await this.accounts.remove(targetId, {
+            onBeforeRemove: async (id) => {
+              this.assertAccountIdle(id, "该账号仍有正在运行的会话，请先停止后再移除");
+              await this.accountAuth.cancelForAccount(id);
+            },
+            assertIdleBeforeCommit: (id) => {
+              this.assertAccountIdle(id, "该账号仍有正在退出的登录或运行中的会话，请先停止后再移除", { includeActiveAuth: true });
+            },
+          });
           this.syncAccountRoots();
           return { ok: true as const };
         } catch (error) {
@@ -2362,14 +2417,25 @@ export class CliAgentBridge {
       }
       case "account_probe": {
         const q = args as CliOpArgs["account_probe"];
-        const accounts = await this.accounts.probeAll({ id: q.id, includeQuota: q.includeQuota, emit: true, force: true });
+        const accounts = await this.accounts.probeAll({
+          id: q.id,
+          includeQuota: q.includeQuota,
+          emit: true,
+          force: true,
+          deadlineAt: Date.now() + budget,
+        });
         return { accounts };
       }
       case "auth_start": {
         try {
-          const flow = await this.accountAuth.start(args as CliOpArgs["auth_start"]);
+          const input = args as CliOpArgs["auth_start"];
+          if (input.accountId && this.accounts.resolveById(input.accountId, "agy")) {
+            this.assertAccountIdle(input.accountId, "该 Antigravity 账号仍有正在运行的会话，请先停止后再登录");
+          }
+          const flow = await this.accountAuth.start(input);
           return { flow };
         } catch (error) {
+          if (error instanceof OpFailure) throw error;
           throw new OpFailure("invalid", error instanceof Error ? error.message : "无法启动登录");
         }
       }
@@ -3161,13 +3227,22 @@ export class CliAgentBridge {
     return null;
   }
 
-  private assertAccountIdle(targetId: string, message: string): void {
+  private assertAccountIdle(targetId: string, message: string, opts?: { includeActiveAuth?: boolean }): void {
     for (const [address, info] of this.terminals) {
       const acc = info.accountId ?? this.store.terminal(address)?.accountId;
       if (acc === targetId) throw new OpFailure("conflict", message);
     }
+    if (opts?.includeActiveAuth && this.accountAuth.hasActiveForAccount(targetId)) {
+      throw new OpFailure("conflict", message);
+    }
     const resolvedAgy = this.accounts.resolveById(targetId, "agy");
-    if (resolvedAgy && this.agy.hasActiveSessionForDir(resolvedAgy.effectiveDir)) {
+    if (
+      resolvedAgy
+      && (this.agy.hasActiveSessionForDir(resolvedAgy.effectiveDir)
+        || (opts?.includeActiveAuth
+          ? this.accountAuth.hasActiveForDir(resolvedAgy.effectiveDir, this.platform)
+          : this.accountAuth.hasTerminatingForDir(resolvedAgy.effectiveDir, this.platform)))
+    ) {
       throw new OpFailure("conflict", message);
     }
   }
@@ -3328,16 +3403,32 @@ export class CliAgentBridge {
         const switched = await this.git.switchBranch(cwd, args.branch, args.branchDirty, args.branchCreate === true);
         if (!switched.ok) throw new OpFailure("invalid", switched.error);
       }
-      if (args.accountId || !this.options.claudeDirs) {
+      if (args.accountId || !this.options.claudeDirs || args.engine === "agy") {
         const resolved = this.accounts.resolveById(args.accountId, args.engine);
         if (args.accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
+        const version = resolved ? this.accounts.accountVersion(resolved.row.id) : undefined;
+        const pinnedDirKey = resolved ? normalizeFsKey(resolved.effectiveDir, this.platform) : undefined;
         if (resolved && !resolved.row.builtIn) {
           await this.accounts.prepareForUse(resolved).catch((error) => {
             throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
           });
         }
-        const started = await customStart(args, cwd, budget);
-        if (resolved) this.store.setSessionAccount(started.ref, resolved.row.id);
+        let target: AgyAccountTarget | undefined;
+        if (resolved) {
+          const current = this.accounts.resolveById(resolved.row.id, args.engine);
+          if (!current) throw new OpFailure("not_found", "账号不存在");
+          if (
+            this.accounts.accountVersion(resolved.row.id) !== version
+            || normalizeFsKey(current.effectiveDir, this.platform) !== pinnedDirKey
+          ) {
+            throw new OpFailure("conflict", "账号配置已变更，请重试");
+          }
+          target = { dir: current.effectiveDir, builtIn: current.row.builtIn, accountId: current.row.id };
+        }
+        const started = await customStart(args, cwd, budget, target);
+        if (resolved && this.accounts.resolveById(resolved.row.id, args.engine)) {
+          this.store.setSessionAccount(started.ref, resolved.row.id);
+        }
         return started;
       }
       return customStart(args, cwd, budget);
@@ -3543,14 +3634,6 @@ export class CliAgentBridge {
     const existing = this.session(args.ref);
     const customContinueDriver = this.driver(parsed.engine)?.continueSession;
     if (customContinueDriver) {
-      if (parsed.engine === "agy") {
-        const chosen = this.resolveContinueAccount("agy", args.ref, existing.configDir, args.accountId);
-        if (chosen && !chosen.row.builtIn) {
-          await this.accounts.prepareForUse(chosen).catch((error) => {
-            throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
-          });
-        }
-      }
       const customContinue = await customContinueDriver(args, existing, budget);
       if (customContinue) return customContinue;
     }
@@ -4705,6 +4788,102 @@ async function allItems(db: { page(id: string, o?: { before?: string; limit?: nu
     before = page.items[0].id;
   }
   return pages.flat();
+}
+
+/** Resolves the Antigravity account for resuming/sending to a session.
+ * Only `explicitAccountId` and persisted `store` bindings are authoritative; an inferred
+ * `rowAccountId` from discovery never bypasses `matchByConfigDirStrict` ambiguity checks. */
+export function resolveAgyResumeAccount(
+  accounts: Pick<CliAccountManager, "resolveById" | "matchByConfigDirStrict">,
+  store: Pick<CliLocalStore, "getSessionAccount">,
+  platform: NodeJS.Platform,
+  ref: CliSessionRef,
+  configDir: string,
+  explicitAccountId?: string,
+  rowAccountId?: string,
+): ResolvedAccount | null {
+  const matchesDir = (resolved: ResolvedAccount): boolean =>
+    !configDir || normalizeFsKey(resolved.effectiveDir, platform) === normalizeFsKey(configDir, platform);
+
+  if (explicitAccountId) {
+    const chosen = accounts.resolveById(explicitAccountId, "agy");
+    if (!chosen) throw new OpFailure("not_found", "账号不存在");
+    if (!matchesDir(chosen)) {
+      throw new OpFailure("conflict", "目标账号与原会话不共享历史目录，无法直接恢复");
+    }
+    return chosen;
+  }
+  const persistedAccId = store.getSessionAccount(ref) ?? undefined;
+  if (persistedAccId) {
+    const persisted = accounts.resolveById(persistedAccId, "agy");
+    if (!persisted) throw new OpFailure("not_found", "该会话绑定的账号已被移除");
+    if (!matchesDir(persisted)) {
+      throw new OpFailure("conflict", "会话历史目录与已绑定账号不一致，无法确认账号隔离环境");
+    }
+    return persisted;
+  }
+  const strict = accounts.matchByConfigDirStrict("agy", configDir);
+  if (strict.kind === "ambiguous") {
+    throw new OpFailure("conflict", "该目录对应多个账号且无绑定记录，请显式选择账号");
+  }
+  if (strict.kind === "unique") {
+    if (rowAccountId && rowAccountId !== strict.account.row.id) {
+      throw new OpFailure("conflict", "会话账号与目录不匹配，请显式选择账号");
+    }
+    return strict.account;
+  }
+  if (rowAccountId) {
+    throw new OpFailure("not_found", "账号不存在");
+  }
+  return null;
+}
+
+/** Resolves and prepares the Antigravity account target for resuming a session, then
+ * re-verifies existence, version, directory, and strict uniqueness synchronously right
+ * before calling `launch` (with zero `await` between re-check and `launch`). */
+export async function prepareAgyResume<T>(
+  accounts: Pick<CliAccountManager, "resolveById" | "matchByConfigDirStrict" | "accountVersion" | "prepareForUse">,
+  store: Pick<CliLocalStore, "getSessionAccount">,
+  platform: NodeJS.Platform,
+  ref: CliSessionRef,
+  configDir: string,
+  explicitAccountId: string | undefined,
+  rowAccountId: string | undefined,
+  launch: (target: AgyAccountTarget | undefined) => Promise<T>,
+): Promise<T> {
+  const persistedAtStart = explicitAccountId ? undefined : (store.getSessionAccount(ref) ?? undefined);
+  const hasAuthoritativeBinding = Boolean(explicitAccountId || persistedAtStart);
+  const chosen = resolveAgyResumeAccount(accounts, store, platform, ref, configDir, explicitAccountId, rowAccountId);
+  const version = chosen ? accounts.accountVersion(chosen.row.id) : undefined;
+  const pinnedDirKey = chosen ? normalizeFsKey(chosen.effectiveDir, platform) : undefined;
+  if (chosen && !chosen.row.builtIn) {
+    await accounts.prepareForUse(chosen).catch((error) => {
+      throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
+    });
+  }
+  let target: AgyAccountTarget | undefined;
+  if (chosen) {
+    if (!explicitAccountId && (store.getSessionAccount(ref) ?? undefined) !== persistedAtStart) {
+      throw new OpFailure("conflict", "账号配置已变更，请重试");
+    }
+    const current = accounts.resolveById(chosen.row.id, "agy");
+    if (!current) throw new OpFailure("not_found", "账号不存在");
+    if (
+      accounts.accountVersion(chosen.row.id) !== version
+      || normalizeFsKey(current.effectiveDir, platform) !== pinnedDirKey
+      || (configDir && normalizeFsKey(current.effectiveDir, platform) !== normalizeFsKey(configDir, platform))
+    ) {
+      throw new OpFailure("conflict", "账号配置已变更，请重试");
+    }
+    if (!hasAuthoritativeBinding) {
+      const strict = accounts.matchByConfigDirStrict("agy", configDir);
+      if (strict.kind !== "unique" || strict.account.row.id !== chosen.row.id) {
+        throw new OpFailure("conflict", "账号配置已变更，请重试");
+      }
+    }
+    target = { dir: current.effectiveDir, builtIn: current.row.builtIn, accountId: current.row.id };
+  }
+  return launch(target);
 }
 
 /** A file name that is safe on every platform: letters, digits, `.`, `_` and `-`

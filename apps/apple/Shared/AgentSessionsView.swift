@@ -548,8 +548,6 @@ struct AgentSessionList: View {
         case row(PeekAnchor)
         case filter(CliAttentionFilter)
     }
-    @State private var hoveredSession: CliSessionKey?
-    @State private var hoveredFolder: String?
     @State private var peekAnchor: PeekAnchor?
     @State private var fallbackPeek: AgentPeekTarget?
     @State private var listWidth: CGFloat = 0
@@ -1832,6 +1830,7 @@ struct AgentSessionList: View {
             .padding(.horizontal, WorkspaceDirectory.inset)
             #endif
             .padding(.bottom, 10)
+            .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
         }
         .scrollIndicators(.never)
         #if os(iOS)
@@ -2504,7 +2503,46 @@ struct AgentSessionList: View {
 
     @ViewBuilder
     private func folderHeader(group: CliDeviceGroup, folder: CliFolderGroup, folderNodeId: String, dragPayload: String, movable: Bool, showDevice: Bool = false) -> some View {
-        let header = HStack(spacing: 5) {
+        #if os(macOS)
+        let header = MacHoverScope { isHovered in
+            folderHeaderContent(group: group, folder: folder, folderNodeId: folderNodeId, showDevice: showDevice, isHovered: isHovered)
+        }
+        .opacity(draggingProject == dragPayload ? 0.45 : 1)
+        .help(folder.roots.count > 1 ? folder.roots.joined(separator: "\n") : folder.cwd)
+        #else
+        let header = folderHeaderContent(group: group, folder: folder, folderNodeId: folderNodeId, showDevice: showDevice, isHovered: false)
+            .opacity(draggingProject == dragPayload ? 0.45 : 1)
+            .help(folder.roots.count > 1 ? folder.roots.joined(separator: "\n") : folder.cwd)
+        #endif
+
+        if movable {
+            header
+                .draggable(dragPayload) {
+                    Text(folder.label).font(Theme.font(12, weight: .semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
+                        .onAppear { draggingProject = dragPayload }
+                        .onDisappear { if draggingProject == dragPayload { draggingProject = nil } }
+                }
+                .dropDestination(for: String.self) { items, location in
+                    dropTarget = nil
+                    draggingProject = nil
+                    guard let payload = items.first, !payload.hasPrefix("cli-session\n") else { return false }
+                    let parts = payload.split(separator: "\n", maxSplits: 1).map(String.init)
+                    guard parts.count == 2, parts[0] == group.device.id else { return false }
+                    moveProject(deviceId: group.device.id, folders: group.folders, moving: parts[1], target: folder.id, after: location.y > 16)
+                    return true
+                } isTargeted: { targeted in
+                    if targeted && draggingSession == nil { dropTarget = (folderNodeId, true) }
+                    else if dropTarget?.id == folderNodeId { dropTarget = nil }
+                }
+        } else {
+            header
+        }
+    }
+
+    private func folderHeaderContent(group: CliDeviceGroup, folder: CliFolderGroup, folderNodeId: String, showDevice: Bool, isHovered: Bool) -> some View {
+        HStack(spacing: 5) {
             #if os(iOS)
             Button { toggleNode(folderNodeId) } label: {
                 HStack(spacing: 6) {
@@ -2545,14 +2583,13 @@ struct AgentSessionList: View {
             #endif
             if !archivedMode && !folder.scratch && !folder.cwd.isEmpty {
                 #if os(macOS)
-                let showFolderAdd = hoveredFolder == folderNodeId
                 Button { onNew(group.device.id, folder.cwd) } label: {
                     Image(systemName: "plus").font(.system(size: 11.5)).frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
-                .opacity(showFolderAdd ? 1 : 0)
-                .allowsHitTesting(showFolderAdd)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
                 .help("新建会话")
                 .accessibilityLabel("在 \(folder.label) 中新建会话")
                 #else
@@ -2595,39 +2632,6 @@ struct AgentSessionList: View {
         }
         .padding(.horizontal, 4).padding(.top, 6).padding(.bottom, 2)
         .contentShape(Rectangle())
-        #if os(macOS)
-        .onHover { inside in
-            if inside { hoveredFolder = folderNodeId }
-            else if hoveredFolder == folderNodeId { hoveredFolder = nil }
-        }
-        #endif
-        .opacity(draggingProject == dragPayload ? 0.45 : 1)
-        .help(folder.roots.count > 1 ? folder.roots.joined(separator: "\n") : folder.cwd)
-
-        if movable {
-            header
-                .draggable(dragPayload) {
-                    Text(folder.label).font(Theme.font(12, weight: .semibold))
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
-                        .onAppear { draggingProject = dragPayload }
-                        .onDisappear { if draggingProject == dragPayload { draggingProject = nil } }
-                }
-                .dropDestination(for: String.self) { items, location in
-                    dropTarget = nil
-                    draggingProject = nil
-                    guard let payload = items.first, !payload.hasPrefix("cli-session\n") else { return false }
-                    let parts = payload.split(separator: "\n", maxSplits: 1).map(String.init)
-                    guard parts.count == 2, parts[0] == group.device.id else { return false }
-                    moveProject(deviceId: group.device.id, folders: group.folders, moving: parts[1], target: folder.id, after: location.y > 16)
-                    return true
-                } isTargeted: { targeted in
-                    if targeted && draggingSession == nil { dropTarget = (folderNodeId, true) }
-                    else if dropTarget?.id == folderNodeId { dropTarget = nil }
-                }
-        } else {
-            header
-        }
     }
 
     @ViewBuilder
@@ -3269,8 +3273,6 @@ struct AgentSessionList: View {
         }()
         let branchNodeId = "branch:\(session.key)"
         let isSelected = selected == session.key
-        let isHovered = hoveredSession == session.key
-        let showMenu = isHovered || isSelected
         let showDisclosureGutter = hasChildren || depth > 0 || reserveDisclosure
         let hasTrailingChip: Bool = {
             if case .tag = badge { return attentionView != nil }
@@ -3281,138 +3283,138 @@ struct AgentSessionList: View {
         let showContext = mainWidth > (hasTrailingChip ? 224 : 148)
         let contextMaxWidth = max(48, floor(mainWidth * 0.34))
         let rowAnchor = PeekAnchor(key: session.key, section: section)
-        let styled = VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
-                if hasChildren {
-                    Button { toggleNode(branchNodeId) } label: {
-                        Image(systemName: isClosed(branchNodeId) ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            .frame(width: 16, height: 16)
-                            .contentShape(Rectangle())
+        let styled = MacHoverScope { isHovered in
+            let showMenu = isHovered || isSelected
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    if hasChildren {
+                        Button { toggleNode(branchNodeId) } label: {
+                            Image(systemName: isClosed(branchNodeId) ? "chevron.right" : "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 16, height: 16)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!query.isEmpty)
+                        .accessibilityLabel(isClosed(branchNodeId) ? "展开子会话" : "收起子会话")
+                    } else if showDisclosureGutter {
+                        Color.clear.frame(width: 16, height: 16)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!query.isEmpty)
-                    .accessibilityLabel(isClosed(branchNodeId) ? "展开子会话" : "收起子会话")
-                } else if showDisclosureGutter {
-                    Color.clear.frame(width: 16, height: 16)
-                }
 
-                Button {
-                    if !CliLaunches.isLaunchKey(session.key) {
-                        focusedListTarget = .row(rowAnchor)
-                    }
-                    onSelect(session.key)
-                } label: {
-                    HStack(spacing: 7) {
-                        AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 18, failed: failedWorker)
-                        Text(title)
-                            .font(Theme.font(13, weight: isSelected ? .semibold : .regular))
-                            .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk).lineLimit(1)
-                        if let role = binding?.worker.role, !role.isEmpty, !activeSection, !waiting, !failedWorker {
-                            Text(role)
-                                .font(Theme.font(10.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                .lineLimit(1)
+                    Button {
+                        if !CliLaunches.isLaunchKey(session.key) {
+                            focusedListTarget = .row(rowAnchor)
                         }
-                        if let devAccs = model.device(session.deviceId)?.accounts,
-                           devAccs.filter({ $0.engine == session.engine }).count > 1,
-                           let acc = resolveCliAccount(devAccs, engine: session.engine, preferredId: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId),
-                           !acc.isDefault {
-                            Text(acc.name)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                        if let context, showContext {
-                            MaxWidthCap(maxWidth: contextMaxWidth) {
-                                Text(context)
-                                    .font(Theme.font(11))
+                        onSelect(session.key)
+                    } label: {
+                        HStack(spacing: 7) {
+                            AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 18, failed: failedWorker)
+                            Text(title)
+                                .font(Theme.font(13, weight: isSelected ? .semibold : .regular))
+                                .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk).lineLimit(1)
+                            if let role = binding?.worker.role, !role.isEmpty, !activeSection, !waiting, !failedWorker {
+                                Text(role)
+                                    .font(Theme.font(10.5))
                                     .foregroundStyle(Theme.nexAgentMuted)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                                     .lineLimit(1)
                             }
+                            if let devAccs = model.device(session.deviceId)?.accounts,
+                               devAccs.filter({ $0.engine == session.engine }).count > 1,
+                               let acc = resolveCliAccount(devAccs, engine: session.engine, preferredId: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId),
+                               !acc.isDefault {
+                                Text(acc.name)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            if let context, showContext {
+                                MaxWidthCap(maxWidth: contextMaxWidth) {
+                                    Text(context)
+                                        .font(Theme.font(11))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            if let attentionView, badge != nil {
+                                AgentAttentionBadgeView(view: attentionView, asked: asked).fixedSize()
+                            } else if let ts = teamSummary, ts.working > 0 {
+                                CliChip(text: "\(ts.working) 个工人工作中", tone: .running).fixedSize()
+                            } else if let ts = teamSummary, ts.paused {
+                                CliChip(text: "协作已暂停", tone: .waiting).fixedSize()
+                            } else if waiting {
+                                CliChip(text: waitingLabel, tone: .waiting).fixedSize()
+                            } else if failedWorker {
+                                CliChip(text: "失败", tone: .stopped, customColor: Theme.danger).fixedSize()
+                            }
                         }
-                        if let attentionView, badge != nil {
-                            AgentAttentionBadgeView(view: attentionView, asked: asked).fixedSize()
-                        } else if let ts = teamSummary, ts.working > 0 {
-                            CliChip(text: "\(ts.working) 个工人工作中", tone: .running).fixedSize()
-                        } else if let ts = teamSummary, ts.paused {
-                            CliChip(text: "协作已暂停", tone: .waiting).fixedSize()
-                        } else if waiting {
-                            CliChip(text: waitingLabel, tone: .waiting).fixedSize()
-                        } else if failedWorker {
-                            CliChip(text: "失败", tone: .stopped, customColor: Theme.danger).fixedSize()
-                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusable(!CliLaunches.isLaunchKey(session.key))
-                .focusEffectDisabled()
-                .focused($focusedListTarget, equals: .row(rowAnchor))
-                .accessibilityLabel("\(title)，\(agentName(session.engine))，\(status)")
+                    .buttonStyle(TonePressStyle(.row))
+                    .focusable(!CliLaunches.isLaunchKey(session.key))
+                    .focusEffectDisabled()
+                    .focused($focusedListTarget, equals: .row(rowAnchor))
+                    .accessibilityLabel("\(title)，\(agentName(session.engine))，\(status)")
 
-                if !CliLaunches.isLaunchKey(session.key) {
-                    Menu {
-                        sessionMenuItems(for: session, section: section)
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .opacity(showMenu ? 1 : 0)
-                    .allowsHitTesting(showMenu)
-                    .accessibilityLabel("\(title) 的操作")
-                }
-            }
-            if let snippet, !snippet.isEmpty {
-                Text(snippet)
-                    .font(Theme.font(11))
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .lineLimit(2)
-                    .padding(.leading, showDisclosureGutter ? 40 : 25)
-            }
-        }
-        .padding(.leading, CGFloat(min(depth, 6) * 14) + (showDisclosureGutter ? 6 : 8))
-        .padding(.trailing, 6)
-        .padding(.vertical, 5.5)
-        .background {
-            let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-            if isSelected {
-                shape.fill(Color.clear).raisedSurface(shape, fill: Theme.nexAgentSurface)
-            } else if isHovered {
-                shape.fill(Theme.hoverLens)
-            }
-        }
-        .overlay(alignment: .leading) {
-            if depth > 0 {
-                let currentLevel = min(depth, 6)
-                let levels = Array(Set(guides.filter { $0 > 0 && $0 < currentLevel }).union([currentLevel])).sorted()
-                ZStack(alignment: .leading) {
-                    ForEach(levels, id: \.self) { level in
-                        Rectangle()
-                            .fill(Theme.nexAgentBorderStrong.opacity(0.75))
-                            .frame(width: 1)
-                            .padding(.leading, CGFloat(level * 14) - 2)
+                    if !CliLaunches.isLaunchKey(session.key) {
+                        Menu {
+                            sessionMenuItems(for: session, section: section)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .opacity(showMenu ? 1 : 0)
+                        .animation(.easeOut(duration: 0.14), value: showMenu)
+                        .allowsHitTesting(showMenu)
+                        .accessibilityLabel("\(title) 的操作")
                     }
                 }
-                .padding(.vertical, -1)
-                .allowsHitTesting(false)
+                if let snippet, !snippet.isEmpty {
+                    Text(snippet)
+                        .font(Theme.font(11))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .lineLimit(2)
+                        .padding(.leading, showDisclosureGutter ? 40 : 25)
+                }
             }
-        }
-        .onHover { inside in
-            if inside { hoveredSession = session.key }
-            else if hoveredSession == session.key { hoveredSession = nil }
+            .padding(.leading, CGFloat(min(depth, 6) * 14) + (showDisclosureGutter ? 6 : 8))
+            .padding(.trailing, 6)
+            .padding(.vertical, 5.5)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                if isSelected {
+                    shape.fill(Color.clear).raisedSurface(shape, fill: Theme.nexAgentSurface)
+                }
+            }
+            .overlay(alignment: .leading) {
+                if depth > 0 {
+                    let currentLevel = min(depth, 6)
+                    let levels = Array(Set(guides.filter { $0 > 0 && $0 < currentLevel }).union([currentLevel])).sorted()
+                    ZStack(alignment: .leading) {
+                        ForEach(levels, id: \.self) { level in
+                            Rectangle()
+                                .fill(Theme.nexAgentBorderStrong.opacity(0.75))
+                                .frame(width: 1)
+                                .padding(.leading, CGFloat(level * 14) - 2)
+                        }
+                    }
+                    .padding(.vertical, -1)
+                    .allowsHitTesting(false)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            .toneGlideItem(id: rowAnchor, suppressed: isSelected)
         }
         .opacity(model.isArchived(session) ? 0.65 : historyStyle ? 0.78 : 1)
         .help("\(agentName(session.engine)) · \(CliSessions.statusLabel(session))")
@@ -3468,6 +3470,24 @@ struct AgentSessionList: View {
         }
     }
 }
+
+#if os(macOS)
+/// Keeps pointer hover state local to a single sidebar row instead of invalidating the entire list.
+private struct MacHoverScope<Content: View>: View {
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovering = false
+
+    var body: some View {
+        content(hovering)
+            .onHover { inside in
+                if hovering != inside { hovering = inside }
+            }
+            .onDisappear {
+                if hovering { hovering = false }
+            }
+    }
+}
+#endif
 
 /// Official brand Harness mark tile matching `HarnessMark.tsx` & `harnessBrand.ts`,
 /// with a calm live status indicator dot when running, waiting, or failed.

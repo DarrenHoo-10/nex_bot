@@ -63,3 +63,6 @@ output/
 
 # Typefaces fetched at build time by scripts/fetch-apple-fonts.mjs (MiSans may not be redistributed on its own)
 apps/apple/Shared/Fonts/
+
+# Local process docs, interactive prototypes, and design explorations (never commit)
+docs/local/

@@ -40,6 +40,15 @@ enum ToneAnimation {
     static func tactile(reduceMotion: Bool) -> Animation {
         reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.22, 1.08, 0.36, 1, duration: 0.38)
     }
+
+    /// Gliding list highlight between rows (`motion.css` `.hover-lens`, `composer.css` `[data-glide]`).
+    static func glide(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.22)
+    }
+
+    static func glideFade(visible: Bool, reduceMotion: Bool) -> Animation {
+        reduceMotion ? .linear(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: visible ? 0.14 : 0.16)
+    }
 }
 
 enum TonePressTarget {
