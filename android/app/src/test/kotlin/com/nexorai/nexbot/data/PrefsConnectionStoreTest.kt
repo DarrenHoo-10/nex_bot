@@ -63,4 +63,16 @@ class PrefsConnectionStoreTest {
         assertEquals("Pixel", loaded.name)
         assertEquals("a@b.test", loaded.account)
     }
+
+    @Test
+    fun `persists and clears pending cleanup namespaces and storage epoch`() {
+        val subject = store()
+        assertEquals(emptySet(), subject.loadPendingCleanupNamespaces())
+        subject.savePendingCleanupNamespaces(setOf("ns-1", "ns-2"))
+        assertEquals(setOf("ns-1", "ns-2"), subject.loadPendingCleanupNamespaces())
+        assertEquals(1L, subject.bumpWebStorageEpoch())
+        assertEquals(1L, subject.webStorageEpoch())
+        subject.savePendingCleanupNamespaces(emptySet())
+        assertEquals(emptySet(), subject.loadPendingCleanupNamespaces())
+    }
 }

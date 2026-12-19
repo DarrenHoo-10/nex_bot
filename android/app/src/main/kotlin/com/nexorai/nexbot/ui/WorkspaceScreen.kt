@@ -79,6 +79,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nexorai.nexbot.CrashLog
 import com.nexorai.nexbot.NexBotApp
 import com.nexorai.nexbot.core.CliStreamRelay
+import com.nexorai.nexbot.core.CoreException
 import com.nexorai.nexbot.core.LiveFrame
 import com.nexorai.nexbot.core.WorkspaceTransport
 import com.nexorai.nexbot.phone.PhoneAppPickerDialog
@@ -130,6 +131,8 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
             repository = repository,
             origin = workspaceWebOrigin(namespace),
             coreOrigin = connection.origin,
+            sessionId = connection.sessionId,
+            storageEpoch = connection.storageEpoch,
             onRenderGone = { didCrash, priority ->
                 CrashLog.record(context.applicationContext, "webview-render-gone", "didCrash=$didCrash priority=$priority")
                 val now = SystemClock.elapsedRealtime()
@@ -165,6 +168,10 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     }
     DisposableEffect(workspace, lifecycle) {
         val unregisterWorkspace = repository.registerActiveWorkspace(workspace::teardownForCleanup)
+        val unregisterBridgeHooks = repository.registerBridgeStreamHooks(
+            onBeforeRefresh = workspace::pauseStreamsForRefresh,
+            onAfterRefresh = workspace::resumeStreamsAfterRefresh,
+        )
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> workspace.resume()
@@ -180,6 +187,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         }
         focusTree?.addOnWindowFocusChangeListener(focus)
         onDispose {
+            unregisterBridgeHooks()
             unregisterWorkspace()
             lifecycle.removeObserver(observer)
             if (focusTree?.isAlive == true) focusTree.removeOnWindowFocusChangeListener(focus)
@@ -244,6 +252,8 @@ internal class AndroidWorkspace(
     private val repository: Repository,
     private val origin: String,
     private val coreOrigin: String,
+    private val sessionId: String,
+    private val storageEpoch: Long,
     private val onRenderGone: (didCrash: Boolean, priority: Int) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(context, "workspace"))
@@ -254,8 +264,12 @@ internal class AndroidWorkspace(
     private var activeDiskWrites = 0
     private var diskWritesDrained: CompletableDeferred<Unit>? = null
     @Volatile private var webDestroyed = false
+    private val streamLock = Any()
     private val subscriptions = mutableMapOf<String, String>()
     private val streams = mutableMapOf<String, Job>()
+    private class BridgeStreamRevoked : Exception()
+    @Volatile private var explicitExitRequested = false
+    @Volatile private var confirmedInvalidatedGeneration: Long? = null
     // Agent mode socket. The page owns reconnecting (see CliStreamRelay); this only
     // relays frames and ends every socket when the screen stops, so none outlives it.
     private val cliStream = repository.workspaceCliStream(object : CliStreamRelay.Sink {
@@ -582,8 +596,13 @@ internal class AndroidWorkspace(
     }
 
     private fun clearPageSessionState() {
-        subscriptions.clear()
-        streams.values.forEach { it.cancel() }; streams.clear()
+        val jobsToCancel = synchronized(streamLock) {
+            subscriptions.clear()
+            streams.values.toList().also { streams.clear() }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        explicitExitRequested = false
+        confirmedInvalidatedGeneration = null
         microphoneActions.clear()
         discardFileChooser()
         discardSave()
@@ -952,42 +971,100 @@ internal class AndroidWorkspace(
         }
     }
 
-    private suspend fun clearPageWebStorage() {
-        if (webDestroyed) return
-        runCatching { web.stopLoading() }
-        withTimeoutOrNull(1_000L) {
-            suspendCancellableCoroutine<Unit> { continuation ->
-                try {
-                    web.evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(_){}") {
-                        if (continuation.isActive) continuation.resume(Unit)
+    private suspend fun clearPageWebStorage(): Boolean {
+        if (webDestroyed) return true
+        val stopped = runCatching { web.stopLoading() }.isSuccess
+        val currentUrl = runCatching { web.url }.getOrNull()
+        val jsCleared = if (!isEligibleWorkspaceUrl(currentUrl, origin)) {
+            true
+        } else {
+            withTimeoutOrNull(1_000L) {
+                suspendCancellableCoroutine<Boolean> { continuation ->
+                    try {
+                        web.evaluateJavascript(
+                            "(function(){try{localStorage.clear();sessionStorage.clear();return 'ok'}catch(e){return 'err'}})()",
+                        ) { result ->
+                            if (continuation.isActive) continuation.resume(result == "\"ok\"")
+                        }
+                    } catch (_: Throwable) {
+                        if (continuation.isActive) continuation.resume(false)
                     }
-                } catch (_: Throwable) {
-                    if (continuation.isActive) continuation.resume(Unit)
                 }
-            }
+            } ?: false
         }
-        runCatching {
+        val cacheCleared = runCatching {
             web.clearCache(true)
             web.clearHistory()
-        }
+        }.isSuccess
+        return stopped && jsCleared && cacheCleared
     }
 
-    suspend fun teardownForCleanup() {
-        withContext(Dispatchers.Main.immediate) {
+    suspend fun teardownForCleanup(): Boolean {
+        val webCleared = withContext(Dispatchers.Main.immediate) {
             closed = true
-            clearPageWebStorage()
+            pauseStreamsForRefresh()
+            val cleared = clearPageWebStorage()
             scope.cancel()
+            cleared
         }
         val waiter = synchronized(diskWriteLock) {
             if (activeDiskWrites == 0) null
             else diskWritesDrained ?: CompletableDeferred<Unit>().also { diskWritesDrained = it }
         }
-        if (waiter != null) withTimeoutOrNull(3_000L) { waiter.await() }
+        val diskDrained = if (waiter != null) {
+            withTimeoutOrNull(3_000L) { waiter.await() } != null
+        } else {
+            true
+        }
+        return webCleared && diskDrained
     }
 
     private fun cachedImage(path: String): WorkspaceTransport.Reply {
         val directory = if (WorkspaceTransport.isCliImage(path)) imageDir else File(imageDir, "chat-${repository.imagePrivacyEpoch}")
         return transport.imagePreview(path, directory)
+    }
+
+    private fun executeBridgeRequest(
+        compact: Boolean,
+        route: String,
+        path: String,
+        method: String,
+        body: String,
+    ): WorkspaceTransport.Reply = if (compact) {
+        withTrackedDiskWrite { cachedImage(route) } ?: throw IOException("登录已失效")
+    } else {
+        transport.request(path, method, body)
+    }
+
+    private fun isUnauthenticatedStatusReply(route: String, response: WorkspaceTransport.Reply): Boolean {
+        if (route != "/api/auth/status" || response.status != 200) return false
+        return runCatching {
+            val json = JSONObject(response.body.toString(Charsets.UTF_8))
+            json.has("authenticated") && !json.optBoolean("authenticated", true)
+        }.getOrDefault(false)
+    }
+
+    private fun shouldRetryBridgeAfterRefresh(route: String, response: WorkspaceTransport.Reply): Boolean =
+        response.status == 401 || isUnauthenticatedStatusReply(route, response)
+
+    private fun recordBridgeAuthEvidence(
+        route: String,
+        method: String,
+        response: WorkspaceTransport.Reply,
+        snap: Repository.SessionSnapshot?,
+    ) {
+        if (explicitExitRequested) return
+        if (method == "POST" && (route == "/api/auth/logout" || route == "/api/account/delete") && response.status in 200..299) {
+            explicitExitRequested = true
+            return
+        }
+        if (route == "/api/auth/status" && response.status == 200 && !isUnauthenticatedStatusReply(route, response)) {
+            confirmedInvalidatedGeneration = null
+            return
+        }
+        if (snap != null && (response.status == 401 || isUnauthenticatedStatusReply(route, response))) {
+            confirmedInvalidatedGeneration = snap.persistenceGeneration
+        }
     }
 
     private fun request(generation: Long, port: WebMessagePort, id: String, path: String, method: String, body: String) {
@@ -998,10 +1075,13 @@ internal class AndroidWorkspace(
                     val route = path.substringBefore('?')
                     val query = path.substringAfter('?', "")
                     val compact = method == "GET" && (WorkspaceTransport.isCliImagePreview(route, query) || WorkspaceTransport.isCompactAttachment(route, query))
-                    val response = if (compact) {
-                        withTrackedDiskWrite { cachedImage(route) } ?: throw IOException("登录已失效")
-                    } else transport.request(path, method, body)
+                    val (snap, response) = repository.executeBridgeRequestWithRefreshRetry(
+                        shouldRetry = { shouldRetryBridgeAfterRefresh(route, it) },
+                    ) {
+                        executeBridgeRequest(compact, route, path, method, body)
+                    }
                     if (!isActivePort(generation, port)) return@withContext null
+                    recordBridgeAuthEvidence(route, method, response, snap)
                     val preview = compact || (method == "GET" && WorkspaceTransport.isAttachmentPreview(route, query))
                     val mime = response.contentType.substringBefore(';').trim()
                     val result = if (method == "GET" && WorkspaceTransport.isFileRaw(route) && response.status == 200) {
@@ -1028,8 +1108,22 @@ internal class AndroidWorkspace(
             try {
                 when (name) {
                     "forget" -> {
-                        closed = true
-                        repository.forgetWorkspace()
+                        val expectedGen = if (explicitExitRequested) null else confirmedInvalidatedGeneration
+                        val forgot = repository.forgetWorkspace(
+                            expectedSessionId = sessionId,
+                            expectedStorageEpoch = storageEpoch,
+                            expectedGeneration = expectedGen,
+                        )
+                        if (forgot) {
+                            closed = true
+                        } else if (!explicitExitRequested && repository.isSameSession(sessionId, storageEpoch)) {
+                            confirmedInvalidatedGeneration = null
+                            if (!webDestroyed) {
+                                web.evaluateJavascript("window.dispatchEvent(new Event('online'))", null)
+                            }
+                            reply(generation, id, JSONObject().put("error", "会话已刷新"), port)
+                            return@launch
+                        }
                     }
                     "copy" -> {
                         if (!isActivePort(generation, port)) return@launch
@@ -1258,28 +1352,70 @@ internal class AndroidWorkspace(
     private fun subscribe(generation: Long, id: String, query: String) {
         scope.launch {
             if (closed || !isCurrentGeneration(generation)) return@launch
-            subscriptions[id] = query
-            streams.remove(id)?.cancel()
+            val oldJob = synchronized(streamLock) {
+                subscriptions[id] = query
+                streams.remove(id)
+            }
+            oldJob?.cancel()
             startStream(generation, id)
         }
     }
     private fun unsubscribe(generation: Long, id: String) {
         scope.launch {
             if (!isCurrentGeneration(generation)) return@launch
-            subscriptions.remove(id)
-            streams.remove(id)?.cancel()
+            val oldJob = synchronized(streamLock) {
+                subscriptions.remove(id)
+                streams.remove(id)
+            }
+            oldJob?.cancel()
+        }
+    }
+    fun pauseStreamsForRefresh() {
+        val jobsToCancel = synchronized(streamLock) {
+            streams.values.toList().also { streams.clear() }
+        }
+        jobsToCancel.forEach { it.cancel() }
+    }
+    fun resumeStreamsAfterRefresh() {
+        scope.launch {
+            if (closed || !active || bridgePort == null) return@launch
+            val generation = pageGeneration
+            val ids = synchronized(streamLock) { subscriptions.keys.toList() }
+            ids.forEach { startStream(generation, it) }
         }
     }
     private fun startStream(generation: Long, id: String) {
-        if (closed || !active || bridgePort == null || !isCurrentGeneration(generation) || streams[id]?.isActive == true) return
-        val query = subscriptions[id] ?: return
-        streams[id] = scope.launch {
+        val query = synchronized(streamLock) {
+            if (closed || !active || bridgePort == null || !isCurrentGeneration(generation) || streams[id]?.isActive == true) {
+                return
+            }
+            subscriptions[id] ?: return
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var cursor: String? = null
             var assetGeneration: Triple<String, String, Long>? = null
             while (isActive && isCurrentGeneration(generation)) {
+                repository.awaitRefreshIfInFlight()
+                if (!isCurrentGeneration(generation)) break
+                val openedStream = repository.openBridgeEvents(
+                    cursor = cursor,
+                    query = query,
+                    expectedSessionId = sessionId,
+                    expectedStorageEpoch = storageEpoch,
+                )
+                if (openedStream == null) {
+                    if (repository.isRefreshInFlight()) continue
+                    if (!repository.isSameSession(sessionId, storageEpoch)) break
+                    event(generation, id, "error")
+                    delay(3_000)
+                    continue
+                }
+                val (snap, flow) = openedStream
+                var revoked = false
+                var unauthorized = false
                 try {
                     var opened = false
-                    repository.workspaceEvents(cursor, query).collect { frame ->
+                    flow.collect { frame ->
                         if (!isCurrentGeneration(generation)) throw CancellationException()
                         if (!opened) { opened = true; event(generation, id, "open") }
                         when (frame) {
@@ -1292,16 +1428,54 @@ internal class AndroidWorkspace(
                                     .put("coreId", frame.coreId).put("bootId", frame.bootId).put("reset", frame.reset)
                                     .put("revision", frame.revision ?: JSONObject.NULL).toString())
                             }
-                            LiveFrame.Revoked -> event(generation, id, "revoked", "{}")
+                            LiveFrame.Revoked -> {
+                                revoked = true
+                                throw BridgeStreamRevoked()
+                            }
                             is LiveFrame.Unknown -> if (frame.event == "delta") event(generation, id, "delta", frame.data) else Unit
                         }
                     }
-                } catch (failure: Exception) { if (failure is CancellationException) throw failure }
+                } catch (_: BridgeStreamRevoked) {
+                    revoked = true
+                } catch (failure: CoreException) {
+                    if (failure.status == 401) unauthorized = true
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                }
                 if (!isCurrentGeneration(generation)) break
+                if (revoked || unauthorized) {
+                    when (repository.resolveBridgeStreamInterruption(snap, revoked = revoked)) {
+                        Repository.BridgeInterruptionAction.RECONNECT_IMMEDIATELY -> continue
+                        Repository.BridgeInterruptionAction.STOP -> break
+                        Repository.BridgeInterruptionAction.FORWARD_REVOKED -> {
+                            confirmedInvalidatedGeneration = snap.persistenceGeneration
+                            event(generation, id, "revoked", "{}")
+                            break
+                        }
+                        Repository.BridgeInterruptionAction.ERROR_BACKOFF -> {
+                            event(generation, id, "error")
+                            delay(3_000)
+                            continue
+                        }
+                    }
+                }
+                if (repository.isRefreshInFlight()) continue
+                if (!repository.isSameSession(sessionId, storageEpoch)) break
                 event(generation, id, "error")
                 delay(3_000)
             }
         }
+        val started = synchronized(streamLock) {
+            if (closed || !active || bridgePort == null || !isCurrentGeneration(generation) ||
+                subscriptions[id] == null || streams[id]?.isActive == true
+            ) {
+                false
+            } else {
+                streams[id] = job
+                true
+            }
+        }
+        if (started) job.start() else job.cancel()
     }
     fun selectBot(id: String) {
         pendingBot = id
@@ -1381,7 +1555,7 @@ internal class AndroidWorkspace(
         active = false
         cancelBridgeReattach(resetAttempts = false)
         if (!microphonePromptInFlight) discardMicrophoneRequest()
-        streams.values.forEach { it.cancel() }; streams.clear()
+        pauseStreamsForRefresh()
         synchronized(frameLock) { deferFrameFlush = true }
         try {
             cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true)
@@ -1408,7 +1582,8 @@ internal class AndroidWorkspace(
             scheduleBridgeReattach()
         } else {
             val generation = pageGeneration
-            subscriptions.keys.toList().forEach { startStream(generation, it) }
+            val ids = synchronized(streamLock) { subscriptions.keys.toList() }
+            ids.forEach { startStream(generation, it) }
         }
         web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null)
     }

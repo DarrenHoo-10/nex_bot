@@ -45,19 +45,25 @@ class NexBotApp : Application() {
                     }
                     ok
                 }
-                val webCleared = withContext(Dispatchers.Main.immediate) {
-                    runCatching {
+                val (webStorageCleared, cookiesCleared) = withContext(Dispatchers.Main.immediate) {
+                    val storageOk = runCatching {
                         val storage = WebStorage.getInstance()
+                        var originsOk = true
                         for (webOrigin in webOrigins) {
-                            runCatching { storage.deleteOrigin(webOrigin) }
+                            if (runCatching { storage.deleteOrigin(webOrigin) }.isFailure) {
+                                originsOk = false
+                            }
                         }
                         // All WebView pages run under synthetic *.nexbot.invalid origins; deleteAllData()
                         // purges localStorage and IndexedDB, while webStorageEpoch guarantees a fresh origin next login.
-                        if (webOrigins.isNotEmpty() && webOrigins.all { Uri.parse(it).host?.endsWith(".nexbot.invalid") == true }) {
-                            storage.deleteAllData()
+                        val allDataOk = if (webOrigins.isNotEmpty() && webOrigins.all { Uri.parse(it).host?.endsWith(".nexbot.invalid") == true }) {
+                            runCatching { storage.deleteAllData() }.isSuccess
+                        } else {
+                            true
                         }
-                    }
-                    if (::repository.isInitialized && repository.state.value.phase == Repository.Phase.Ready) {
+                        originsOk && allDataOk
+                    }.getOrDefault(false)
+                    val cookiesOk = if (::repository.isInitialized && repository.state.value.phase == Repository.Phase.Ready) {
                         false
                     } else {
                         val timedOut = AtomicBoolean(false)
@@ -66,10 +72,12 @@ class NexBotApp : Application() {
                                 try {
                                     val cookies = CookieManager.getInstance()
                                     cookies.removeAllCookies {
-                                        if (!timedOut.get() && (!::repository.isInitialized || repository.state.value.phase != Repository.Phase.Ready)) {
-                                            runCatching { cookies.flush() }
+                                        val flushed = if (!timedOut.get() && (!::repository.isInitialized || repository.state.value.phase != Repository.Phase.Ready)) {
+                                            runCatching { cookies.flush() }.isSuccess
+                                        } else {
+                                            false
                                         }
-                                        if (continuation.isActive) continuation.resume(true)
+                                        if (continuation.isActive) continuation.resume(flushed)
                                     }
                                 } catch (_: Throwable) {
                                     if (continuation.isActive) continuation.resume(false)
@@ -83,8 +91,9 @@ class NexBotApp : Application() {
                             finished
                         }
                     }
+                    storageOk to cookiesOk
                 }
-                dirsCleared && webCleared
+                dirsCleared && webStorageCleared && cookiesCleared
             },
             scope = appScope,
             deviceName = {

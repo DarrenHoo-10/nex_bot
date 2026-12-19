@@ -29,6 +29,10 @@ interface ConnectionStore {
 
     fun bumpWebStorageEpoch(): Long = webStorageEpoch()
 
+    fun loadPendingCleanupNamespaces(): Set<String> = emptySet()
+
+    fun savePendingCleanupNamespaces(namespaces: Set<String>) {}
+
     fun load(): StoredConnection?
 
     fun save(connection: StoredConnection)
@@ -53,8 +57,18 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
 
     override fun bumpWebStorageEpoch(): Long {
         val next = prefs.getLong(STORAGE_EPOCH_KEY, 0L) + 1L
-        prefs.edit().putLong(STORAGE_EPOCH_KEY, next).apply()
+        prefs.edit().putLong(STORAGE_EPOCH_KEY, next).commit()
         return next
+    }
+
+    override fun loadPendingCleanupNamespaces(): Set<String> =
+        prefs.getStringSet(PENDING_CLEANUP_KEY, null)?.toSet().orEmpty()
+
+    override fun savePendingCleanupNamespaces(namespaces: Set<String>) {
+        val editor = prefs.edit()
+        if (namespaces.isEmpty()) editor.remove(PENDING_CLEANUP_KEY)
+        else editor.putStringSet(PENDING_CLEANUP_KEY, HashSet(namespaces))
+        editor.commit()
     }
 
     override fun load(): StoredConnection? {
@@ -74,12 +88,13 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
     }
 
     override fun clear() {
-        prefs.edit().remove(KEY).apply()
+        prefs.edit().remove(KEY).commit()
     }
 
     private companion object {
         const val KEY = "connection"
         const val INSTANCE_KEY = "client_instance_id"
         const val STORAGE_EPOCH_KEY = "web_storage_epoch"
+        const val PENDING_CLEANUP_KEY = "pending_cleanup_namespaces"
     }
 }
