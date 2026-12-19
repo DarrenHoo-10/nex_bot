@@ -87,8 +87,7 @@ struct ModelVisibilityBody: Encodable {
 struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let version: Int }
 
 extension CoreClient {
-    /// `POST /api/bots/model`. `model == ""` follows the account default model. Errors: 请等待当前任务结束或停止任务后切换模型,
-    /// 模型连接已变化，请重新选择, 模型已在其他设备更新，请重新选择.
+    /// `POST /api/bots/model`. An empty model follows the selected provider's default for new tasks.
     public func updateModel(id: String, model: String, provider: String, endpoint: String, version: Int) async throws {
         try await post("/api/bots/model", body: BotModelBody(id: id, model: model, provider: provider, endpoint: endpoint, version: version))
     }

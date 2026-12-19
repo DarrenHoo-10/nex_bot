@@ -22,6 +22,7 @@ it('persists a single-input model and reasoning through FIFO/restart, preserves 
   base.scripts.push({kind:'openai-text',text:'first complete'},{kind:'openai-text',text:'third auto complete'});other.scripts.push({kind:'openai-text',text:'override complete'});
   await history.close();await app.close();app=await createPersonalApp(options);install();
   await wait(()=>app.store.all("SELECT id FROM tasks WHERE status='succeeded'").length===2);
+  expect(JSON.parse(base.requests.find(r=>r.url.includes('completions'))!.body).model).toBe('default-model');
   const body=JSON.parse(other.requests.find(r=>r.url.includes('completions'))!.body);expect(body.model).toBe('override-model');expect(body.reasoning_effort).toBe('high');expect(app.store.modelConfig(first.botId).model).toBe('changed-default');
   const third=await history.send(app.store.session,{sessionId:'legacy',text:'next auto',clientId:'third'});await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',third.taskId)?.status==='succeeded');expect(base.requests.filter(r=>r.url.includes('completions'))).toHaveLength(2);expect(other.requests.filter(r=>r.url.includes('completions'))).toHaveLength(1);
   await expect(history.send(app.store.session,{sessionId:'bad-reasoning',text:'bad',clientId:'bad',modelSelection:{connectionId,model:'override-model',reasoning:'ultra'}})).rejects.toThrow('思考强度无效');

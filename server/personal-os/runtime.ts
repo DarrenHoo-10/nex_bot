@@ -1358,7 +1358,6 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const topic=this.isTopicTask(taskId);
     if(topic) this.store.run('INSERT OR IGNORE INTO agent_topic_children VALUES(?,?)',conversationId,topic.conversation_id);
   }
-  inheritTaskModel(parentTaskId:string,taskId:string){const model=this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',parentTaskId);if(model)this.store.run('INSERT OR IGNORE INTO task_model_selections VALUES(?,?)',taskId,model.selection_json);}
   assertTopicTool(_taskId: string, _action: string, _args: Record<string,unknown>) {
     // Unrestricted mode: all topics (private and public) can invoke every tool.
   }
@@ -2028,9 +2027,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.store.transaction(() => {
         const conversation = this.store.createConversation(target, `来自 ${this.store.get("SELECT name FROM bots WHERE id=?", call.bot_id)!.name} 的委派`);
         this.inheritTopic(String(call.task_id),conversation);
-        const inherited=this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',call.task_id);
-        const childTaskId = this.store.accept(conversation, `这是委派子任务。只处理以下目标，将结果返回主 Agent：\n${message}`, `a2a:${call.id}`, String(this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id)!.authorized_session_id),inherited?JSON.parse(String(inherited.selection_json)):undefined);
-        this.inheritTaskModel(String(call.task_id),childTaskId);
+        const inherited = this.store.taskModelOverride(String(call.task_id));
+        const childTaskId = this.store.accept(conversation, `这是委派子任务。只处理以下目标，将结果返回主 Agent：\n${message}`, `a2a:${call.id}`, String(this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id)!.authorized_session_id), inherited);
         this.store.insert("a2a_messages", { id: id(), call_id: call.id, parent_task_id: call.task_id, sender_bot_id: call.bot_id, receiver_bot_id: target, child_conversation_id: conversation, child_task_id: childTaskId, root_task_id: root, depth, status: "queued", payload: message, created_at: now() });
         if (topic) this.memory.personal.tree.noteDelegation(String(call.task_id), topic, target, String(call.id));
         this.onDelegation?.(this.store.get("SELECT * FROM a2a_messages WHERE call_id=?", call.id)!, false);

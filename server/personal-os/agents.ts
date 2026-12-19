@@ -1,7 +1,7 @@
 import { publicMessage, publicModelFailure, publicTask, publicToolFailure } from "./model-errors.ts";
 import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
-import { CoreStore, externalGroupTopicSql, hash, id, isExternalGroupConversationSql, now, optionalText, text, canonical, type Row } from "./store.ts";
+import { CoreStore, externalGroupTopicSql, hash, id, isExternalGroupConversationSql, now, optionalText, text, canonical, type Row, type TaskModelSelection } from "./store.ts";
 import { taskReferences } from "./task-references.ts";
 import { CARD_GUIDANCE, type CardAction } from "../../shared/task-asks.ts";
 import { askFromCall, type TaskAsk } from "./task-asks.ts";
@@ -165,7 +165,6 @@ export class AgentModule {
     const selection = this.store.transaction(() => {
       this.ensure(botId);
       if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("助手已归档");
-      if (this.store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", botId)) throw new Error("请等待当前任务结束或停止任务后切换模型");
       // With connectionId the assistant may switch provider; without it (older clients) the provider must not have changed.
       const saved = this.store.saveBotModel(botId, { ...data, model });
       this.store.modelConfig(botId);
@@ -454,7 +453,7 @@ export class AgentModule {
     `, botId, selection.selected_connection, model, conversationId, conversationId);
     return { usedTokens: usage?.used_tokens == null ? null : Number(usage.used_tokens), contextWindow };
   }
-  private sendTopic(botId: string, content: string, clientId: string, sessionId: string, options: TopicInputOptions) {
+  private sendTopic(botId: string, content: string, clientId: string, sessionId: string, options: TopicInputOptions, queuedModel?: TaskModelSelection) {
     this.ensure(botId); content=text(content); clientId=text(clientId,200);
     if (options.newConversation && options.conversationId) throw new Error('新话题与已有话题不能同时指定');
     if (options.audience && !['private','public'].includes(options.audience)) throw new Error('受众无效');
@@ -465,8 +464,8 @@ export class AgentModule {
       const prior=this.store.get('SELECT * FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId);
       if (prior) { if (prior.request_hash!==digest) throw new Error('同一消息 ID 的请求不同'); return prior; }
       if(this.store.get('SELECT task_id FROM agent_input_receipts WHERE bot_id=? AND client_message_id=?',botId,clientId)) throw new Error('消息 ID 已使用');
-      const modelSelection=options.modelSelection!==undefined?this.store.resolveInputModel(botId,options.modelSelection):null;
-      if(!modelSelection)this.store.modelConfig(botId);
+      const modelSelection = queuedModel ?? (options.modelSelection !== undefined
+        ? this.store.resolveInputModel(botId, options.modelSelection) : this.store.botTaskModel(botId));
       const conversationId=options.conversationId ? text(options.conversationId,100) : this.store.createConversation(botId,content.slice(0,60));
       if(options.conversationId) {
         const topic=this.topic(botId,conversationId);
@@ -474,7 +473,7 @@ export class AgentModule {
         if(topic.status!=='open'||options.audience&&options.audience!==topic.audience||options.sourceContext&&source!==topic.source_context) throw new Error('话题受众或来源不可更改');
       } else this.store.insert('agent_topics',{conversation_id:conversationId,bot_id:botId,audience:options.audience??'private',source_context:source,created_at:now()});
       const messageId=this.publish(botId,'user','message',content,`agent-input:${botId}:${clientId}`,null,null,now(),conversationId)!;
-      this.store.insert('agent_topic_inputs',{bot_id:botId,client_id:clientId,request_hash:digest,conversation_id:conversationId,message_id:messageId,content,session_id:sessionId,status:'pending',model_selection_json:modelSelection?JSON.stringify(modelSelection):null});
+      this.store.insert('agent_topic_inputs',{bot_id:botId,client_id:clientId,request_hash:digest,conversation_id:conversationId,message_id:messageId,content,session_id:sessionId,status:'pending',model_selection_json:JSON.stringify(modelSelection)});
       return this.store.get('SELECT * FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId)!;
     });
     this.drainTopics(); this.runtime.changed();
@@ -487,7 +486,6 @@ export class AgentModule {
       this.store.transaction(() => {
         const taskId=this.store.accept(String(input.conversation_id),String(input.content),String(input.client_id),String(input.session_id),input.model_selection_json?JSON.parse(String(input.model_selection_json)):undefined);
         this.store.run('INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)',taskId,input.bot_id,'owner',`owner-task:${taskId}`);
-        if(input.model_selection_json)this.store.run('INSERT OR IGNORE INTO task_model_selections VALUES(?,?)',taskId,input.model_selection_json);
         this.store.run("UPDATE agent_topic_inputs SET status='accepted',task_id=? WHERE position=? AND status='pending'",taskId,input.position);
         this.store.run('UPDATE agent_messages SET task_id=? WHERE id=?',taskId,input.message_id);
       });
@@ -508,19 +506,28 @@ export class AgentModule {
     if(this.store.get(`SELECT id FROM tasks WHERE id IN (${marks}) AND ended_at IS NULL LIMIT 1`,...tree)) throw new Error('子任务仍在进行，请先核对并停止');
     const unsafe=this.store.get(`SELECT id FROM tool_calls WHERE task_id IN (${marks}) AND status IN ('succeeded','executing','unknown') AND retention_stage<2 AND tool_name NOT IN (${retrySafeTools.map(()=>'?').join(',')}) LIMIT 1`,...tree,...retrySafeTools);
     if(unsafe || tree.some(id=>this.store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",retentionKey("effect",id)))) throw new Error('本任务含已执行或结果未知的操作，请核对效果后发送新的要求');
-    return this.send(botId,String(task.objective),text(clientId,200),sessionId,{conversationId,...(this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId)?{modelSelection:JSON.parse(String(this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId)!.selection_json))}:{})});
+    const modelSelection = this.store.taskModelOverride(taskId);
+    return this.send(botId, String(task.objective), text(clientId, 200), sessionId, { conversationId, ...(modelSelection ? { modelSelection } : {}) });
   }
   editTopic(botId: string, conversationId: string, messageId: string, content: string, clientId: string, sessionId=this.store.session) {
     this.topic(botId,conversationId); content=text(content);clientId=text(clientId,200);
     const digest=hash(canonical({conversationId,messageId,content}));
     return this.store.transaction(()=>{
       const edit=this.store.get('SELECT * FROM agent_topic_edits WHERE bot_id=? AND client_id=?',botId,clientId);
-      if(edit) { if(edit.request_hash!==digest) throw new Error('编辑请求标识已用于不同内容'); const replay=this.store.get('SELECT model_selection_json FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId);return this.send(botId,content,clientId,sessionId,{conversationId,...(replay?.model_selection_json?{modelSelection:JSON.parse(String(replay.model_selection_json))}:{})}); }
+      const resend = (input: Row | undefined) => {
+        const saved: TaskModelSelection | undefined = input?.model_selection_json ? JSON.parse(String(input.model_selection_json)) : undefined;
+        if (saved?.botDefault) return this.sendTopic(botId, content, clientId, sessionId, { conversationId }, saved);
+        return this.send(botId, content, clientId, sessionId, { conversationId, ...(saved ? { modelSelection: saved } : {}) });
+      };
+      if (edit) {
+        if (edit.request_hash !== digest) throw new Error('编辑请求标识已用于不同内容');
+        return resend(this.store.get('SELECT model_selection_json FROM agent_topic_inputs WHERE bot_id=? AND client_id=?', botId, clientId));
+      }
       const pending=this.store.get("SELECT * FROM agent_topic_inputs WHERE bot_id=? AND conversation_id=? AND message_id=? AND status='pending' AND task_id IS NULL",botId,conversationId,messageId);
       if(!pending) throw new Error('只能编辑尚未开始的排队消息，执行后的操作须先核对');
       this.store.run("UPDATE agent_topic_inputs SET status='cancelled' WHERE position=?",pending.position);
       this.store.run("UPDATE agent_messages SET content='[已替换]' WHERE id=?",messageId);
-      const result=this.send(botId,content,clientId,sessionId,{conversationId,...(pending.model_selection_json?{modelSelection:JSON.parse(String(pending.model_selection_json))}:{})});
+      const result = resend(pending);
       this.store.insert('agent_topic_edits',{bot_id:botId,client_id:clientId,request_hash:digest});
       return result;
     });

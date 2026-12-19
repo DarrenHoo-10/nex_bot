@@ -29,7 +29,9 @@ it("selects an assistant model independently and sends that model to the worker"
     expect(JSON.stringify(state)).not.toContain("synthetic-key");
     fake.scripts.push({ kind: "openai-text", text: "selected model applied" });
     const sent = app.agents.send(bot, "hello", "model-input");
-    expect((await select({ model: "", version: 1 })).ok).toBe(false);
+    expect((await select({ model: "fixture-next", reasoning: "max", version: 1 })).ok).toBe(true);
+    expect(app.store.taskModelConfig(sent.taskId)).toMatchObject({ model: "fixture-reasoning", reasoning: "high" });
+    expect(app.store.modelConfig(bot)).toMatchObject({ model: "fixture-next", reasoning: "max" });
     const deadline = Date.now() + 25000;
     while (app.store.get("SELECT status FROM tasks WHERE id=?", sent.taskId)?.status !== "succeeded" && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 30));
     expect(app.store.get("SELECT status FROM tasks WHERE id=?", sent.taskId)?.status).toBe("succeeded");
@@ -37,11 +39,12 @@ it("selects an assistant model independently and sends that model to the worker"
     expect(body.model).toBe("fixture-reasoning");
     expect(body.max_tokens ?? body.max_completion_tokens).toBe(12345);
     await app.close(); app = await createPersonalApp(options);
-    expect(app.store.modelConfig(bot).model).toBe("fixture-reasoning");
+    expect(app.store.modelConfig(bot).model).toBe("fixture-next");
+    expect(app.store.taskModelConfig(sent.taskId).model).toBe("fixture-reasoning");
     app.store.saveConfig({ ...config, endpoint: fake.origin + "/other" });
     expect(app.store.modelConfig(bot).model).toBe("fixture-model");
     app.store.saveConfig(config);
-    expect((await select({ model: "", version: 1 })).ok).toBe(true);
+    expect((await select({ model: "", version: 2 })).ok).toBe(true);
     expect(app.store.modelConfig(bot).model).toBe("fixture-model");
   } finally { await app.close(); await fake.close(); rmSync(dir, { recursive: true, force: true }); }
 }, 35000);
