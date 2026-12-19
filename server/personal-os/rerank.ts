@@ -9,9 +9,9 @@ export type RerankFormat = 'cohere' | 'tei';
 export interface RerankSettings { format: RerankFormat; baseUrl: string; model: string; apiKey?: string }
 
 /** A score per input document, in input order; undefined where the service returned none. */
-export async function rerankDocuments(settings: RerankSettings, query: string, documents: string[], signal?: AbortSignal): Promise<{ scores: Array<number | undefined>; tokens: number | null }> {
+export async function rerankDocuments(settings: RerankSettings, query: string, documents: string[], signal?: AbortSignal, fetcher: typeof fetch = fetch): Promise<{ scores: Array<number | undefined>; tokens: number | null }> {
   if (!documents.length) return { scores: [], tokens: 0 };
-  const response = await fetch(joinUrl(settings.baseUrl, '/rerank'), {
+  const response = await fetcher(joinUrl(settings.baseUrl, '/rerank'), {
     method: 'POST', redirect: 'error', signal: withTimeout(signal),
     headers: { 'Content-Type': 'application/json', ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {}) },
     body: JSON.stringify(settings.format === 'tei' ? { query, texts: documents } : { model: settings.model, query, documents, top_n: documents.length }),

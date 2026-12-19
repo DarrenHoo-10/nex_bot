@@ -1,9 +1,11 @@
 import { text } from "./store.ts";
 import { StreamMasker, maskText, replaceSecretTemplates, type MaskEntry } from "../../shared/secrets.ts";
-import { assertPublicUrl, type HostLookup } from "./net-guard.ts";
+import { assertPublicUrlSync, createPublicFetch, type HostLookup } from "./net-guard.ts";
 
 const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const CROSS_ORIGIN_SAFE_HEADERS = new Set(["user-agent", "accept", "accept-language"]);
+const ENTITY_HEADERS = new Set(["content-type", "content-length", "content-encoding", "content-language", "content-location", "transfer-encoding"]);
 const MAX_REDIRECTS = 10;
 const MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 30_000;
@@ -135,6 +137,8 @@ export interface WebFetchSecretOptions {
 export interface WebFetchOptions {
   allowPrivateNetwork?: boolean;
   lookup?: HostLookup;
+  /** Test-only custom fetcher override; production callers always use DNS-pinned publicFetch when private network is disallowed. */
+  fetcher?: typeof fetch;
 }
 
 /** Direct HTTP/HTTPS fetch executed by Core so assistants can read public web pages, GitHub Releases and APIs without needing a bound device. */
@@ -171,18 +175,20 @@ export async function webFetch(
   let finalUrl = url;
   try {
     // Handle redirects manually on every request so private/loopback targets can never be
-    // reached directly or via 3xx redirects, and secret-bearing requests never cross origins.
+    // reached directly or via 3xx redirects, HTTPS never downgrades to HTTP, and cross-origin
+    // redirects never leak credentials or custom headers.
+    const hopFetch = options?.fetcher ?? (allowPrivateNetwork ? fetch : createPublicFetch({ allowHttp: true, lookup: options?.lookup }));
     const initialOrigin = new URL(url).origin;
     let currentUrl = url;
     let currentMethod = method;
     let currentBody = body;
-    const currentHeaders: Record<string, string> = { ...requestHeaders };
+    let currentHeaders: Record<string, string> = { ...requestHeaders };
     let hops = 0;
     for (;;) {
       if (!allowPrivateNetwork) {
-        await assertPublicUrl(currentUrl, { allowHttp: true, lookup: options?.lookup });
+        assertPublicUrlSync(currentUrl, { allowHttp: true });
       }
-      response = await fetch(currentUrl, {
+      response = await hopFetch(currentUrl, {
         method: currentMethod,
         headers: currentHeaders,
         ...(currentBody !== undefined && currentMethod !== "GET" && currentMethod !== "HEAD" ? { body: currentBody } : {}),
@@ -195,6 +201,7 @@ export async function webFetch(
         break;
       }
       await response.body?.cancel().catch(() => {});
+      const currentParsed = new URL(currentUrl);
       let nextUrl: URL;
       try {
         nextUrl = new URL(location, currentUrl);
@@ -204,27 +211,38 @@ export async function webFetch(
       if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
         throw new Error(hasSecretMaterial ? "带密钥的请求不允许重定向到非 HTTP(S) 协议" : "重定向地址仅支持 http:// 或 https:// 协议");
       }
+      if (currentParsed.protocol === "https:" && nextUrl.protocol === "http:") {
+        throw new Error("不允许从 HTTPS 降级重定向到 HTTP");
+      }
       if (hasSecretMaterial && nextUrl.origin !== initialOrigin) {
         throw new Error("带密钥的请求不允许跨源重定向");
       }
       if (!allowPrivateNetwork) {
-        await assertPublicUrl(nextUrl.href, { allowHttp: true, lookup: options?.lookup });
+        assertPublicUrlSync(nextUrl.href, { allowHttp: true });
       }
       hops += 1;
       if (hops > MAX_REDIRECTS) {
         throw new Error("重定向次数过多");
       }
-      if (!hasSecretMaterial && nextUrl.origin !== new URL(currentUrl).origin) {
-        for (const k of Object.keys(currentHeaders)) {
-          if (/^(?:authorization|cookie)$/i.test(k)) delete currentHeaders[k];
-        }
-      }
-      if ((response.status === 303 && currentMethod !== "GET" && currentMethod !== "HEAD") || ((response.status === 301 || response.status === 302) && currentMethod === "POST")) {
+      const convertToGet = (response.status === 303 && currentMethod !== "GET" && currentMethod !== "HEAD")
+        || ((response.status === 301 || response.status === 302) && currentMethod === "POST");
+      if (convertToGet) {
         currentMethod = "GET";
         currentBody = undefined;
         for (const k of Object.keys(currentHeaders)) {
-          if (/^(?:content-type|content-length)$/i.test(k)) delete currentHeaders[k];
+          if (ENTITY_HEADERS.has(k.toLowerCase())) delete currentHeaders[k];
         }
+      }
+      if (!hasSecretMaterial && nextUrl.origin !== currentParsed.origin) {
+        const keepContentType = currentBody !== undefined && currentMethod !== "GET" && currentMethod !== "HEAD";
+        const filtered: Record<string, string> = {};
+        for (const [k, v] of Object.entries(currentHeaders)) {
+          const lower = k.toLowerCase();
+          if (CROSS_ORIGIN_SAFE_HEADERS.has(lower) || (keepContentType && lower === "content-type")) {
+            filtered[k] = v;
+          }
+        }
+        currentHeaders = filtered;
       }
       currentUrl = nextUrl.href;
     }

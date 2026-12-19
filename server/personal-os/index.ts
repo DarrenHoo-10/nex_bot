@@ -49,7 +49,7 @@ import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-ag
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
 import { ComputerPreviewHub } from "./computer-preview.ts";
 import { DictationStream, type DictationConcurrencyLimit } from "./dictation/stream.ts";
-import { assertPublicUrl, canonicalIp, rateLimitIpKey } from "./net-guard.ts";
+import { assertPublicUrl, canonicalIp, createPublicFetch, rateLimitIpKey } from "./net-guard.ts";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
 import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
@@ -661,27 +661,32 @@ export async function createPersonalApp(options: AppOptions) {
       lanEnabled: options.host === "0.0.0.0",
     };
   }
+  const ALLOWED_TRUST_PROXY_HEADERS = new Set(["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]);
+  const ANY_PROXY_HEADERS = ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "forwarded"] as const;
   const loginAttempts = new Map<string, { count: number; at: number }>();
-  const pollAttempts = new Map<string, { count: number; at: number }>();
+  const pollIpAttempts = new Map<string, { count: number; at: number }>();
+  const pollTxnAttempts = new Map<string, { count: number; at: number }>();
   const RATE_LIMIT_WINDOW_MS = 60_000;
-  const RATE_LIMIT_MAX_BUCKETS = 1000;
-  function consumeRateLimit(buckets: Map<string, { count: number; at: number }>, remoteAddress: string, limit: number, message: string) {
-    const address = rateLimitIpKey(remoteAddress), at = Date.now();
-    for (const [key, attempt] of buckets) if (at - attempt.at > RATE_LIMIT_WINDOW_MS) buckets.delete(key);
-    const existing = buckets.get(address);
+  function consumeBucketLimit(buckets: Map<string, { count: number; at: number }>, key: string, limit: number, maxBuckets: number, message: string) {
+    const at = Date.now();
+    for (const [bucketKey, attempt] of buckets) if (at - attempt.at > RATE_LIMIT_WINDOW_MS) buckets.delete(bucketKey);
+    const existing = buckets.get(key);
     if (existing) {
       if (existing.count >= limit) throw new IdentityError(429, message);
       existing.count++;
-      buckets.delete(address);
-      buckets.set(address, existing);
+      buckets.delete(key);
+      buckets.set(key, existing);
       return;
     }
-    while (buckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+    while (buckets.size >= maxBuckets) {
       const oldest = buckets.keys().next().value;
       if (oldest === undefined) break;
       buckets.delete(oldest);
     }
-    buckets.set(address, { count: 1, at });
+    buckets.set(key, { count: 1, at });
+  }
+  function consumeRateLimit(buckets: Map<string, { count: number; at: number }>, remoteAddress: string, limit: number, message: string) {
+    consumeBucketLimit(buckets, rateLimitIpKey(remoteAddress), limit, 1000, message);
   }
   /** One budget for every credential exchange: password login and session
    * refresh both spend from it, because both are attempts to turn a secret on
@@ -689,15 +694,21 @@ export async function createPersonalApp(options: AppOptions) {
   function throttleLogin(remoteAddress: string) {
     consumeRateLimit(loginAttempts, remoteAddress, 20, "登录尝试过多，请稍后重试");
   }
-  function throttlePoll(remoteAddress: string) {
-    consumeRateLimit(pollAttempts, remoteAddress, 120, "轮询请求过多，请稍后重试");
+  function throttlePollIp(remoteAddress: string) {
+    consumeRateLimit(pollIpAttempts, remoteAddress, 600, "轮询请求过多，请稍后重试");
+  }
+  function throttlePollTransaction(transactionId: string) {
+    consumeBucketLimit(pollTxnAttempts, transactionId, 60, 2000, "轮询请求过多，请稍后重试");
   }
   let checkingSessions = false;
   let heartbeatJob: Promise<void> | undefined;
   void lifecycle.sweep();
   const heartbeat = setInterval(() => {
     void lifecycle.sweep();
-    if (!closing) identity?.prune();
+    if (!closing) {
+      try { identity?.prune(); } catch (error) { console.warn("Identity prune failed", error instanceof Error ? error.message : String(error)); }
+      void files.drainPendingDeletions(() => closing);
+    }
     broadcast(); if (!identity || checkingSessions || closing) return;
     checkingSessions = true;
     heartbeatJob = (async () => {
@@ -887,36 +898,27 @@ export async function createPersonalApp(options: AppOptions) {
     if (url.pathname.startsWith("/api/connectors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
     if (url.pathname.startsWith("/api/connector-monitors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
     const socketAddress = canonicalIp(request.socket.remoteAddress ?? "") ?? "";
-    // Behind a local reverse proxy every socket is loopback. Only when the operator declares that proxy trusted
-    // do we read the configured proxy header, X-Real-IP, or the last valid X-Forwarded-For hop; otherwise proxy headers
-    // are attacker-controlled. Any proxied request is never treated as local loopback or granted private-LAN HTTPS exemption.
-    const fromTrustedProxy = options.trustProxy === true && (socketAddress === "127.0.0.1" || socketAddress === "::1");
-    const configuredProxyHeader = process.env.NEX_CORE_TRUST_PROXY_HEADER?.trim().toLowerCase() || "";
+    const isLocalSocket = socketAddress === "127.0.0.1" || socketAddress === "::1";
+    // Behind a trusted local reverse proxy read ONLY the single configured header (default: last hop of X-Forwarded-For),
+    // with no fallback to other headers and no backward scanning across malformed hops. Proxied traffic is never loopback.
+    const fromTrustedProxy = options.trustProxy === true && isLocalSocket;
     const headerString = (name: string) => {
-      if (!name) return "";
       const raw = request.headers[name];
       return Array.isArray(raw) ? raw.join(",") : typeof raw === "string" ? raw : "";
     };
-    const configuredRaw = fromTrustedProxy ? headerString(configuredProxyHeader) : "";
-    const realIpRaw = fromTrustedProxy ? headerString("x-real-ip") : "";
-    const xffRaw = fromTrustedProxy ? headerString("x-forwarded-for") : "";
-    const hasProxyHeaders = fromTrustedProxy && Boolean(configuredRaw.trim() || realIpRaw.trim() || xffRaw.trim());
-    const lastCanonicalFromList = (raw: string) => {
-      const parts = raw.split(",");
-      for (let i = parts.length - 1; i >= 0; i--) {
-        const ip = canonicalIp(parts[i] ?? "");
-        if (ip) return ip;
-      }
-      return undefined;
-    };
-    const forwarded = fromTrustedProxy
-      ? (configuredProxyHeader ? canonicalIp(configuredRaw) ?? lastCanonicalFromList(configuredRaw) : undefined)
-        ?? canonicalIp(realIpRaw)
-        ?? lastCanonicalFromList(xffRaw)
-      : undefined;
-    const remoteAddress = forwarded || socketAddress;
-    const loopback = !hasProxyHeaders && (socketAddress === "127.0.0.1" || socketAddress === "::1");
-    const privateRemote = !hasProxyHeaders && (loopback || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(socketAddress));
+    const rawConfiguredHeader = process.env.NEX_CORE_TRUST_PROXY_HEADER?.trim().toLowerCase() || "";
+    const trustedHeader = rawConfiguredHeader
+      ? (ALLOWED_TRUST_PROXY_HEADERS.has(rawConfiguredHeader) ? rawConfiguredHeader : undefined)
+      : "x-forwarded-for";
+    const hasAnyProxyHeader = ANY_PROXY_HEADERS.some((name) => headerString(name).trim().length > 0);
+    let forwarded: string | undefined;
+    if (fromTrustedProxy && trustedHeader) {
+      const raw = headerString(trustedHeader);
+      forwarded = trustedHeader === "x-forwarded-for" ? canonicalIp(raw.split(",").pop() ?? "") : canonicalIp(raw);
+    }
+    const remoteAddress = fromTrustedProxy && (hasAnyProxyHeader || Boolean(options.publicOrigin)) ? (forwarded ?? "") : socketAddress;
+    const loopback = isLocalSocket && (!options.trustProxy || (!hasAnyProxyHeader && !options.publicOrigin));
+    const privateRemote = loopback || (!options.trustProxy && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(socketAddress));
     const bootstrap = loopback ? clients.authenticate(cookieValue("nex-bootstrap")) : undefined;
     if (url.pathname.startsWith("/api/auth/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid login request" }); return; }
     // The OSS mirror, when configured, replaces GitHub links: installers download reliably in China.
@@ -977,10 +979,14 @@ export async function createPersonalApp(options: AppOptions) {
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
     }
     if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
-      // Polling only reads a transaction this client holds the binding token for; it uses its own lighter budget.
-      throttlePoll(remoteAddress);
+      // Two-tier poll budget: wide exit-IP cap for NATs plus tight per-transaction cap.
+      throttlePollIp(remoteAddress);
       if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
-      const result = await identity.pollBrowser(await body(request), { ip: remoteAddress });
+      const data = await body(request);
+      if (typeof data.transactionId === "string" && /^[A-Za-z0-9_-]{8,100}$/.test(data.transactionId.trim())) {
+        throttlePollTransaction(data.transactionId.trim());
+      }
+      const result = await identity.pollBrowser(data, { ip: remoteAddress });
       if ("pending" in result) { json(response, 202, { status: "pending" }); return; }
       if ("status" in result.login) { json(response, 200, result.login); return; }
       setCookie(response, result.login.token, requestOrigin, result.login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, result.login); return;
@@ -1849,8 +1855,8 @@ export async function createPersonalApp(options: AppOptions) {
         if (data.connectionId !== undefined && !saved && !(typeof data.apiKey === "string" && data.apiKey.trim())) throw new Error("请先填写这个供应商的 API Key");
         const connection = data.connectionId === undefined ? undefined : store.connection(text(data.connectionId, 100));
         const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved, { allowPrivate: !restrictPrivateNetwork });
-        if (restrictPrivateNetwork) await assertPublicUrl(settings.endpoint, { allowHttp: false });
-        const result = await fetchModelCatalog(settings, fetch, { allowPrivate: !restrictPrivateNetwork });
+        const catalogFetch = restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+        const result = await fetchModelCatalog(settings, catalogFetch, { allowPrivate: !restrictPrivateNetwork });
         store.saveModelNames(settings.provider, settings.endpoint, result.models, result.names ?? {}, !result.hasMore);
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
         json(response, 200, result); return;
@@ -2080,7 +2086,10 @@ export async function createPersonalApp(options: AppOptions) {
     try { if (pruneCoreCalls(store)) changed(); } catch { console.warn("Call retention will retry"); }
     try { archiveUploads.sweep(); } catch { console.warn("Pending archive cleanup will retry"); }
     if (!options.attachmentObjects || archiveJob) return;
-    archiveJob = files.migrate(() => closing).catch(() => { console.warn("Attachment archive migration will retry"); }).finally(() => { archiveJob = undefined; });
+    archiveJob = (async () => {
+      await files.migrate(() => closing);
+      await files.drainPendingDeletions(() => closing);
+    })().catch(() => { console.warn("Attachment archive migration will retry"); }).finally(() => { archiveJob = undefined; });
   };
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
@@ -2090,7 +2099,7 @@ export async function createPersonalApp(options: AppOptions) {
   }
   return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
+    closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

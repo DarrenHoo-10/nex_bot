@@ -150,17 +150,43 @@ it("deletes an account's workspace in the background and lets the number start o
   expect((await f.api("state", again.data.token)).data.bots).toEqual([]);
 });
 
-it("finishes an interrupted deletion on restart without reopening the workspace", async () => {
+it("finishes an interrupted confirmed deletion on restart without reopening the workspace", async () => {
   const { f, phone } = await phoneFixture();
   const signedIn = await phone("13800000004");
   const key = [...f.app.workspaces.keys()][0];
   await f.app.close();
-  writeFileSync(path.join(f.root, "deleted-workspaces", key + ".json"), JSON.stringify({ key, at: Date.now() }));
+  writeFileSync(path.join(f.root, "deleted-workspaces", key + ".json"), JSON.stringify({ key, state: "confirmed", at: Date.now() }));
   await f.restart();
   expect(f.app.workspaces.size).toBe(0);
   await vi.waitFor(() => expect(readdirSync(path.join(f.root, "deleted-workspaces"))).toEqual([]), { timeout: 15_000, interval: 100 });
   expect(existsSync(path.join(f.root, "account-workspaces", key))).toBe(false);
   expect((await f.api("state", signedIn.data.token)).status).toBe(401);
+});
+
+it("recovers a prepared deletion intent safely without data loss and quarantines unknown/corrupt intents", async () => {
+  const { f, phone } = await phoneFixture();
+  const preparedUser = await phone("13800000005");
+  const key = [...f.app.workspaces.keys()][0];
+  await f.app.close();
+  writeFileSync(path.join(f.root, "deleted-workspaces", key + ".json"), JSON.stringify({ key, state: "prepared", at: Date.now() }));
+  await f.restart();
+  expect(f.app.workspaces.size).toBe(1);
+  expect(existsSync(path.join(f.root, "deleted-workspaces", key + ".json"))).toBe(false);
+  expect((await f.api("state", preparedUser.data.token)).status).toBe(200);
+
+  await f.app.close();
+  writeFileSync(path.join(f.root, "deleted-workspaces", key + ".json"), JSON.stringify({ key, state: "unknown", at: Date.now() }));
+  await f.restart();
+  expect(f.app.workspaces.size).toBe(0);
+  expect(existsSync(path.join(f.root, "account-workspaces", key))).toBe(true);
+  expect(existsSync(path.join(f.root, "deleted-workspaces", key + ".json"))).toBe(true);
+
+  await f.app.close();
+  writeFileSync(path.join(f.root, "deleted-workspaces", key + ".json"), "{truncated");
+  await f.restart();
+  expect(f.app.workspaces.size).toBe(0);
+  expect(existsSync(path.join(f.root, "account-workspaces", key))).toBe(true);
+  expect(existsSync(path.join(f.root, "deleted-workspaces", key + ".json"))).toBe(true);
 });
 
 it("isolates actual model messages, memory, connectors and adversarial foreign object IDs", async () => {

@@ -33,7 +33,10 @@ export function withoutAttachmentReference(content: string, fileId: string): str
 }
 
 export class ChatFiles {
-  constructor(readonly store: CoreStore) {}
+  private draining: Promise<void> | undefined;
+  constructor(readonly store: CoreStore) {
+    store.db.exec("CREATE TABLE IF NOT EXISTS pending_attachment_deletions(object_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL) STRICT;");
+  }
   upload(data: Record<string, unknown>, sessionId: string) {
     const raw = typeof data.data === "string" ? data.data.trim() : "";
     if (!raw) throw new Error("文件编码无效");
@@ -57,23 +60,56 @@ export class ChatFiles {
   pruneUnbound() {
     const cutoff = now() - 86400_000;
     const where = "bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0) AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)";
-    const keys: string[] = [];
     this.store.transaction(() => {
       const candidates = this.store.all(`SELECT id FROM chat_attachments WHERE ${where}`, cutoff)
         .map((row) => String(row.id))
         .filter((fileId) => !this.store.attachmentJobs.has(fileId));
+      const at = now();
       for (const fileId of candidates) {
         const obj = this.store.get("SELECT object_key FROM attachment_objects WHERE attachment_id=?", fileId);
-        if (typeof obj?.object_key === "string" && obj.object_key) keys.push(obj.object_key);
+        if (typeof obj?.object_key === "string" && obj.object_key) {
+          this.store.run("INSERT OR IGNORE INTO pending_attachment_deletions(object_key, created_at) VALUES(?, ?)", obj.object_key, at);
+        }
         this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
       }
     });
+  }
+  /** Asynchronously deletes queued OSS objects outside any DB transaction, rechecking live references first. */
+  drainPendingDeletions(shouldStop: () => boolean = () => false): Promise<void> {
+    if (this.draining) return this.draining;
     const objects = this.store.attachmentObjects;
-    if (objects?.delete && keys.length) {
-      void Promise.all(keys.map((key) => objects.delete!(key).catch((error: unknown) => {
-        console.warn("Failed to delete expired unbound attachment object", key, error instanceof Error ? error.message : String(error));
-      })));
-    }
+    if (!objects?.delete) return Promise.resolve();
+    const deleteObject = objects.delete.bind(objects);
+    const MAX_CONCURRENCY = 4;
+    this.draining = (async () => {
+      const rows = this.store.all("SELECT object_key FROM pending_attachment_deletions ORDER BY created_at ASC LIMIT 64");
+      if (!rows.length) return;
+      let cursor = 0;
+      const worker = async () => {
+        for (;;) {
+          if (shouldStop()) return;
+          const row = rows[cursor++];
+          if (!row) return;
+          const key = String(row.object_key);
+          // If an outer transaction rolled back or re-attached this object, keep OSS intact and drop the queue entry.
+          if (this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=?", key)) {
+            this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key);
+            continue;
+          }
+          try {
+            await deleteObject(key);
+            try { this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key); } catch { /* store closing */ }
+          } catch (error) {
+            console.warn("Failed to delete pending attachment object", key, error instanceof Error ? error.message : String(error));
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENCY, rows.length) }, () => worker()));
+    })().catch(() => {}).finally(() => { this.draining = undefined; });
+    return this.draining;
+  }
+  waitForPendingDeletions(): Promise<void> {
+    return this.draining ?? Promise.resolve();
   }
   references(botId: string, ids: unknown, sessionId: string) {
     if (!Array.isArray(ids) || ids.length > 5 || new Set(ids).size !== ids.length) throw new Error("最多添加 5 个附件");
@@ -216,7 +252,11 @@ export class ChatFiles {
       }
     });
     const objects = this.store.attachmentObjects;
-    if (objects?.delete) await Promise.all(objectKeys.map((key) => objects.delete!(key).catch(() => undefined)));
+    if (objects?.delete) {
+      await Promise.all(objectKeys.map((key) => objects.delete!(key).catch(() => {
+        try { this.store.run("INSERT OR IGNORE INTO pending_attachment_deletions(object_key, created_at) VALUES(?, ?)", key, now()); } catch { /* ignore */ }
+      })));
+    }
     return { deleted: true, messageDeleted: !remaining };
   }
 }

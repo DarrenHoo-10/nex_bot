@@ -1,7 +1,7 @@
 import { CoreStore, hash, now, text, type Row } from './store.ts';
 import { embedTexts, type EmbeddingSettings } from './embeddings.ts';
 import { rerankDocuments, type RerankFormat, type RerankSettings } from './rerank.ts';
-import { assertPublicUrl, isPrivateHostname } from './net-guard.ts';
+import { assertPublicUrl, createPublicFetch, isPrivateHostname } from './net-guard.ts';
 
 // Where memory retrieval gets its embedding and rerank models. The two are configured independently. Per item:
 // the user's own settings (this Core's database, API key encrypted in `secrets`) win; otherwise the server default
@@ -170,16 +170,14 @@ export class RetrievalConfig {
     this.store.audit('memory.retrieval.configure', 'retrieval', kind, { kind, ...details });
   }
   private async test(kind: RetrievalKind, settings: { baseUrl: string; model: string; dimensions: number | null; format: RerankFormat; apiKey?: string }) {
-    if (this.restrictPrivateNetwork) {
-      await assertPublicUrl(settings.baseUrl, { allowHttp: false });
-    }
+    const fetcher = this.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
     const signal = AbortSignal.timeout(TEST_TIMEOUT_MS);
     try {
       if (kind === 'embedding') {
-        const result = await embedTexts({ baseUrl: settings.baseUrl, model: settings.model, ...(settings.dimensions ? { dimensions: settings.dimensions } : {}), ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, ['记忆检索连接测试'], signal);
+        const result = await embedTexts({ baseUrl: settings.baseUrl, model: settings.model, ...(settings.dimensions ? { dimensions: settings.dimensions } : {}), ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, ['记忆检索连接测试'], signal, fetcher);
         if (settings.dimensions && result.vectors[0].length !== settings.dimensions) throw new Error(`服务返回 ${result.vectors[0].length} 维，与填写的维度不一致`);
       } else {
-        const result = await rerankDocuments({ format: settings.format, baseUrl: settings.baseUrl, model: settings.model, ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, '连接测试', ['用于测试的文档一', '用于测试的文档二'], signal);
+        const result = await rerankDocuments({ format: settings.format, baseUrl: settings.baseUrl, model: settings.model, ...(settings.apiKey ? { apiKey: settings.apiKey } : {}) }, '连接测试', ['用于测试的文档一', '用于测试的文档二'], signal, fetcher);
         if (result.scores.length !== 2) throw new Error('服务返回的排序结果数量不符');
       }
     } catch (error) {

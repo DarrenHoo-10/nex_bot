@@ -12,6 +12,7 @@ import {
   type CliTranslationVerdictRecord,
 } from "../../../shared/cli-agents.ts";
 import { openAiBase } from "../../../shared/model-catalog.mjs";
+import { createPublicFetch } from "../net-guard.ts";
 import { decisionStatus } from "../decisions.ts";
 import { judgeTranslation } from "./translation-jev.ts";
 import { readTranslationTag, translationTag, writeTranslationTag, type TranslationTag } from "./translation-tags.ts";
@@ -388,7 +389,8 @@ export class CliTranslation {
       path = new URL(endpoint).pathname.endsWith("/v1") ? "/messages" : "/v1/messages";
       headers = { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" };
     }
-    const response = await fetch((provider === "anthropic" ? endpoint : openAiBase(endpoint)) + path, {
+    const requestFetch = (this.store.restrictPrivateNetwork || this.store.isAdmin === false) ? createPublicFetch({ allowHttp: false }) : fetch;
+    const response = await requestFetch((provider === "anthropic" ? endpoint : openAiBase(endpoint)) + path, {
       method: "POST", signal, redirect: "error", headers, body: JSON.stringify(body),
     });
     if (!response.ok) {

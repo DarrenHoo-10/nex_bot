@@ -2,7 +2,7 @@ import { normalizeImageGenerationUrl } from '../../shared/image-generation.ts';
 import { decodeGeneratedImage } from '../generated-image.ts';
 import { attachmentLimit } from './chat-files.ts';
 import { text, type CoreStore } from './store.ts';
-import { assertPublicUrl } from './net-guard.ts';
+import { assertPublicUrlSync, createPublicFetch, PublicNetGuardError } from './net-guard.ts';
 
 export class ImageModels {
   constructor(readonly store: CoreStore) {}
@@ -42,16 +42,20 @@ export class ImageModels {
     if (!['1024x1024', '1536x1024', '1024x1536', 'auto'].includes(size)) throw new Error('不支持的图片尺寸');
     const endpoint = normalizeImageGenerationUrl(connection.endpoint);
     if (this.store.restrictPrivateNetwork) {
-      await assertPublicUrl(endpoint, { allowHttp: false });
+      assertPublicUrlSync(endpoint, { allowHttp: false });
     }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     headers.Authorization = `Bearer ${connection.apiKey}`;
     const timeout = AbortSignal.timeout(180000), combined = AbortSignal.any([signal, timeout]);
+    const requestFetch = this.store.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
     let response: Response;
     try {
-      response = await fetch(endpoint + '/images/generations', { method: 'POST', headers, redirect: 'error', signal: combined,
+      response = await requestFetch(endpoint + '/images/generations', { method: 'POST', headers, redirect: 'error', signal: combined,
         body: JSON.stringify({ model: row.model, prompt, n: 1, size, ...(/^gpt-image(?:-|$)/.test(String(row.model)) ? {} : { response_format: 'b64_json' }) }) });
-    } catch { throw new Error(signal.aborted ? '生图已停止' : timeout.aborted ? '生图请求超时' : '无法连接生图服务'); }
+    } catch (error) {
+      if (error instanceof PublicNetGuardError) throw error;
+      throw new Error(signal.aborted ? '生图已停止' : timeout.aborted ? '生图请求超时' : '无法连接生图服务');
+    }
     if (!response.ok) { await response.body?.cancel(); throw new Error(`生图服务返回 HTTP ${response.status}`); }
     const reader = response.body?.getReader();
     if (!reader) throw new Error('生图服务未返回图片');

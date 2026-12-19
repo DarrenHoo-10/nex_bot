@@ -2,7 +2,7 @@ import { publicFailureText } from "../../shared/public-errors.ts";
 import { githubMonitorCapability } from "./github-monitor-capability.ts";
 import type { GithubMonitorModule } from "./github-monitor.ts";
 import { isIP } from "node:net";
-import { assertPublicUrl, isPrivateHostname } from "./net-guard.ts";
+import { assertPublicUrl, assertPublicUrlSync, createPublicFetch, isPrivateHostname } from "./net-guard.ts";
 import { RemoteMcpClient, McpHttpError } from "../mcp-http.ts";
 import { id, now, text, type CoreStore, type Row } from "./store.ts";
 import { ConnectorOAuth } from "./connector-oauth.ts";
@@ -135,9 +135,11 @@ export class ConnectorModule {
   }
   private async session<T>(row: Row, taskId: string | undefined, operation: (client: RemoteMcpClient, signal: AbortSignal, redact: (value: string) => string) => Promise<T>): Promise<T> {
     if (this.closed) throw new Error("连接器正在关闭");
-    if (this.restrictPrivateNetwork && row.provider === "mcp") {
-      await assertPublicUrl(String(row.url), { allowHttp: false });
+    const restricted = this.restrictPrivateNetwork && row.provider === "mcp";
+    if (restricted) {
+      assertPublicUrlSync(String(row.url), { allowHttp: false });
     }
+    const baseFetch = restricted ? createPublicFetch({ allowHttp: false }) : fetch;
     const controller = new AbortController(); this.active.set(controller, { connectorId: String(row.id), taskId });
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(taskId ? 60_000 : 15_000)]);
     const token = row.credential ? this.store.decrypt(String(row.credential)) : "";
@@ -146,10 +148,7 @@ export class ConnectorModule {
       fetch: async (input, init) => {
         const destination = new URL(input instanceof Request ? input.url : String(input));
         if (destination.origin !== new URL(String(row.url)).origin) throw new Error("连接器不能转发凭据到其他站点");
-        if (this.restrictPrivateNetwork && row.provider === "mcp") {
-          await assertPublicUrl(destination.href, { allowHttp: false });
-        }
-        return fetch(input, { ...init, redirect: "error" });
+        return baseFetch(input, { ...init, redirect: "error" });
       },
     });
     const pending = (async () => { try { await client.initialize("NexBot", signal); return await operation(client, signal, redact); } finally { await client.close(); this.active.delete(controller); } })();

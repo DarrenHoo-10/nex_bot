@@ -3,7 +3,7 @@ import { clipTokens, tokens } from './token-estimate.ts';
 import { RetrievalConfig, type EmbeddingSettings } from './retrieval-config.ts';
 import { embedTexts } from './embeddings.ts';
 import { rerankDocuments } from './rerank.ts';
-import { assertPublicUrl } from './net-guard.ts';
+import { createPublicFetch } from './net-guard.ts';
 import { POOL_KINDS, describe, embeddingHash, lexicalHits, pendingEmbeddings, sourceRow, storeVector, type Hit, type PendingEmbedding, type PoolKind } from './retrieval-index.ts';
 import { vectorCache } from './vector-cache.ts';
 import { publicItem, publicSource, taskAudience, type Audience } from './memory-scope.ts';
@@ -147,10 +147,8 @@ export class Retrieval {
   private async queryVector(botId: string, settings: EmbeddingSettings & { source?: 'custom' | 'default' }, query: string, signal: AbortSignal, taskId?: string) {
     const key = JSON.stringify([settings.baseUrl, settings.model, settings.dimensions ?? 0, query]), cached = this.queries.get(key);
     if (cached && now() - cached.at < CACHE_MS) return cached.vector;
-    if (settings.source === 'custom' && this.config.restrictPrivateNetwork) {
-      await assertPublicUrl(settings.baseUrl, { allowHttp: false });
-    }
-    const { vectors } = await this.recorded({ botId, taskId, purpose: 'embed', model: settings.model, reserved: tokens(query) }, () => embedTexts(settings, [query], signal));
+    const fetcher = settings.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const { vectors } = await this.recorded({ botId, taskId, purpose: 'embed', model: settings.model, reserved: tokens(query) }, () => embedTexts(settings, [query], signal, fetcher));
     this.queries.set(key, { at: now(), vector: vectors[0] });
     this.trim(this.queries);
     return vectors[0];
@@ -228,10 +226,8 @@ export class Retrieval {
         let scores: Array<number | undefined>;
         if (cached && now() - cached.at < CACHE_MS) scores = cached.scores;
         else {
-          if (reranker.source === 'custom' && this.config.restrictPrivateNetwork) {
-            await assertPublicUrl(reranker.baseUrl, { allowHttp: false });
-          }
-          scores = (await this.recorded({ botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, () => rerankDocuments(reranker, clipped, documents, overall))).scores;
+          const fetcher = reranker.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+          scores = (await this.recorded({ botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, () => rerankDocuments(reranker, clipped, documents, overall, fetcher))).scores;
           this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
         }
         ranked = revalidate(
@@ -260,15 +256,13 @@ export class Retrieval {
   async embed(botId: string, settings: EmbeddingSettings & { source?: 'custom' | 'default' }, items: PendingEmbedding[], signal?: AbortSignal, expectedFingerprint?: string): Promise<number> {
     if (!items.length) return 0;
     if (expectedFingerprint !== undefined && this.config.embeddingFingerprint() !== expectedFingerprint) return 0;
-    if (settings.source === 'custom' && this.config.restrictPrivateNetwork) {
-      await assertPublicUrl(settings.baseUrl, { allowHttp: false });
-    }
+    const fetcher = settings.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
     const liveItems = items.filter((item) => {
       const row = sourceRow(this.store, item.kind, botId, item.refId);
       return Boolean(row && embeddingHash(item.kind, row) === item.hash);
     });
     if (!liveItems.length) return 0;
-    const { vectors } = await this.recorded({ botId, purpose: 'embed', model: settings.model, reserved: tokens(liveItems.map((item) => item.input)) }, () => embedTexts(settings, liveItems.map((item) => item.input), signal));
+    const { vectors } = await this.recorded({ botId, purpose: 'embed', model: settings.model, reserved: tokens(liveItems.map((item) => item.input)) }, () => embedTexts(settings, liveItems.map((item) => item.input), signal, fetcher));
     return this.store.transaction(() => {
       if (expectedFingerprint !== undefined && this.config.embeddingFingerprint() !== expectedFingerprint) return 0;
       let stored = 0;

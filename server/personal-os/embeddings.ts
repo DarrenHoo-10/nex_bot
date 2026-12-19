@@ -46,9 +46,9 @@ function unit(values: number[]): Float32Array {
   return vector;
 }
 
-export async function embedTexts(settings: EmbeddingSettings, input: string[], signal?: AbortSignal): Promise<{ vectors: Float32Array[]; tokens: number | null }> {
+export async function embedTexts(settings: EmbeddingSettings, input: string[], signal?: AbortSignal, fetcher: typeof fetch = fetch): Promise<{ vectors: Float32Array[]; tokens: number | null }> {
   if (!input.length || input.length > EMBED_BATCH) throw new Error('向量请求数量无效');
-  const response = await fetch(joinUrl(settings.baseUrl, '/embeddings'), {
+  const response = await fetcher(joinUrl(settings.baseUrl, '/embeddings'), {
     method: 'POST', redirect: 'error', signal: withTimeout(signal),
     headers: { 'Content-Type': 'application/json', ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {}) },
     body: JSON.stringify({ model: settings.model, input, encoding_format: 'float', ...(settings.dimensions ? { dimensions: settings.dimensions } : {}) }),

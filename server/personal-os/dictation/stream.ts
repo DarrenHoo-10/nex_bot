@@ -9,6 +9,7 @@ const FRAME_LIMIT = 32 * 1024;
 const AUDIO_LIMIT = DICTATION_SAMPLE_RATE * 2 * DICTATION_MAX_MS / 1000;
 const IDLE_TIMEOUT = 15_000;
 const FINAL_TIMEOUT = 8_000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
 
 export interface DictationConcurrencyLimit {
   active: number;
@@ -49,24 +50,47 @@ export class DictationStream {
       if (globalLimit && globalLimit.active >= globalLimit.max) return refuseUpgrade(socket, 429);
       this.pendingUpgrades++;
       if (globalLimit) globalLimit.active++;
+      let released = false;
       let handedOff = false;
+      const onSocketAbort = () => release();
+      const handshakeTimer = setTimeout(() => {
+        release();
+        if (!socket.destroyed) socket.destroy();
+      }, HANDSHAKE_TIMEOUT_MS);
+      handshakeTimer.unref();
+      const release = () => {
+        if (released) return;
+        released = true;
+        clearTimeout(handshakeTimer);
+        socket.off("close", onSocketAbort);
+        socket.off("error", onSocketAbort);
+        if (!handedOff) this.pendingUpgrades = Math.max(0, this.pendingUpgrades - 1);
+        if (globalLimit) globalLimit.active = Math.max(0, globalLimit.active - 1);
+      };
+      socket.once("close", onSocketAbort);
+      socket.once("error", onSocketAbort);
       try {
         this.server.handleUpgrade(request, socket, head, ws => {
+          clearTimeout(handshakeTimer);
+          socket.off("close", onSocketAbort);
+          socket.off("error", onSocketAbort);
+          if (released || this.closed) {
+            release();
+            ws.close();
+            return;
+          }
           handedOff = true;
-          this.pendingUpgrades--;
-          this.attach(ws, session.sessionId, session.expiresAt, Boolean(globalLimit));
+          this.pendingUpgrades = Math.max(0, this.pendingUpgrades - 1);
+          this.attach(ws, session.sessionId, session.expiresAt, release);
         });
       } catch (error) {
-        if (!handedOff) {
-          this.pendingUpgrades--;
-          if (globalLimit) globalLimit.active = Math.max(0, globalLimit.active - 1);
-        }
+        release();
         throw error;
       }
     } catch { refuseUpgrade(socket, 503); }
   };
 
-  private attach(ws: WebSocket, id: string, expiresAt: number, countedGlobal: boolean) {
+  private attach(ws: WebSocket, id: string, expiresAt: number, onRelease: () => void) {
     let phase: "new" | "starting" | "listening" | "finishing" | "closed" = "new";
     let upstream: RecognitionSession | undefined;
     let received = 0;
@@ -78,9 +102,7 @@ export class DictationStream {
     const end = (code?: DictationErrorCode) => {
       if (phase === "closed") return;
       phase = "closed";
-      if (countedGlobal && this.limits?.globalLimit) {
-        this.limits.globalLimit.active = Math.max(0, this.limits.globalLimit.active - 1);
-      }
+      onRelease();
       clearTimeout(deadline);
       clearTimeout(idle);
       clearTimeout(expiry);

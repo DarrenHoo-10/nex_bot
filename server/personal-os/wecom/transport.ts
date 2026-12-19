@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BaseMessage, EventMessageWith, TemplateCard, TemplateCardEventData, WsFrame } from "@wecom/aibot-node-sdk";
 import { attachmentLimit } from "../chat-files.ts";
+import { assertPublicUrlSync, createPublicFetch, type HostLookup } from "../net-guard.ts";
 
 export interface WecomAttachment { url: string; aeskey?: string; kind: "image" | "file" }
 export interface WecomMessage {
@@ -42,15 +43,17 @@ export async function withDownloadSlot<T>(connector: string, work: () => Promise
   }
 }
 
-export async function downloadAttachment(file: WecomAttachment) {
+export async function downloadAttachment(file: WecomAttachment, options?: { fetcher?: typeof fetch; lookup?: HostLookup }) {
   if (!file.aeskey) throw new Error('附件缺少有效的下载信息');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
+  const hopFetch = options?.fetcher ?? createPublicFetch({ allowHttp: false, lookup: options?.lookup });
   try {
     let url = new URL(file.url), response: Response;
     for (let redirects = 0; ; redirects++) {
-      if (url.protocol !== 'https:' || redirects > 5) throw new Error('附件下载地址无效');
-      response = await fetch(url, { signal: controller.signal, redirect: 'manual' });
+      if (url.protocol !== 'https:' || url.username || url.password || redirects > 5) throw new Error('附件下载地址无效');
+      assertPublicUrlSync(url.href, { allowHttp: false });
+      response = await hopFetch(url.href, { signal: controller.signal, redirect: 'manual' });
       if (![301, 302, 303, 307, 308].includes(response.status)) break;
       const location = response.headers.get('location');
       if (!location) throw new Error('附件下载地址无效');

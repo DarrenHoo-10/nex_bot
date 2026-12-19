@@ -25,7 +25,7 @@ export async function createWorkspaceService(options: AppOptions) {
   const dictationGlobalLimit: DictationConcurrencyLimit = { active: 0, max: 8 };
   const primary = await createPersonalApp({ ...options, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
   const workspaces = new Map<string, App>(), pending = new Map<string, Promise<App>>();
-  const deleting = new Set<string>(), retiring = new Set<Promise<void>>();
+  const deleting = new Set<string>(), quarantined = new Set<string>(), retiring = new Set<Promise<void>>();
   const directory = path.join(options.dir, "account-workspaces");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   // Deleted accounts: `<key>.json` is the deletion intent, `<key>/` the moved workspace awaiting removal.
@@ -68,14 +68,48 @@ export async function createWorkspaceService(options: AppOptions) {
   function existingSubject(app: App) {
     return app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id WHERE e.issuer=? AND e.status='active'", issuer)?.subject;
   }
-  type Intent = { key: string; subject?: string; at: number; objects?: string[] };
+  type DeletionState = "prepared" | "unknown" | "confirmed";
+  type Intent = { key: string; state: DeletionState; subject?: string; at: number; objects?: string[]; inspectFailed?: boolean };
+  type ParsedIntent = { kind: "missing" } | { kind: "corrupt"; reason: string } | { kind: "valid"; intent: Intent };
+  const OBJECT_TABLES = ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects", "pending_attachment_deletions"] as const;
+  const isMissingTableError = (error: unknown) => error instanceof Error && /no such table/i.test(error.message);
   const intentFile = (key: string) => path.join(trash, key + ".json");
-  const writeIntent = (intent: Intent) => writeFileSync(intentFile(intent.key), JSON.stringify(intent), { mode: 0o600 });
-  function readIntent(key: string): Intent | undefined {
+  /** Atomic write via temp file + rename so crashes never produce truncated JSON intent files. */
+  function writeIntent(intent: Intent) {
+    const target = intentFile(intent.key);
+    const temp = `${target}.tmp.${randomBytes(6).toString("hex")}`;
+    writeFileSync(temp, JSON.stringify(intent), { mode: 0o600 });
     try {
-      if (!existsSync(intentFile(key))) return undefined;
-      return JSON.parse(readFileSync(intentFile(key), "utf8")) as Intent;
-    } catch { return undefined; }
+      renameSync(temp, target);
+    } catch (error) {
+      rmSync(temp, { force: true });
+      throw error;
+    }
+  }
+  function parseIntent(key: string): ParsedIntent {
+    const file = intentFile(key);
+    if (!existsSync(file)) return { kind: "missing" };
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<Intent> | null;
+      if (!raw || typeof raw !== "object" || raw.key !== key) return { kind: "corrupt", reason: "invalid_key" };
+      if (raw.state !== "prepared" && raw.state !== "unknown" && raw.state !== "confirmed") return { kind: "corrupt", reason: "invalid_state" };
+      if (raw.objects !== undefined && (!Array.isArray(raw.objects) || !raw.objects.every((v) => typeof v === "string"))) {
+        return { kind: "corrupt", reason: "invalid_objects" };
+      }
+      return {
+        kind: "valid",
+        intent: {
+          key,
+          state: raw.state,
+          ...(typeof raw.subject === "string" && raw.subject ? { subject: raw.subject } : {}),
+          at: typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : Date.now(),
+          ...(raw.objects ? { objects: raw.objects } : {}),
+          ...(raw.inspectFailed === true ? { inspectFailed: true } : {}),
+        },
+      };
+    } catch {
+      return { kind: "corrupt", reason: "invalid_json" };
+    }
   }
   function mergeObjects(...lists: Array<readonly string[] | undefined>): string[] {
     const merged = new Set<string>();
@@ -85,33 +119,42 @@ export async function createWorkspaceService(options: AppOptions) {
     }
     return [...merged];
   }
-  function collectObjectsFromStore(store: App["store"]): string[] {
+  function collectObjectsFromStore(store: App["store"]): { keys: string[]; failed: boolean } {
     const keys: string[] = [];
-    for (const table of ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects"]) {
+    let failed = false;
+    for (const table of OBJECT_TABLES) {
       try {
         for (const row of store.all(`SELECT object_key FROM ${table} WHERE object_key IS NOT NULL AND object_key<>''`)) {
           keys.push(String(row.object_key));
         }
-      } catch { /* table may not exist in older workspace schema */ }
+      } catch (error) {
+        if (!isMissingTableError(error)) failed = true;
+      }
     }
-    return mergeObjects(keys);
+    return { keys: mergeObjects(keys), failed };
   }
-  function collectObjectsFromClosedDb(workspaceDir: string): string[] {
+  function collectObjectsFromClosedDb(workspaceDir: string): { keys: string[]; failed: boolean } {
     const dbPath = path.join(workspaceDir, "core.db");
-    if (!existsSync(dbPath)) return [];
+    if (!existsSync(dbPath)) return { keys: [], failed: false };
     const keys: string[] = [];
+    let failed = false;
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
-      for (const table of ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects"]) {
+      for (const table of OBJECT_TABLES) {
         try {
           const rows = db.prepare(`SELECT object_key FROM ${table} WHERE object_key IS NOT NULL AND object_key<>''`).all() as Array<{ object_key?: unknown }>;
           for (const row of rows) if (typeof row.object_key === "string" && row.object_key) keys.push(row.object_key);
-        } catch { /* table may not exist */ }
+        } catch (error) {
+          if (!isMissingTableError(error)) failed = true;
+        }
       }
-    } catch { /* database may already be unreadable */ }
-    finally { try { db?.close(); } catch { /* ignore */ } }
-    return mergeObjects(keys);
+    } catch {
+      failed = true;
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+    return { keys: mergeObjects(keys), failed };
   }
   function moveToTrash(key: string) {
     const source = path.join(directory, key);
@@ -120,9 +163,31 @@ export async function createWorkspaceService(options: AppOptions) {
     if (existsSync(destination)) destination = path.join(trash, `${key}.${Date.now()}.${randomBytes(4).toString("hex")}`);
     renameSync(source, destination);
   }
+  function guardWorkspaceDeletionState(key: string) {
+    if (quarantined.has(key)) throw new IdentityError(409, "该账号注销状态待确认，请联系服务管理员核查");
+    if (deleting.has(key)) throw new IdentityError(410, "该账号正在注销，请稍后重试");
+    const parsed = parseIntent(key);
+    if (parsed.kind === "corrupt") {
+      quarantined.add(key);
+      console.error("Quarantining workspace due to corrupt deletion intent", key, parsed.reason);
+      throw new IdentityError(409, "该账号注销状态异常，请联系服务管理员核查");
+    }
+    if (parsed.kind === "valid") {
+      if (parsed.intent.state === "unknown") {
+        quarantined.add(key);
+        throw new IdentityError(409, "该账号注销状态待确认，请联系服务管理员核查");
+      }
+      if (parsed.intent.state === "confirmed") {
+        throw new IdentityError(410, "该账号正在注销，请稍后重试");
+      }
+      if (parsed.intent.state === "prepared") {
+        throw new IdentityError(409, "该账号正在处理注销请求，请稍后重试");
+      }
+    }
+  }
   async function load(key: string) {
     if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
-    if (deleting.has(key) || existsSync(intentFile(key))) throw new IdentityError(410, "该账号正在注销，请稍后重试");
+    guardWorkspaceDeletionState(key);
     const existing = workspaces.get(key); if (existing) return existing;
     const inFlight = pending.get(key); if (inFlight) return inFlight;
     if (options.maxWorkspaces && workspaces.size + pending.size >= options.maxWorkspaces) throw new IdentityError(503, "工作区容量已满，请联系服务管理员");
@@ -135,18 +200,87 @@ export async function createWorkspaceService(options: AppOptions) {
         listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false, accountWorkspaces: true, isAdmin: false });
       const subject = existingSubject(app);
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
-      if (deleting.has(key) || existsSync(intentFile(key))) { await app.close(); throw new IdentityError(410, "该账号正在注销，请稍后重试"); }
+      try {
+        guardWorkspaceDeletionState(key);
+      } catch (error) {
+        await app.close().catch(() => {});
+        throw error;
+      }
       // Only additional accounts can be deleted from a client; the owner's workspace has no hook and refuses.
       app.identity!.prepareAccountDelete = (deletingSubject) => {
+        if (quarantined.has(key)) throw new IdentityError(409, "该账号注销状态待确认，暂不可操作");
         if (deleting.has(key)) throw new IdentityError(409, "该账号正在注销，请勿重复操作");
         deleting.add(key);
-        const prev = readIntent(key);
-        const objects = mergeObjects(prev?.objects, collectObjectsFromStore(app.store));
-        writeIntent({ key, subject: deletingSubject || prev?.subject, at: Date.now(), objects });
+        try {
+          const prev = parseIntent(key);
+          const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
+          const harvested = collectObjectsFromStore(app.store);
+          const objects = mergeObjects(prevIntent?.objects, harvested.keys);
+          writeIntent({
+            key,
+            state: "prepared",
+            subject: deletingSubject || prevIntent?.subject,
+            at: Date.now(),
+            objects,
+            ...(harvested.failed ? { inspectFailed: true } : {}),
+          });
+        } catch (error) {
+          deleting.delete(key);
+          throw error;
+        }
       };
-      app.identity!.cancelAccountDelete = (keepIntent = false) => {
-        if (!keepIntent) rmSync(intentFile(key), { force: true });
+      app.identity!.cancelAccountDelete = () => {
+        try {
+          const parsed = parseIntent(key);
+          if (parsed.kind === "valid" && parsed.intent.state === "prepared") {
+            rmSync(intentFile(key), { force: true });
+          }
+        } finally {
+          deleting.delete(key);
+        }
+      };
+      app.identity!.markAccountDeleteUnknown = (deletingSubject) => {
+        quarantined.add(key);
         deleting.delete(key);
+        try {
+          const prev = parseIntent(key);
+          const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
+          const harvested = collectObjectsFromStore(app.store);
+          const objects = mergeObjects(prevIntent?.objects, harvested.keys);
+          writeIntent({
+            key,
+            state: "unknown",
+            subject: deletingSubject || prevIntent?.subject,
+            at: prevIntent?.at ?? Date.now(),
+            objects,
+            ...(harvested.failed ? { inspectFailed: true } : {}),
+          });
+        } catch (error) {
+          console.error("Failed to persist unknown deletion state for workspace", key, error instanceof Error ? error.message : String(error));
+        }
+        console.error("Quarantining workspace after uncertain upstream account deletion result; directory preserved for reconciliation", key);
+        // Detach and close the live instance without moving or deleting directory/<key>.
+        workspaces.delete(key);
+        for (const [digest, target] of sessionRoutes) if (target === app) sessionRoutes.delete(digest);
+        const task = (async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          await app.close().catch(() => {});
+        })().finally(() => { retiring.delete(task); });
+        retiring.add(task);
+      };
+      app.identity!.confirmAccountDelete = (deletingSubject) => {
+        const prev = parseIntent(key);
+        const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
+        const harvested = collectObjectsFromStore(app.store);
+        const objects = mergeObjects(prevIntent?.objects, harvested.keys);
+        writeIntent({
+          key,
+          state: "confirmed",
+          subject: deletingSubject || prevIntent?.subject,
+          at: prevIntent?.at ?? Date.now(),
+          objects,
+          ...(harvested.failed ? { inspectFailed: true } : {}),
+        });
       };
       app.identity!.onAccountDeleted = () => retire(key, app);
       workspaces.set(key, app); installChannels(app);
@@ -156,28 +290,33 @@ export async function createWorkspaceService(options: AppOptions) {
     pending.set(key, promise);
     try { return await promise; } finally { pending.delete(key); }
   }
-  /** Turns off this account's bindings, group claims and pending bind codes for the shared Feishu app. */
+  /** Turns off this account's bindings, group claims, pending bind codes and queued Feishu payloads. */
   function forgetFeishu(subject: string | undefined) {
     if (!subject) return;
     try {
-      primary.store.transaction(() => {
-        primary.store.run("UPDATE feishu_account_bindings SET enabled=0,version=version+1 WHERE issuer=? AND subject=? AND enabled=1", issuer, subject);
-        primary.store.run("DELETE FROM feishu_group_claims WHERE issuer=? AND subject=?", issuer, subject);
-        primary.store.run("DELETE FROM feishu_account_codes WHERE issuer=? AND subject=? AND consumed_at IS NULL", issuer, subject);
-      });
+      feishuRouter.purgeSubject(issuer, subject);
     } catch { /* best effort: the workspace that served these bindings is closing anyway */ }
   }
   /**
-   * After the user center deleted the account (its sessions are already revoked):
-   * record the intent first so a restart finishes the job, then revoke what only the
+   * After the user center explicitly confirmed deletion (202):
+   * record the confirmed intent first so a restart finishes the job, then revoke what only the
    * open workspace can (connector grants, Feishu bindings), close it, re-harvest any
    * newly flushed objects, move its directory aside and remove the data in the background.
    */
   function retire(key: string, app: App) {
     deleting.add(key);
-    const prev = readIntent(key);
-    const subject = (app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id")?.subject as string | undefined) ?? prev?.subject;
-    const intent: Intent = { key, subject, at: prev?.at ?? Date.now(), objects: mergeObjects(prev?.objects, collectObjectsFromStore(app.store)) };
+    const prev = parseIntent(key);
+    const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
+    const subject = (app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id")?.subject as string | undefined) ?? prevIntent?.subject;
+    const initialHarvest = collectObjectsFromStore(app.store);
+    const intent: Intent = {
+      key,
+      state: "confirmed",
+      subject,
+      at: prevIntent?.at ?? Date.now(),
+      objects: mergeObjects(prevIntent?.objects, initialHarvest.keys),
+      ...(initialHarvest.failed ? { inspectFailed: true } : {}),
+    };
     writeIntent(intent);
     forgetFeishu(subject);
     workspaces.delete(key);
@@ -186,23 +325,45 @@ export async function createWorkspaceService(options: AppOptions) {
     const task = (async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       try {
-        intent.objects = mergeObjects(intent.objects, collectObjectsFromStore(app.store));
+        const liveHarvest = collectObjectsFromStore(app.store);
+        intent.objects = mergeObjects(intent.objects, liveHarvest.keys);
+        if (liveHarvest.failed) intent.inspectFailed = true;
         writeIntent(intent);
-      } catch { /* objects stay in storage */ }
+      } catch { /* keep previously collected objects */ }
       try {
         for (const row of app.store.all("SELECT * FROM personal_connectors WHERE provider IN ('gmail','github') AND credential IS NOT NULL")) {
           await app.connectors.oauth.disconnect(row).catch(() => {});
         }
       } catch { /* grants expire upstream */ }
-      await app.close().catch(() => {});
+      let closeFailed = false;
       try {
-        intent.objects = mergeObjects(intent.objects, collectObjectsFromClosedDb(path.join(directory, key)));
-        writeIntent(intent);
-      } catch { /* keep previously collected objects */ }
+        await app.close();
+      } catch (error) {
+        closeFailed = true;
+        console.warn("Workspace close failed during account deletion; preserving directory for retry", key, error instanceof Error ? error.message : String(error));
+      }
+      if (closeFailed) {
+        intent.inspectFailed = true;
+        try { writeIntent(intent); } catch { /* best effort */ }
+        deleting.delete(key);
+        return;
+      }
+      const closedHarvest = collectObjectsFromClosedDb(path.join(directory, key));
+      intent.objects = mergeObjects(intent.objects, closedHarvest.keys);
+      if (closedHarvest.failed) {
+        intent.inspectFailed = true;
+        console.warn("Failed to inspect closed workspace database during account deletion; preserving directory for retry", key);
+        try { writeIntent(intent); } catch { /* best effort */ }
+        deleting.delete(key);
+        return;
+      }
+      delete intent.inspectFailed;
+      writeIntent(intent);
       try { moveToTrash(key); } catch { /* startup recovery will finish moving it */ }
       deleting.delete(key);
       await sweep();
-    })().catch(() => {
+    })().catch((error: unknown) => {
+      console.warn("Account deletion retirement encountered an error", key, error instanceof Error ? error.message : String(error));
       deleting.delete(key);
     }).finally(() => {
       retiring.delete(task);
@@ -211,19 +372,36 @@ export async function createWorkspaceService(options: AppOptions) {
   }
   let sweeping: Promise<void> | undefined;
   let sweepAgain = false;
-  /** Removes moved workspaces and their stored objects; anything that fails stays for the next sweep. */
+  /** Removes moved workspaces and their stored objects ONLY for `confirmed` intents; anything that fails stays for the next sweep. */
   function sweep() {
     if (sweeping) { sweepAgain = true; return sweeping; }
     sweeping = (async () => {
       do {
         sweepAgain = false;
         for (const name of readdirSync(trash)) {
+          if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
           const key = name.slice(0, 64);
-          if (!/^[a-f0-9]{64}\.json$/.test(name) || workspaces.has(key) || pending.has(key) || deleting.has(key) || existsSync(path.join(directory, key))) continue;
-          let intent: Intent;
-          try { intent = JSON.parse(readFileSync(intentFile(key), "utf8")) as Intent; } catch { intent = { key, at: Date.now() }; }
+          if (workspaces.has(key) || pending.has(key) || deleting.has(key) || quarantined.has(key) || existsSync(path.join(directory, key))) continue;
+          const parsed = parseIntent(key);
+          if (parsed.kind !== "valid") {
+            if (parsed.kind === "corrupt") {
+              quarantined.add(key);
+              console.error("Skipping sweep for corrupt deletion intent", key, parsed.reason);
+            }
+            continue;
+          }
+          const intent = parsed.intent;
+          if (intent.state !== "confirmed" || intent.inspectFailed) continue;
+          const pendingObjects = intent.objects ?? [];
+          if (pendingObjects.length > 0 && !options.attachmentObjects?.delete) {
+            console.warn("Skipping workspace trash removal because attachmentObjects.delete is not configured", key, pendingObjects.length);
+            continue;
+          }
           const remaining: string[] = [];
-          for (const object of intent.objects ?? []) { try { await options.attachmentObjects?.delete?.(object); } catch { remaining.push(object); } }
+          for (const object of pendingObjects) {
+            try { await options.attachmentObjects!.delete!(object); }
+            catch { remaining.push(object); }
+          }
           if (remaining.length) { writeIntent({ ...intent, objects: remaining }); continue; }
           for (const trashEntry of readdirSync(trash)) {
             if (trashEntry === key || (trashEntry.startsWith(key + ".") && trashEntry !== key + ".json")) {
@@ -255,24 +433,63 @@ export async function createWorkspaceService(options: AppOptions) {
     return shutdown;
   }
   try {
-    // A restart after an account deletion: never reopen that workspace; finish harvesting objects and moving it aside.
+    // Clean up any partial temp files from an interrupted atomic write.
+    for (const name of readdirSync(trash)) {
+      if (/^[a-f0-9]{64}\.json\.tmp\.[a-f0-9]+$/.test(name)) {
+        rmSync(path.join(trash, name), { force: true });
+      }
+    }
+    // Restart recovery strictly follows intent state:
+    // - prepared: crashed before upstream deletion; drop intent and reopen workspace normally.
+    // - unknown / corrupt: quarantine workspace (refuse loading) and NEVER move or delete data.
+    // - confirmed: finish harvesting objects and move aside for sweep.
     for (const name of readdirSync(trash)) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const key = name.slice(0, 64);
-      const existingIntent = readIntent(key) ?? { key, at: Date.now() };
+      const parsed = parseIntent(key);
+      if (parsed.kind === "corrupt") {
+        quarantined.add(key);
+        console.error("Quarantining workspace due to corrupt deletion intent on startup", key, parsed.reason);
+        continue;
+      }
+      if (parsed.kind !== "valid") continue;
+      const existingIntent = parsed.intent;
+      if (existingIntent.state === "prepared") {
+        rmSync(intentFile(key), { force: true });
+        continue;
+      }
+      if (existingIntent.state === "unknown") {
+        quarantined.add(key);
+        console.error("Quarantining workspace with unknown upstream deletion state on startup", key);
+        continue;
+      }
+      // state === "confirmed"
       forgetFeishu(existingIntent.subject);
       const liveDir = path.join(directory, key);
       if (existsSync(liveDir)) {
-        const objects = mergeObjects(existingIntent.objects, collectObjectsFromClosedDb(liveDir));
-        writeIntent({ ...existingIntent, objects });
+        const harvested = collectObjectsFromClosedDb(liveDir);
+        const objects = mergeObjects(existingIntent.objects, harvested.keys);
+        if (harvested.failed) {
+          quarantined.add(key);
+          writeIntent({ ...existingIntent, objects, inspectFailed: true });
+          console.error("Failed to inspect workspace database during confirmed deletion recovery; preserving directory", key);
+          continue;
+        }
+        writeIntent({ key, state: "confirmed", ...(existingIntent.subject ? { subject: existingIntent.subject } : {}), at: existingIntent.at, objects });
         moveToTrash(key);
       }
     }
     void sweep();
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       if (!/^[a-f0-9]{64}$/.test(entry.name) || !entry.isDirectory() || lstatSync(path.join(directory, entry.name)).isSymbolicLink()) throw new Error("工作区目录无效");
-      if (existsSync(intentFile(entry.name))) {
-        moveToTrash(entry.name);
+      if (quarantined.has(entry.name)) continue;
+      const intent = parseIntent(entry.name);
+      if (intent.kind !== "missing") {
+        if (intent.kind === "valid" && intent.intent.state === "confirmed" && !intent.intent.inspectFailed) {
+          moveToTrash(entry.name);
+        } else {
+          quarantined.add(entry.name);
+        }
         continue;
       }
       await load(entry.name);

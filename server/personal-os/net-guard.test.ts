@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { assertPublicUrl, canonicalIp, isPrivateHostname, isPrivateOrReservedIp, rateLimitIpKey } from "./net-guard.ts";
+import { assertPublicUrl, canonicalIp, createPublicLookup, isPrivateHostname, isPrivateOrReservedIp, publicFetch, rateLimitIpKey } from "./net-guard.ts";
 
 it("canonicalizes IPv4, IPv4-mapped IPv6 and RFC 5952 IPv6 addresses while rejecting ports and garbage", () => {
   expect(canonicalIp("127.0.0.1")).toBe("127.0.0.1");
@@ -78,4 +78,34 @@ it("detects private hostnames and enforces assertPublicUrl", async () => {
     lookup: async () => [{ address: "93.184.216.34", family: 4 }],
   });
   expect(parsed.href).toBe("https://api.example.com/v1");
+});
+
+it("createPublicLookup vets all DNS answers at connect time and publicFetch rejects auto-follow and private targets", async () => {
+  const mixedLookup = createPublicLookup({
+    lookup: async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "::ffff:127.0.0.1", family: 6 },
+    ],
+  });
+  await expect(
+    new Promise<unknown>((resolve, reject) => {
+      mixedLookup("rebind.example", { all: true }, (err, addresses) => (err ? reject(err) : resolve(addresses)));
+    }),
+  ).rejects.toThrow(/不允许访问本机或私有网络地址/);
+
+  const okLookup = createPublicLookup({
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+  const vetted = await new Promise<unknown>((resolve, reject) => {
+    okLookup("public.example", { all: true }, (err, addresses) => (err ? reject(err) : resolve(addresses)));
+  });
+  expect(vetted).toEqual([{ address: "93.184.216.34", family: 4 }]);
+
+  await expect(publicFetch("https://public.example/x", { redirect: "follow" })).rejects.toThrow(/重定向/);
+  await expect(publicFetch("https://127.0.0.1/x")).rejects.toThrow(/不允许访问本机或私有网络地址/);
+  await expect(
+    publicFetch("https://rebind.example/x", undefined, {
+      lookup: async () => [{ address: "10.0.0.2", family: 4 }],
+    }),
+  ).rejects.toThrow(/不允许访问本机或私有网络地址/);
 });

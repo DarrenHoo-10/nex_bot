@@ -53,10 +53,14 @@ export class CoreIdentity {
   private readonly attestationSecret?: Buffer;
   private offered?: { value: ProviderCapabilities; until: number };
   private offering?: Promise<ProviderCapabilities>;
-  /** Runs before calling upstream deletion to persist crash-recovery intent and guard reentrancy. */
+  /** Runs before calling upstream deletion to persist a `prepared` intent and guard reentrancy. */
   prepareAccountDelete?: (subject: string) => void | Promise<void>;
-  /** Runs when upstream fails; keeps intent on uncertain 5xx/network failure and removes it on explicit 4xx refusal. */
-  cancelAccountDelete?: (keepIntent?: boolean) => void;
+  /** Runs once upstream explicitly returns 202, atomically upgrading the intent to `confirmed`. */
+  confirmAccountDelete?: (subject: string) => void | Promise<void>;
+  /** Runs when upstream fails with an uncertain 5xx/network outcome, atomically marking `unknown` for quarantine. */
+  markAccountDeleteUnknown?: (subject: string) => void | Promise<void>;
+  /** Runs only when upstream definitely refused without deleting; removes the `prepared` intent and releases the lock. */
+  cancelAccountDelete?: () => void;
   /**
    * Set by the account-workspace service for non-owner workspaces: runs after
    * the user center deleted the account. Unset (the owner's Core) refuses deletion.
@@ -235,10 +239,11 @@ export class CoreIdentity {
       let result: UpstreamSession | AccountChoice;
       try { result = await provider.exchangeCode(code, secret.verifier!, secret.redirectUri!, client); }
       catch (error) {
-        const failure = error instanceof IdentityError
-          ? { status: error.status, message: error.message }
-          : { status: 503, message: "登录验证失败，请稍后重试" };
-        this.closeTransaction(transactionId, failure);
+        // The transaction is permanently closed to `denied` here: always surface a terminal 4xx to pollers
+        // (never 5xx or 429) so clients stop polling immediately and show the safe reason.
+        const terminalStatus = error instanceof IdentityError && [400, 401, 403, 409, 410].includes(error.status) ? error.status : 401;
+        const message = error instanceof IdentityError ? error.message : "登录验证失败，请稍后重试";
+        this.closeTransaction(transactionId, { status: terminalStatus, message });
         return false;
       }
       const next = "ticket" in result ? { choice: result } : { upstream: result };
@@ -261,11 +266,13 @@ export class CoreIdentity {
     if (!transaction || transaction.client_binding_hash !== hash(binding)) throw new IdentityError(401, "登录事务无效或已过期，请重新登录");
     if (transaction.status !== "pending") {
       if (transaction.status === "consumed") throw new IdentityError(401, "登录事务已使用，请重新登录");
+      if (transaction.status === "expired") throw new IdentityError(410, "登录已过期，请重新登录");
       if (transaction.challenge_json) {
         try {
           const challenge = JSON.parse(String(transaction.challenge_json)) as { errorStatus?: unknown; errorMessage?: unknown };
-          if (typeof challenge.errorStatus === "number" && typeof challenge.errorMessage === "string" && challenge.errorMessage) {
-            throw new IdentityError(challenge.errorStatus, challenge.errorMessage);
+          if (typeof challenge.errorMessage === "string" && challenge.errorMessage) {
+            const status = typeof challenge.errorStatus === "number" && [400, 401, 403, 409, 410].includes(challenge.errorStatus) ? challenge.errorStatus : 401;
+            throw new IdentityError(status, challenge.errorMessage);
           }
         } catch (error) {
           if (error instanceof IdentityError) throw error;
@@ -273,7 +280,7 @@ export class CoreIdentity {
       }
       throw new IdentityError(401, "登录未完成，请重试");
     }
-    if (Number(transaction.expires_at) <= now()) { this.prune(); throw new IdentityError(401, "登录已超时，请重试"); }
+    if (Number(transaction.expires_at) <= now()) { this.prune(); throw new IdentityError(410, "登录已过期，请重新登录"); }
     const secret = this.loginSecret(transaction);
     if (!secret) throw new IdentityError(401, "登录事务已失效，请重新登录");
     if (secret.choice) {
@@ -444,11 +451,20 @@ export class CoreIdentity {
       await this.provider().deleteAccount(upstream, client);
     } catch (error) {
       if (prepared) {
-        const explicitRefusal = error instanceof IdentityError && error.status >= 400 && error.status < 500;
-        this.cancelAccountDelete?.(!explicitRefusal);
+        const definiteRefusal = error instanceof IdentityError && error.definiteRefusal;
+        if (definiteRefusal) {
+          try { this.cancelAccountDelete?.(); } catch { /* best effort cleanup */ }
+        } else {
+          await Promise.resolve(this.markAccountDeleteUnknown?.(upstream.subject)).catch(() => {});
+        }
       }
       this.deletingAccount = false;
       throw error;
+    }
+    try {
+      await this.confirmAccountDelete?.(upstream.subject);
+    } catch {
+      // onAccountDeleted -> retire() also persists state: "confirmed".
     }
     const sessions = this.store.all("SELECT id FROM user_sessions WHERE revoked_at IS NULL AND id<>?", this.store.session);
     this.store.transaction(() => {
@@ -687,12 +703,42 @@ export class CoreIdentity {
     return !!await this.verify(session, fresh);
   }
   prune() {
-    for (const txn of this.store.all("SELECT id,secret_ref FROM login_transactions WHERE status='pending' AND expires_at<=?", now())) {
-      // A browser sign-in the client never collected still holds an upstream session: end it too.
-      const held = this.loginSecret(txn)?.upstream;
-      if (held && !this.closed) void this.provider().revoke(held).catch(() => {});
-      this.store.transaction(() => { this.store.run("UPDATE login_transactions SET status='expired',secret_ref=NULL WHERE id=?", txn.id); if (txn.secret_ref) this.store.run("DELETE FROM secrets WHERE id=?", txn.secret_ref); });
-      this.untrackPending(String(txn.id));
+    const current = now();
+    for (const txn of this.store.all("SELECT id,secret_ref FROM login_transactions WHERE status='pending' AND expires_at<=?", current)) {
+      try {
+        // A browser sign-in the client never collected still holds an upstream session: end it too.
+        let held: UpstreamSession | undefined;
+        try {
+          held = this.loginSecret(txn)?.upstream;
+        } catch {
+          // Corrupted or undecryptable secret: discard cleanly so one bad row never blocks pruning.
+        }
+        if (held && !this.closed) void this.provider().revoke(held).catch(() => {});
+        this.store.transaction(() => {
+          this.store.run("UPDATE login_transactions SET status='expired',secret_ref=NULL WHERE id=?", txn.id);
+          if (txn.secret_ref) this.store.run("DELETE FROM secrets WHERE id=?", txn.secret_ref);
+        });
+        this.untrackPending(String(txn.id));
+      } catch (error) {
+        console.warn("Failed to prune expired login transaction", txn.id, error instanceof Error ? error.message : String(error));
+      }
+    }
+    try {
+      const historyCutoff = current - 24 * 60 * 60_000;
+      const stale = this.store.all(
+        "SELECT id,secret_ref FROM login_transactions WHERE status IN ('consumed','denied','expired') AND expires_at<=? LIMIT 500",
+        historyCutoff,
+      );
+      if (stale.length) {
+        this.store.transaction(() => {
+          for (const row of stale) {
+            if (row.secret_ref) this.store.run("DELETE FROM secrets WHERE id=?", row.secret_ref);
+            this.store.run("DELETE FROM login_transactions WHERE id=?", row.id);
+          }
+        });
+      }
+    } catch (error) {
+      console.warn("Failed to reap terminal login transactions", error instanceof Error ? error.message : String(error));
     }
   }
   async close() { this.closed = true; this.controller.abort(); await Promise.allSettled([...this.checking.values(), ...this.inFlightCallbacks.values(), ...(this.revoking ? [this.revoking] : [])]); }

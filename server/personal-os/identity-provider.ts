@@ -16,7 +16,12 @@ export interface AccountChoice { provider: BrowserProvider | "phone"; ticket: st
 const CHOICE_ROUTE = "/v1/nexbot/login/choice", ACCOUNT_PREFIX = "/v1/nexbot/account/";
 export interface AppleCredential { identityToken: string; nonce: string; authorizationCode?: string; givenName?: string; familyName?: string }
 export class IdentityError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  /** True when upstream or local preflight definitely refused without mutating state. */
+  readonly definiteRefusal: boolean;
+  constructor(readonly status: number, message: string, options?: { definiteRefusal?: boolean }) {
+    super(message);
+    this.definiteRefusal = options?.definiteRefusal ?? (status >= 400 && status < 500);
+  }
 }
 export interface UpstreamSession { cookie: string; csrf: string; subject: string; displayName: string; expiresAt: number }
 /** The client a login request came from, as Core saw it. */
@@ -105,10 +110,12 @@ function failure(route: string, status: number, code: string) {
     }
   }
   if (route === DELETE_ROUTE) {
-    if (status === 403 && code === "admin_cannot_delete") return new IdentityError(403, "管理员账号不能注销");
-    if (status === 401) return new IdentityError(401, "登录已失效，请重新登录");
-    if (status === 403 || status === 404) return new IdentityError(503, "暂时无法注销账号，请稍后重试");
-    return new IdentityError(503, "用户中心暂时不可用，请稍后重试");
+    if (status === 400) return new IdentityError(400, "注销请求无效", { definiteRefusal: true });
+    if (status === 403 && code === "admin_cannot_delete") return new IdentityError(403, "管理员账号不能注销", { definiteRefusal: true });
+    if (status === 401) return new IdentityError(401, "登录已失效，请重新登录", { definiteRefusal: true });
+    if (status === 429) return new IdentityError(429, "请求过于频繁，请稍后重试", { definiteRefusal: true });
+    if (status === 403 || status === 404) return new IdentityError(503, "暂时无法注销账号，请稍后重试", { definiteRefusal: true });
+    return new IdentityError(503, "用户中心暂时不可用，请稍后重试", { definiteRefusal: false });
   }
   if (status === 404 && route === "/v1/nexbot/login") return new IdentityError(404, "用户中心尚未支持 NexBot 独立登录");
   if (status === 401 || status === 403) return new IdentityError(401, "邮箱或密码不正确，或登录已失效");
@@ -246,7 +253,10 @@ export class NexUserProvider implements IdentityProvider {
   }
   /** Deletes the account upstream: it stops working at once, and the user center purges it in the background. */
   async deleteAccount(session: UpstreamSession, client: ClientContext) {
-    await this.request(DELETE_ROUTE, {}, session, client);
+    if (!this.attestationSecret) throw new IdentityError(503, "暂时无法注销账号，请稍后重试", { definiteRefusal: true });
+    if (!isNexBotCookie(session.cookie)) throw new IdentityError(403, "请重新登录后再注销账号", { definiteRefusal: true });
+    const { response } = await this.request(DELETE_ROUTE, {}, session, client);
+    if (response.status !== 202) throw new IdentityError(502, "用户中心未确认注销结果", { definiteRefusal: false });
   }
   async status(session: UpstreamSession) {
     if (session.expiresAt <= Date.now()) throw new IdentityError(401, "登录已过期，请重新登录");

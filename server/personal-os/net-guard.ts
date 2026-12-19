@@ -1,7 +1,31 @@
 import { lookup as dnsLookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
+import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
 
 export type HostLookup = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+
+const DEFAULT_DNS_TIMEOUT_MS = 10_000;
+
+/** Tagged error raised by SSRF / outbound network policy so callers can preserve it through undici error wrapping. */
+export class PublicNetGuardError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PublicNetGuardError";
+  }
+}
+
+function unwrapGuardError(error: unknown): PublicNetGuardError | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current; depth++) {
+    if (current instanceof PublicNetGuardError) return current;
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return undefined;
+}
 
 function parseIpv4(raw: string): [number, number, number, number] | undefined {
   if (isIP(raw) !== 4) return undefined;
@@ -200,43 +224,212 @@ export function isPrivateHostname(hostname: string): boolean {
   return false;
 }
 
-export async function assertPublicUrl(
-  rawUrl: string,
-  options?: { allowHttp?: boolean; lookup?: HostLookup },
-): Promise<URL> {
+/** Synchronous URL policy validation: scheme, no embedded credentials, and non-private hostname/IP literal. */
+export function assertPublicUrlSync(rawUrl: string, options?: { allowHttp?: boolean }): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error("地址格式无效");
+    throw new PublicNetGuardError("地址格式无效");
   }
   const allowHttp = options?.allowHttp === true;
   if (allowHttp ? (parsed.protocol !== "http:" && parsed.protocol !== "https:") : parsed.protocol !== "https:") {
-    throw new Error(allowHttp ? "仅支持 http:// 或 https:// 协议" : "仅支持 HTTPS 地址");
+    throw new PublicNetGuardError(allowHttp ? "仅支持 http:// 或 https:// 协议" : "仅支持 HTTPS 地址");
   }
   if (parsed.username || parsed.password) {
-    throw new Error("地址不允许包含用户名或密码");
+    throw new PublicNetGuardError("地址不允许包含用户名或密码");
   }
   const bareHost = parsed.hostname.replace(/^\[|\]$/g, "");
   if (isPrivateHostname(bareHost)) {
-    throw new Error("不允许访问本机或私有网络地址");
-  }
-  if (isIP(bareHost) === 0) {
-    const lookup = options?.lookup ?? ((host: string) => dnsLookup(host, { all: true, verbatim: true }));
-    let records: Array<{ address: string }>;
-    try {
-      records = await lookup(bareHost);
-    } catch {
-      throw new Error("无法解析目标域名");
-    }
-    if (!Array.isArray(records) || records.length === 0) {
-      throw new Error("无法解析目标域名");
-    }
-    for (const record of records) {
-      if (!canonicalIp(record.address) || isPrivateOrReservedIp(record.address)) {
-        throw new Error("不允许访问本机或私有网络地址");
-      }
-    }
+    throw new PublicNetGuardError("不允许访问本机或私有网络地址");
   }
   return parsed;
+}
+
+const defaultHostLookup: HostLookup = (host: string) => dnsLookup(host, { all: true, verbatim: true });
+
+async function resolvePublicAddresses(
+  hostname: string,
+  lookup: HostLookup,
+  timeoutMs = DEFAULT_DNS_TIMEOUT_MS,
+): Promise<Array<{ address: string; family: 4 | 6 }>> {
+  const bare = hostname.replace(/^\[|\]$/g, "");
+  if (isPrivateHostname(bare)) {
+    throw new PublicNetGuardError("不允许访问本机或私有网络地址");
+  }
+  if (isIP(bare) !== 0) {
+    const canonical = canonicalIp(bare);
+    if (!canonical || isPrivateOrReservedIp(bare)) {
+      throw new PublicNetGuardError("不允许访问本机或私有网络地址");
+    }
+    return [{ address: canonical, family: isIP(canonical) === 6 ? 6 : 4 }];
+  }
+  let timer: NodeJS.Timeout | undefined;
+  let records: Array<{ address: string; family?: number }>;
+  try {
+    const timed = timeoutMs > 0
+      ? new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new PublicNetGuardError("域名解析超时")), timeoutMs);
+          timer.unref();
+        })
+      : undefined;
+    records = await (timed ? Promise.race([lookup(bare), timed]) : lookup(bare));
+  } catch (error) {
+    if (error instanceof PublicNetGuardError) throw error;
+    throw new PublicNetGuardError("无法解析目标域名");
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new PublicNetGuardError("无法解析目标域名");
+  }
+  const vetted: Array<{ address: string; family: 4 | 6 }> = [];
+  for (const record of records) {
+    const canonical = canonicalIp(record.address);
+    if (!canonical || isPrivateOrReservedIp(record.address)) {
+      throw new PublicNetGuardError("不允许访问本机或私有网络地址");
+    }
+    vetted.push({ address: canonical, family: isIP(canonical) === 6 ? 6 : 4 });
+  }
+  return vetted;
+}
+
+export async function assertPublicUrl(
+  rawUrl: string,
+  options?: { allowHttp?: boolean; lookup?: HostLookup; timeoutMs?: number },
+): Promise<URL> {
+  const parsed = assertPublicUrlSync(rawUrl, options);
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (isIP(bareHost) === 0) {
+    await resolvePublicAddresses(bareHost, options?.lookup ?? defaultHostLookup, options?.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS);
+  }
+  return parsed;
+}
+
+/**
+ * Node `net.connect`/`tls.connect` compatible lookup function that resolves DNS at TCP connect time,
+ * vets every returned IP against private/reserved ranges, and hands only vetted IPs directly to the socket
+ * while preserving the original hostname for TLS SNI and certificate verification.
+ */
+export function createPublicLookup(options?: { lookup?: HostLookup; timeoutMs?: number }): LookupFunction {
+  const lookup = options?.lookup ?? defaultHostLookup;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
+  return (hostname, lookupOptions, callback) => {
+    const familyHint = typeof lookupOptions === "number" ? lookupOptions : lookupOptions?.family;
+    const wantAll = typeof lookupOptions === "object" && lookupOptions !== null && lookupOptions.all === true;
+    const cb = callback as (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: 4 | 6 }>, family?: number) => void;
+    let settled = false;
+    const finishError = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cb(error as NodeJS.ErrnoException, "");
+    };
+    void resolvePublicAddresses(hostname, lookup, timeoutMs).then((vetted) => {
+      if (settled) return;
+      const matching = familyHint === 4 || familyHint === 6
+        ? vetted.filter((entry) => entry.family === familyHint)
+        : vetted;
+      if (matching.length === 0) {
+        finishError(new PublicNetGuardError("无法解析目标域名"));
+        return;
+      }
+      settled = true;
+      if (wantAll) {
+        cb(null, matching);
+      } else {
+        cb(null, matching[0]!.address, matching[0]!.family);
+      }
+    }, (error: unknown) => {
+      finishError(error instanceof Error ? error : new PublicNetGuardError("无法解析目标域名"));
+    });
+  };
+}
+
+let sharedPublicAgent: Agent | undefined;
+function getSharedPublicAgent(): Agent {
+  sharedPublicAgent ??= new Agent({
+    connect: { lookup: createPublicLookup({ timeoutMs: DEFAULT_DNS_TIMEOUT_MS }) },
+  });
+  return sharedPublicAgent;
+}
+
+export interface PublicFetchOptions {
+  allowHttp?: boolean;
+  timeoutMs?: number;
+  lookup?: HostLookup;
+}
+
+/**
+ * Outbound `fetch` pinned to an undici Agent whose TCP/TLS connect lookup validates every resolved IP
+ * at connect time, eliminating TOCTOU DNS rebinding while preserving original URL hostnames for TLS SNI.
+ */
+export async function publicFetch(
+  input: string | URL | Request,
+  init?: RequestInit,
+  options?: PublicFetchOptions,
+): Promise<Response> {
+  const isReq = typeof Request !== "undefined" && input instanceof Request;
+  const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  const parsed = assertPublicUrlSync(rawUrl, { allowHttp: options?.allowHttp });
+
+  const requestedRedirect = init?.redirect ?? (isReq ? input.redirect : undefined);
+  if (requestedRedirect === "follow") {
+    throw new PublicNetGuardError("受限公网请求不允许自动跟随重定向");
+  }
+  const redirect: "error" | "manual" = requestedRedirect === "manual" ? "manual" : "error";
+
+  const baseSignal = init?.signal ?? (isReq ? input.signal : undefined) ?? undefined;
+  const signal = options?.timeoutMs && options.timeoutMs > 0
+    ? (baseSignal ? AbortSignal.any([baseSignal, AbortSignal.timeout(options.timeoutMs)]) : AbortSignal.timeout(options.timeoutMs))
+    : baseSignal;
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error("请求已取消");
+  }
+
+  const method = init?.method ?? (isReq ? input.method : undefined);
+  const rawHeaders = init?.headers ?? (isReq ? input.headers : undefined);
+  const headers = rawHeaders ? [...new Headers(rawHeaders).entries()] : undefined;
+  const body = init?.body !== undefined
+    ? init.body
+    : (isReq && method !== "GET" && method !== "HEAD" ? input.body : undefined);
+
+  const customAgent = options?.lookup
+    ? new Agent({
+        connect: {
+          lookup: createPublicLookup({
+            lookup: options.lookup,
+            timeoutMs: options.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS,
+          }),
+        },
+      })
+    : undefined;
+  const dispatcher = customAgent ?? getSharedPublicAgent();
+
+  const undiciInit: UndiciRequestInit = {
+    ...(method ? { method } : {}),
+    ...(headers ? { headers } : {}),
+    ...(body !== undefined && body !== null ? { body: body as UndiciRequestInit["body"] } : {}),
+    ...(body && typeof body === "object" && "getReader" in body ? { duplex: "half" as const } : {}),
+    redirect,
+    ...(signal ? { signal } : {}),
+    dispatcher,
+  };
+
+  try {
+    return (await undiciFetch(parsed.href, undiciInit)) as unknown as Response;
+  } catch (error) {
+    const guardError = unwrapGuardError(error);
+    if (guardError) throw guardError;
+    throw error;
+  } finally {
+    if (customAgent) {
+      // Graceful close waits for the returned response body to finish reading without aborting it.
+      void customAgent.close().catch(() => {});
+    }
+  }
+}
+
+/** Creates a standard `typeof fetch` wrapper bound to `publicFetch` options. */
+export function createPublicFetch(options?: PublicFetchOptions): typeof fetch {
+  return ((input: string | URL | Request, init?: RequestInit) => publicFetch(input, init, options)) as typeof fetch;
 }

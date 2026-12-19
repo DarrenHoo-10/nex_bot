@@ -103,7 +103,10 @@ export async function fetchModelCatalog(input, fetcher = fetch, options) {
   for (let page = 0; page < 100; page++) {
     let response;
     try { response = await fetcher(next, { headers, redirect: "error", signal }); }
-    catch { throw new Error("无法获取模型列表，请检查服务地址或网络连接"); }
+    catch (error) {
+      if (error && typeof error === "object" && "name" in error && error.name === "PublicNetGuardError") throw error;
+      throw new Error("无法获取模型列表，请检查服务地址或网络连接");
+    }
     if (!response.ok) {
       await response.body?.cancel();
       if ([401, 403].includes(response.status)) throw new Error("API Key 无效或没有读取模型列表的权限");

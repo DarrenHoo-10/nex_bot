@@ -15,6 +15,7 @@ import { CONTEXT_OVERHEAD, OUTPUT_TRUNCATED, canReusePrefix, contextPressure, di
 import { applyRequestPrompt } from './request-prompt.ts';
 import { localContext, protectedResults, splitHistoryItems } from './context-relief.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
+import { publicFetch, PublicNetGuardError } from './net-guard.ts';
 import { createBuiltinPiExtensions, isBridgedExtensionTool, resolveBridgedExtensionTool, type NexBotCoreToolBridge } from './pi-extensions/index.ts';
 
 let session: AgentSession | undefined;
@@ -685,13 +686,16 @@ async function main(value: WorkerConfig) {
       payload[outputKey] = Math.min(requested, available);
       const body = JSON.stringify(payload);
       sending = true;
-      const response = await originalFetch(input, { ...init, body, redirect: "error", signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000) });
+      const requestInit: RequestInit = { ...init, body, redirect: "error", signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000) };
+      const response = config.restrictPrivateNetwork
+        ? await publicFetch(input, requestInit, { allowHttp: false })
+        : await originalFetch(input, requestInit);
       if (!response.ok) httpFailure = { status: response.status, address: url.origin + url.pathname };
       return response;
     } catch (error) {
       // Provider SDKs flatten fetch exceptions (including Core's budget or
       // policy rejection) to "Connection error." Preserve the real boundary.
-      requestFailure = sending ? modelConnectionError(error, url) : error instanceof Error ? error : new Error("Core 拒绝了模型请求");
+      requestFailure = error instanceof PublicNetGuardError ? error : sending ? modelConnectionError(error, url) : error instanceof Error ? error : new Error("Core 拒绝了模型请求");
       throw error;
     }
   };

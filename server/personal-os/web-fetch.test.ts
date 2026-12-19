@@ -68,17 +68,53 @@ it("blocks loopback, private IPs, DNS rebinding results and 302 redirects to loo
     }),
   ).rejects.toThrow(/不允许访问本机或私有网络地址/);
 
-  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+  const fetchStub = vi.fn<typeof fetch>().mockResolvedValueOnce(
     new Response(null, { status: 302, headers: { Location: `${base}/secret` } }),
   );
-  try {
-    await expect(
-      webFetch({ url: "https://public.example/jump" }, undefined, undefined, {
-        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
-      }),
-    ).rejects.toThrow(/不允许访问本机或私有网络地址/);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-  } finally {
-    fetchSpy.mockRestore();
-  }
+  await expect(
+    webFetch({ url: "https://public.example/jump" }, undefined, undefined, { fetcher: fetchStub }),
+  ).rejects.toThrow(/不允许/);
+  expect(fetchStub).toHaveBeenCalledTimes(1);
+
+  const downgradeStub = vi.fn<typeof fetch>().mockResolvedValueOnce(
+    new Response(null, { status: 302, headers: { Location: "http://public.example/plain" } }),
+  );
+  await expect(
+    webFetch({ url: "https://public.example/secure" }, undefined, undefined, { fetcher: downgradeStub }),
+  ).rejects.toThrow(/降级/);
+
+  const crossOriginStub = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: "https://other.example/dest" } }))
+    .mockResolvedValueOnce(new Response("ok", { status: 200, headers: { "Content-Type": "text/plain" } }));
+  const redirected = await webFetch(
+    {
+      url: "https://origin-a.example/post",
+      method: "POST",
+      headers: {
+        Authorization: "Bearer secret",
+        Cookie: "sid=1",
+        "X-Api-Key": "custom-secret",
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        "Accept-Language": "zh-CN",
+      },
+      body: "{}",
+    },
+    undefined,
+    undefined,
+    { fetcher: crossOriginStub },
+  );
+  expect(redirected.ok).toBe(true);
+  expect(crossOriginStub).toHaveBeenCalledTimes(2);
+  const secondInit = crossOriginStub.mock.calls[1]![1]!;
+  expect(secondInit.method).toBe("GET");
+  expect(secondInit.body).toBeUndefined();
+  const secondHeaders = Object.fromEntries(Object.entries((secondInit.headers ?? {}) as Record<string, string>).map(([k, v]) => [k.toLowerCase(), v]));
+  expect(secondHeaders["authorization"]).toBeUndefined();
+  expect(secondHeaders["cookie"]).toBeUndefined();
+  expect(secondHeaders["x-api-key"]).toBeUndefined();
+  expect(secondHeaders["content-type"]).toBeUndefined();
+  expect(secondHeaders["content-encoding"]).toBeUndefined();
+  expect(secondHeaders["accept-language"]).toBe("zh-CN");
+  expect(secondHeaders["user-agent"]).toBe("NexBot/1.0");
 });
