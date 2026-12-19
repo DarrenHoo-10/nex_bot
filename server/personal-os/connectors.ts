@@ -287,7 +287,8 @@ export class ConnectorModule {
         return { text: resultText, images, ...(raw.structuredContent !== undefined ? { structured: redactValue(raw.structuredContent, redact) } : {}), isError: raw.isError === true };
       });
     } catch (error) {
-      if (!dispatched && error instanceof PublicNetGuardError) {
+      if (error instanceof PublicNetGuardError) {
+        // Outbound policy rejection happens before TCP connection establishment, so no remote tool call was dispatched.
         throw new Error(error.message);
       }
       if (dispatched) {

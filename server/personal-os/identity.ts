@@ -54,7 +54,9 @@ export class CoreIdentity {
   private readonly attestationSecret?: Buffer;
   private offered?: { value: ProviderCapabilities; until: number };
   private offering?: Promise<ProviderCapabilities>;
-  /** Runs before calling upstream deletion to persist a `prepared` intent and guard reentrancy. */
+  /** Server-owned check for permanently tombstoned subjects (deleted accounts). */
+  isSubjectDeleted?: (subject: string) => boolean;
+  /** Runs before calling upstream deletion to persist an `unknown` intent and guard reentrancy. */
   prepareAccountDelete?: (subject: string) => void | Promise<void>;
   /** Runs once upstream explicitly returns 202, atomically upgrading the intent to `confirmed`. */
   confirmAccountDelete?: (subject: string) => void | Promise<void>;
@@ -252,13 +254,27 @@ export class CoreIdentity {
         this.closeTransaction(transactionId, { status: terminalStatus, message });
         return false;
       }
+      if (!("ticket" in result) && this.isSubjectDeleted?.(result.subject)) {
+        await provider.revoke(result).catch(() => {});
+        this.closeTransaction(transactionId, { status: 410, message: "该账号已注销，请重新注册" });
+        return false;
+      }
       const next = "ticket" in result ? { choice: result } : { upstream: result };
+      let deletedSubject = false;
       const held = this.store.transaction(() => {
+        if (!("ticket" in result) && this.isSubjectDeleted?.(result.subject)) {
+          deletedSubject = true;
+          return false;
+        }
         if (!this.store.get("SELECT id FROM login_transactions WHERE id=? AND status='pending'", transactionId)) return false;
         this.store.run("UPDATE secrets SET ciphertext=? WHERE id=?", this.store.encrypt(JSON.stringify({ ...secret, ...next, callbackStatus: "completed" as const })), transaction.secret_ref);
         return true;
       });
-      if (!held) { if (next.upstream) await provider.revoke(next.upstream).catch(() => {}); return false; }
+      if (!held) {
+        if (next.upstream) await provider.revoke(next.upstream).catch(() => {});
+        if (deletedSubject) this.closeTransaction(transactionId, { status: 410, message: "该账号已注销，请重新注册" });
+        return false;
+      }
       return true;
     })();
     this.inFlightCallbacks.set(transactionId, run);
@@ -321,7 +337,25 @@ export class CoreIdentity {
     }
     if (!this.closeTransaction(transactionId)) throw new IdentityError(401, "登录事务已使用，请重新登录");
     try {
-      return { login: await this.finishVerified(secret.upstream, provider, secret, transaction) };
+      if (this.isSubjectDeleted?.(secret.upstream.subject)) {
+        await provider.revoke(secret.upstream).catch(() => {});
+        throw new IdentityError(410, "该账号已注销，请重新注册");
+      }
+      // Re-verify the held upstream session right before minting a Core session so an account deleted
+      // between callback and poll cannot reopen or recreate a workspace.
+      let verified: { subject: string; displayName: string };
+      try {
+        verified = await provider.status(secret.upstream);
+      } catch (error) {
+        await provider.revoke(secret.upstream).catch(() => {});
+        throw error;
+      }
+      if (verified.subject !== secret.upstream.subject || this.isSubjectDeleted?.(verified.subject)) {
+        await provider.revoke(secret.upstream).catch(() => {});
+        throw new IdentityError(410, "该账号已注销，请重新注册");
+      }
+      const freshUpstream: UpstreamSession = { ...secret.upstream, subject: verified.subject, displayName: verified.displayName };
+      return { login: await this.finishVerified(freshUpstream, provider, secret, transaction) };
     } catch (error) {
       return failClosedTransaction(error);
     }
@@ -536,10 +570,29 @@ export class CoreIdentity {
     if (closed) this.untrackPending(transactionId);
     return closed;
   }
+  /** Invalidates any pending login/browser transactions already holding an upstream session for a deleted subject. */
+  invalidatePendingForSubject(subject: string) {
+    if (!subject) return;
+    const config = this.configuration();
+    const provider = config ? this.provider(config) : undefined;
+    for (const row of this.store.all("SELECT id, secret_ref FROM login_transactions WHERE status='pending'")) {
+      let secret: LoginSecret | undefined;
+      try {
+        secret = this.loginSecret(row);
+      } catch {
+        continue;
+      }
+      if (secret?.upstream?.subject !== subject) continue;
+      const upstream = secret.upstream;
+      const closed = this.closeTransaction(String(row.id), { status: 410, message: "该账号已注销，请重新注册" });
+      if (closed && provider) void provider.revoke(upstream).catch(() => {});
+    }
+  }
   /** After the user center verified the credential: route or issue the Core session, or revoke the upstream one. */
   private async finishVerified(upstream: UpstreamSession, provider: NexUserProvider, secret: LoginSecret, transaction: Row, operator?: Row) {
     const transactionId = String(transaction.id);
     try {
+      if (this.isSubjectDeleted?.(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
       if (this.routeVerified && secret.purpose === "login") {
         if (this.closed || this.configuration()?.version !== secret.version || Number(transaction.expires_at) <= now()) throw new IdentityError(409, "登录事务已失效，请重新登录");
         const login = await this.routeVerified(upstream, { name: secret.name, instanceHash: secret.instanceHash });
@@ -552,6 +605,7 @@ export class CoreIdentity {
   }
   /** Internal provisioning only; caller must have verified NexUserProvider.login. Never an HTTP route. */
   acceptVerified(upstream: UpstreamSession, client: LoginClient) {
+    if (this.accountDeleted || this.isSubjectDeleted?.(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
     const config = this.configuration()!;
     const operator = this.store.get("SELECT * FROM user_sessions WHERE id=?", this.store.session);
     return this.issueVerified(upstream, { ...client, account: "", nonce: "", version: Number(config.version), purpose: this.connected() ? "login" : "link" }, operator);

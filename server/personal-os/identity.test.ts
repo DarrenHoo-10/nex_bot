@@ -18,7 +18,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const f of fixtures.splice(0)) { await f.app.close(); await f.provider.close(); if (path.dirname(f.root) === os.tmpdir() && path.basename(f.root).startsWith("nex-login-fixture-")) rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
-async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider" | "userServiceSecret"> = {}) {
+async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider" | "userServiceSecret" | "publicOrigin"> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-login-fixture-")), provider = await startFakeIdentity(), key = randomBytes(32);
   provider.state.nexbotSessions = true;
   provider.state.maxAge = 120 * 86400;
@@ -213,10 +213,47 @@ describe("mandatory built-in account login", () => {
     for (let attempt = 0; attempt < 20; attempt++) expect((await start(trusted.app, "10.0.0.1")).status).not.toBe(429);
     expect((await start(trusted.app, "10.0.0.1")).status).toBe(429);
     expect((await start(trusted.app, "10.0.0.2")).status).not.toBe(429);
+
+    // Without trustProxy: direct loopback without proxy headers stays local, while untrusted proxy headers over HTTP
+    // must be rejected with 426 and bucketed together under "unknown".
     const untrusted = await fixture();
-    expect((await start(untrusted.app, "203.0.113.9")).status).not.toBe(426);
-    for (let attempt = 0; attempt < 20; attempt++) await start(untrusted.app, `10.0.1.${attempt}`);
+    expect((await request(untrusted.app, "auth/start", { account: "owner@example.test", name: "合成设备" })).status).not.toBe(426);
+    expect((await start(untrusted.app, "203.0.113.9")).status).toBe(426);
+    for (let attempt = 0; attempt < 19; attempt++) expect((await start(untrusted.app, `10.0.1.${attempt}`)).status).toBe(426);
     expect((await start(untrusted.app, "10.0.2.1")).status).toBe(429);
+
+    // With a publicOrigin and missing trusted client IP (public Host + trustProxy=false):
+    // Core must never attest "127.0.0.1" to the user center and must rate-limit in the "unknown" bucket.
+    const secret = randomBytes(32);
+    const pub = await fixture({ publicOrigin: "https://bot.example.test", userServiceSecret: secret });
+    Object.assign(pub.provider.state, { coreSecret: secret, phone: true, nexbotSessions: true });
+    expect((await login(pub.app, await bootstrap(pub.app))).status).toBe(200);
+    pub.provider.state.attestations.length = 0;
+    const postPublic = (data: unknown, headers: Record<string, string>) => new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+      const payload = JSON.stringify(data);
+      const target = new URL(pub.app.origin + "/api/auth/start");
+      const req = httpRequest(
+        { hostname: target.hostname, port: target.port, path: target.pathname, method: "POST", headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), ...headers } },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            try { resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> }); }
+            catch { resolve({ status: res.statusCode ?? 0, body: {} }); }
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end(payload);
+    });
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const res = await postPublic({ method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" });
+      expect(res.status).toBe(503);
+    }
+    expect(pub.provider.state.attestations).toEqual([]);
+    expect((await postPublic({ method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" })).status).toBe(429);
+    // Direct local loopback uses its own bucket and is unaffected by the saturated "unknown" bucket.
+    expect((await request(pub.app, "auth/start", { account: "owner@example.test", name: "本机设备" })).status).toBe(200);
   });
   it("locally revokes logout even if upstream is down, and leaves the other device logged in", async () => {
     const { app, provider } = await fixture(); const first = await login(app, await bootstrap(app)), second = await login(app);

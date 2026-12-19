@@ -34,6 +34,23 @@ export async function createWorkspaceService(options: AppOptions) {
   const publicCoreId = String(primary.store.get("SELECT core_id FROM workspaces")!.core_id);
   const issuer = String(primary.identity!.configuration()!.base_url);
   const workspaceKey = (subject: string) => hash(JSON.stringify([issuer, subject]));
+  // Permanent tombstone table decoupled from deleted-workspaces/ cleanup so a retired subject
+  // (including stale pre-deletion OAuth transactions) can never reopen a workspace or mint a session.
+  primary.store.db.exec("CREATE TABLE IF NOT EXISTS deleted_subjects(issuer TEXT NOT NULL, subject TEXT NOT NULL, deleted_at INTEGER NOT NULL, PRIMARY KEY(issuer, subject)) STRICT;");
+  const deletedKeySet = new Set<string>(
+    primary.store.all("SELECT subject FROM deleted_subjects WHERE issuer=?", issuer).map((row) => workspaceKey(String(row.subject))),
+  );
+  function isDeletedSubject(subject: string | undefined): boolean {
+    if (!subject) return false;
+    return Boolean(primary.store.get("SELECT 1 FROM deleted_subjects WHERE issuer=? AND subject=?", issuer, subject));
+  }
+  function markDeletedSubject(subject: string | undefined) {
+    if (!subject) return;
+    primary.store.run("INSERT OR IGNORE INTO deleted_subjects(issuer, subject, deleted_at) VALUES(?, ?, ?)", issuer, subject, Date.now());
+    deletedKeySet.add(workspaceKey(subject));
+    primary.identity?.invalidatePendingForSubject(subject);
+  }
+  primary.identity!.isSubjectDeleted = (subject: string) => isDeletedSubject(subject);
   let closing = false;
   let shutdown: Promise<void> | undefined;
   let channelsReady = false;
@@ -69,7 +86,7 @@ export async function createWorkspaceService(options: AppOptions) {
     return app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id WHERE e.issuer=? AND e.status='active'", issuer)?.subject;
   }
   type DeletionState = "prepared" | "unknown" | "confirmed";
-  type Intent = { key: string; state: DeletionState; subject?: string; at: number; objects?: string[]; inspectFailed?: boolean };
+  type Intent = { key: string; state: DeletionState; subject?: string; at: number; objects?: string[]; inspectFailed?: boolean; feishuCleaned?: boolean };
   type ParsedIntent = { kind: "missing" } | { kind: "corrupt"; reason: string } | { kind: "valid"; intent: Intent };
   const OBJECT_TABLES = ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects", "pending_attachment_deletions"] as const;
   const isMissingTableError = (error: unknown) => error instanceof Error && /no such table/i.test(error.message);
@@ -105,6 +122,7 @@ export async function createWorkspaceService(options: AppOptions) {
           at: typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : Date.now(),
           ...(raw.objects ? { objects: raw.objects } : {}),
           ...(raw.inspectFailed === true ? { inspectFailed: true } : {}),
+          ...(raw.feishuCleaned === true ? { feishuCleaned: true } : {}),
         },
       };
     } catch {
@@ -158,6 +176,41 @@ export async function createWorkspaceService(options: AppOptions) {
     }
     return { keys: mergeObjects(keys), failed };
   }
+  function findClosedWorkspaceDirs(key: string): string[] {
+    const dirs: string[] = [];
+    const liveDir = path.join(directory, key);
+    if (existsSync(liveDir)) dirs.push(liveDir);
+    for (const entry of readdirSync(trash)) {
+      if (entry === key || (entry.startsWith(key + ".") && entry !== key + ".json" && !entry.startsWith(key + ".json.tmp."))) {
+        const full = path.join(trash, entry);
+        try {
+          if (lstatSync(full).isDirectory()) dirs.push(full);
+        } catch { /* ignore disappearing entry */ }
+      }
+    }
+    return dirs;
+  }
+  function readSubjectFromClosedDb(workspaceDir: string): { subject?: string; failed: boolean } {
+    if (!existsSync(workspaceDir)) return { failed: false };
+    const dbPath = path.join(workspaceDir, "core.db");
+    if (!existsSync(dbPath)) return { failed: true };
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const linked = db.prepare("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id LIMIT 1").get() as { subject?: unknown } | undefined;
+      let subject = typeof linked?.subject === "string" && linked.subject ? linked.subject : undefined;
+      if (!subject) {
+        const fallback = db.prepare("SELECT subject FROM external_identities WHERE issuer=? LIMIT 1").get(issuer) as { subject?: unknown } | undefined;
+        subject = typeof fallback?.subject === "string" && fallback.subject ? fallback.subject : undefined;
+      }
+      return { ...(subject ? { subject } : {}), failed: false };
+    } catch (error) {
+      if (isMissingTableError(error)) return { failed: false };
+      return { failed: true };
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  }
   function detachWorkspace(key: string, app: App) {
     workspaces.delete(key);
     for (const [digest, target] of sessionRoutes) if (target === app) sessionRoutes.delete(digest);
@@ -170,6 +223,7 @@ export async function createWorkspaceService(options: AppOptions) {
     renameSync(source, destination);
   }
   function guardWorkspaceDeletionState(key: string) {
+    if (deletedKeySet.has(key)) throw new IdentityError(410, "该账号已注销，请重新注册");
     if (retiredKeys.has(key)) throw new IdentityError(410, "该账号正在注销，请稍后重试");
     if (quarantined.has(key)) throw new IdentityError(409, "该账号注销状态待确认，请联系服务管理员核查");
     if (deleting.has(key)) throw new IdentityError(410, "该账号正在注销，请稍后重试");
@@ -211,6 +265,7 @@ export async function createWorkspaceService(options: AppOptions) {
         throw error;
       }
       // Only additional accounts can be deleted from a client; the owner's workspace has no hook and refuses.
+      app.identity!.isSubjectDeleted = (s: string) => isDeletedSubject(s);
       app.identity!.prepareAccountDelete = (deletingSubject) => {
         if (retiredKeys.has(key)) throw new IdentityError(410, "该账号正在注销，请稍后重试");
         if (quarantined.has(key)) throw new IdentityError(409, "该账号注销状态待确认，暂不可操作");
@@ -275,8 +330,9 @@ export async function createWorkspaceService(options: AppOptions) {
         retiring.add(task);
       };
       app.identity!.confirmAccountDelete = (deletingSubject) => {
-        // Freeze and detach immediately upon upstream 202 so no subsequent request can route here even if disk write fails.
+        // Freeze, record permanent tombstone, invalidate pending OAuth transactions, and detach immediately upon upstream 202.
         retiredKeys.add(key);
+        markDeletedSubject(deletingSubject);
         detachWorkspace(key, app);
         try {
           const prev = parseIntent(key);
@@ -290,6 +346,7 @@ export async function createWorkspaceService(options: AppOptions) {
             at: prevIntent?.at ?? Date.now(),
             objects,
             ...(harvested.failed ? { inspectFailed: true } : {}),
+            ...(prevIntent?.feishuCleaned === true ? { feishuCleaned: true } : {}),
           });
         } catch (error) {
           quarantined.add(key);
@@ -304,12 +361,16 @@ export async function createWorkspaceService(options: AppOptions) {
     pending.set(key, promise);
     try { return await promise; } finally { pending.delete(key); }
   }
-  /** Turns off this account's bindings, group claims, pending bind codes and queued Feishu payloads. */
-  function forgetFeishu(subject: string | undefined) {
-    if (!subject) return;
+  /** Turns off this account's bindings, group claims, codes, memberships and queued Feishu payloads. */
+  function forgetFeishu(subject: string | undefined): boolean {
+    if (!subject) return false;
     try {
       feishuRouter.purgeSubject(issuer, subject);
-    } catch { /* best effort: the workspace that served these bindings is closing anyway */ }
+      return true;
+    } catch (error) {
+      console.error("Failed to purge central Feishu records for deleted account; keeping intent for retry", subject, error instanceof Error ? error.message : String(error));
+      return false;
+    }
   }
   /**
    * After the user center explicitly confirmed deletion (202):
@@ -328,6 +389,8 @@ export async function createWorkspaceService(options: AppOptions) {
       const prev = parseIntent(key);
       const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
       subject = (app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id")?.subject as string | undefined) ?? prevIntent?.subject;
+      markDeletedSubject(subject);
+      const feishuCleaned = prevIntent?.feishuCleaned === true || forgetFeishu(subject);
       const initialHarvest = collectObjectsFromStore(app.store);
       intent = {
         key,
@@ -336,6 +399,7 @@ export async function createWorkspaceService(options: AppOptions) {
         at: prevIntent?.at ?? Date.now(),
         objects: mergeObjects(prevIntent?.objects, initialHarvest.keys),
         ...(initialHarvest.failed ? { inspectFailed: true } : {}),
+        ...(feishuCleaned ? { feishuCleaned: true } : {}),
       };
       writeIntent(intent);
       persistedConfirmed = true;
@@ -343,7 +407,6 @@ export async function createWorkspaceService(options: AppOptions) {
       quarantined.add(key);
       console.error("Failed to prepare confirmed retirement intent; keeping workspace frozen and closing safely", key, error instanceof Error ? error.message : String(error));
     }
-    forgetFeishu(subject);
     // Let the deletion reply leave the workspace before it closes, while tracking retirement for clean shutdown.
     const task = (async () => {
       try {
@@ -352,6 +415,7 @@ export async function createWorkspaceService(options: AppOptions) {
           const liveHarvest = collectObjectsFromStore(app.store);
           intent.objects = mergeObjects(intent.objects, liveHarvest.keys);
           if (liveHarvest.failed) intent.inspectFailed = true;
+          if (!intent.feishuCleaned && intent.subject && forgetFeishu(intent.subject)) intent.feishuCleaned = true;
           writeIntent(intent);
           persistedConfirmed = true;
         } catch { /* keep previously collected objects */ }
@@ -382,6 +446,7 @@ export async function createWorkspaceService(options: AppOptions) {
           try { writeIntent(intent); } catch { /* best effort */ }
           return;
         }
+        if (!intent.feishuCleaned && intent.subject && forgetFeishu(intent.subject)) intent.feishuCleaned = true;
         delete intent.inspectFailed;
         writeIntent(intent);
         try { moveToTrash(key); } catch { /* startup recovery will finish moving it */ }
@@ -418,6 +483,32 @@ export async function createWorkspaceService(options: AppOptions) {
           }
           const intent = parsed.intent;
           if (intent.state !== "confirmed" || intent.inspectFailed) continue;
+          if (intent.feishuCleaned !== true) {
+            let subject = intent.subject;
+            if (!subject) {
+              const dirs = findClosedWorkspaceDirs(key);
+              let inspectFailed = dirs.length === 0;
+              for (const dir of dirs) {
+                const lookup = readSubjectFromClosedDb(dir);
+                if (lookup.failed) { inspectFailed = true; break; }
+                if (lookup.subject) { subject = lookup.subject; break; }
+              }
+              if (inspectFailed || !subject) {
+                quarantined.add(key);
+                writeIntent({ ...intent, inspectFailed: true });
+                console.error("Unable to resolve subject for confirmed deletion intent before Feishu purge; preserving for inspection", key);
+                continue;
+              }
+            }
+            markDeletedSubject(subject);
+            if (!forgetFeishu(subject)) {
+              if (!intent.subject) writeIntent({ ...intent, subject });
+              continue;
+            }
+            intent.subject = subject;
+            intent.feishuCleaned = true;
+            writeIntent(intent);
+          }
           const pendingObjects = intent.objects ?? [];
           if (pendingObjects.length > 0 && !options.attachmentObjects?.delete) {
             console.warn("Skipping workspace trash removal because attachmentObjects.delete is not configured", key, pendingObjects.length);
@@ -486,25 +577,48 @@ export async function createWorkspaceService(options: AppOptions) {
         continue;
       }
       // state === "confirmed"
-      forgetFeishu(existingIntent.subject);
       const liveDir = path.join(directory, key);
+      if (existingIntent.inspectFailed && !existsSync(liveDir)) {
+        quarantined.add(key);
+        continue;
+      }
+      let subject = existingIntent.subject;
+      if (!subject) {
+        const dirs = findClosedWorkspaceDirs(key);
+        let lookupFailed = dirs.length === 0;
+        for (const dir of dirs) {
+          const lookup = readSubjectFromClosedDb(dir);
+          if (lookup.failed) { lookupFailed = true; break; }
+          if (lookup.subject) { subject = lookup.subject; break; }
+        }
+        if (lookupFailed || !subject) {
+          quarantined.add(key);
+          writeIntent({ ...existingIntent, inspectFailed: true });
+          console.error("Unable to resolve subject for confirmed deletion intent on startup; preserving directory", key);
+          continue;
+        }
+      }
+      markDeletedSubject(subject);
+      const feishuCleaned = existingIntent.feishuCleaned === true || forgetFeishu(subject);
       if (existsSync(liveDir)) {
         const harvested = collectObjectsFromClosedDb(liveDir);
         const objects = mergeObjects(existingIntent.objects, harvested.keys);
         if (harvested.failed) {
           quarantined.add(key);
-          writeIntent({ ...existingIntent, objects, inspectFailed: true });
+          writeIntent({ ...existingIntent, subject, objects, ...(feishuCleaned ? { feishuCleaned: true } : {}), inspectFailed: true });
           console.error("Failed to inspect workspace database during confirmed deletion recovery; preserving directory", key);
           continue;
         }
-        writeIntent({ key, state: "confirmed", ...(existingIntent.subject ? { subject: existingIntent.subject } : {}), at: existingIntent.at, objects });
+        writeIntent({ key, state: "confirmed", subject, at: existingIntent.at, objects, ...(feishuCleaned ? { feishuCleaned: true } : {}) });
         moveToTrash(key);
+      } else if (subject !== existingIntent.subject || feishuCleaned !== (existingIntent.feishuCleaned === true)) {
+        writeIntent({ ...existingIntent, subject, ...(feishuCleaned ? { feishuCleaned: true } : {}) });
       }
     }
     void sweep();
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       if (!/^[a-f0-9]{64}$/.test(entry.name) || !entry.isDirectory() || lstatSync(path.join(directory, entry.name)).isSymbolicLink()) throw new Error("工作区目录无效");
-      if (quarantined.has(entry.name)) continue;
+      if (quarantined.has(entry.name) || deletedKeySet.has(entry.name)) continue;
       const intent = parseIntent(entry.name);
       if (intent.kind !== "missing") {
         if (intent.kind === "valid" && intent.intent.state === "confirmed" && !intent.intent.inspectFailed) {
@@ -522,6 +636,7 @@ export async function createWorkspaceService(options: AppOptions) {
     for (const app of apps()) app.wecom.start();
     primary.finance.routeGrant = async (grant) => {
       if (closing || grant.issuer !== issuer) throw new IdentityError(403, "金融账号的签发方不匹配");
+      if (isDeletedSubject(grant.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
       const target = existingSubject(primary) === grant.subject ? primary : await load(workspaceKey(grant.subject));
       if (closing) throw new IdentityError(503, "服务正在重启");
       const session = await target.finance.accept(grant, () => target.agents.finance().botId, target !== primary);
@@ -529,6 +644,7 @@ export async function createWorkspaceService(options: AppOptions) {
     };
     primary.identity!.routeVerified = async (upstream, client) => {
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
+      if (isDeletedSubject(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
       const target = existingSubject(primary) === upstream.subject ? primary : await load(workspaceKey(upstream.subject));
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
       const login = target.identity!.acceptVerified(upstream, client);

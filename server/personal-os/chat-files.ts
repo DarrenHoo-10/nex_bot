@@ -215,11 +215,24 @@ export class ChatFiles {
       if (!row || !row.ciphertext) return;
       const ciphertext = String(row.ciphertext);
       const { key, digest } = await this.writeObject(fileId, ciphertext);
+      let orphanQueued = false;
       this.store.transaction(() => {
-        if (this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId)?.ciphertext !== ciphertext) return;
+        if (this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId)?.ciphertext !== ciphertext) {
+          // Row was deleted or superseded while uploading; queue the uploaded OSS key for deletion (rechecked against attachment_objects before deleting).
+          this.store.run(
+            "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+            key,
+            now(),
+          );
+          orphanQueued = true;
+          return;
+        }
         this.store.run('INSERT INTO attachment_objects VALUES(?,?,?) ON CONFLICT(attachment_id) DO UPDATE SET object_key=excluded.object_key,ciphertext_hash=excluded.ciphertext_hash', fileId, key, digest);
         this.store.run("UPDATE chat_attachments SET ciphertext='' WHERE id=?", fileId);
       });
+      if (orphanQueued) {
+        void this.drainPendingDeletions();
+      }
     })();
     this.store.attachmentJobs.set(fileId, job);
     void job.finally(() => this.store.attachmentJobs.delete(fileId)).catch(() => {});
@@ -259,11 +272,12 @@ export class ChatFiles {
     if (task && !TERMINAL_TASK_STATUSES.has(String(task.status))) throw new Error("正在处理，稍后再删除");
     const remaining = withoutAttachmentReference(String(message.content), fileId);
     const todoLinked = "EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)";
-    const objectKeys = this.store.all(
-      `SELECT o.object_key FROM chat_attachments a JOIN attachment_objects o ON o.attachment_id=a.id WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"} AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=a.id AND td.deleted_at IS NULL)`,
-      ...(remaining ? [botId, fileId] : [botId, messageId]),
-    ).map((row) => row.object_key).filter((key): key is string => typeof key === "string");
+    let objectKeys: string[] = [];
     this.store.transaction(() => {
+      objectKeys = this.store.all(
+        `SELECT o.object_key FROM chat_attachments a JOIN attachment_objects o ON o.attachment_id=a.id WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"} AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=a.id AND td.deleted_at IS NULL)`,
+        ...(remaining ? [botId, fileId] : [botId, messageId]),
+      ).map((row) => row.object_key).filter((key): key is string => typeof key === "string");
       const at = now();
       for (const key of objectKeys) {
         this.store.run(
