@@ -77,61 +77,83 @@ type CompletionArgs = {
   | { purpose: 'cli-next-step'; botId?: string }
   | { purpose: string; botId: string }
 );
-const MAX_PARAM_CACHE = 500;
+const MAX_PARAM_CACHE_PER_STORE = 200;
 const PARAM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_ERROR_BODY_BYTES = 4096;
-const unsupportedLowReasoning = new Map<string, number>();
-const completionTokenPreference = new Map<string, { useCompletionTokens: boolean; expiresAt: number }>();
 
-function paramCacheKey(workspace: string, model: { provider: string; endpoint: string; model: string }): string {
-  return `${workspace}\0${model.provider}\0${model.endpoint}\0${model.model}`;
+interface StoreParamCaches {
+  unsupportedLowReasoning: Map<string, number>;
+  completionTokenPreference: Map<string, { useCompletionTokens: boolean; expiresAt: number }>;
 }
-function isCachedUnsupportedReasoning(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean {
-  const key = paramCacheKey(workspace, model);
-  const expiresAt = unsupportedLowReasoning.get(key);
+const storeParamCaches = new WeakMap<CoreStore, StoreParamCaches>();
+
+function cachesForStore(store: CoreStore): StoreParamCaches {
+  let caches = storeParamCaches.get(store);
+  if (!caches) {
+    caches = {
+      unsupportedLowReasoning: new Map(),
+      completionTokenPreference: new Map(),
+    };
+    storeParamCaches.set(store, caches);
+  }
+  return caches;
+}
+
+function paramCacheKey(model: { connectionId: string; provider: string; endpoint: string; model: string }): string {
+  return `${model.connectionId}\0${model.provider}\0${model.endpoint}\0${model.model}`;
+}
+function isCachedUnsupportedReasoning(store: CoreStore, model: { connectionId: string; provider: string; endpoint: string; model: string }): boolean {
+  const map = storeParamCaches.get(store)?.unsupportedLowReasoning;
+  if (!map) return false;
+  const key = paramCacheKey(model);
+  const expiresAt = map.get(key);
   if (expiresAt === undefined) return false;
   if (expiresAt <= now()) {
-    unsupportedLowReasoning.delete(key);
+    map.delete(key);
     return false;
   }
   return true;
 }
-function rememberUnsupportedLowReasoning(workspace: string, model: { provider: string; endpoint: string; model: string }): void {
-  const key = paramCacheKey(workspace, model);
-  unsupportedLowReasoning.delete(key);
-  if (unsupportedLowReasoning.size >= MAX_PARAM_CACHE) {
-    const oldest = unsupportedLowReasoning.keys().next().value;
-    if (oldest !== undefined) unsupportedLowReasoning.delete(oldest);
+function rememberUnsupportedLowReasoning(store: CoreStore, model: { connectionId: string; provider: string; endpoint: string; model: string }): void {
+  const map = cachesForStore(store).unsupportedLowReasoning;
+  const key = paramCacheKey(model);
+  map.delete(key);
+  if (map.size >= MAX_PARAM_CACHE_PER_STORE) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
   }
-  unsupportedLowReasoning.set(key, now() + PARAM_CACHE_TTL_MS);
+  map.set(key, now() + PARAM_CACHE_TTL_MS);
 }
-function cachedCompletionTokenPreference(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean | undefined {
-  const key = paramCacheKey(workspace, model);
-  const entry = completionTokenPreference.get(key);
+function cachedCompletionTokenPreference(store: CoreStore, model: { connectionId: string; provider: string; endpoint: string; model: string }): boolean | undefined {
+  const map = storeParamCaches.get(store)?.completionTokenPreference;
+  if (!map) return undefined;
+  const key = paramCacheKey(model);
+  const entry = map.get(key);
   if (!entry) return undefined;
   if (entry.expiresAt <= now()) {
-    completionTokenPreference.delete(key);
+    map.delete(key);
     return undefined;
   }
   return entry.useCompletionTokens;
 }
-function rememberCompletionTokenPreference(workspace: string, model: { provider: string; endpoint: string; model: string }, useCompletionTokens: boolean): void {
-  const key = paramCacheKey(workspace, model);
-  completionTokenPreference.delete(key);
-  if (completionTokenPreference.size >= MAX_PARAM_CACHE) {
-    const oldest = completionTokenPreference.keys().next().value;
-    if (oldest !== undefined) completionTokenPreference.delete(oldest);
+function rememberCompletionTokenPreference(store: CoreStore, model: { connectionId: string; provider: string; endpoint: string; model: string }, useCompletionTokens: boolean): void {
+  const map = cachesForStore(store).completionTokenPreference;
+  const key = paramCacheKey(model);
+  map.delete(key);
+  if (map.size >= MAX_PARAM_CACHE_PER_STORE) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
   }
-  completionTokenPreference.set(key, { useCompletionTokens, expiresAt: now() + PARAM_CACHE_TTL_MS });
+  map.set(key, { useCompletionTokens, expiresAt: now() + PARAM_CACHE_TTL_MS });
 }
-function prefersMaxCompletionTokens(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean {
+function prefersMaxCompletionTokens(store: CoreStore, model: { connectionId: string; provider: string; endpoint: string; model: string }): boolean {
   if (model.provider === 'anthropic') return false;
-  const cached = cachedCompletionTokenPreference(workspace, model);
+  const cached = cachedCompletionTokenPreference(store, model);
   if (cached !== undefined) return cached;
   return /(?:^|[/])o(?:1|3|4)(?:[-.]|$)/i.test(model.model);
 }
-function supportsConfirmedLowReasoning(workspace: string, model: { provider: string; endpoint: string; model: string }): boolean {
-  if (isCachedUnsupportedReasoning(workspace, model)) return false;
+function supportsConfirmedLowReasoning(store: CoreStore, model: { connectionId: string; provider: string; endpoint: string; model: string }): boolean {
+  if (isCachedUnsupportedReasoning(store, model)) return false;
   if (/(?:^|[/])MiniMax-M3\.1-Flash$/i.test(model.model)) return true;
   if (model.provider === 'anthropic') {
     return /(?:^|[/])claude-(?:3-7|sonnet-4|opus-4|haiku-4|4)/i.test(model.model);
@@ -163,24 +185,63 @@ async function readBoundedErrorText(response: Response): Promise<string> {
   }
   return text;
 }
-const NON_PARAM_ERROR_RE = /context_length|context length|maximum context|too many tokens|model_not_found|model does not exist|invalid_api_key|incorrect api key|authentication|unauthorized|rate_limit|insufficient_quota|quota/i;
-const PARAM_REJECT_HINT_RE = /unsupported|unrecognized|unknown|not allowed|not supported|extra_forbidden|extra inputs are not permitted|invalid_request|invalid parameter|does not support/i;
-function isReasoningParamRejected(errorText: string, provider: string): boolean {
-  if (!errorText || NON_PARAM_ERROR_RE.test(errorText)) return false;
-  if (provider === 'anthropic') {
-    if (/output_config/i.test(errorText)) return true;
-    return /\beffort\b/i.test(errorText) && PARAM_REJECT_HINT_RE.test(errorText);
+interface ParsedProviderError {
+  code: string;
+  type: string;
+  param: string;
+  message: string;
+}
+function parseProviderError(errorText: string): ParsedProviderError {
+  const trimmed = errorText.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const err = parsed && typeof parsed.error === 'object' && parsed.error !== null
+        ? (parsed.error as Record<string, unknown>)
+        : parsed;
+      const detail = Array.isArray(parsed.detail) && parsed.detail.length > 0 && typeof parsed.detail[0] === 'object' && parsed.detail[0] !== null
+        ? (parsed.detail[0] as Record<string, unknown>)
+        : undefined;
+      const loc = Array.isArray(detail?.loc) ? detail.loc.map(String).join('.') : '';
+      return {
+        code: String(err.code ?? detail?.type ?? ''),
+        type: String(err.type ?? ''),
+        param: String(err.param ?? loc),
+        message: String(err.message ?? detail?.msg ?? (typeof parsed.detail === 'string' ? parsed.detail : '') ?? ''),
+      };
+    } catch {
+      // Fall back to raw text body below.
+    }
   }
-  if (/reasoning_effort/i.test(errorText)) return true;
-  return /\breasoning\b/i.test(errorText) && PARAM_REJECT_HINT_RE.test(errorText);
+  return { code: '', type: '', param: '', message: trimmed };
 }
-function isMaxTokensRejected(errorText: string): boolean {
-  if (!errorText || NON_PARAM_ERROR_RE.test(errorText)) return false;
-  return /\bmax_tokens\b/i.test(errorText) && (/max_completion_tokens/i.test(errorText) || PARAM_REJECT_HINT_RE.test(errorText));
+const NON_PARAM_ERROR_RE = /context_length|context length|maximum context|too many tokens|model_not_found|model does not exist|invalid_api_key|incorrect api key|authentication|unauthorized|rate_limit|insufficient_quota|quota/i;
+const VALUE_RANGE_ERROR_RE = /\bmust be\b|\bat least\b|\bat most\b|\bless than\b|\bgreater than\b|\bbetween\b|\brange\b|\bmaximum\b|\bminimum\b|<=|>=|exceeds?\b|too (?:large|small|high|low)|out of range|\binvalid_value\b|invalid value for/i;
+const UNSUPPORTED_PARAM_CODE_RE = /^(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|extra_forbidden)$/i;
+const UNSUPPORTED_PARAM_MSG_RE = /unsupported parameter|unknown parameter|unknown field|unrecognized request argument|unrecognized parameter|unrecognized field|extra inputs are not permitted|extra_forbidden|not supported(?: with| for| by)?|does not support|not allowed|unexpected keyword argument|additional properties are not allowed/i;
+
+function isUnsupportedParamError(err: ParsedProviderError, targetParamRe: RegExp, alternateHintRe?: RegExp): boolean {
+  const combined = `${err.code} ${err.type} ${err.param} ${err.message}`;
+  if (!combined.trim() || NON_PARAM_ERROR_RE.test(combined)) return false;
+  if (VALUE_RANGE_ERROR_RE.test(err.message) || /range|limit|exceed/i.test(err.code)) return false;
+  const targetsParam = err.param ? targetParamRe.test(err.param) : targetParamRe.test(err.message);
+  if (!targetsParam) return false;
+  if (UNSUPPORTED_PARAM_CODE_RE.test(err.code)) return true;
+  if (UNSUPPORTED_PARAM_MSG_RE.test(err.message)) return true;
+  if (alternateHintRe && alternateHintRe.test(err.message)) return true;
+  return false;
 }
-function isMaxCompletionTokensRejected(errorText: string): boolean {
-  if (!errorText || NON_PARAM_ERROR_RE.test(errorText)) return false;
-  return /\bmax_completion_tokens\b/i.test(errorText) && (/\bmax_tokens\b/i.test(errorText) || PARAM_REJECT_HINT_RE.test(errorText));
+function isReasoningParamRejected(err: ParsedProviderError, provider: string): boolean {
+  const paramRe = provider === 'anthropic'
+    ? /\boutput_config(?:\.effort)?\b|\beffort\b/i
+    : /\breasoning_effort\b/i;
+  return isUnsupportedParamError(err, paramRe);
+}
+function isMaxTokensRejected(err: ParsedProviderError): boolean {
+  return isUnsupportedParamError(err, /\bmax_tokens\b/i, /\buse ['"`]?max_completion_tokens['"`]? instead\b/i);
+}
+function isMaxCompletionTokensRejected(err: ParsedProviderError): boolean {
+  return isUnsupportedParamError(err, /\bmax_completion_tokens\b/i, /\buse ['"`]?max_tokens['"`]? instead\b/i);
 }
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated: true }): Promise<{ text: string; truncated: boolean }>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: false }): Promise<string>;
@@ -267,25 +328,24 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
       }
       return base;
     };
-    let withLowEffort = Boolean(args.lowReasoningEffort && supportsConfirmedLowReasoning(store.workspace, model));
-    let useCompletionTokens = prefersMaxCompletionTokens(store.workspace, model);
+    let withLowEffort = Boolean(args.lowReasoningEffort && supportsConfirmedLowReasoning(store, model));
+    let useCompletionTokens = prefersMaxCompletionTokens(store, model);
+    let droppedLowEffort = false;
+    let changedCompletionTokens: boolean | undefined;
     let payload = buildPayload(withLowEffort, useCompletionTokens);
     let response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal });
     const tried = new Set<string>([`${withLowEffort ? 1 : 0}:${useCompletionTokens ? 1 : 0}`]);
     for (let retries = 0; retries < 2 && (response.status === 400 || response.status === 422); retries++) {
-      const errorBody = await readBoundedErrorText(response);
+      const parsedError = parseProviderError(await readBoundedErrorText(response));
       let nextLowEffort = withLowEffort;
       let nextCompletionTokens = useCompletionTokens;
-      if (withLowEffort && isReasoningParamRejected(errorBody, model.provider)) {
-        rememberUnsupportedLowReasoning(store.workspace, model);
+      if (withLowEffort && isReasoningParamRejected(parsedError, model.provider)) {
         nextLowEffort = false;
       }
       if (model.provider !== 'anthropic') {
-        if (!useCompletionTokens && isMaxTokensRejected(errorBody)) {
-          rememberCompletionTokenPreference(store.workspace, model, true);
+        if (!useCompletionTokens && isMaxTokensRejected(parsedError)) {
           nextCompletionTokens = true;
-        } else if (useCompletionTokens && isMaxCompletionTokensRejected(errorBody)) {
-          rememberCompletionTokenPreference(store.workspace, model, false);
+        } else if (useCompletionTokens && isMaxCompletionTokensRejected(parsedError)) {
           nextCompletionTokens = false;
         }
       }
@@ -294,6 +354,8 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
         throw new Error(`模型服务返回 ${response.status}`);
       }
       tried.add(nextKey);
+      if (withLowEffort && !nextLowEffort) droppedLowEffort = true;
+      if (nextCompletionTokens !== useCompletionTokens) changedCompletionTokens = nextCompletionTokens;
       withLowEffort = nextLowEffort;
       useCompletionTokens = nextCompletionTokens;
       requestSignal.throwIfAborted();
@@ -301,6 +363,9 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
       response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal });
     }
     if (!response.ok) { await response.body?.cancel(); throw new Error(`模型服务返回 ${response.status}`); }
+    // Commit parameter compatibility preferences only after the adapted request genuinely succeeded.
+    if (droppedLowEffort) rememberUnsupportedLowReasoning(store, model);
+    if (changedCompletionTokens !== undefined) rememberCompletionTokenPreference(store, model, changedCompletionTokens);
     const body = await response.text(); if (body.length > 2_000_000) throw new Error('模型响应过大');
     const raw = JSON.parse(body);
     const value = model.provider === 'anthropic' ? fromAnthropic(raw, payload) : raw;
