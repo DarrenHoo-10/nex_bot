@@ -2185,7 +2185,7 @@ struct AgentSessionDetail: View {
             title: model.displayTitle(for: session),
             status: Self.headerStatus(session, launch: launch)?.text,
             terminalVisible: attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal,
-            terminalAvailable: attach || (session.online && canMaterializeTerminal(session)),
+            terminalAvailable: attach || canMaterializeTerminal(session),
             teamLabel: teamLabel, teamOpen: teamPanelOpen, workspaceOpen: sessionInfoOpen,
             openSessions: {
                 sessionInfoOpen = false
@@ -2292,7 +2292,7 @@ struct AgentSessionDetail: View {
     #endif
 
     private func canMaterializeTerminal(_ session: CliSession) -> Bool {
-        model.workbenchMeta(for: session.key)?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
+        session.online && model.workbenchMeta(for: session.key)?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
     }
 
     private func consumePendingTerminal() {
@@ -3046,6 +3046,7 @@ struct AgentSessionDetail: View {
                     },
                     onAfterOpenFile: { sessionInfoOpen = false }
                 )
+                .id(session.key)
             }
         }
         #if os(iOS)
