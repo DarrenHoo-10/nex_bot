@@ -186,20 +186,37 @@ export async function createWorkspaceService(options: AppOptions) {
     }
     return { keys: mergeObjects(keys), failed };
   }
-  function findClosedWorkspaceDirs(key: string): string[] {
+  function findClosedWorkspaceDirs(key: string): { dirs: string[]; failed: boolean; reason?: string } {
     const dirs: string[] = [];
     const liveDir = path.join(directory, key);
-    if (existsSync(liveDir)) dirs.push(liveDir);
-    for (const entry of readdirSync(trash)) {
+    try {
+      lstatSync(liveDir);
+      dirs.push(liveDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        return { dirs, failed: true, reason: `lstat_live_${(error as NodeJS.ErrnoException)?.code ?? "error"}` };
+      }
+    }
+    let trashEntries: string[];
+    try {
+      trashEntries = readdirSync(trash);
+    } catch (error) {
+      return { dirs, failed: true, reason: `readdir_trash_${(error as NodeJS.ErrnoException)?.code ?? "error"}` };
+    }
+    for (const entry of trashEntries) {
       if (entry === key || (entry.startsWith(key + ".") && entry !== key + ".json" && !entry.startsWith(key + ".json.tmp."))) {
         const full = path.join(trash, entry);
         try {
           lstatSync(full);
           dirs.push(full);
-        } catch { /* ignore disappearing entry */ }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            return { dirs, failed: true, reason: `lstat_trash_${(error as NodeJS.ErrnoException)?.code ?? "error"}` };
+          }
+        }
       }
     }
-    return dirs;
+    return { dirs, failed: false };
   }
   function readSubjectFromClosedDb(key: string, workspaceDir: string): { subject?: string; failed: boolean; reason?: string } {
     const dbPath = path.join(workspaceDir, "core.db");
@@ -256,15 +273,20 @@ export async function createWorkspaceService(options: AppOptions) {
     if (expectedSubject !== undefined && expectedSubject !== matchedSubject) return { failed: true, reason: "store_intent_subject_mismatch" };
     return { subject: matchedSubject, failed: false };
   }
-  function resolveVerifiedSubjectFromClosedDirs(key: string, candidateSubject: string | undefined): { subject?: string; failed: boolean; reason?: string } {
+  function resolveVerifiedSubjectFromClosedDirs(key: string, candidateSubject: string | undefined): { subject?: string; verifiedPaths: Set<string>; failed: boolean; reason?: string } {
+    const verifiedPaths = new Set<string>();
     if (candidateSubject !== undefined && !verifyWorkspaceSubject(key, issuer, candidateSubject)) {
-      return { failed: true, reason: "intent_subject_mismatch" };
+      return { verifiedPaths, failed: true, reason: "intent_subject_mismatch" };
     }
-    const dirs = findClosedWorkspaceDirs(key);
+    const enumerated = findClosedWorkspaceDirs(key);
+    if (enumerated.failed) {
+      return { verifiedPaths, failed: true, reason: enumerated.reason ?? "dir_enumeration_failed" };
+    }
+    const { dirs } = enumerated;
     if (dirs.length === 0) {
-      // Only when every live and trash workspace directory is already gone may a verified intent subject finish tail cleanup.
-      if (candidateSubject !== undefined) return { subject: candidateSubject, failed: false };
-      return { failed: true, reason: "no_workspace_dir" };
+      // Only when every live and trash workspace directory is confirmed absent (ENOENT) may a verified intent subject finish tail cleanup.
+      if (candidateSubject !== undefined) return { subject: candidateSubject, verifiedPaths, failed: false };
+      return { verifiedPaths, failed: true, reason: "no_workspace_dir" };
     }
     // Whenever any workspace directory exists on disk, EVERY existing directory must independently yield a unique
     // (issuer, subject) matching both `key` and any `candidateSubject` stored in the intent.
@@ -272,20 +294,21 @@ export async function createWorkspaceService(options: AppOptions) {
     for (const dir of dirs) {
       const lookup = readSubjectFromClosedDb(key, dir);
       if (lookup.failed || !lookup.subject) {
-        return { failed: true, reason: lookup.reason ?? "unverified_workspace_dir" };
+        return { verifiedPaths, failed: true, reason: lookup.reason ?? "unverified_workspace_dir" };
       }
       if (candidateSubject !== undefined && lookup.subject !== candidateSubject) {
-        return { failed: true, reason: "db_intent_subject_mismatch" };
+        return { verifiedPaths, failed: true, reason: "db_intent_subject_mismatch" };
       }
       if (verifiedSubject !== undefined && verifiedSubject !== lookup.subject) {
-        return { failed: true, reason: "ambiguous_dirs" };
+        return { verifiedPaths, failed: true, reason: "ambiguous_dirs" };
       }
       verifiedSubject = lookup.subject;
+      verifiedPaths.add(dir);
     }
     if (!verifiedSubject || !verifyWorkspaceSubject(key, issuer, verifiedSubject)) {
-      return { failed: true, reason: "subject_key_mismatch" };
+      return { verifiedPaths, failed: true, reason: "subject_key_mismatch" };
     }
-    return { subject: verifiedSubject, failed: false };
+    return { subject: verifiedSubject, verifiedPaths, failed: false };
   }
   function detachWorkspace(key: string, app: App) {
     workspaces.delete(key);
@@ -623,10 +646,19 @@ export async function createWorkspaceService(options: AppOptions) {
             catch { remaining.push(object); }
           }
           if (remaining.length) { writeIntent({ ...intent, objects: remaining }); continue; }
-          for (const trashEntry of readdirSync(trash)) {
-            if (trashEntry === key || (trashEntry.startsWith(key + ".") && trashEntry !== key + ".json")) {
-              rmSync(path.join(trash, trashEntry), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-            }
+          const currentDirs = findClosedWorkspaceDirs(key);
+          if (currentDirs.failed || currentDirs.dirs.some((dir) => !resolved.verifiedPaths.has(dir))) {
+            quarantined.add(key);
+            writeIntent({ ...intent, inspectFailed: true });
+            console.error(
+              "Aborting workspace trash removal due to unverified or inaccessible directory",
+              key,
+              currentDirs.failed ? currentDirs.reason : "unverified_directory_appeared",
+            );
+            continue;
+          }
+          for (const dir of currentDirs.dirs) {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
           }
           rmSync(intentFile(key), { force: true });
           retiredKeys.delete(key);
