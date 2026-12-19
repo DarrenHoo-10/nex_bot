@@ -28,6 +28,7 @@ const TRANSCRIPT_DELAY_MS = 600;
 const COOLDOWN_MS = 18_000;
 const PENDING_NATIVE_WAIT_MS = 7_000;
 const PENDING_NATIVE_TTL_MS = 30_000;
+const RUN_CONFIRM_TTL_MS = 15_000;
 const MAX_CONCURRENCY = 2;
 const MAX_QUEUE = 16;
 const MAX_SESSIONS = 200;
@@ -37,6 +38,8 @@ const MAX_STALE_TURNS = 12;
 const REDACTED_PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\n«redacted \d+ chars»\n-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 /** Any remaining PEM begin/end boundary (unclosed head, orphan tail, or split fragment). */
 const ANY_PEM_BOUNDARY_RE = /-----(?:BEGIN|END) [A-Z0-9 ]*-----/i;
+/** Chronological marker scanner for identifying cross-message PEM spans. */
+const PEM_MARKER_GLOBAL_RE = /-----(BEGIN|END) [A-Z0-9 ]*-----/gi;
 
 const SYSTEM_INSTRUCTION = [
   "You predict the single most likely next user prompt for a coding-agent conversation.",
@@ -92,6 +95,50 @@ function canonicalTurnId(raw: string | undefined | null): string | undefined {
 function itemCanonicalTurnId(item: CliItem): string | undefined {
   if (item.kind === "turn") return canonicalTurnId(item.turnId ?? item.id);
   return canonicalTurnId(item.turnId);
+}
+
+/**
+ * Scans a chronological slice of recent items to detect cross-message PEM spans.
+ * - Any item inside an open `BEGIN ... END` span (including headerless middle body items) is excluded.
+ * - An orphan `END` (without a preceding `BEGIN` in the window) excludes that item and all earlier items.
+ * - An unclosed `BEGIN` at the end of the window excludes that item and all following items.
+ * Self-contained complete PEM blocks within a single item stay eligible for `sanitizeForPrompt` redaction.
+ */
+function findUnsafePemSpanIndices(chronological: readonly CliItem[]): Set<number> {
+  const unsafe = new Set<number>();
+  let openPem = false;
+  for (let i = 0; i < chronological.length; i++) {
+    const item = chronological[i]!;
+    const enteredOpen = openPem;
+    if (enteredOpen) unsafe.add(i);
+    if (item.kind !== "user" && item.kind !== "assistant" && item.kind !== "notice" && item.kind !== "thinking") {
+      continue;
+    }
+    const text = item.text;
+    if (!text) continue;
+    PEM_MARKER_GLOBAL_RE.lastIndex = 0;
+    let sawOrphanEnd = false;
+    let match: RegExpExecArray | null;
+    while ((match = PEM_MARKER_GLOBAL_RE.exec(text)) !== null) {
+      const kind = match[1]?.toUpperCase();
+      if (kind === "BEGIN") {
+        openPem = true;
+      } else if (kind === "END") {
+        if (openPem) {
+          openPem = false;
+        } else {
+          sawOrphanEnd = true;
+        }
+      }
+    }
+    if (sawOrphanEnd) {
+      for (let j = 0; j <= i; j++) unsafe.add(j);
+    }
+    if (openPem) {
+      unsafe.add(i);
+    }
+  }
+  return unsafe;
 }
 
 /**
@@ -159,6 +206,8 @@ interface SessionState {
   latestTurnId?: string;
   /** Turn ID that was already closed right before an explicit idle send initiated a new turn. */
   supersededOnSendTurnId?: string;
+  /** Timestamp of an explicit idle `onSend` `advanceTurn`, until the matching `running` confirmation or turn end arrives. */
+  awaitingRunConfirmAt?: number;
   staleTurnIds: Set<string>;
   /** Canonical turn ID for which Codex daemon delivered a completed native prediction (`text` or `null`). */
   nativeCompletedTurnId?: string;
@@ -358,13 +407,19 @@ export class CliNextStepService {
     }
   }
 
-  private cancelPending(key: CliSessionKey, state?: SessionState): void {
+  private isTurnStale(state: SessionState, turnId: string | undefined): boolean {
+    const canonical = canonicalTurnId(turnId);
+    if (!canonical) return false;
+    return state.staleTurnIds.has(canonical) || state.supersededOnSendTurnId === canonical;
+  }
+
+  private cancelPending(key: CliSessionKey, state?: SessionState, options?: { keepPendingNativeTimer?: boolean }): void {
     const entry = state ?? this.sessions.get(key);
     if (entry?.timer) {
       clearTimeout(entry.timer);
       entry.timer = undefined;
     }
-    if (entry) {
+    if (entry && !options?.keepPendingNativeTimer) {
       this.clearPendingNativeTimer(entry);
     }
     if (entry?.inFlight) {
@@ -387,6 +442,12 @@ export class CliNextStepService {
     state.cache = undefined;
     if (broadcast && !this.closed && (hadText || this.hub.isWatched(key))) {
       this.hub.publishSuggestion(key, "");
+    }
+  }
+
+  private clearCoreCacheOnEmptyContext(key: CliSessionKey, state: SessionState): void {
+    if (state.cache && state.cache.source !== "native") {
+      this.clearCacheAndBroadcast(key, state, true);
     }
   }
 
@@ -430,7 +491,7 @@ export class CliNextStepService {
       // For native predictions belonging to the same canonical turn, trailing same-turn updates do not invalidate it.
       if (entry.source !== "native") {
         const currentFp = this.safeTurnFingerprint(key);
-        if (currentFp && entry.fingerprint !== currentFp) {
+        if (!currentFp || entry.fingerprint !== currentFp) {
           this.clearCacheAndBroadcast(key, state, true);
           return null;
         }
@@ -480,6 +541,19 @@ export class CliNextStepService {
       }
       return;
     }
+
+    // Delayed `idle -> running` snapshot confirming an explicit `onSend` that already advanced this turn:
+    // keep generation, pendingNative, pendingNativeTimer, and nativeCompletedTurnId intact.
+    if (!fromSend && state.awaitingRunConfirmAt !== undefined) {
+      const withinConfirmWindow = this.clock() - state.awaitingRunConfirmAt <= RUN_CONFIRM_TTL_MS;
+      state.awaitingRunConfirmAt = undefined;
+      if (withinConfirmWindow) {
+        this.cancelPending(key, state, { keepPendingNativeTimer: true });
+        this.clearCacheAndBroadcast(key, state, broadcast);
+        return;
+      }
+    }
+
     state.generation++;
     this.cancelPending(key, state);
 
@@ -508,9 +582,34 @@ export class CliNextStepService {
       state.supersededOnSendTurnId = priorCacheTurnId;
     }
 
-    // Drop any pre-advance pendingNative without poisoning its turnId in staleTurnIds.
-    state.pendingNative = undefined;
-    state.nativeCompletedTurnId = undefined;
+    if (fromSend) {
+      // Explicit new user send: clear pre-send native state (without poisoning pendingNative.turnId) and expect running confirmation.
+      state.awaitingRunConfirmAt = this.clock();
+      state.pendingNative = undefined;
+      state.nativeCompletedTurnId = undefined;
+    } else {
+      state.awaitingRunConfirmAt = undefined;
+      // Delayed/external `idle -> running` confirmation: only drop native state that is confirmed obsolete;
+      // preserve and rebind still-valid pendingNative / nativeCompletedTurnId for the active/new turn.
+      if (state.pendingNative) {
+        const pending = state.pendingNative;
+        const obsolete =
+          this.isTurnStale(state, pending.turnId) ||
+          Boolean(latest && pending.turnId !== latest.turnId && this.isKnownOlderTurn(key, pending.turnId, latest.turnId));
+        if (obsolete) {
+          state.pendingNative = undefined;
+        } else {
+          pending.generation = state.generation;
+        }
+      }
+      if (
+        state.nativeCompletedTurnId &&
+        (this.isTurnStale(state, state.nativeCompletedTurnId) ||
+          Boolean(latest && latest.turnId !== state.nativeCompletedTurnId))
+      ) {
+        state.nativeCompletedTurnId = undefined;
+      }
+    }
     this.clearCacheAndBroadcast(key, state, broadcast);
   }
 
@@ -518,6 +617,7 @@ export class CliNextStepService {
   invalidate(key: CliSessionKey, broadcast = true): void {
     const existing = this.sessions.get(key);
     if (existing) {
+      existing.awaitingRunConfirmAt = undefined;
       existing.pendingNative = undefined;
       existing.supersededOnSendTurnId = undefined;
     }
@@ -546,47 +646,56 @@ export class CliNextStepService {
     }
   }
 
+  private extractDigestDeviceTs(digestJson: unknown): number | undefined {
+    try {
+      const digest = JSON.parse(this.store.decrypt(String(digestJson))) as Partial<TurnDigest>;
+      if (typeof digest.endedAt === "number" && Number.isFinite(digest.endedAt)) return digest.endedAt;
+      if (typeof digest.startedAt === "number" && Number.isFinite(digest.startedAt)) return digest.startedAt;
+    } catch {
+      // Corrupt digest_json: leave deviceTs undefined so we never mix Core-shifted timestamps with device timestamps.
+    }
+    return undefined;
+  }
+
   private readLatestLedgerTurn(key: CliSessionKey): { turnId: string; deviceTs?: number; open: boolean } | undefined {
     try {
       const rows = this.store.all(
-        "SELECT turn_id, outcome, digest_json FROM cli_agent_turns WHERE session_key=? ORDER BY coalesce(ended_at, started_at) DESC, turn_id DESC LIMIT 3",
+        "SELECT turn_id, outcome, digest_json FROM cli_agent_turns WHERE session_key=? ORDER BY coalesce(ended_at, started_at) DESC, turn_id DESC LIMIT 8",
         key,
       );
+      let bestWithTs: { turnId: string; deviceTs: number; open: boolean } | undefined;
+      let fallbackWithoutTs: { turnId: string; deviceTs?: undefined; open: boolean } | undefined;
       for (const row of rows) {
         const turnId = canonicalTurnId(row?.turn_id ? String(row.turn_id) : undefined);
         if (!turnId) continue;
-        let deviceTs: number | undefined;
-        try {
-          const digest = JSON.parse(this.store.decrypt(String(row.digest_json))) as Partial<TurnDigest>;
-          const candidateTs = typeof digest.endedAt === "number" && Number.isFinite(digest.endedAt)
-            ? digest.endedAt
-            : (typeof digest.startedAt === "number" && Number.isFinite(digest.startedAt) ? digest.startedAt : undefined);
-          if (candidateTs !== undefined) deviceTs = candidateTs;
-        } catch {
-          // Corrupt digest_json: leave deviceTs undefined so we never mix Core-shifted timestamps with device timestamps.
+        const open = row.outcome === "open";
+        const deviceTs = this.extractDigestDeviceTs(row.digest_json);
+        if (deviceTs !== undefined) {
+          if (!bestWithTs || deviceTs > bestWithTs.deviceTs) {
+            bestWithTs = { turnId, deviceTs, open };
+          }
+        } else if (!fallbackWithoutTs) {
+          fallbackWithoutTs = { turnId, open };
         }
-        return {
-          turnId,
-          deviceTs,
-          open: row.outcome === "open",
-        };
       }
+      return bestWithTs ?? fallbackWithoutTs;
     } catch {
       // Ignore corrupt/closing DB.
     }
     return undefined;
   }
 
-  private ledgerHasTurn(key: CliSessionKey, turnId: string): boolean {
+  private readLedgerTurnDeviceTs(key: CliSessionKey, turnId: string): { found: boolean; deviceTs?: number } {
     try {
-      const existing = this.store.get(
-        "SELECT 1 AS found FROM cli_agent_turns WHERE session_key=? AND turn_id=? LIMIT 1",
+      const row = this.store.get(
+        "SELECT digest_json FROM cli_agent_turns WHERE session_key=? AND turn_id=? LIMIT 1",
         key,
         turnId,
       );
-      return Boolean(existing);
+      if (!row) return { found: false };
+      return { found: true, deviceTs: this.extractDigestDeviceTs(row.digest_json) };
     } catch {
-      return false;
+      return { found: false };
     }
   }
 
@@ -663,14 +772,8 @@ export class CliNextStepService {
       if (seenItemTurnIds.has(ledger.turnId)) {
         return fromItems;
       }
-      if (this.ledgerHasTurn(key, fromItems.turnId)) {
-        return {
-          turnId: ledger.turnId,
-          deviceTs: ledger.deviceTs ?? fromItems.deviceTs,
-          status: ledger.open ? "open" : "closed",
-        };
-      }
-      // Same-origin raw device timestamps only (never compare Core-shifted ledger columns against raw item.ts).
+      // Same-origin raw device timestamps only: never let a ledger row lacking decrypted `deviceTs`
+      // (or with an older `deviceTs`) overwrite a confirmed `fromItems` turn.
       if (ledger.deviceTs !== undefined && ledger.deviceTs > fromItems.deviceTs) {
         return {
           turnId: ledger.turnId,
@@ -712,13 +815,25 @@ export class CliNextStepService {
       }
     }
     try {
+      const candidate = this.readLedgerTurnDeviceTs(key, turnId);
+      if (!candidate.found) return false;
       const latestLedger = this.readLatestLedgerTurn(key);
-      if (
-        latestLedger &&
-        this.ledgerHasTurn(key, turnId) &&
-        (latestLedger.turnId === latestTurnId || !this.ledgerHasTurn(key, latestTurnId))
-      ) {
+      if (latestLedger && latestLedger.turnId === latestTurnId) {
+        if (latestLedger.deviceTs !== undefined && candidate.deviceTs !== undefined) {
+          return candidate.deviceTs < latestLedger.deviceTs;
+        }
+        if (latestLedger.deviceTs !== undefined && candidate.deviceTs === undefined) {
+          return true;
+        }
+        return false;
+      }
+      const latestInLedger = this.readLedgerTurnDeviceTs(key, latestTurnId);
+      if (!latestInLedger.found) {
+        // `latestTurnId` is newer than anything flushed to `cli_agent_turns`, while `turnId` is already in ledger.
         return true;
+      }
+      if (latestInLedger.deviceTs !== undefined && candidate.deviceTs !== undefined) {
+        return candidate.deviceTs < latestInLedger.deviceTs;
       }
     } catch {
       // Ignore DB read errors.
@@ -749,9 +864,12 @@ export class CliNextStepService {
         if (!current || current.generation !== gen) return;
         if (current.waitingAfterInputGen === gen) current.waitingAfterInputGen = undefined;
         if (!this.isEnabled() || !this.hub.isWatched(key)) return;
-        if (this.tryDeliverDeferredCore(key, current)) return;
         const nativeRes = this.tryAdoptPendingNative(key, current);
-        if (nativeRes !== "none") return;
+        if (nativeRes !== "none") {
+          current.deferredCore = undefined;
+          return;
+        }
+        if (this.tryDeliverDeferredCore(key, current)) return;
         this.maybeSchedule(key, this.watchDelayMs);
       });
     });
@@ -790,13 +908,17 @@ export class CliNextStepService {
     if (!deferred) return false;
     state.deferredCore = undefined;
     if (deferred.generation !== state.generation) return false;
+    const nativeRes = this.tryAdoptPendingNative(key, state);
+    if (nativeRes !== "none") return false;
     if (!this.isEligibleForCore(key)) return false;
-    if (deferred.turnId && (state.staleTurnIds.has(deferred.turnId) || state.supersededOnSendTurnId === deferred.turnId)) {
-      return false;
-    }
+    if (this.isTurnStale(state, deferred.turnId)) return false;
     if (this.isNativeHandledForCurrentTurn(key, state)) return false;
     const latestFp = this.safeTurnFingerprint(key);
-    if (!latestFp || latestFp !== deferred.fingerprint) return false;
+    if (!latestFp) {
+      this.clearCoreCacheOnEmptyContext(key, state);
+      return false;
+    }
+    if (latestFp !== deferred.fingerprint) return false;
     this.deliverCoreResult(key, state, deferred.suggestion, deferred.fingerprint, deferred.turnId);
     return true;
   }
@@ -897,6 +1019,9 @@ export class CliNextStepService {
       if (remainingWait > 0) {
         if (this.isIdleEligible(key)) {
           this.schedulePendingNativeRecheck(key, state, remainingWait);
+        } else if (this.sessionReadyIgnoringInputLock(key) && this.hub.busy(key) && this.hub.isWatched(key)) {
+          this.registerAfterInput(key, state);
+          this.schedulePendingNativeRecheck(key, state, remainingWait);
         }
         return "pending";
       }
@@ -906,6 +1031,9 @@ export class CliNextStepService {
       const remainingWait = this.pendingNativeWaitMs - age;
       if (remainingWait > 0) {
         if (this.isIdleEligible(key)) {
+          this.schedulePendingNativeRecheck(key, state, remainingWait);
+        } else if (this.sessionReadyIgnoringInputLock(key) && this.hub.busy(key) && this.hub.isWatched(key)) {
+          this.registerAfterInput(key, state);
           this.schedulePendingNativeRecheck(key, state, remainingWait);
         }
         return "pending";
@@ -959,10 +1087,13 @@ export class CliNextStepService {
         generation: state.generation,
         at: this.clock(),
       };
-      if (idle && this.hub.isWatched(key)) {
-        this.schedulePendingNativeRecheck(key, state, this.pendingNativeWaitMs);
-      } else if (!idle && this.sessionReadyIgnoringInputLock(key) && this.hub.busy(key) && this.hub.isWatched(key)) {
-        this.registerAfterInput(key, state);
+      if (this.hub.isWatched(key)) {
+        if (idle) {
+          this.schedulePendingNativeRecheck(key, state, this.pendingNativeWaitMs);
+        } else if (this.sessionReadyIgnoringInputLock(key) && this.hub.busy(key)) {
+          this.registerAfterInput(key, state);
+          this.schedulePendingNativeRecheck(key, state, this.pendingNativeWaitMs);
+        }
       }
       return;
     }
@@ -990,6 +1121,7 @@ export class CliNextStepService {
     if (!session || !session.online || session.archived || session.hidden) return;
     const state = this.ensureSession(event.key);
     if (!state) return;
+    state.awaitingRunConfirmAt = undefined;
 
     this.observeLatestTurn(event.key, state);
 
@@ -1048,10 +1180,10 @@ export class CliNextStepService {
     if (state.cache) {
       const turnChanged = Boolean(latest && state.cache.turnId && state.cache.turnId !== latest.turnId);
       const isStale = Boolean(state.cache.turnId && state.staleTurnIds.has(state.cache.turnId));
-      // Keep a same-turn native suggestion intact across trailing item syncs; invalidate Core caches on any content edit.
+      // Keep a same-turn native suggestion intact across trailing item syncs; invalidate Core caches on any content edit or empty context.
       const coreFingerprintChanged = state.cache.source !== "native" && (() => {
         const currentFp = this.safeTurnFingerprint(key);
-        return Boolean(currentFp && state.cache.fingerprint !== currentFp);
+        return !currentFp || state.cache.fingerprint !== currentFp;
       })();
       if (turnChanged || isStale || coreFingerprintChanged) {
         this.clearCacheAndBroadcast(key, state, true);
@@ -1104,6 +1236,9 @@ export class CliNextStepService {
       const state = this.ensureSession(view.key);
       if (!state) continue;
       state.prevState = view.state;
+      if ((prev === "running" || prev === "waiting") && view.state === "idle") {
+        state.awaitingRunConfirmAt = undefined;
+      }
       const nativeRes = this.tryAdoptPendingNative(view.key, state);
       if (nativeRes !== "none") continue;
       if ((prev === "running" || prev === "waiting") && view.state === "idle" && this.hub.isWatched(view.key)) {
@@ -1166,10 +1301,14 @@ export class CliNextStepService {
       return;
     }
     if (this.isNativeHandledForCurrentTurn(key, state)) return;
-    const fingerprint = this.safeTurnFingerprint(key);
-    if (!fingerprint) return;
-    if (state.cache?.fingerprint === fingerprint) return;
-    if (state.completedFingerprint === fingerprint) return;
+    const context = this.buildContext(key);
+    if (!context) {
+      this.clearCoreCacheOnEmptyContext(key, state);
+      return;
+    }
+    if (this.isTurnStale(state, context.turnId)) return;
+    if (state.cache?.fingerprint === context.fingerprint) return;
+    if (state.completedFingerprint === context.fingerprint) return;
     this.scheduleTimer(key, state, delayMs, false);
   }
 
@@ -1198,12 +1337,16 @@ export class CliNextStepService {
           return;
         }
         if (this.isNativeHandledForCurrentTurn(key, current)) return;
-        const fingerprint = this.safeTurnFingerprint(key);
-        if (!fingerprint) return;
-        if (current.cache?.fingerprint === fingerprint) return;
-        if (current.completedFingerprint === fingerprint) return;
+        const context = this.buildContext(key);
+        if (!context) {
+          this.clearCoreCacheOnEmptyContext(key, current);
+          return;
+        }
+        if (this.isTurnStale(current, context.turnId)) return;
+        if (current.cache?.fingerprint === context.fingerprint) return;
+        if (current.completedFingerprint === context.fingerprint) return;
 
-        this.enqueueJob({ key, fingerprint, generation });
+        this.enqueueJob({ key, fingerprint: context.fingerprint, generation });
       } catch {
         // Never allow timer callbacks to crash Core.
       }
@@ -1243,9 +1386,14 @@ export class CliNextStepService {
           continue;
         }
         if (this.isNativeHandledForCurrentTurn(job.key, state)) continue;
-        const currentFp = this.safeTurnFingerprint(job.key);
-        if (!currentFp || currentFp !== job.fingerprint) continue;
-        if (state.cache?.fingerprint === currentFp || state.completedFingerprint === currentFp) continue;
+        const context = this.buildContext(job.key);
+        if (!context) {
+          this.clearCoreCacheOnEmptyContext(job.key, state);
+          continue;
+        }
+        if (this.isTurnStale(state, context.turnId)) continue;
+        if (context.fingerprint !== job.fingerprint) continue;
+        if (state.cache?.fingerprint === context.fingerprint || state.completedFingerprint === context.fingerprint) continue;
 
         this.active++;
         void this.runJobSafe(job);
@@ -1290,7 +1438,12 @@ export class CliNextStepService {
     const target = this.resolveWorkspaceDefaultModel();
     if (!target) return;
     const context = this.buildContext(key);
-    if (!context || context.fingerprint !== fingerprint) return;
+    if (!context) {
+      this.clearCoreCacheOnEmptyContext(key, state);
+      return;
+    }
+    if (context.fingerprint !== fingerprint) return;
+    if (this.isTurnStale(state, context.turnId)) return;
 
     state.lastCallAt = this.clock();
     state.pendingReschedule = false;
@@ -1329,17 +1482,24 @@ export class CliNextStepService {
     const current = this.getSession(key);
     if (!current || current.generation !== generation) return;
     if (!this.hub.isWatched(key) || !this.sessionReadyIgnoringInputLock(key)) return;
+    // Always resolve buffered native predictions BEFORE delivering any Core suggestion.
+    const nativeRes = this.tryAdoptPendingNative(key, current);
+    if (nativeRes !== "none") return;
     if (this.isNativeHandledForCurrentTurn(key, current)) return;
 
     const latestFp = this.safeTurnFingerprint(key);
+    if (!latestFp) {
+      this.clearCoreCacheOnEmptyContext(key, current);
+      return;
+    }
     if (raw === null) {
-      if (shouldReschedule && latestFp && latestFp !== fingerprint) {
+      if (shouldReschedule && latestFp !== fingerprint) {
         this.maybeSchedule(key, this.transcriptDelayMs);
       }
       return;
     }
-    if (!latestFp || latestFp !== fingerprint) {
-      if (latestFp) this.maybeSchedule(key, this.transcriptDelayMs);
+    if (latestFp !== fingerprint) {
+      this.maybeSchedule(key, this.transcriptDelayMs);
       return;
     }
 
@@ -1347,7 +1507,7 @@ export class CliNextStepService {
     if (suggestion === null) return;
 
     const turnId = canonicalTurnId(context.turnId);
-    if (turnId && (current.staleTurnIds.has(turnId) || current.supersededOnSendTurnId === turnId)) return;
+    if (this.isTurnStale(current, turnId)) return;
 
     if (this.hub.busy(key)) {
       // Preserve the paid result and recheck once the input lock releases instead of silently discarding it.
@@ -1359,6 +1519,11 @@ export class CliNextStepService {
       };
       this.registerAfterInput(key, current);
       if (!this.hub.busy(key)) {
+        const afterNative = this.tryAdoptPendingNative(key, current);
+        if (afterNative !== "none") {
+          current.deferredCore = undefined;
+          return;
+        }
         this.tryDeliverDeferredCore(key, current);
       }
       return;
@@ -1385,9 +1550,13 @@ export class CliNextStepService {
       const recentDesc = this.safeRecentItems(key, 24);
       const messageBlocks: string[] = [];
       let toolSummaries = 0;
+      // Scan chronologically across the full window to exclude cross-message PEM spans (including headerless
+      // middle body chunks, items before an orphan END, and items from an unclosed BEGIN to window end).
       const chronological = [...recentDesc].reverse();
+      const unsafePemIndices = findUnsafePemSpanIndices(chronological);
       const tailToolsStart = Math.max(0, chronological.length - 10);
       for (let i = 0; i < chronological.length; i++) {
+        if (unsafePemIndices.has(i)) continue;
         const item: CliItem = chronological[i]!;
         if (item.kind === "user") {
           if (isCliCommandRecord(item.text) || isInterruptRecord(item.text)) continue;

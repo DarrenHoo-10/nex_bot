@@ -196,18 +196,20 @@ function parseProviderError(errorText: string): ParsedProviderError {
   if (trimmed.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const topErrorString = typeof parsed.error === 'string' ? parsed.error : undefined;
       const err = parsed && typeof parsed.error === 'object' && parsed.error !== null
         ? (parsed.error as Record<string, unknown>)
         : parsed;
       const detail = Array.isArray(parsed.detail) && parsed.detail.length > 0 && typeof parsed.detail[0] === 'object' && parsed.detail[0] !== null
         ? (parsed.detail[0] as Record<string, unknown>)
         : undefined;
+      const detailString = typeof parsed.detail === 'string' ? parsed.detail : undefined;
       const loc = Array.isArray(detail?.loc) ? detail.loc.map(String).join('.') : '';
       return {
         code: String(err.code ?? detail?.type ?? ''),
         type: String(err.type ?? ''),
         param: String(err.param ?? loc),
-        message: String(err.message ?? detail?.msg ?? (typeof parsed.detail === 'string' ? parsed.detail : '') ?? ''),
+        message: String(err.message ?? topErrorString ?? detail?.msg ?? detailString ?? ''),
       };
     } catch {
       // Fall back to raw text body below.
@@ -216,14 +218,17 @@ function parseProviderError(errorText: string): ParsedProviderError {
   return { code: '', type: '', param: '', message: trimmed };
 }
 const NON_PARAM_ERROR_RE = /context_length|context length|maximum context|too many tokens|model_not_found|model does not exist|invalid_api_key|incorrect api key|authentication|unauthorized|rate_limit|insufficient_quota|quota/i;
-const VALUE_RANGE_ERROR_RE = /\bmust be\b|\bat least\b|\bat most\b|\bless than\b|\bgreater than\b|\bbetween\b|\brange\b|\bmaximum\b|\bminimum\b|<=|>=|exceeds?\b|too (?:large|small|high|low)|out of range|\binvalid_value\b|invalid value for/i;
+const VALUE_RANGE_CODE_RE = /^(?:invalid_value|out_of_range|context_length_exceeded|max_tokens_exceeded|integer_above_max_value|integer_below_min_value|number_above_max_value|number_below_min_value|value_error|less_than_equal|greater_than_equal|less_than|greater_than)$|(?:range|limit|exceed|above_max|below_min|too_large|too_small|too_long|too_short|invalid_value|out_of_range)/i;
+const VALUE_RANGE_ERROR_RE = /\bmust be\b|\bat least\b|\bat most\b|\bless than\b|\bgreater than\b|\bbetween\b|\brange\b|\bmaximum\b|\bminimum\b|<=|>=|exceeds?\b|too (?:large|small|high|low|long|short)|out of range|\binvalid_value\b|invalid value for/i;
 const UNSUPPORTED_PARAM_CODE_RE = /^(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|extra_forbidden)$/i;
 const UNSUPPORTED_PARAM_MSG_RE = /unsupported parameter|unknown parameter|unknown field|unrecognized request argument|unrecognized parameter|unrecognized field|extra inputs are not permitted|extra_forbidden|not supported(?: with| for| by)?|does not support|not allowed|unexpected keyword argument|additional properties are not allowed/i;
 
 function isUnsupportedParamError(err: ParsedProviderError, targetParamRe: RegExp, alternateHintRe?: RegExp): boolean {
   const combined = `${err.code} ${err.type} ${err.param} ${err.message}`;
   if (!combined.trim() || NON_PARAM_ERROR_RE.test(combined)) return false;
-  if (VALUE_RANGE_ERROR_RE.test(err.message) || /range|limit|exceed/i.test(err.code)) return false;
+  // Prioritize structured error code/type checks for value/range validation failures before inspecting message text.
+  if ((err.code && VALUE_RANGE_CODE_RE.test(err.code)) || (err.type && VALUE_RANGE_CODE_RE.test(err.type))) return false;
+  if (VALUE_RANGE_ERROR_RE.test(err.message)) return false;
   const targetsParam = err.param ? targetParamRe.test(err.param) : targetParamRe.test(err.message);
   if (!targetsParam) return false;
   if (UNSUPPORTED_PARAM_CODE_RE.test(err.code)) return true;
