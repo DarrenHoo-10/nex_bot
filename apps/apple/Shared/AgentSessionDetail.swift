@@ -8058,6 +8058,7 @@ private struct AgentComposer: View {
     @State private var skillQuery = ""
     @State private var slashSearch = false
     @State private var showingModels = false
+    @State private var accountSwitcher = CliAccountSwitchController()
     @State private var showingNotesPopover = false
     @State private var editingNoteId: String?
     @State private var editingNoteBody = ""
@@ -8175,6 +8176,15 @@ private struct AgentComposer: View {
         return false
     }
     private var activeAccountID: String? { model.workbenchMeta(for: session.key)?.activeAccountId ?? session.accountId }
+    private var supportsAccounts: Bool {
+        model.device(session.deviceId)?.cliAgents?.features.contains("accounts") == true
+    }
+    private var sessionAccounts: [CliAccountView] {
+        supportsAccounts ? model.accounts(for: session.deviceId, engine: session.engine) : []
+    }
+    private var activeSessionAccount: CliAccountView? {
+        resolveCliAccount(sessionAccounts, engine: session.engine, preferredId: activeAccountID)
+    }
     private var currentCatalogScope: String { "\(session.deviceId)\n\(session.engine.rawValue)\n\(activeAccountID ?? "")" }
     private var activeCatalog: CliModelCatalog {
         if catalogScope == currentCatalogScope { return catalog }
@@ -9106,6 +9116,9 @@ private struct AgentComposer: View {
                 composerFocused = true
             }
         }
+        .modifier(CliAccountSwitchDialogsModifier(controller: accountSwitcher, model: model, session: session) { msg in
+            setSessionError(msg, for: session.key)
+        })
         .task(id: "\(session.deviceId)\n\(session.engine.rawValue)\n\(canSetOnResume || canSetOnSend)\n\(activeAccountID ?? "")\n\(session.online)\n\(deviceOnline)\n\(canListModels)\n\(catalogInvalidationGen)") {
             await reloadModels()
         }
@@ -9169,29 +9182,34 @@ private struct AgentComposer: View {
     /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
     private var modelOptions: some View {
         let regular = horizontalSizeClass == .regular
-        return VStack(spacing: 0) {
-            AgentInspectorAccountRow(model: model, session: session)
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-            AgentComposerModelOptions(
-                catalog: activeCatalog,
-                model: Binding(get: { chosenModel }, set: { selectModel($0) }),
-                fallback: fallbackModel,
-                hasRunningModel: !runningModel.isEmpty,
-                dynamicCatalog: isDynamicCatalogEngine,
-                catalogState: activeCatalogState,
-                levels: effortLevels,
-                selection: selectedEffort,
-                chooseEffort: setEffort,
-                isPopover: regular,
-                loading: loadingModels,
-                error: modelError,
-                disabled: modelPickerDisabled,
-                note: modelPickerNote,
-                onRetry: { Task { await reloadModels() } }
-            )
-        }
-        .frame(width: regular ? 316 : nil, alignment: .leading)
+        let canSwitchAccounts = sessionAccounts.count > 1
+        return AgentComposerModelOptions(
+            catalog: activeCatalog,
+            model: Binding(get: { chosenModel }, set: { selectModel($0) }),
+            fallback: fallbackModel,
+            hasRunningModel: !runningModel.isEmpty,
+            dynamicCatalog: isDynamicCatalogEngine,
+            catalogState: activeCatalogState,
+            levels: effortLevels,
+            selection: selectedEffort,
+            chooseEffort: setEffort,
+            isPopover: regular,
+            loading: loadingModels,
+            error: modelError,
+            disabled: modelPickerDisabled,
+            note: modelPickerNote,
+            onRetry: { Task { await reloadModels() } },
+            accounts: canSwitchAccounts ? sessionAccounts : [],
+            activeAccount: canSwitchAccounts ? activeSessionAccount : nil,
+            onSwitchAccount: canSwitchAccounts ? { acc in
+                Task {
+                    await accountSwitcher.switchAccount(model: model, sessionKey: session.key, to: acc) { msg in
+                        setSessionError(msg, for: session.key)
+                    }
+                }
+            } : nil,
+            onManageAccounts: canSwitchAccounts ? { accountSwitcher.managing = true } : nil
+        )
     }
     #endif
 
@@ -9839,7 +9857,8 @@ private struct AgentComposer: View {
     }
 
     @ViewBuilder private var modelChip: some View {
-        if modelPickerDisabled {
+        let canSwitchAccounts = sessionAccounts.count > 1
+        if modelPickerDisabled && !canSwitchAccounts {
             #if os(iOS)
             Button {
                 showingModels.toggle()
@@ -9859,11 +9878,11 @@ private struct AgentComposer: View {
             Button {
                 showingModels.toggle()
                 if showingModels { retryModelsIfNeeded() }
-            } label: { modelChipLabel(interactive: true) }
+            } label: { modelChipLabel(interactive: !modelPickerDisabled || canSwitchAccounts) }
                 .chatPress()
-                .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
+                .accessibilityLabel("模型设置").accessibilityValue(modelPickerDisabled ? modelPickerNote : modelTitle)
             #else
-            let effortText = (canChangeEffort && !selectedEffort.isEmpty) ? CliLaunches.effortLabel(selectedEffort) : nil
+            let effortText = (!modelPickerDisabled && canChangeEffort && !selectedEffort.isEmpty) ? CliLaunches.effortLabel(selectedEffort) : nil
             MaxWidthCap(maxWidth: 280) {
                 Button {
                     showingModels.toggle()
@@ -9877,19 +9896,31 @@ private struct AgentComposer: View {
                         catalog: activeCatalog,
                         selection: Binding(get: { chosenModel }, set: { selectModel($0) }),
                         fallback: fallbackModel,
-                        levels: canChangeEffort ? effortLevels : [],
+                        levels: (!modelPickerDisabled && canChangeEffort) ? effortLevels : [],
                         selectedEffort: selectedEffort,
                         chooseEffort: setEffort,
                         onDismiss: { showingModels = false },
                         loading: loadingModels,
                         error: modelError,
-                        onRetry: { Task { await reloadModels() } }
+                        disabled: modelPickerDisabled,
+                        note: modelPickerNote,
+                        onRetry: { Task { await reloadModels() } },
+                        accounts: canSwitchAccounts ? sessionAccounts : [],
+                        activeAccount: canSwitchAccounts ? activeSessionAccount : nil,
+                        onSwitchAccount: canSwitchAccounts ? { acc in
+                            Task {
+                                await accountSwitcher.switchAccount(model: model, sessionKey: session.key, to: acc) { msg in
+                                    setSessionError(msg, for: session.key)
+                                }
+                            }
+                        } : nil,
+                        onManageAccounts: canSwitchAccounts ? { accountSwitcher.managing = true } : nil
                     )
                 }
             }
-            .help(effortText.map { "\(modelTitle) · \($0)" } ?? modelTitle)
+            .help(modelPickerDisabled ? modelPickerNote : (effortText.map { "\(modelTitle) · \($0)" } ?? modelTitle))
             .accessibilityLabel("模型设置")
-            .accessibilityValue(effortText.map { "\(modelTitle) \($0)" } ?? modelTitle)
+            .accessibilityValue(modelPickerDisabled ? modelPickerNote : (effortText.map { "\(modelTitle) \($0)" } ?? modelTitle))
             #endif
         }
     }
@@ -9900,10 +9931,10 @@ private struct AgentComposer: View {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
             // Web shows the effort beside the model on wide screens and only the name on phones.
-            if interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
+            if !modelPickerDisabled && interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
                 Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
             }
-            if !AgentSessionLayout.isPhone && interactive && (canSetOnResume || canSetOnSend) {
+            if !AgentSessionLayout.isPhone && interactive && (canSetOnResume || canSetOnSend || sessionAccounts.count > 1) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
         }

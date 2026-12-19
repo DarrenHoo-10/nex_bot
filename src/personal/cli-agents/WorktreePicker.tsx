@@ -323,7 +323,8 @@ export function NamedWorktreePanel({
         {showSearch ? <div className="model-menu-search na-branch-search">
           <Search size={14} aria-hidden="true"/>
           <input type="text" value={namedQuery} placeholder="搜索常用工作树…" aria-label="搜索常用工作树"
-            spellCheck={false} autoComplete="off" onChange={(event) => setNamedQuery(event.target.value)}/>
+            spellCheck={false} autoComplete="off" onChange={(event) => setNamedQuery(event.target.value)}
+            onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }}/>
           {namedQuery ? <button type="button" className="na-branch-clear" aria-label="清空搜索" onClick={() => setNamedQuery("")}><X size={13}/></button> : null}
         </div> : null}
         <div className="na-wt-list" role="listbox" aria-label="常用工作树">

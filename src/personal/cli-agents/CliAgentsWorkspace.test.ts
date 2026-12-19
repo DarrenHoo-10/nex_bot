@@ -2587,8 +2587,8 @@ describe("new session", () => {
     await mount({ devices: [computer], sessions: [session({ cwd: ALPHA, engine: "agy" })] });
 
     const first = await openNew();
-    const tabs = [...first.querySelectorAll<HTMLButtonElement>(".na-new-options > .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
-    expect(tabs).toEqual(["工作目录", "运行工具", "会话选项", "权限"]);
+    const tabs = [...first.querySelectorAll<HTMLButtonElement>(".na-new-options .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
+    expect(tabs).toEqual(["运行工具", "工作目录", "会话选项", "权限"]);
     await click(first.querySelector('button[aria-label="会话选项"]'));
     expect(document.querySelector('[role="radiogroup"][aria-label="权限"]')).toBeNull();
     const firstPerm = first.querySelector<HTMLButtonElement>('button[aria-label="权限"]')!;
@@ -2612,6 +2612,44 @@ describe("new session", () => {
     await typeInto(second.querySelector("textarea")!, "使用默认权限");
     await click(second.querySelector('button[type="submit"]'));
     expect(fixture.startSession).toHaveBeenNthCalledWith(2, "dev1", "agy", ALPHA, { permissions: "full" });
+  });
+
+  it("decouples tool selection from multi-account switching in the new-session context bar", async () => {
+    const computer = device({
+      cliAgents: { ...device().cliAgents!, engines: ["claude", "agy"], features: ["dirs", "accounts"] },
+      accounts: [
+        { id: "acc_claude", engine: "claude", name: "默认", builtIn: true, isDefault: true, sharedHome: true, continuationKey: "k1", dirLabel: "", status: "ok" },
+        { id: "acc_isolde", engine: "agy", name: "Isolde", builtIn: false, isDefault: true, sharedHome: false, continuationKey: "k2", dirLabel: "", status: "ok", weekly: [{ provider: "Gemini", usedPercent: 60, observedAt: Date.now() }] },
+        { id: "acc_work", engine: "agy", name: "工作号", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k3", dirLabel: "", status: "ok", weekly: [{ provider: "Gemini", usedPercent: 20, observedAt: Date.now() }] },
+      ],
+    });
+    fixture.startSession.mockResolvedValueOnce({ key: "dev1:agy:acc" });
+    await mount({ devices: [computer], sessions: [session({ cwd: ALPHA, engine: "claude" })] });
+
+    const page = await openNew();
+    // Single-account engine hides the separate account trigger.
+    expect(page.querySelector('button[aria-label="账号"]')).toBeNull();
+
+    // Selecting a multi-account engine applies immediately using its default account without a second step.
+    await click(page.querySelector('button[aria-label="运行工具"]'));
+    const agyRow = [...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] [role="option"]')].find((row) => row.textContent?.includes("Antigravity CLI"))!;
+    await click(agyRow);
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    const accTrigger = page.querySelector<HTMLButtonElement>('button[aria-label="账号"]')!;
+    expect(accTrigger.textContent).toContain("Isolde");
+
+    // Clicking the account trigger opens only the account switcher for the active engine.
+    await click(accTrigger);
+    const accDialog = page.querySelector('[role="dialog"][aria-label="Antigravity CLI 账号"]')!;
+    expect(accDialog).toBeTruthy();
+    const workRow = [...accDialog.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((row) => row.textContent?.includes("工作号"))!;
+    await click(workRow);
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    expect(accTrigger.textContent).toContain("工作号");
+
+    await typeInto(page.querySelector("textarea")!, "使用工作号启动");
+    await click(page.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "agy", ALPHA, { accountId: "acc_work" });
   });
 
   it("selects the computer when the first device list arrives and keeps the new-session draft", async () => {
@@ -2843,8 +2881,8 @@ describe("new session", () => {
     const page = await openNew();
     await flush();
     // the third tab opens the session options: the worktree switch, then the branch it starts on
-    const tabs = [...page.querySelectorAll<HTMLButtonElement>(".na-new-options > .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
-    expect(tabs).toEqual(["工作目录", "运行工具", "会话选项"]);
+    const tabs = [...page.querySelectorAll<HTMLButtonElement>(".na-new-options .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
+    expect(tabs).toEqual(["运行工具", "工作目录", "会话选项"]);
     const options = page.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!;
     expect(options.textContent).toBe("");
     await click(options);

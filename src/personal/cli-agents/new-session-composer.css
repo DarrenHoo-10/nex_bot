@@ -8,7 +8,7 @@
 .na-new .na-new-dock { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: min(780px, 100%); flex: none; }
 .na-stage .cli-app .na-new .na-new-stack .cli-composer { box-sizing: border-box; width: 100%; margin: 0; }
 .na-stage .cli-app .na-new .na-new-stack .cli-composer textarea { min-height: 72px; }
-.na-new .na-new-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 4px; }
+.na-new .na-new-options { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .na-new .na-new-path { min-width: 0; padding: 0 8px; overflow: hidden; color: #b4232a; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .na-new .na-new-status { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .na-new .na-new-probe { flex: none; padding: 0 8px; border: 1px solid var(--nn-line); border-radius: 6px; background: var(--nn-paper); color: var(--nn-ink); font: inherit; font-size: 12px; line-height: 22px; cursor: pointer; }
@@ -33,7 +33,8 @@
 
 .na-new .na-pick-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .na-new .na-pick-chip > svg { flex: none; color: var(--nn-muted); }
-.na-new .na-pick-chip em { flex: none; padding: 0 6px; border-radius: 6px; background: var(--nn-soft); color: var(--nn-accent); font-size: 10.5px; font-style: normal; line-height: 17px; }
+.na-new .na-pick-chip em { flex: none; padding: 0 6px; border-radius: 999px; background: var(--nn-soft); color: var(--nn-accent); font-size: 10.5px; font-style: normal; line-height: 17px; }
+.na-new .na-pick-chip[aria-expanded="true"] em { background: var(--na-paper, var(--card, #fff)); }
 
 /* the folder menu (base fallbacks; full themed layout & bottom-sheet live in theme.css @layer components) */
 .model-menu.na-model-menu.na-dir-menu { padding: 0; overflow: hidden; }

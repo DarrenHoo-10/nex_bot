@@ -2,7 +2,7 @@ import { DictationButton } from "../dictation/DictationButton";
 import { Select } from "../ui";
 import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
@@ -262,13 +262,15 @@ export interface ComposerProps {
   onSwitchAccount?(accountId: string): void;
   onManageAccounts?(): void;
   modelMenuSignal?: number;
+  /** Optional integrated top cap rendered inside the top of the composer card (used by desktop New Session). */
+  header?: ReactNode;
   /** Auto-suggested next-step prompt shown as ghost text when the draft is empty. */
   suggestion?: ComposerSuggestion;
   /** Called when the user adopts or dismisses the current suggestion. */
   onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, suggestion, onDismissSuggestion }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, header, suggestion, onDismissSuggestion }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -843,10 +845,11 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const draftGalleryIndex = draftGalleryKey ? draftImageItems.findIndex((item) => item.key === draftGalleryKey) : -1;
 
   return (
-    <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
+    <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} data-has-header={header ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && !hideCompanions ? (
         <MemoPixelCompanions running={running} celebrateNonce={celebrateNonce ?? 0} active={companionsActive} />
       ) : null}
+      {header}
       <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>

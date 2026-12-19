@@ -18,7 +18,7 @@ import { EffortChoices } from "../components/EffortChoices";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchModels } from "./api";
-import { AccountWeeklyQuota, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
+import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 /** The model and reasoning effort a session runs with; empty strings leave the CLI's own default. */
 export interface LaunchChoice { model: string; effort: string }
@@ -259,6 +259,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
           <div className="model-menu-list na-provider-list" role="listbox" aria-label="选择账号">
             {list.map((acc) => {
               const selected = activeAcc?.id === acc.id;
+              const defaultTag = accountDefaultLabel(acc);
               const st = accountStatusMeta(acc.status);
               return (
                 <button
@@ -276,7 +277,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
                   <span className="na-acc-row-main">
                     <span className="na-acc-row-head">
                       <span className="na-acc-row-name">{acc.name}</span>
-                      {acc.isDefault ? <span className="na-acc-tag">默认</span> : null}
+                      {defaultTag ? <span className="na-acc-tag" data-tone="accent">{defaultTag}</span> : null}
                       {st ? <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span> : null}
                     </span>
                     <AccountWeeklyQuota weekly={acc.weekly} compact/>

@@ -22,7 +22,7 @@ import {
 import { CliStream } from "./stream";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { AccountWeeklyQuota, accountStatusMeta } from "./AccountWeeklyQuota";
+import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta } from "./AccountWeeklyQuota";
 import "./cli-accounts.css";
 
 export interface AccountManagerDialogProps {
@@ -365,13 +365,14 @@ export function AccountManagerDialog({
               {items.length === 0 ? (
                 <div className="na-acc-card-sub">{probing ? "检测中…" : "暂无账号"}</div>
               ) : items.map((acc) => {
+                const defaultTag = accountDefaultLabel(acc);
                 const st = accountStatusMeta(acc.status);
                 return (
                   <div key={acc.id} className="na-acc-card">
                     <div className="na-acc-card-main">
                       <div className="na-acc-row-head">
                         <span className="na-acc-row-name">{acc.name}</span>
-                        {acc.isDefault && <span className="na-acc-tag">默认</span>}
+                        {defaultTag && <span className="na-acc-tag" data-tone="accent">{defaultTag}</span>}
                         {engine === "codex" && acc.sharedHome && !acc.builtIn && <span className="na-acc-tag">共享会话</span>}
                         {st && <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span>}
                       </div>
