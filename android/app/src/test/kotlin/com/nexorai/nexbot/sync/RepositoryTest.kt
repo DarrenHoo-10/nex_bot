@@ -2147,6 +2147,7 @@ class RepositoryTest {
             assertFalse(forgot)
             assertEquals(Repository.Phase.Login, repo1.state.value.phase)
             assertEquals("本地登录状态清除失败，请重试", repo1.state.value.error)
+            assertTrue(repo1.state.value.hasPendingCleanupRetry)
             assertNotNull(store.saved)
 
             // Premature process restart before retry succeeds still sees the uncommitted credential on disk.
@@ -2161,11 +2162,12 @@ class RepositoryTest {
             assertFalse(loggedOut)
             assertEquals(Repository.Phase.Login, repo2.state.value.phase)
             assertEquals("本地登录状态清除失败，请重试", repo2.state.value.error)
+            assertTrue(repo2.state.value.hasPendingCleanupRetry)
             assertNotNull(store.saved)
 
             store.failClearCommit = false
             repo2.retry()
-            await(repo2) { it.phase == Repository.Phase.Login && it.error == null }
+            await(repo2) { it.phase == Repository.Phase.Login && it.error == null && !it.hasPendingCleanupRetry }
             assertNull(store.saved)
             assertTrue(store.loadPendingCleanupNamespaces().isEmpty())
 
@@ -2328,7 +2330,12 @@ class RepositoryTest {
 
             releaseRefresh.countDown()
             assertTrue(rotatedLogoutSeen.await(5, TimeUnit.SECONDS))
-            await(repo) { it.phase == Repository.Phase.Login }
+            withTimeout(5_000) {
+                while (repo.state.value.phase != Repository.Phase.Login || repo.isLogoutInFlight("s1")) {
+                    delay(10)
+                }
+            }
+            assertEquals(Repository.Phase.Login, repo.state.value.phase)
             assertTrue(refreshReleasedOk.get())
             assertTrue("Bearer token-rotated" in logoutAuthHeaders)
             assertNull(store.saved)

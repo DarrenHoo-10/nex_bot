@@ -36,6 +36,7 @@ private data class LoginProjection(
     val busy: Boolean,
     val error: String?,
     val notice: String?,
+    val hasPendingCleanupRetry: Boolean,
     val loginMethods: List<String>,
     val loginMethodsFor: String?,
     val sms: Repository.SmsCode?,
@@ -56,6 +57,7 @@ private fun Repository.UiState.toLoginProjection(): LoginProjection = LoginProje
     busy = busy,
     error = error,
     notice = notice,
+    hasPendingCleanupRetry = hasPendingCleanupRetry,
     loginMethods = loginMethods,
     loginMethodsFor = loginMethodsFor,
     sms = sms,
@@ -104,6 +106,7 @@ private fun LoginRoute(repository: Repository) {
             busy = login.busy,
             error = login.error,
             notice = login.notice,
+            hasPendingCleanupRetry = login.hasPendingCleanupRetry,
             loginMethods = login.loginMethods,
             loginMethodsFor = login.loginMethodsFor,
             sms = login.sms,
@@ -122,6 +125,7 @@ private fun LoginRoute(repository: Repository) {
         onLinkAccount = repository::linkAccount,
         onRegisterAccount = repository::registerAccount,
         onCancelChoice = repository::cancelAccountChoice,
+        onRetryCleanup = repository::retry,
     )
 }
 

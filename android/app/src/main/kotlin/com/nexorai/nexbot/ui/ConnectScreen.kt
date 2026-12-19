@@ -84,6 +84,7 @@ fun ConnectScreen(
     onLinkAccount: (String, String) -> Unit = { _, _ -> },
     onRegisterAccount: () -> Unit = {},
     onCancelChoice: () -> Unit = {},
+    onRetryCleanup: () -> Unit = {},
 ) {
     val extra = LocalNexExtra.current
     val uriHandler = LocalUriHandler.current
@@ -275,9 +276,19 @@ fun ConnectScreen(
                                 keyboardActions = KeyboardActions(onDone = { if (canSubmit) onLogin(origin, account, password) }),
                             )
                         }
-                        state.error?.let { error ->
+                        val displayError = state.error ?: if (state.hasPendingCleanupRetry) "退出清理未完成，请重试" else null
+                        displayError?.let { error ->
                             Spacer(Modifier.height(12.dp))
                             Text(error, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (state.hasPendingCleanupRetry) {
+                            Spacer(Modifier.height(10.dp))
+                            NexOutlineButton(
+                                text = "重试清理",
+                                onClick = onRetryCleanup,
+                                enabled = !state.busy,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                         if (showForm && mode == ModeSms) {
                             Spacer(Modifier.height(20.dp))

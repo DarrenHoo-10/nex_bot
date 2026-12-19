@@ -118,6 +118,8 @@ class Repository(
         val busy: Boolean = false,
         val error: String? = null,
         val notice: String? = null,
+        /** True when a prior logout/cleanup failed to persist or clear local workspace data and can be retried. */
+        val hasPendingCleanupRetry: Boolean = false,
         /** Sign-in methods of the Core typed as [loginMethodsFor] (`GET /api/client/identity`); empty until known. */
         val loginMethods: List<String> = emptyList(),
         val loginMethodsFor: String? = null,
@@ -263,7 +265,8 @@ class Repository(
             _state.update {
                 it.copy(
                     phase = Phase.Login,
-                    error = if (cleaned) null else "清理上一账号本地数据失败，请重试",
+                    hasPendingCleanupRetry = !cleaned,
+                    error = if (cleaned) null else CLEANUP_RETRY_ERROR,
                 )
             }
             return
@@ -285,7 +288,9 @@ class Repository(
             val cleaned = ensureWorkspaceCleanupComplete()
             if (!cleaned) {
                 _state.update {
-                    if (it.phase == Phase.Login) it.copy(error = "清理上一账号本地数据失败，请重试") else it
+                    if (it.phase == Phase.Login) {
+                        it.copy(hasPendingCleanupRetry = true, error = CLEANUP_RETRY_ERROR)
+                    } else it
                 }
             }
             return
@@ -654,7 +659,7 @@ class Repository(
             scheduleWorkspaceCleanup(pendingNamespaces, failedStoreCommit = failedCommit)
         }
         if (!ensureWorkspaceCleanupComplete()) {
-            throw IllegalStateException("清理上一账号本地数据超时，请重试")
+            throw IllegalStateException(CLEANUP_TIMEOUT_ERROR)
         }
         withContext(persistDispatcher) {
             synchronized(persistenceLock) {
@@ -679,6 +684,7 @@ class Repository(
                         busy = false,
                         error = null,
                         notice = null,
+                        hasPendingCleanupRetry = false,
                         sms = null,
                         browserLogin = null,
                         choiceProvider = null,
@@ -1165,13 +1171,8 @@ class Repository(
                     false
                 }
                 val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
-                if (completed) {
-                    _state.update {
-                        if (it.phase == Phase.Login && it.error == PERSIST_CLEAR_ERROR) it.copy(error = null) else it
-                    }
-                }
                 val cleanedSet = mergedNamespaces.toSet()
-                synchronized(cleanupLock) {
+                val stillPending = synchronized(cleanupLock) {
                     failedCleanupSpec = if (completed) {
                         val existing = failedCleanupSpec
                         if (existing == null) {
@@ -1201,7 +1202,9 @@ class Repository(
                         }
                         PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown, nextCommit)
                     }
+                    failedCleanupSpec != null
                 }
+                updateCleanupRetryState(stillPending, storeCommitFailed = !storeCommitOk)
             }.also { pendingCleanupJob = it }
         }
         job.start()
@@ -1251,13 +1254,8 @@ class Repository(
                     false
                 }
                 val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
-                if (completed) {
-                    _state.update {
-                        if (it.phase == Phase.Login && it.error == PERSIST_CLEAR_ERROR) it.copy(error = null) else it
-                    }
-                }
                 val cleanedSet = retrySpec.namespaces.toSet()
-                synchronized(cleanupLock) {
+                val stillPending = synchronized(cleanupLock) {
                     failedCleanupSpec = if (completed) {
                         val existing = failedCleanupSpec
                         if (existing == null) {
@@ -1287,7 +1285,9 @@ class Repository(
                         }
                         PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown, nextCommit)
                     }
+                    failedCleanupSpec != null
                 }
+                updateCleanupRetryState(stillPending, storeCommitFailed = !storeCommitOk)
             }.also { pendingCleanupJob = it }
         }
         retryJob.start()
@@ -1295,7 +1295,26 @@ class Repository(
         val remainingPersisted = withContext(persistDispatcher) {
             synchronized(persistenceLock) { store.loadPendingCleanupNamespaces() }
         }
-        return remainingPersisted.isEmpty() && synchronized(cleanupLock) { failedCleanupSpec == null }
+        val allCleared = remainingPersisted.isEmpty() && synchronized(cleanupLock) { failedCleanupSpec == null }
+        val commitFailed = synchronized(cleanupLock) { failedCleanupSpec?.pendingStoreCommit != null }
+        updateCleanupRetryState(!allCleared, storeCommitFailed = commitFailed)
+        return allCleared
+    }
+
+    private fun updateCleanupRetryState(stillPending: Boolean, storeCommitFailed: Boolean) {
+        _state.update {
+            if (it.phase == Phase.Login) {
+                val nextError = when {
+                    stillPending && !it.busy && it.error.isNullOrBlank() ->
+                        if (storeCommitFailed) PERSIST_CLEAR_ERROR else CLEANUP_RETRY_ERROR
+                    !stillPending && it.error in setOf(PERSIST_CLEAR_ERROR, CLEANUP_RETRY_ERROR, CLEANUP_TIMEOUT_ERROR) -> null
+                    else -> it.error
+                }
+                it.copy(hasPendingCleanupRetry = stillPending, error = nextError)
+            } else {
+                it.copy(hasPendingCleanupRetry = stillPending)
+            }
+        }
     }
 
     private fun saveConnectionIfCurrent(
@@ -1419,6 +1438,7 @@ class Repository(
                 connection = sanitized,
                 notice = message,
                 error = persistError,
+                hasPendingCleanupRetry = !committed,
             )
             mergedPending.toList()
         }
@@ -1750,9 +1770,13 @@ class Repository(
             Phase.Starting -> bootstrapWake.trySend(Unit)
             Phase.Login -> scope.launch {
                 val cleaned = ensureWorkspaceCleanupComplete()
+                val commitFailed = synchronized(cleanupLock) { failedCleanupSpec?.pendingStoreCommit != null }
                 _state.update {
                     if (it.phase == Phase.Login) {
-                        it.copy(error = if (cleaned) null else PERSIST_CLEAR_ERROR)
+                        it.copy(
+                            hasPendingCleanupRetry = !cleaned,
+                            error = if (cleaned) null else if (commitFailed) PERSIST_CLEAR_ERROR else CLEANUP_RETRY_ERROR,
+                        )
                     } else it
                 }
             }
@@ -2612,6 +2636,8 @@ class Repository(
         const val DEFAULT_RESEND_SECONDS = 60
         const val CHOICE_EXPIRED = "验证已过期，请重新登录"
         const val PERSIST_CLEAR_ERROR = "本地登录状态清除失败，请重试"
+        const val CLEANUP_RETRY_ERROR = "清理上一账号本地数据失败，请重试"
+        const val CLEANUP_TIMEOUT_ERROR = "清理上一账号本地数据超时，请重试"
 
         /** The longest a browser login is polled when Core's expiry looks wrong (clock skew, missing). */
         const val BROWSER_LOGIN_MAX_MS = 15 * 60_000L
