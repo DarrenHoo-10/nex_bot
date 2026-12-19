@@ -3497,7 +3497,6 @@ struct AgentEngineIcon: View {
     var size: CGFloat = 18
     var failed: Bool = false
     var showStatusDot: Bool = true
-    @State private var breathing = false
 
     private var assetName: String {
         switch engine {
@@ -3553,16 +3552,36 @@ struct AgentEngineIcon: View {
                     .fill(tone == .running ? Theme.success : Theme.approval)
                     .frame(width: 6.5, height: 6.5)
                     .overlay(Circle().stroke(Theme.nexAgentSurface, lineWidth: 1.2))
-                    .overlay(Circle().stroke(tone == .running ? Theme.success.opacity(breathing ? 0 : 0.45) : .clear, lineWidth: breathing ? 4 : 1))
-                    .offset(x: 2, y: 2)
-                    .onAppear {
-                        if tone == .running {
-                            withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) { breathing = true }
-                        }
+                    .overlay {
+                        if tone == .running { RunningPulseRing() }
                     }
+                    .offset(x: 2, y: 2)
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+private struct RunningPulseRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var expanded = false
+
+    var body: some View {
+        if !reduceMotion && scenePhase == .active {
+            Circle()
+                .stroke(Theme.success, lineWidth: 1)
+                // Keep the original 7.5 to 10.5 pt outer diameter on the 6.5 pt dot.
+                .scaleEffect(expanded ? 1.4 : 1)
+                .opacity(expanded ? 0 : 0.45)
+                .allowsHitTesting(false)
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) {
+                        expanded = true
+                    }
+                }
+                .onDisappear { expanded = false }
+        }
     }
 }
 
