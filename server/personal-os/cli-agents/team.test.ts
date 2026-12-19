@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { CLI_ENGINES, CLI_FEATURES, MAX_SEND_TEXT, parseCliOpArgs, parseDeviceCliMessage, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_FEATURES, MAX_SEND_TEXT, parseCliOpArgs, parseCoreCliMessage, parseDeviceCliMessage, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { buildTeamReportBrief, formatWorkerStats, isPureNexCommand, parseTeamWorker, summarizeFindingCounts } from "../../../shared/cli-team.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
@@ -647,6 +647,23 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
     return { f, dev, leadRef, leadKey } as const;
   }
+
+  it("persists and pushes the Claude classifier independently of other settings", async () => {
+    const { f, dev } = await launchFixture();
+    const route = "cli-agents/team-settings";
+    const put = (settings: Record<string, unknown>) => f.call(route, { settings }, "PUT");
+    const latest = () => dev.msgs.filter(m => m.type === "cli.team.config").at(-1);
+    const id = "gateway/claude-sonnet-4-6";
+    expect((await f.get(route)).data.settings.claudeAutoModeModel).toBe("");
+    expect((await put({ claudeAutoModeModel: ` ${id} ` })).status).toBe(200);
+    await until(() => latest()?.config.claudeAutoModeModel === id);
+    expect(parseCoreCliMessage(latest())).toMatchObject({ config: { claudeAutoModeModel: id } });
+    await put({ networkProxy: "off" });
+    expect((await put({ claudeAutoModeModel: "bad\nmodel" })).status).toBe(400);
+    expect((await f.get(route)).data.settings).toMatchObject({ claudeAutoModeModel: id, networkProxy: "off" });
+    expect((await put({ claudeAutoModeModel: "" })).data.settings.claudeAutoModeModel).toBe("");
+    await until(() => latest()?.config.networkProxy === "off" && !latest()?.config.claudeAutoModeModel);
+  });
 
   it("opens standalone sessions from managed and native projects without creating a team", async () => {
     const { f, dev, leadRef } = await launchFixture();

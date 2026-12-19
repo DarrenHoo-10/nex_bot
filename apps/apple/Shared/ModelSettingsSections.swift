@@ -98,6 +98,8 @@ struct ModelSettingsSections<Providers: View>: View {
                 Divider().padding(.leading, 52)
                 GlobalDispatchDefaultsSection(workspace: workspace, active: active && route == .root)
                     .padding(.horizontal, 14).padding(.vertical, 10)
+                Divider().padding(.leading, 52)
+                ClaudeAutoModeModelRow(workspace: workspace, active: active)
             }
             if !defaultError.isEmpty { Text(defaultError).font(.caption).foregroundStyle(Theme.danger) }
             groupSection("记忆与扩展") {
@@ -271,6 +273,93 @@ struct ModelSettingsSections<Providers: View>: View {
             .padding(.leading, 40)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+}
+
+private struct ClaudeAutoModeModelRow: View {
+    let workspace: WorkspaceStore
+    let active: Bool
+    @State private var model: String?
+    @State private var draft = ""
+    @State private var expanded = false
+    @State private var saving = false
+    @State private var errorText = ""
+
+    private var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var display: String {
+        guard let model else { return errorText.isEmpty ? "读取中…" : "未加载" }
+        return model.isEmpty ? "Claude Code 默认" : model
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                draft = model ?? ""
+                errorText = ""
+                expanded.toggle()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "checkmark.shield")
+                        .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28)
+                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Text("自动审批模型").font(.subheadline.weight(.medium)).foregroundStyle(Theme.foreground).layoutPriority(1)
+                    Spacer(minLength: 0)
+                    Text(display).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2).foregroundStyle(Theme.muted)
+                }
+                .frame(minHeight: 50).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(model == nil || saving)
+            if expanded {
+                TextField("Claude Code 模型 ID", text: $draft)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled().textFieldStyle(.roundedBorder).disabled(saving)
+                    .onSubmit { save(trimmed) }
+                    .onChange(of: draft) { _, _ in errorText = "" }
+                HStack {
+                    Spacer()
+                    Button("恢复默认") { save("") }.disabled(saving || model == "")
+                    Button(saving ? "保存中…" : "保存") { save(trimmed) }
+                        .buttonStyle(.borderedProminent).disabled(saving || trimmed == model)
+                }.padding(.vertical, 10)
+            }
+            if !errorText.isEmpty { Text(errorText).font(.caption).foregroundStyle(Theme.danger).padding(.bottom, 10) }
+        }
+        .padding(.horizontal, 14)
+        .task(id: active) {
+            guard active else { expanded = false; return }
+            guard !saving else { return }
+            model = nil
+            errorText = ""
+            do {
+                let settings = try await workspace.client.cliTeamSettings()
+                guard !Task.isCancelled else { return }
+                model = settings.claudeAutoModeModel
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorText = (error as? CoreError)?.message ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func save(_ id: String) {
+        guard !saving, model != nil, id != model else { return }
+        saving = true
+        errorText = ""
+        Task {
+            defer { saving = false }
+            do {
+                let saved = try await workspace.client.cliSaveTeamSettings(.init(claudeAutoModeModel: id))
+                guard saved.claudeAutoModeModel == id else { errorText = "请更新 Core 后重试"; return }
+                model = id
+                expanded = false
+            } catch {
+                errorText = (error as? CoreError)?.message ?? error.localizedDescription
+            }
+        }
     }
 }
 

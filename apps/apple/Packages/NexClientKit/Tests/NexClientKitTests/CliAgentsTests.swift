@@ -25,6 +25,15 @@ func cliRequest(_ id: String = "r1", key: String = "d1:claude:s1", kind: CliRequ
 }
 
 final class CliAgentsTests: XCTestCase {
+    func testClaudeAutoModeModelDefaultsAndExplicitReset() throws {
+        XCTAssertEqual(try decode(CliTeamSettings.self, [String: String]()).claudeAutoModeModel, "")
+        for id in ["gateway/claude-sonnet-4-6", ""] {
+            let data = try JSONEncoder().encode(CliTeamSettingsPatch(claudeAutoModeModel: id))
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: data), ["claudeAutoModeModel": id])
+            XCTAssertEqual(try JSONDecoder().decode(CliTeamSettings.self, from: data).claudeAutoModeModel, id)
+        }
+    }
+
     func testSentPasteRangesRoundTripAndSplitBeforeAnnotations() throws {
         let text = "🙂\n\n  粘贴\n\n引用「段落」\n注释：检查"
         let item = try decode(CliItem.self, ["id": "user", "ts": 1, "kind": "user", "text": text,

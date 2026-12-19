@@ -178,6 +178,48 @@ describe("network: follow the system proxy", () => {
   });
 });
 
+describe("Claude auto mode classifier", () => {
+  it("overrides user settings without a proxy, leaves Codex alone and clears on the next launch", async () => {
+    const t = setup();
+    claudeWritesTranscript();
+    codexRollout(XID(1), "other engine");
+    await t.start();
+    const config = { dispatchMode: "prompt", allowNexInAsk: true, networkProxy: "off" } as const;
+    const id = "gateway/claude-sonnet-4-6";
+    t.bridge.handle({ type: "cli.team.config", config: { ...config, claudeAutoModeModel: id } });
+    expect((await t.call("start", { engine: "claude", cwd: workDir, permissions: "plan", model: "opus" })).ok).toBe(true);
+    const run = hc.runs.at(-1)!;
+    expect(run.env?.CLAUDE_CODE_AUTO_MODE_MODEL).toBe(id);
+    expect(run.env?.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined();
+    expect(run.argv).toEqual(expect.arrayContaining(["--model", "opus", "--permission-mode", "plan", "--settings"]));
+    expect(JSON.parse(readFileSync(run.argv[run.argv.indexOf("--settings") + 1], "utf8"))).toEqual({ env: { CLAUDE_CODE_AUTO_MODE_MODEL: id } });
+    expect((await t.call("continue", { ref: `codex:${XID(1)}` })).ok).toBe(true);
+    expect(hc.runs.at(-1)!.env?.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+    t.bridge.handle({ type: "cli.team.config", config });
+    expect((await t.call("start", { engine: "claude", cwd: workDir })).ok).toBe(true);
+    expect(hc.runs.at(-1)!.env?.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+    expect(hc.runs.at(-1)!.argv).not.toContain("--settings");
+  });
+
+  it("merges the classifier and proxy on resume without changing the original settings file", async () => {
+    claudeTranscript(CID(1), "resume");
+    const proxy = { HTTPS_PROXY: "http://localhost:12012" };
+    const t = setup({ systemProxy: async () => proxy });
+    const settings = path.join(claudeDir, "settings.json");
+    const original = JSON.stringify({ env: { CLAUDE_CODE_AUTO_MODE_MODEL: "user-default" } });
+    writeFileSync(settings, original);
+    await t.start();
+    const id = "claude-sonnet-4-6";
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "off", allowNexInAsk: false, claudeAutoModeModel: id } });
+    expect((await t.call("continue", { ref: `claude:${CID(1)}` })).ok).toBe(true);
+    const run = hc.runs.at(-1)!;
+    const env = { ...proxy, CLAUDE_CODE_AUTO_MODE_MODEL: id };
+    expect(run.env).toMatchObject(env);
+    expect(JSON.parse(readFileSync(run.argv[run.argv.indexOf("--settings") + 1], "utf8"))).toEqual({ env });
+    expect(readFileSync(settings, "utf8")).toBe(original);
+  });
+});
+
 describe("history image transfer", () => {
   it("keeps embedded pixels off the transcript and only serves a compressed preview for its own message", async () => {
     const ref = `claude:${CID(1)}` as const;

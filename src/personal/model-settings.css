@@ -141,6 +141,15 @@
   display: none;
 }
 
+.ms-approval-editor {
+  display: grid;
+  gap: 10px;
+  padding: 2px 14px 14px;
+}
+.ms-approval-editor input {
+  width: 100%;
+  min-width: 0;
+}
 .ms-row-left {
   display: flex;
   align-items: center;

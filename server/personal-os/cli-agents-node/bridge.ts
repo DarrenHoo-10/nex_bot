@@ -9,6 +9,7 @@
 // its terminals; it just stops watching them. While linked, a terminal whose
 // session sat idle for long (or whose collaboration ended) is hibernated: its
 // CLI exits and the next message resumes the session (see sweepIdleSessions).
+import { writeFileAtomicIfChanged } from "../../atomic.ts";
 import { downloadCliFile, downloadCliMedia } from "./attachment-download.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -941,6 +942,7 @@ export class CliAgentBridge {
     this.ledger = undefined;
     this.transcriptEpochs.clear();
     this.scope = { origin, workspaceId };
+    this.teamConfig = { ...DEFAULT_TEAM_DEVICE_CONFIG };
     if (this.hc && this.hcScope) {
       const next = this.scopeFor();
       if (next.session !== this.hcScope.session) this.dropHc();
@@ -3198,34 +3200,27 @@ export class CliAgentBridge {
     return file;
   }
 
-  /** "网络 · 跟随系统代理" (default): every terminal launch gets this computer's system proxy, read at launch time.
-   * Claude Code applies its user settings "env" (e.g. `NO_PROXY=*`) over the process environment, so it also gets
-   * the same variables as `--settings`, which outranks user settings. "不干预" leaves every CLI as configured. */
-  private async applyNetwork(
-    engine: CliEngine,
-    plan: { argv: string[]; env: Record<string, string> },
-    options: { writeClaudeSettings?: boolean } = {},
-  ): Promise<Record<string, string>> {
-    if (this.teamConfig.networkProxy === "off") return {};
-    const proxyEnv = await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, this.options.env ?? process.env).catch(() => ({}));
-    if (!Object.keys(proxyEnv).length) return {};
-    plan.env = { ...plan.env, ...proxyEnv };
-    if (options.writeClaudeSettings !== false) {
-      await this.writeClaudeNetworkSettings(engine, plan, proxyEnv);
-    }
-    return proxyEnv;
+  /** Claude Code applies user settings over process env, so pass launch overrides in --settings too. */
+  private async applyLaunchOverrides(engine: CliEngine, plan: { env: Record<string, string> }): Promise<Record<string, string>> {
+    const { networkProxy, claudeAutoModeModel } = this.teamConfig;
+    const proxy = networkProxy === "off" ? {} : await (this.options.systemProxy ?? systemProxyEnvironment)(
+      this.platform, this.options.env ?? process.env,
+    ).catch(() => ({}));
+    plan.env = { ...plan.env, ...proxy };
+    if (engine !== "claude" || !claudeAutoModeModel) return proxy;
+    const classifier = { CLAUDE_CODE_AUTO_MODE_MODEL: claudeAutoModeModel };
+    assignEnvVars(plan.env, classifier, this.platform);
+    return { ...proxy, ...classifier };
   }
 
-  private async writeClaudeNetworkSettings(
-    engine: CliEngine,
-    plan: { argv: string[] },
-    proxyEnv: Record<string, string>,
-  ): Promise<void> {
-    const settings = engine === "claude" ? claudeNetworkSettings(proxyEnv) : null;
+  private async writeClaudeLaunchSettings(engine: CliEngine, plan: { argv: string[] }, overrides: Record<string, string>): Promise<void> {
+    const settings = engine === "claude" ? claudeNetworkSettings(overrides) : null;
     if (!settings) return;
-    const file = path.join(this.options.dir, "claude-network-settings.json");
+    // Concurrent launches can have different overrides before either terminal has read its file.
+    const key = createHash("sha256").update(settings).digest("hex").slice(0, 16);
+    const file = path.join(this.options.dir, `claude-launch-${key}.json`);
     await mkdir(this.options.dir, { recursive: true });
-    await writeFile(file, settings, { mode: 0o600 });
+    writeFileAtomicIfChanged(file, settings, { mode: 0o600, durable: false });
     plan.argv.push("--settings", file);
   }
 
@@ -3691,7 +3686,7 @@ export class CliAgentBridge {
     if (resolvedAccount) {
       this.applyAccountEnv(plan, args.engine, resolvedAccount);
     }
-    const proxyEnv = await this.applyNetwork(args.engine, plan, { writeClaudeSettings: false });
+    const overrides = await this.applyLaunchOverrides(args.engine, plan);
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
       const teamEnv = await this.teamSessionEnv(ref);
@@ -3728,7 +3723,7 @@ export class CliAgentBridge {
         args.engine,
         nativeId,
         { ...observerBase, ...plan.env },
-        { claudeConfigDir: (args.engine === "claude" ? resolvedAccount?.effectiveDir : undefined) ?? fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
+        { claudeConfigDir: (args.engine === "claude" ? resolvedAccount?.effectiveDir : undefined) ?? fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: overrides },
       );
       plan.env = { ...plan.env, ...observer.env };
       relayPort = observer.port;
@@ -3739,7 +3734,7 @@ export class CliAgentBridge {
     }
     plan.labels[RELAY_LABEL] = relayPort ? String(relayPort) : "off";
     if (!claudeSettingsWritten) {
-      await this.writeClaudeNetworkSettings(args.engine, plan, proxyEnv);
+      await this.writeClaudeLaunchSettings(args.engine, plan, overrides);
     }
     const launchedAt = Date.now();
     const terminal = await this.runTerminal(hc, args.engine, plan, size);
@@ -3830,7 +3825,7 @@ export class CliAgentBridge {
     if (resolvedContinueAccount) {
       this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount);
     }
-    const proxyEnv = await this.applyNetwork(parsed.engine, plan, { writeClaudeSettings: false });
+    const overrides = await this.applyLaunchOverrides(parsed.engine, plan);
     const observerBase = resolvedContinueAccount
       ? this.accounts.buildIsolatedEnv(resolvedContinueAccount, this.options.env ?? process.env)
       : (this.options.env ?? process.env);
@@ -3838,14 +3833,14 @@ export class CliAgentBridge {
       parsed.engine,
       parsed.nativeId,
       { ...observerBase, ...plan.env },
-      { claudeConfigDir: effectiveConfigDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
+      { claudeConfigDir: effectiveConfigDir, cwd: plan.cwd, extraSettingsEnv: overrides },
     );
     plan.env = { ...plan.env, ...observer.env };
     plan.labels[RELAY_LABEL] = observer.port ? String(observer.port) : "off";
     if (observer.argv.length) {
       plan.argv.push(...observer.argv);
     } else {
-      await this.writeClaudeNetworkSettings(parsed.engine, plan, proxyEnv);
+      await this.writeClaudeLaunchSettings(parsed.engine, plan, overrides);
     }
     if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable)) && teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {
       const { mcpScript } = this.ensureTeamBinPaths();

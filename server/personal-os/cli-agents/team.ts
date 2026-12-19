@@ -48,6 +48,7 @@ import {
   isRunLive,
   isWorkerLive,
   isWorkerVisible,
+  parseClaudeAutoModeModel,
   parseTeamSettings,
   type CliTeamCardKind,
   type CliTeamDeviceConfig,
@@ -591,8 +592,12 @@ export class CliAgentTeamScheduler {
   saveSettings(patch: unknown): CliTeamSettings {
     const rec = asRec(patch);
     const current = this.settings();
+    const claudeAutoModeModel = rec.claudeAutoModeModel === undefined
+      ? current.claudeAutoModeModel : parseClaudeAutoModeModel(rec.claudeAutoModeModel);
+    if (claudeAutoModeModel === null) throw new CliOpError("invalid", "Claude Code 自动审批模型 ID 无效");
     const merged = parseTeamSettings({
       ...current,
+      claudeAutoModeModel,
       ...(rec.dispatchMode !== undefined ? { dispatchMode: rec.dispatchMode } : {}),
       ...(rec.maxWorkers !== undefined ? { maxWorkers: rec.maxWorkers } : {}),
       ...(rec.allowNexInAsk !== undefined ? { allowNexInAsk: rec.allowNexInAsk } : {}),
@@ -607,6 +612,7 @@ export class CliAgentTeamScheduler {
       maxWorkers: merged.maxWorkers,
       allowNexInAsk: merged.allowNexInAsk,
       networkProxy: merged.networkProxy,
+      claudeAutoModeModel: merged.claudeAutoModeModel,
       enabledEngines: merged.enabledEngines.filter((engine) => (SUPPORTED_TEAM_ENGINES as readonly string[]).includes(engine)),
       defaultPermissions: merged.defaultPermissions,
       script: merged.script,
@@ -652,6 +658,7 @@ export class CliAgentTeamScheduler {
       dispatchMode: current.dispatchMode,
       allowNexInAsk: current.allowNexInAsk,
       networkProxy: current.networkProxy,
+      ...(current.claudeAutoModeModel ? { claudeAutoModeModel: current.claudeAutoModeModel } : {}),
       ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
       ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
     };

@@ -5,6 +5,7 @@ import { api, modelName, str, type Connection, type State } from "./api";
 import { fetchNextStepSettings, saveNextStepSettings } from "./cli-agents/api";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
 import { ImageModelSettings } from "./ImageModelSettings";
+import { ClaudeAutoModeModel } from "./cli-agents/ClaudeAutoModeModel";
 import { GlobalDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { useMemorySettings, type MemorySettings } from "./MemoryDashboard";
 import { ProviderSettings } from "./ProviderSettings";
@@ -205,6 +206,7 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
           />
 
           <GlobalDispatchDefaults active={active && route === "root"} variant="row"/>
+          <ClaudeAutoModeModel active={active}/>
         </div>
         {defaultError && <p role="alert" className="model-error">{defaultError}</p>}
       </div>

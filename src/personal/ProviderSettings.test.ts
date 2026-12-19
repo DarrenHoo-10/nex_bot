@@ -50,10 +50,34 @@ describe("Model and long-term memory settings", () => {
       return { selection: null, available: false, version: 0 };
     });
   });
+  it("saves and resets only the Claude approval model without a Bot provider", async () => {
+    const patches: unknown[] = [];
+    let claudeAutoModeModel = "";
+    vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+      if (url !== "/api/cli-agents/team-settings") return Response.json({});
+      if (options.method === "PUT") {
+        const body = JSON.parse(String(options.body));
+        patches.push(body);
+        claudeAutoModeModel = body.settings.claudeAutoModeModel;
+      }
+      return Response.json({ settings: { claudeAutoModeModel } });
+    });
+    await render("model", []);
+    const row = container.querySelector<HTMLButtonElement>('[data-model-entry="claude-auto-mode"]')!;
+    expect(row.textContent).toContain("Claude Code 默认");
+    await act(async () => row.click());
+    await type(container.querySelector<HTMLInputElement>(".ms-approval-editor input")!, " gateway/claude-sonnet-4-6 ");
+    await act(async () => container.querySelector<HTMLButtonElement>('.ms-approval-editor button[type="submit"]')!.click());
+    expect(row.textContent).toContain("gateway/claude-sonnet-4-6");
+    await act(async () => row.click());
+    await act(async () => button("恢复默认").click());
+    expect(row.textContent).toContain("Claude Code 默认");
+    expect(patches).toEqual([{ settings: { claudeAutoModeModel: "gateway/claude-sonnet-4-6" } }, { settings: { claudeAutoModeModel: "" } }]);
+  });
   it("lists 供应商设置 before 默认模型, omits 翻译模型, and opens sub-pages for memory settings", async () => {
     await render("model");
     const entries = [...container.querySelectorAll<HTMLButtonElement>(".ms-root .ms-row")].map(el => el.querySelector(".ms-row-title")?.textContent);
-    expect(entries).toEqual(["供应商设置", "默认模型", "Bot 派发 NexAgent", "记忆与压缩", "生图模型"]);
+    expect(entries).toEqual(["供应商设置", "默认模型", "Bot 派发 NexAgent", "自动审批模型", "记忆与压缩", "生图模型", "下一步指令提示"]);
     expect(container.textContent).not.toContain("翻译");
     expect(container.querySelector(".model-settings-tabs")).toBeNull();
     expect(fixture.listConnectionModels).not.toHaveBeenCalled();
