@@ -71,7 +71,7 @@ struct ChatView: View {
     }
     private var isMainChatActive: Bool {
         isTopChat && scenePhase == .active && !showMemory && memoryDetail == nil && editingMemory == nil && jobSheet == nil && imagePreview == nil
-            && !switchingAssistant && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
+            && (isPhone || !switchingAssistant) && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
     }
     private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
@@ -329,6 +329,7 @@ struct ChatView: View {
             }
         }
         .onChange(of: isPhone) { _, compact in
+            switchingAssistant = false
             // A parked chat must never push its reader onto another tab's stack.
             if compact, let open = reader {
                 reader = nil
@@ -336,6 +337,7 @@ struct ChatView: View {
             }
         }
         .background(Theme.canvas.ignoresSafeArea())
+        .modifier(PhoneAssistantMenu(workspace: workspace, botID: botID, nav: isPhone ? nav : nil, isPresented: $switchingAssistant))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(isPhone ? .automatic : .editor)
         .toolbar(.visible, for: .navigationBar)

@@ -198,7 +198,10 @@ struct BotChatToolbar: ToolbarContent {
             AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: isPhone, switchingAssistant: $switchingAssistant)
         }
         ToolbarItem(placement: .topBarTrailing) {
-            BotDetailButton(workspace: workspace, botID: botID) { nav.openAgentDetail(botID) }
+            BotDetailButton(workspace: workspace, botID: botID) {
+                switchingAssistant = false
+                nav.openAgentDetail(botID)
+            }
         }
     }
 }
@@ -238,7 +241,6 @@ struct AssistantTitleButton: View {
     let nav: Navigation
     let isPhone: Bool
     @Binding var switchingAssistant: Bool
-    @State private var openAgentAfterDismissal = false
     private var bot: Bot? { workspace.bot(botID) }
 
     var body: some View {
@@ -247,6 +249,7 @@ struct AssistantTitleButton: View {
                 if let bot { workspace.avatar(of: bot, size: 24, animated: false) }
                 nameText
                 Image(systemName: "chevron.down")
+                    .rotationEffect(.degrees(switchingAssistant ? 180 : 0))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(Theme.muted)
             }
@@ -257,54 +260,17 @@ struct AssistantTitleButton: View {
         .chatPress(.button)
         .accessibilityLabel("\(bot?.name ?? "会话")，切换助手")
         if isPhone {
-            title
-                .frame(maxWidth: 220)
-                .sheet(isPresented: $switchingAssistant, onDismiss: {
-                    guard openAgentAfterDismissal else { return }
-                    openAgentAfterDismissal = false
-                    guard nav.rootTab == .bot, nav.path.last == .chat(botID) else { return }
-                    nav.selectTab(.agent)
-                }) {
-                    assistantPicker
-                        .safeAreaInset(edge: .bottom, spacing: 0) { agentShortcut }
-                        .modifier(PhoneWorkspaceSheet())
-                }
+            title.frame(maxWidth: 220)
+                .accessibilityValue(switchingAssistant ? "已展开" : "已收起")
         } else {
             title.popover(isPresented: $switchingAssistant, arrowEdge: .top) {
-                assistantPicker
-                    .frame(minWidth: 260, minHeight: 220)
-                    .presentationCompactAdaptation(.popover)
-            }
-        }
-    }
-
-    private var agentShortcut: some View {
-        VStack(spacing: 0) {
-            Divider()
-            Button {
-                openAgentAfterDismissal = true
-                switchingAssistant = false
-            } label: {
-                HStack(spacing: 12) {
-                    PlushTabIcon(agent: true, size: 26)
-                    Text("切换到 Agent").font(Theme.font(15, weight: .medium))
-                    Spacer()
-                    if nav.agentWaitingCount > 0 {
-                        Text("\(nav.agentWaitingCount) 待处理").font(.footnote).foregroundStyle(Theme.muted)
-                    }
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
+                AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
+                    switchingAssistant = false
+                    if id != botID { nav.openChat(id) }
                 }
-                .padding(.horizontal, 24).frame(minHeight: 52).contentShape(Rectangle())
+                .frame(minWidth: 260, minHeight: 220)
+                .presentationCompactAdaptation(.popover)
             }
-            .chatPress(.row)
-        }
-        .foregroundStyle(Theme.ink).background(Theme.canvas)
-    }
-
-    private var assistantPicker: some View {
-        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-            switchingAssistant = false
-            if id != botID { nav.openChat(id) }
         }
     }
 
@@ -313,5 +279,49 @@ struct AssistantTitleButton: View {
             .font(Theme.font(14, weight: .semibold))
             .foregroundStyle(Theme.foreground)
             .lineLimit(1)
+    }
+}
+
+/// The menu is a sibling of the chat's hit targets. No dimming view intercepts
+/// the first tap on a message or the composer, and the transcript stays in place.
+struct PhoneAssistantMenu: ViewModifier {
+    let workspace: WorkspaceStore
+    let botID: String
+    let nav: Navigation?
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .simultaneousGesture(TapGesture().onEnded { isPresented = false },
+                                 including: isPresented ? .all : .subviews)
+            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { _ in
+                if isPresented { isPresented = false }
+            }, including: isPresented ? .all : .subviews)
+            .overlay(alignment: .top) {
+                if let nav, isPresented {
+                    GeometryReader { proxy in
+                        let count = workspace.bots.count
+                        // Six rows, or a search field and five rows. Keep the composer reachable.
+                        let rows = count > 6 ? 5 : max(1, count)
+                        let height = CGFloat(rows) * 48 + (count > 6 ? 62 : 8)
+                        let width: CGFloat = count > 6 ? 248 : 200
+                        AssistantSwitcher(workspace: workspace, selectedID: botID, compact: true) { id in
+                            isPresented = false
+                            if id != botID { nav.openChat(id) }
+                        }
+                        .frame(width: min(width, max(0, proxy.size.width - 24)),
+                               height: min(height, max(0, proxy.size.height - 16)))
+                        .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 16))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.border).allowsHitTesting(false) }
+                        .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+                        .accessibilityAction(.escape) { isPresented = false }
+                        .padding(.top, 5)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .onDisappear { isPresented = false }
+            .onChange(of: botID) { isPresented = false }
     }
 }

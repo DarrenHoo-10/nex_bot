@@ -1012,6 +1012,7 @@ private struct StandaloneTopicToolbar: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if enabled {
             content
+                .modifier(PhoneAssistantMenu(workspace: workspace, botID: botID, nav: nav, isPresented: $switchingAssistant))
                 .toolbar(.visible, for: .navigationBar)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -1021,10 +1022,13 @@ private struct StandaloneTopicToolbar: ViewModifier {
                         }
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        if let openModel { Button("模型", action: openModel) }
+                        if let openModel { Button("模型") { switchingAssistant = false; openModel() } }
                         if let onOpenDetail {
                             if nav != nil {
-                                BotDetailButton(workspace: workspace, botID: botID, action: onOpenDetail)
+                                BotDetailButton(workspace: workspace, botID: botID) {
+                                    switchingAssistant = false
+                                    onOpenDetail()
+                                }
                             } else {
                                 let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
                                 RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)

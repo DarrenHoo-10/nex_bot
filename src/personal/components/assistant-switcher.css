@@ -63,44 +63,96 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* Use the same hierarchy as the iPhone picker. Scroll only the assistant list. */
-dialog.assistant-sheet {
-  width: min(100%, 520px);
-  max-width: 100%;
-  max-height: min(84dvh, 640px);
-  margin: auto auto 0;
-  padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
-  overflow: hidden;
+.assistant-switch-panel::backdrop {
+  display: none;
+}
+
+/* Lightweight non-modal menu anchored directly below the centered phone title. */
+.assistant-switch-panel.assistant-switch-phone {
+  display: flex;
+  flex-direction: column;
+  min-width: min(176px, calc(100vw - 24px));
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 6px;
+}
+.assistant-switch-panel.assistant-switch-phone[data-searchable="true"] {
+  width: min(260px, calc(100vw - 24px));
+}
+.assistant-switch-search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin-bottom: 6px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--secondary);
+  color: var(--muted-foreground);
+}
+.assistant-switch-search > svg { flex: none; }
+.assistant-switch-search input,
+.assistant-switch-search input:focus,
+.assistant-switch-search input:focus-visible {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
   border: 0;
-  border-radius: 24px 24px 0 0;
+  border-radius: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
   color: var(--foreground);
-  background: var(--background);
+  font-size: 16px;
+}
+.assistant-switch-search input::placeholder { color: var(--muted-foreground); }
+.assistant-switch-search:focus-within { box-shadow: inset 0 0 0 1.5px var(--ring); }
+.assistant-switch-phone-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  touch-action: pan-y;
+}
+.assistant-switch-phone-list::-webkit-scrollbar { display: none; }
+.assistant-switch-empty {
+  margin: 0;
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted-foreground);
+}
+.assistant-switch-phone button.assistant-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 15px;
+  line-height: 1.25;
   text-align: left;
-  white-space: normal;
 }
-.assistant-sheet::backdrop { background: rgb(0 0 0 / 48%); }
-.assistant-sheet[open], .assistant-sheet-body { display: flex; flex-direction: column; min-height: 0; }
-.assistant-sheet-head { flex: none; min-height: 48px; padding: 0 0 4px 12px; }
-.assistant-sheet-head button { min-width: 44px; min-height: 44px; }
-.assistant-sheet-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-.assistant-sheet-list p { text-align: center; padding: 28px 0; color: var(--muted-foreground); }
-.assistant-sheet-row, .assistant-sheet-search {
-  display: flex; align-items: center; gap: 12px; width: 100%;
-  min-height: 56px; padding: 0 12px; border-radius: 16px;
-  text-align: left; font-size: 16px; color: var(--foreground);
+.assistant-switch-phone-list .assistant-switch-row + .assistant-switch-row { margin-top: 2px; }
+.assistant-switch-row > .agent-glyph,
+.assistant-switch-check,
+.assistant-switch-unread { flex: none; }
+.assistant-switch-phone .assistant-switch-name { font-weight: 550; }
+.assistant-switch-check { color: var(--foreground); }
+.assistant-switch-unread {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-.assistant-sheet button.assistant-sheet-row { border: 0; background: transparent; font-size: 16px; }
-.assistant-sheet-list .assistant-sheet-row + .assistant-sheet-row { margin-top: 4px; }
-.assistant-sheet-row .assistant-switch-name { font-weight: 500; }
-.assistant-sheet-row small { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
-.assistant-sheet .assistant-sheet-row:is([aria-current], :active), .assistant-sheet-search { background: var(--secondary); }
+.assistant-switch-phone button.assistant-switch-row:is([aria-current], :active) { background: var(--secondary); }
+.assistant-switch-phone button.assistant-switch-row:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 @media (hover: hover) {
-  .assistant-sheet .assistant-sheet-row:hover { background: var(--secondary); }
-}
-.assistant-sheet-search { min-height: 44px; margin-bottom: 8px; }
-.assistant-sheet-search input { flex: 1; min-width: 0; background: transparent; }
-.assistant-sheet-footer { margin-top: 8px; padding-top: 4px; border-top: 1px solid var(--border); }
-.assistant-sheet-footer .assistant-switch-name { font-size: 15px; }
-@media (prefers-reduced-motion: no-preference) {
-  .assistant-sheet[open] { animation: me-sheet-up 180ms ease-out; }
+  .assistant-switch-phone button.assistant-switch-row:hover:not([aria-current]) { background: var(--wash, var(--secondary)); }
 }

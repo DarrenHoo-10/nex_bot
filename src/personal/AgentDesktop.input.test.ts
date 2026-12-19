@@ -300,35 +300,56 @@ it("restores the phone directory and its dock after opening a Bot or a search hi
   }
 });
 
-it("switches phone assistants only on selection and dismisses their sheet before leaving the chat", async () => {
+it("keeps the phone assistant picker non-modal and closes it before Android leaves the chat", async () => {
+  HTMLElement.prototype.showPopover ??= function () {};
+  HTMLElement.prototype.hidePopover ??= function () {};
   const originalMatchMedia = mockPhoneWidth();
   const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const trigger = ".assistant-switch-trigger";
+  const menu = () => container.querySelector<HTMLElement>("main > header [popover]");
+  const title = () => container.querySelector(`${trigger} strong`)?.textContent;
   try {
     fixture.desktop = { platform: "android", minimize: vi.fn() };
     state = { ...state, bots: [...state.bots, ...Array.from({ length: 6 }, (_, i) => ({ id: `bot${i}`, name: `助手${i}` }))] };
     await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-assistants" })); });
     await press('.contact-item[data-agent="agent"]');
-    const title = () => container.querySelector(".assistant-switch-trigger strong")?.textContent;
-    await press(".assistant-switch-trigger");
-    expect(container.querySelector("dialog.assistant-sheet[open]")).toBeTruthy();
-    expect(container.querySelector(".assistant-sheet-row[aria-current]")?.textContent).toBe("Fixture");
-    expect(container.querySelector(".assistant-sheet-footer")?.textContent).toContain("切换到 Agent");
-    const input = container.querySelector<HTMLInputElement>('.assistant-sheet input')!;
+    await press(trigger);
+    expect(container.querySelector("dialog[open]")).toBeNull();
+    expect(container.querySelector(trigger)?.getAttribute("aria-expanded")).toBe("true");
+    expect(menu()?.querySelector('[aria-current="true"]')?.textContent).toBe("Fixture");
+    expect(menu()?.textContent).not.toContain("切换到 Agent");
+    const input = menu()!.querySelector("input")!;
+    await act(async () => {
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(menu()!.querySelector('[role="menuitemradio"]'));
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })); });
+    expect(menu()).toBeTruthy();
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "助手5");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(container.querySelectorAll(".assistant-sheet-list button")).toHaveLength(1);
+    expect(menu()?.textContent).toContain("助手5");
+    expect(menu()?.textContent).not.toContain("助手4");
     expect(title()).toBe("Fixture");
     await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
-    expect(container.querySelector(".assistant-sheet")).toBeNull();
+    expect(menu()).toBeNull();
     expect(container.querySelector(".contact-sidebar.is-open")).toBeNull();
-    await press(".assistant-switch-trigger");
-    expect(container.querySelectorAll(".assistant-sheet-list button")).toHaveLength(7);
-    await press(".assistant-sheet-list button:last-child");
+    await press(trigger);
+    expect(menu()?.textContent).toContain("助手4");
+    const other = [...menu()!.querySelectorAll("button")].find(row => row.textContent === "助手5")!;
+    await act(async () => { other.click(); });
     expect(title()).toBe("助手5");
-    expect(container.querySelector(".assistant-sheet")).toBeNull();
+    expect(menu()).toBeNull();
     expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
+    await press(trigger);
+    await press(trigger);
+    expect(menu()).toBeNull();
+    await press(trigger);
+    await press('button[aria-label="返回助手列表"]');
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
   } finally {
     window.matchMedia = originalMatchMedia;
   }

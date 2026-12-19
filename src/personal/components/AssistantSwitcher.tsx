@@ -1,14 +1,15 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { Check, ChevronRight, Search } from "lucide-react";
-import { Dialog } from "../ui/Dialog";
-import { PlushTabMark } from "./WorkspaceTabs";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { Check, Search } from "lucide-react";
 import { str, type RecordRow } from "../api";
+import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 import { useAnchoredPopover } from "./anchored-popover";
 import { AgentAvatar } from "./AgentAvatar";
 
 const rowHeight = 44;
 const copies = 9;
 const panelClearance = 28; // Viewport margin, anchor gap and panel border/padding.
+// Show six rows, or a search field and five full rows, before scrolling.
+const phoneMenuSize = { maxHeight: 292, followVisualViewport: true } as const;
 const wrap = (index: number, count: number) => (index % count + count) % count;
 
 interface SwitcherProps {
@@ -17,57 +18,101 @@ interface SwitcherProps {
   onSelect(id: string): void;
   children: ReactNode;
   phone?: boolean;
-  onAgent?(): void;
-  agentWaiting?: number;
 }
 
 export function AssistantSwitcher(props: SwitcherProps) {
   return props.phone ? <PhoneSwitcher {...props}/> : <DesktopSwitcher {...props}/>;
 }
 
-function PhoneSwitcher({ assistants, activeId, onSelect, children, onAgent, agentWaiting = 0 }: SwitcherProps) {
+function PhoneSwitcher({ assistants, activeId, onSelect, children }: SwitcherProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const current = assistants.find(item => item.id === activeId);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const openedByKeyboard = useRef(false);
+  const current = assistants.find(item => item.id === activeId);
   const term = query.trim().toLocaleLowerCase();
-  const close = () => { setOpen(false); setQuery(""); };
+  const searchable = assistants.length > 6 || query.length > 0;
+
+  const close = useCallback((restoreFocus = false) => {
+    setOpen(false);
+    setQuery("");
+    if (restoreFocus && !shouldPreserveKeyboard()) trigger.current?.focus({ preventScroll: true });
+  }, []);
+  useAnchoredPopover(open, panel, () => trigger.current, () => [trigger.current], () => close(), phoneMenuSize, "center");
+
+  useEffect(() => {
+    if (!open) return;
+    const onEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      close(true);
+    };
+    document.addEventListener("keydown", onEscape, true);
+    return () => document.removeEventListener("keydown", onEscape, true);
+  }, [open, close]);
+
   useEffect(() => {
     if (!open || !list.current) return;
+    const selected = list.current.querySelector<HTMLButtonElement>('[aria-current="true"]');
+    if (openedByKeyboard.current) {
+      (selected ?? list.current.querySelector("button"))?.focus({ preventScroll: true });
+      openedByKeyboard.current = false;
+    }
     if (term) list.current.scrollTop = 0;
-    else list.current.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+    else selected?.scrollIntoView?.({ block: "nearest" });
   }, [open, term]);
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    const items = Array.from(list.current?.querySelectorAll<HTMLButtonElement>(".assistant-switch-row") ?? []);
+    if (!items.length) return;
+    if (event.target instanceof HTMLInputElement) {
+      if (event.key === "ArrowDown") { event.preventDefault(); items[0].focus(); }
+      return;
+    }
+    const index = items.indexOf(event.target as HTMLButtonElement);
+    if (event.key === "ArrowDown") { event.preventDefault(); items[(index + 1) % items.length].focus(); }
+    else if (event.key === "ArrowUp") { event.preventDefault(); items[index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length].focus(); }
+    else if (event.key === "Home") { event.preventDefault(); items[0].focus(); }
+    else if (event.key === "End") { event.preventDefault(); items[items.length - 1].focus(); }
+  };
+
   const results = open ? assistants.filter(bot => str(bot.name).toLocaleLowerCase().includes(term)) : [];
   return <>
-    <button type="button" className="contact-heading who glass assistant-switch-trigger"
-      aria-label={`${str(current?.name)}，切换助手`} aria-haspopup="dialog" aria-expanded={open}
-      onClick={() => setOpen(true)}>{children}</button>
-    <Dialog open={open} variant="sheet" title="切换助手" onClose={close}
-      className="assistant-sheet" headerClassName="assistant-sheet-head" bodyClassName="assistant-sheet-body">
-      {(assistants.length > 6 || query) && <label className="assistant-sheet-search">
-        <Search size={16} aria-hidden="true"/>
+    <button type="button" ref={trigger} className="contact-heading who glass assistant-switch-trigger"
+      aria-label={`${str(current?.name)}，切换助手`} aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined}
+      onClick={event => {
+        if (open) return close();
+        openedByKeyboard.current = event.detail === 0;
+        setOpen(true);
+      }}>{children}</button>
+    {open && <div ref={panel} id={id} className="assistant-switch-panel assistant-switch-phone"
+      data-searchable={searchable || undefined} popover="manual" role="menu" aria-label="切换助手" onKeyDown={onKeyDown}>
+      {searchable && <label className="assistant-switch-search">
+        <Search size={15} aria-hidden="true"/>
         <input type="search" placeholder="搜索助手" aria-label="搜索助手" value={query} onChange={event => setQuery(event.target.value)}/>
       </label>}
-      <div ref={list} className="assistant-sheet-list">
-        {results.length === 0 && <p role="status">没有匹配结果</p>}
+      <div ref={list} className="assistant-switch-phone-list">
+        {results.length === 0 && <p className="assistant-switch-empty" role="status">没有匹配结果</p>}
         {results.map(bot => {
           const selected = bot.id === activeId;
           const count = Number(bot.unread_count) || 0;
-          return <button key={str(bot.id)} type="button" className="assistant-sheet-row" aria-current={selected || undefined}
+          return <button key={str(bot.id)} type="button" className="assistant-switch-row" role="menuitemradio"
+            aria-checked={selected} aria-current={selected || undefined}
             onClick={() => { close(); if (!selected) onSelect(str(bot.id)); }}>
-            <AgentAvatar bot={bot} allBots={assistants} size={34}/>
+            <AgentAvatar bot={bot} allBots={assistants} size={28}/>
             <span className="assistant-switch-name">{bot.name}</span>
-            {selected ? <Check size={18} aria-hidden="true"/> : count > 0 && <small aria-label={`${count} 条未读`}>{count}</small>}
+            {selected
+              ? <Check className="assistant-switch-check" size={16} aria-hidden="true"/>
+              : count > 0 && <small className="assistant-switch-unread" aria-label={`${count} 条未读`}>{count}</small>}
           </button>;
         })}
       </div>
-      {onAgent && <div className="assistant-sheet-footer">
-        <button type="button" className="assistant-sheet-row" onClick={() => { close(); onAgent(); }}>
-          <PlushTabMark variant="agent" size={26}/><span className="assistant-switch-name">切换到 Agent</span>
-          {agentWaiting > 0 && <small>{agentWaiting} 待处理</small>}<ChevronRight size={16} aria-hidden="true"/>
-        </button>
-      </div>}
-    </Dialog>
+    </div>}
   </>;
 }
 
