@@ -1376,7 +1376,7 @@ class RepositoryTest {
             assertTrue(logoutSeen.await(5, TimeUnit.SECONDS))
 
             repo.login(origin(), "owner@example.test", "secret")
-            val blocked = await(repo) { !it.busy && it.error != null }
+            val blocked = await(repo) { !it.busy && it.error?.contains("超时") == true }
             assertEquals(Repository.Phase.Login, blocked.phase)
             assertTrue(blocked.error!!.contains("超时"))
             assertNull(store.saved)
