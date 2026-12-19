@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { userErrorText } from "../lib/http-errors";
+import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api, desktop } from "./api";
 import { registerUrl } from "./HomePage";
 
@@ -77,21 +77,35 @@ export function ProviderMark({ provider }: { provider: Provider }) {
   return provider === "google" ? <GoogleMark/> : <AppleMark/>;
 }
 
+function serverErrorText(error: unknown, status: number | undefined, fallback: string): string {
+  const text = userErrorText(error, "");
+  return !text || (status !== undefined && text === httpErrorText(status)) ? fallback : text;
+}
+
 function ChooseAccount({ transaction, phone, finish, cancel }: {
-  transaction: AccountChoice; phone: string; finish(session: LoginSession): Promise<void>; cancel(): void;
+  transaction: AccountChoice; phone: string; finish(session: LoginSession): Promise<void>; cancel(error?: string): void;
 }) {
   const { transactionId, bindingToken, stepId, provider, expiresAt } = transaction;
   const [step, setStep] = useState<"choose" | "link" | "register">("choose");
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const [expired, setExpired] = useState(() => Date.now() >= expiresAt);
+  const busyRef = useRef(false), cancelRef = useRef(cancel);
+  busyRef.current = busy;
+  cancelRef.current = cancel;
   useEffect(() => {
-    const timer = setTimeout(() => setExpired(true), Math.max(0, expiresAt - Date.now()));
+    const remaining = expiresAt - Date.now();
+    if (remaining <= 0) {
+      if (!busyRef.current) cancelRef.current("验证已过期，请重新登录");
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!busyRef.current) cancelRef.current("验证已过期，请重新登录");
+    }, remaining);
     return () => clearTimeout(timer);
   }, [expiresAt]);
 
   async function respond(choice: "link" | "register", form?: HTMLFormElement) {
     if (busy) return;
-    if (Date.now() >= expiresAt) { setExpired(true); return; }
+    if (Date.now() >= expiresAt) { cancel("验证已过期，请重新登录"); return; }
     setBusy(true); setError("");
     const fields = form ? new FormData(form) : undefined;
     if (form) (form.elements.namedItem("password") as HTMLInputElement).value = "";
@@ -104,42 +118,47 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
       await finish(session);
     } catch (e) {
       const status = (e as { status?: number }).status;
-      if (status === 410) setExpired(true);
-      else if (status === 409) setError("此登录方式已绑定其他账号，两个账号的数据不会合并。");
-      else if (choice === "link" && (status === 400 || status === 401)) setError("原邮箱或密码不正确，请重新输入");
+      if (status === 409 || status === 410 || status === 401) {
+        const fallback = status === 409
+          ? "此登录方式已绑定其他账号，请重新登录"
+          : status === 410
+            ? "验证已过期，请重新登录"
+            : "登录事务无效或已过期，请重新登录";
+        cancel(serverErrorText(e, status, fallback));
+        return;
+      }
+      if (choice === "link" && status === 400) setError(serverErrorText(e, status, "原邮箱或密码不正确，请重新输入"));
       else setError(userErrorText(e, "登录失败，请重试"));
     } finally { setBusy(false); }
   }
 
   const link = () => { setError(""); setStep("link"); };
   return <div className="login-choice">
-    {expired && !busy ? <p role="alert">验证已过期，请重新登录</p> : <>
-      {step === "choose" && <>
-        <h2>{provider === "phone" ? "这个号码还没有账号" : `此 ${PROVIDER_NAMES[provider]} 账号尚未绑定`}</h2>
-        <p>如果你以前用邮箱登录，绑定原账号就能继续使用原来的聊天和记忆。</p>
-        {provider === "phone" && phone && <strong>{phone}</strong>}
-        <button type="button" className="primary" onClick={link}>用原邮箱登录并绑定</button>
-        <button type="button" className="login-provider" onClick={() => setStep("register")}>注册新账号</button>
-      </>}
-      {step === "link" && <>
-        <h2>用原邮箱登录并绑定{PROVIDER_NAMES[provider]}</h2>
-        <form className="login-form" onSubmit={(event) => { event.preventDefault(); void respond("link", event.currentTarget); }}>
-          <label className="field">原邮箱<input name="email" type="email" required autoFocus autoComplete="username" maxLength={254} disabled={busy}/></label>
-          <label className="field">原账号密码<input name="password" type="password" required autoComplete="current-password" maxLength={4096} disabled={busy}/></label>
-          <button className="primary" disabled={busy}>{busy ? "正在绑定…" : "登录并绑定"}</button>
-        </form>
-      </>}
-      {step === "register" && <>
-        <h2>注册独立账号？</h2>
-        <p>新账号会创建空白工作区，不包含原账号的聊天、记忆和文件。</p>
-        <button type="button" className="primary" disabled={busy} onClick={link}>改为绑定原账号</button>
-        <button type="button" className="login-provider" disabled={busy} onClick={() => void respond("register")}>{busy ? "正在注册…" : "确认注册新账号"}</button>
-      </>}
-      {error && <p className="login-error" role="alert">{error}</p>}
+    {step === "choose" && <>
+      <h2>{provider === "phone" ? "这个号码还没有账号" : `此 ${PROVIDER_NAMES[provider]} 账号尚未绑定`}</h2>
+      <p>如果你以前用邮箱登录，绑定原账号就能继续使用原来的聊天和记忆。</p>
+      {provider === "phone" && phone && <strong>{phone}</strong>}
+      <button type="button" className="primary" onClick={link}>用原邮箱登录并绑定</button>
+      <button type="button" className="login-provider" onClick={() => setStep("register")}>注册新账号</button>
     </>}
+    {step === "link" && <>
+      <h2>用原邮箱登录并绑定{PROVIDER_NAMES[provider]}</h2>
+      <form className="login-form" onSubmit={(event) => { event.preventDefault(); void respond("link", event.currentTarget); }}>
+        <label className="field">原邮箱<input name="email" type="email" required autoFocus autoComplete="username" maxLength={254} disabled={busy}/></label>
+        <label className="field">原账号密码<input name="password" type="password" required autoComplete="current-password" maxLength={4096} disabled={busy}/></label>
+        <button className="primary" disabled={busy}>{busy ? "正在绑定…" : "登录并绑定"}</button>
+      </form>
+    </>}
+    {step === "register" && <>
+      <h2>注册独立账号？</h2>
+      <p>新账号会创建空白工作区，不包含原账号的聊天、记忆和文件。</p>
+      <button type="button" className="primary" disabled={busy} onClick={link}>改为绑定原账号</button>
+      <button type="button" className="login-provider" disabled={busy} onClick={() => void respond("register")}>{busy ? "正在注册…" : "确认注册新账号"}</button>
+    </>}
+    {error && <p className="login-error" role="alert">{error}</p>}
     <div className="login-signup">
-      {!expired && step !== "choose" && <button type="button" disabled={busy} onClick={() => { setStep("choose"); setError(""); }}>重新选择</button>}
-      <button type="button" disabled={busy} onClick={cancel}>取消</button>
+      {step !== "choose" && <button type="button" disabled={busy} onClick={() => { setStep("choose"); setError(""); }}>重新选择</button>}
+      <button type="button" disabled={busy} onClick={() => cancel()}>取消</button>
     </div>
   </div>;
 }
@@ -293,7 +312,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: { passwo
 
   function cancelBrowser() { attempt.current++; closeTab(); setWaiting(undefined); setBusy(""); }
 
-  if (choice) return <ChooseAccount transaction={choice} phone={phone} finish={finish} cancel={() => { setChoice(undefined); setError(""); }}/>;
+  if (choice) return <ChooseAccount transaction={choice} phone={phone} finish={finish} cancel={(message = "") => { setChoice(undefined); setError(message); }}/>;
   if (waiting) {
     const { url, provider, opened } = waiting;
     return <>

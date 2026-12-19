@@ -287,9 +287,19 @@ public final class AppModel {
             connect(try await service.completeChoice(choice, decision: decision))
         } catch {
             let failure = CoreError.wrap(error)
-            if failure.status == 410 || failure.kind == .identityChanged {
+            if failure.status == 409 || failure.status == 410 || failure.status == 401 || failure.kind == .identityChanged {
                 accountChoice = nil
-                phase = .loggedOut(error: failure.status == 410 ? "验证已过期，请重新登录" : failure.message)
+                let text = failure.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback: String
+                switch failure.status {
+                case 409: fallback = "此登录方式已绑定其他账号，请重新登录"
+                case 410: fallback = "验证已过期，请重新登录"
+                case 401: fallback = "登录事务无效或已过期，请重新登录"
+                default: fallback = failure.message
+                }
+                let generic = failure.status.map(CoreError.statusText)
+                let shown = (!text.isEmpty && text != generic) ? text : fallback
+                phase = .loggedOut(error: shown)
             } else {
                 throw failure
             }

@@ -14,11 +14,22 @@ struct LoginView: View {
 
     private var currentMode: LoginMode { LoginMode.current(mode, model.loginMethods) }
 
+    private var privacyURL: URL {
+        let base = (try? CoreOrigin(model.origin.trimmingCharacters(in: .whitespacesAndNewlines)).string) ?? CoreOrigin.defaultString
+        return URL(string: "\(base)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
+    }
+
     var body: some View {
         ZStack {
             WorkspaceSurface(kind: .login)
             ScrollView {
-                loginCard.frame(maxWidth: .infinity).padding(.vertical, 30)
+                VStack(spacing: 12) {
+                    loginCard
+                    Link("隐私政策", destination: privacyURL)
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.muted)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 30)
             }
             .defaultScrollAnchor(.center)
         }

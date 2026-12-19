@@ -15,6 +15,15 @@ interface IdentityStatus {
 }
 const SESSION_CHECK_INTERVAL = 5 * 60_000;
 const FOREGROUND_CHECK_MIN_INTERVAL = 60_000;
+const DEFAULT_PRIVACY_URL = "https://bot.nexorai.com.cn/privacy.html";
+
+function privacyHref(): string {
+  if (!desktop) return "/privacy.html";
+  if (typeof location === "undefined" || desktop.platform === "android" || location.hostname.endsWith(".nexbot.invalid")) {
+    return DEFAULT_PRIVACY_URL;
+  }
+  return /^https?:$/.test(location.protocol) ? `${location.origin}/privacy.html` : DEFAULT_PRIVACY_URL;
+}
 
 const Account = createContext<{ status?: IdentityStatus; logout(): Promise<void>; deleteAccount(): Promise<void> }>({ logout: async () => {}, deleteAccount: async () => {} });
 export function useAccount() { return useContext(Account); }
@@ -191,7 +200,13 @@ export function LoginGate({ children }: { children: ReactNode }) {
     {confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
   </Account.Provider>;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
-  const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink setError={setError}/></> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink setError={setError}/></> : <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish}/>}</section>;
+  const privacyLink = <div className="login-privacy"><a href={privacyHref()} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+    if (desktop?.openExternal) {
+      event.preventDefault();
+      void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));
+    }
+  }}>隐私政策</a></div>;
+  const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink setError={setError}/></> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink setError={setError}/></> : <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish}/>}{privacyLink}</section>;
   // Browsers get the public homepage; desktop and Android shells keep the bare login screen.
   if (!desktop) return loading && !status ? <main className="home-splash" aria-busy="true"><BrandMark size={48}/></main> : <HomePage login={card}/>;
   return <main className="login-screen">{card}</main>;

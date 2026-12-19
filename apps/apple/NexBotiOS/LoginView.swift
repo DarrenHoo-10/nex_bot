@@ -24,6 +24,11 @@ struct LoginView: View {
         return trimmed.isEmpty ? CoreOrigin.defaultString : trimmed
     }
 
+    private var privacyURL: URL {
+        let base = (try? CoreOrigin(originLabel).string) ?? CoreOrigin.defaultString
+        return URL(string: "\(base)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
+    }
+
     private var currentMode: LoginMode { LoginMode.current(mode, model.loginMethods) }
 
     var body: some View {
@@ -91,21 +96,30 @@ struct LoginView: View {
                 .cardStyle(radius: IOSToneRadius.xl)
                 .frame(maxWidth: 420)
 
-                Button {
-                    originDraft = originLabel
-                    editingOrigin = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("服务器：\(originLabel)")
-                        Image(systemName: "pencil").font(.caption2)
+                HStack(spacing: 10) {
+                    Button {
+                        originDraft = originLabel
+                        editingOrigin = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("服务器：\(originLabel)")
+                            Image(systemName: "pencil").font(.caption2)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .contentShape(Rectangle())
                     }
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .disabled(model.accountChoice != nil || model.isLoggingIn || model.isSendingCode)
+
+                    Text("·").font(.caption).foregroundStyle(Theme.muted)
+
+                    Link("隐私政策", destination: privacyURL)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 4).padding(.vertical, 6)
                 }
-                .buttonStyle(.plain)
-                .disabled(model.accountChoice != nil || model.isLoggingIn || model.isSendingCode)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 20).padding(.vertical, 40)

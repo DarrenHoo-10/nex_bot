@@ -4,6 +4,16 @@ import { desktop, type ClientUpdateState } from "./api";
 import { BrandMark } from "./components/BrandMark";
 import { webUpdates } from "./web-updates";
 
+const DEFAULT_PRIVACY_URL = "https://bot.nexorai.com.cn/privacy.html";
+
+function privacyHref(): string {
+  if (!desktop) return "/privacy.html";
+  if (typeof location === "undefined" || desktop.platform === "android" || location.hostname.endsWith(".nexbot.invalid")) {
+    return DEFAULT_PRIVACY_URL;
+  }
+  return /^https?:$/.test(location.protocol) ? `${location.origin}/privacy.html` : DEFAULT_PRIVACY_URL;
+}
+
 export function AboutSettings() {
   const updater = desktop ?? webUpdates;
   const [update, setUpdate] = useState<ClientUpdateState>();
@@ -52,7 +62,12 @@ export function AboutSettings() {
           <BrandMark size={42}/>
           <div className="about-brand-meta">
             <h3>NexBot</h3>
-            <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div><div><dt>字体</dt><dd>Inter · MiSans（小米）</dd></div></dl>
+            <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div><div><dt>字体</dt><dd>Inter · MiSans（小米）</dd></div><div><dt>隐私</dt><dd><a href={privacyHref()} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+              if (desktop?.openExternal) {
+                event.preventDefault();
+                void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));
+              }
+            }}>隐私政策</a></dd></div></dl>
           </div>
           <div className="preferences-actions">
             {ready && updater.installUpdate ? <>

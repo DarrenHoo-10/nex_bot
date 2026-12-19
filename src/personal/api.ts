@@ -202,6 +202,7 @@ type Bridge = {
   rememberLogin?(session: { token: string; coreId: string; sessionId: string; expiresAt: number }): Promise<void>;
   forgetLogin?(): Promise<void>;
   openExternal(url: string): Promise<void>;
+  focusWindow?(): Promise<void>;
   preferences(): Promise<{ openAtLogin: boolean; notifications: boolean }>;
   quit(): Promise<void>;
   closeWindow(): Promise<void>;
@@ -240,7 +241,7 @@ export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, 
   const result = await readJson<T & { error?: string; code?: string }>(response);
   if (!response.ok) {
     if (!url.startsWith("auth/") && response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
-    throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status });
+    throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status, ...(typeof result?.code === "string" ? { code: result.code } : {}) });
   }
   if (result === null) throw new Error(httpErrorText(502));
   return result;

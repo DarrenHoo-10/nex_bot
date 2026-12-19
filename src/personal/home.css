@@ -338,6 +338,10 @@ html:has(.home-auth[open]) { overflow: hidden; }
 .home-login.login-screen .primary:hover:not(:disabled) { background: #1944bf; }
 .home-login .login-card .login-signup { margin-top: 16px; }
 .home-login .login-signup a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.login-screen .login-privacy { display: flex; justify-content: center; margin-top: 14px; font-size: 12px; }
+.login-screen .login-privacy a { color: var(--login-muted); text-decoration: none; }
+.login-screen .login-privacy a:hover { color: var(--login-blue); text-decoration: underline; text-underline-offset: 3px; }
+.login-screen .login-privacy a:focus-visible { outline: 2px solid var(--login-blue); outline-offset: 3px; }
 .home-login .login-card > button { color: var(--home-ink); background: var(--home-bg); border-color: var(--home-field); margin-top: 12px; }
 
 @media (max-width: 1023px) {

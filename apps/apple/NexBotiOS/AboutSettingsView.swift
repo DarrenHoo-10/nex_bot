@@ -67,7 +67,23 @@ struct AboutSettingsView: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardStyle(radius: IOSToneRadius.lg)
+
+            Link(destination: privacyURL) {
+                HStack {
+                    Text("隐私政策").foregroundStyle(Theme.foreground)
+                    Spacer()
+                    Image(systemName: "arrow.up.right").font(.caption.weight(.medium)).foregroundStyle(Theme.muted)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .cardStyle(radius: IOSToneRadius.lg)
+            }
+            .buttonStyle(.plain)
         }.font(.subheadline)
+    }
+
+    private var privacyURL: URL {
+        URL(string: "\(workspace.client.origin.string)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
     }
 }
 

@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld("nex", {
   cancelResume: () => ipcRenderer.invoke("client:cancel-resume"),
   disconnect: () => ipcRenderer.invoke("client:disconnect"),
   openExternal: (url) => ipcRenderer.invoke("client:external", url),
+  focusWindow: () => ipcRenderer.invoke("client:focus-window"),
   openPath: (target) => ipcRenderer.invoke("client:open-path", target),
   revealPath: (target) => ipcRenderer.invoke("client:reveal-path", target),
   localMediaUrl: (target) => ipcRenderer.invoke("client:local-media-url", target),

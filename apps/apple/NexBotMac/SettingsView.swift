@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(UIState.self) private var ui
     @Environment(LocalDeviceController.self) private var device
+    @Environment(\.dismissWindow) private var dismissWindow
     @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.account
     @State private var confirmingLogout = false
 
@@ -50,6 +51,12 @@ struct SettingsView: View {
         .background(Theme.background)
         .onChange(of: category, initial: true) { _, category in
             model.workspace?.setResourceVisible("settings", category == .connectors || category == .devices)
+        }
+        .onAppear {
+            if model.workspace == nil { dismissWindow(id: "settings") }
+        }
+        .onChange(of: model.workspace == nil) { _, loggedOut in
+            if loggedOut { dismissWindow(id: "settings") }
         }
         .onDisappear { model.workspace?.setResourceVisible("settings", false) }
         .logoutConfirmation(isPresented: $confirmingLogout) { AppUpdater.shared.stop(); await device.stop(revoke: true); await model.logout(); return model.workspace == nil }
@@ -206,7 +213,7 @@ private struct AccountPane: View {
             do {
                 try await model.deleteAccount()
                 AppUpdater.shared.stop()
-                await device.stop(revoke: true)
+                await device.stop(revoke: false)
             } catch { deleteError = message(of: error) }
             deleting = false
         }

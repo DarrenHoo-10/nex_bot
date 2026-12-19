@@ -275,7 +275,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
     </main>
     <footer className="home-width home-footer">
       <span><BrandMark size={26}/>NexBot · NexorAI</span>
-      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={repo} {...external(repo)}>GitHub</a></nav>
+      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href="/privacy.html" target="_blank" rel="noopener noreferrer">隐私政策</a><a href={repo} {...external(repo)}>GitHub</a></nav>
     </footer>
     {!signedIn && <dialog id="login" className="home-auth" ref={dialog} tabIndex={-1} aria-label="登录 NexBot"
       onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}

@@ -126,6 +126,7 @@ class RepositoryTest {
         tailDelayMs: Long = 1,
         snapshotMinIntervalMs: Long = 1,
         backgroundGraceMs: Long = 1,
+        onClearWorkspaceData: (String, String) -> Unit = { _, _ -> },
     ): Repository = Repository(
         store = store,
         notifier = notifier,
@@ -138,6 +139,7 @@ class RepositoryTest {
         tickMs = 3_600_000,
         backgroundGraceMs = backgroundGraceMs,
         openBrowser = openBrowser,
+        onClearWorkspaceData = onClearWorkspaceData,
     )
 
     private fun json(body: String): MockResponse = MockResponse()
@@ -329,10 +331,11 @@ class RepositoryTest {
         assertNull(choice.sms)
         assertNull(store.saved)
 
-        fixture.enqueue(json("""{"error":"邮箱或密码错误"}""").setResponseCode(401))
+        fixture.enqueue(json("""{"error":"邮箱或密码错误"}""").setResponseCode(400))
         repo.linkAccount("owner@example.test", "wrong")
         val refused = await(repo) { it.error != null && !it.busy }
         assertEquals("phone", refused.choiceProvider)
+        assertEquals("邮箱或密码错误", refused.error)
         assertNull(store.saved)
         fixture.enqueue(json(sessionBody()))
         fixture.enqueue(json(stateBody()))
@@ -800,6 +803,70 @@ class RepositoryTest {
             assertTrue(flushed.await(2, TimeUnit.SECONDS))
             await(repo, timeout = 2_000) { it.bots.firstOrNull()?.name == "Caught up" }
             assertEquals(1, fixture.stateCalls.get())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `account choice exits and shows Core message on 409, 410 and 401`() = runBlocking {
+        val cases = listOf(
+            409 to "此邮箱已被其他账号使用",
+            410 to "验证已失效，请重新登录",
+            401 to "登录事务无效或已过期，请重新登录",
+        )
+        for ((status, serverMessage) in cases) {
+            fixture.enqueue(json(identityBody("""["password","sms"]""")))
+            fixture.enqueue(json("""{"transactionId":"tx-s","bindingToken":"bind-s","stepId":"step-s","challenge":"sms_otp"}"""))
+            fixture.enqueue(json(choiceBody("phone")))
+            val repo = repository()
+            try {
+                repo.start()
+                await(repo) { it.phase == Repository.Phase.Login }
+                repo.sendSmsCode(origin(), "13800000000")
+                await(repo) { it.sms != null }
+                repo.verifySmsCode(origin(), "13800000000", "123456")
+                await(repo) { it.choiceProvider == "phone" }
+
+                fixture.enqueue(json("""{"error":"$serverMessage"}""").setResponseCode(status))
+                repo.linkAccount("owner@example.test", "secret")
+                val ended = await(repo) { it.choiceProvider == null && it.error != null && !it.busy }
+                assertEquals(serverMessage, ended.error)
+                assertNull(store.saved)
+            } finally {
+                repo.close()
+            }
+        }
+    }
+
+    @Test
+    fun `forgetWorkspace and logout clear account and token and isolate blank-account sessions`() = runBlocking {
+        val first = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "", sessionId = "s1")
+        val second = StoredConnection(origin = origin(), publicCoreId = "core-1", account = "", sessionId = "s2")
+        assertTrue(workspaceNamespace(first) != workspaceNamespace(second))
+
+        val cleared = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "owner@example.test",
+            token = "token-old",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000,
+        )
+        fixture.enqueue(json(resumeBody()))
+        fixture.enqueue(json(stateBody()))
+        val repo = repository(onClearWorkspaceData = { ns, webOrigin -> cleared.add(ns to webOrigin) })
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Ready }
+            val expectedNamespace = workspaceNamespace(requireNotNull(repo.state.value.connection))
+            repo.forgetWorkspace()
+            val after = await(repo) { it.phase == Repository.Phase.Login }
+            assertEquals("", after.connection?.account.orEmpty())
+            assertEquals("", after.connection?.token.orEmpty())
+            assertEquals("", after.connection?.sessionId.orEmpty())
+            assertEquals(listOf(expectedNamespace to workspaceWebOrigin(expectedNamespace)), cleared.toList())
         } finally {
             repo.close()
         }

@@ -311,6 +311,7 @@ private struct MessageList: View {
     let onOpenTopic: (String) -> Void
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
+    @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var atBottom = true
     @State private var unseenCount = 0
     @State private var lastObservedSeq = 0
@@ -802,23 +803,38 @@ private struct MessageList: View {
     private var welcome: some View {
         let peers = workspace.bots.filter { $0.id != botID }
         let instructions = bot?.instructions ?? ""
-        return VStack(spacing: 12) {
-            if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: workspace.companionState(botID), size: 84, animated: preferences.motionEnabled) }
-            Text("长期陪伴，随时开始").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.brand)
-                .padding(.horizontal, 12).padding(.vertical, 4).background(Theme.brandSoft, in: Capsule())
-            Text(bot?.name ?? "").font(Theme.font(22, weight: .semibold))
-            Text(instructions.isEmpty ? "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。" : instructions)
-                .font(Theme.font(13)).foregroundStyle(Theme.foreground).multilineTextAlignment(.center).lineLimit(6).frame(maxWidth: 460)
-            Text("直接发消息，让我帮你安排任务。").font(Theme.font(11)).foregroundStyle(Theme.muted)
-            HStack(spacing: 8) {
-                chip("sparkles", "添加长期记忆") { AgentUI.shared.editMemory(botID: botID) }
-                if let peer = peers.first {
-                    chip("at", "让 \(peer.name) 协作") { conversation.draft = "@\(peer.name) "; ui.composerFocusTick += 1 }
+        let steps = onboardingHidden ? [] : (workspace.state?.pendingOnboardingSteps(forBotID: botID) ?? [])
+        return ScrollView {
+            VStack(spacing: 12) {
+                if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: workspace.companionState(botID), size: steps.isEmpty ? 84 : 68, animated: preferences.motionEnabled) }
+                if steps.isEmpty {
+                    Text("长期陪伴，随时开始").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.brand)
+                        .padding(.horizontal, 12).padding(.vertical, 4).background(Theme.brandSoft, in: Capsule())
+                }
+                Text(bot?.name ?? "").font(Theme.font(22, weight: .semibold))
+                Text(instructions.isEmpty ? "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。" : instructions)
+                    .font(Theme.font(13)).foregroundStyle(Theme.foreground).multilineTextAlignment(.center).lineLimit(steps.isEmpty ? 6 : 2).frame(maxWidth: 460)
+                if steps.isEmpty {
+                    Text("直接发消息，让我帮你安排任务。").font(Theme.font(11)).foregroundStyle(Theme.muted)
+                    HStack(spacing: 8) {
+                        chip("sparkles", "添加长期记忆") { AgentUI.shared.editMemory(botID: botID) }
+                        if let peer = peers.first {
+                            chip("at", "让 \(peer.name) 协作") { conversation.draft = "@\(peer.name) "; ui.composerFocusTick += 1 }
+                        }
+                    }
+                    .padding(.top, 4)
+                } else {
+                    OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }) {
+                        ui.composerFocusTick += 1
+                    }
+                    .padding(.top, 8)
                 }
             }
-            .padding(.top, 4)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 24)
         }
-        .padding(.bottom, 40)
+        .defaultScrollAnchor(.center)
     }
 
     private func chip(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
@@ -844,6 +860,86 @@ private struct MessageList: View {
 
     static func dayLabel(_ date: Date?) -> String? {
         date.map { TimeFormat.dayLabel($0) }
+    }
+}
+
+private struct OnboardingChecklist: View {
+    let steps: [OnboardingStep]
+    let dismiss: () -> Void
+    let write: () -> Void
+    @Environment(UIState.self) private var ui
+    @State private var hoveredStep: OnboardingStep?
+
+    var body: some View {
+        let total = OnboardingStep.allCases.count
+        let completed = total - steps.count
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("开始使用").font(Theme.font(13, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("已完成 \(completed)/\(total)").font(Theme.font(12).monospacedDigit()).foregroundStyle(Theme.muted)
+                Spacer()
+                Button("不再显示", action: dismiss)
+                    .buttonStyle(.plain)
+                    .font(Theme.font(12))
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            ForEach(steps, id: \.self) { step in
+                Rectangle().fill(Theme.border).frame(height: 1)
+                row(for: step)
+            }
+        }
+        .foregroundStyle(Theme.foreground)
+        .frame(maxWidth: 440)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    @ViewBuilder private func row(for step: OnboardingStep) -> some View {
+        switch step {
+        case .model:
+            row(step, title: "连接模型", icon: "sparkles", detail: "选好模型服务，填入密钥。", action: "去连接") { ui.openSettings(.model) }
+        case .firstMessage:
+            row(step, title: "和它说第一句话", icon: "bubble.left", detail: "问个问题，或告诉它你的偏好。", action: "写一句", run: write)
+        case .computer:
+            row(step, title: "接入电脑", icon: "desktopcomputer", detail: "在 Agent 页查看电脑上的会话。", optional: true, action: "去接入") { ui.openSettings(.devices) }
+        case .feishu:
+            row(step, title: "连接飞书", icon: "paperplane", detail: "在飞书里也能找到你的助手。", optional: true, action: "去连接") { ui.openSettings(.connectors) }
+        }
+    }
+
+    private func row(_ step: OnboardingStep, title: String, icon: String, detail: String, optional: Bool = false, action: String, run: @escaping () -> Void) -> some View {
+        let hovered = hoveredStep == step
+        return Button(action: run) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 20).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                        if optional { Text("可选").font(Theme.font(11)).foregroundStyle(Theme.muted) }
+                    }
+                    Text(detail).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(action)
+                    .font(Theme.font(12, weight: .medium))
+                    .foregroundStyle(Theme.foreground)
+                    .padding(.horizontal, 10).frame(height: 28)
+                    .background(hovered ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(hovered ? Theme.wash : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered in
+            if isHovered { hoveredStep = step }
+            else if hoveredStep == step { hoveredStep = nil }
+        }
     }
 }
 

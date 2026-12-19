@@ -3,7 +3,7 @@ import { act, createElement, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-type Bridge = { mode?: string; platform?: string; openExternal?: (url: string) => Promise<void>; forgetLogin?: () => Promise<void> };
+type Bridge = { mode?: string; platform?: string; openExternal?: (url: string) => Promise<void>; focusWindow?: () => Promise<void>; forgetLogin?: () => Promise<void> };
 const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as undefined | Bridge }));
 vi.mock("./api", () => ({ api: fixture.api, get desktop() { return fixture.desktop; } }));
 vi.mock("./local-content-cache", () => ({ clearLocalCache: vi.fn(), purgeLocalCache: vi.fn(async () => {}) }));
@@ -181,12 +181,38 @@ it("keeps a verified phone on the choice transaction when the original password 
   expect(finish).not.toHaveBeenCalled();
   await click(button("用原邮箱登录并绑定"));
   await type(input("email"), "original@example.test"); await type(input("password"), "wrong"); await submit();
+  expect(host.querySelector(".login-error")?.textContent).toBe("密码错误");
   expect(input("password").value).toBe("");
   expect(input("email").value).toBe("original@example.test");
   await type(input("password"), "synthetic-password"); await submit();
   expect(respond).toHaveBeenLastCalledWith({ ...choiceIds, choice: "link", email: "original@example.test", password: "synthetic-password" });
   expect(routesCalled().filter(route => route === "auth/start")).toHaveLength(1);
   expect(finish).toHaveBeenCalledWith(session);
+});
+
+it("exits choose_account and shows Core's wording on 409, 410 and 401 instead of trapping or misreporting password errors", async () => {
+  for (const [status, serverText] of [
+    [409, "此邮箱已被其他账号使用"],
+    [410, "验证已失效，请重新登录"],
+    [401, "登录事务无效或已过期，请重新登录"],
+  ] as const) {
+    fixture.api.mockReset();
+    const respond = vi.fn().mockResolvedValueOnce(choice("phone")).mockRejectedValueOnce(failure(serverText, status));
+    core({
+      "client/identity": () => ({ loginMethods: ["sms", "password"] }),
+      "auth/start": () => ({ transactionId: "t", bindingToken: "b", stepId: "s" }),
+      "auth/respond": body => respond(body),
+    });
+    await act(async () => root.render(createElement(Harness, { key: `choice-${status}` })));
+    await type(input("phone"), "13800000000"); await click(button("获取验证码"));
+    await type(input("code"), "123456"); await submit();
+    await click(button("用原邮箱登录并绑定"));
+    await type(input("email"), "original@example.test"); await type(input("password"), "secret"); await submit();
+    expect(host.querySelector(".login-choice")).toBeNull();
+    expect(host.querySelector(".login-error")?.textContent).toBe(serverText);
+    expect(host.querySelector(".login-error")?.textContent).not.toContain("原邮箱或密码不正确");
+    expect(finish).not.toHaveBeenCalled();
+  }
 });
 
 it("stops Apple polling at the choice, allows cancellation and requires a second click to register", async () => {
@@ -225,7 +251,26 @@ it("omits the settings section on older Cores and exposes no actions for read-on
   await act(async () => root.render(createElement(AccountMethods, { key: "read-only" })));
   expect(host.textContent).toContain("Google");
   expect(host.textContent).toContain("已绑定");
+  expect(host.textContent).not.toContain("未绑定");
+  expect(host.textContent).not.toContain("手机号");
   expect(host.querySelector("button")).toBeNull();
+});
+
+it("shows Core's real 400 error on link/start and clears password only for password errors", async () => {
+  const start = vi.fn()
+    .mockRejectedValueOnce(failure("目前仅支持中国大陆手机号", 400))
+    .mockRejectedValueOnce(failure("当前账号密码不正确", 400));
+  core({
+    "account/methods": () => methods,
+    "account/link/start": body => start(body),
+  });
+  await mountMethods(); await bind("手机号");
+  await type(input("password"), "synthetic-password"); await type(input("phone"), "13800000000"); await click(button("获取验证码"));
+  expect(host.querySelector(".method-error")?.textContent).toBe("目前仅支持中国大陆手机号");
+  expect(input("password").value).toBe("synthetic-password");
+  await click(button("获取验证码"));
+  expect(host.querySelector(".method-error")?.textContent).toBe("当前账号密码不正确");
+  expect(input("password").value).toBe("");
 });
 
 it("confirms a phone code on the same ticket after a typo and refreshes masked methods", async () => {
@@ -243,6 +288,7 @@ it("confirms a phone code on the same ticket after a typo and refreshes masked m
   expect(fixture.api).toHaveBeenLastCalledWith("account/link/start", { provider: "phone", phone: "13800000000", password: "synthetic-password" });
   expect(input("password")).toBeNull();
   await type(input("code"), "111111"); await click(button("验证并绑定"));
+  expect(host.querySelector(".method-error")?.textContent).toBe("验证码错误");
   expect(input("code").value).toBe("");
   await type(input("code"), "123456"); await click(button("验证并绑定"));
   expect(fixture.api).toHaveBeenCalledWith("account/link/confirm", { ticket: "sms", code: "123456" });
@@ -253,8 +299,8 @@ it("confirms a phone code on the same ticket after a typo and refreshes masked m
 
 it("uses Android's browser bridge and asks before linking the selected Google identity", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const openExternal = vi.fn(async () => {}), authorizeUrl = "https://user.example.test/authorize";
-  fixture.desktop = { mode: "client", platform: "android", openExternal };
+  const openExternal = vi.fn(async () => {}), focusWindow = vi.fn(async () => {}), authorizeUrl = "https://user.example.test/authorize";
+  fixture.desktop = { mode: "client", platform: "android", openExternal, focusWindow };
   const poll = vi.fn().mockResolvedValueOnce({ status: "pending" }).mockResolvedValueOnce({ status: "ready", label: "selected@example.test" });
   core({
     "account/methods": () => methods,
@@ -268,6 +314,7 @@ it("uses Android's browser bridge and asks before linking the selected Google id
   expect(openExternal).toHaveBeenCalledWith(authorizeUrl);
   await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
   expect(poll).toHaveBeenCalledTimes(2);
+  expect(focusWindow).toHaveBeenCalledTimes(1);
   expect(host.querySelector("dialog")?.textContent).toContain("selected@example.test");
   expect(routesCalled()).not.toContain("account/link/confirm");
   await click(button("确认绑定"));

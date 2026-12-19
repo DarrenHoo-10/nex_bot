@@ -30,13 +30,13 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 
 <section id="zh">
 <h1>NexBot 隐私政策</h1>
-<p class="meta">最后更新：2026-12-04 · 运营方：NexorAI · 联系：<a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
+<p class="meta">最后更新：2026-12-19 · 运营方：NexorAI · 联系：<a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
 
 <p>NexBot（<code>bot.nexorai.com.cn</code>）及其客户端（含 iOS、macOS、Windows、Android 与网页版）提供个人 AI 助理服务。本政策说明我们收集哪些信息、如何使用，以及你对它们的控制权，并说明语音听写与连接 Gmail 时的处理方式。</p>
 
 <h2>1. 我们处理的信息</h2>
 <ul>
-<li><strong>账号信息</strong>：你用 NexorAI 账号（<code>user.nexorai.com.cn</code>）登录时的账号标识和邮箱。登录令牌保存在本机系统安全存储（如 iOS 钥匙串）中。</li>
+<li><strong>账号信息</strong>：你使用 NexorAI 账号（<code>user.nexorai.com.cn</code>）注册与登录时的账号标识，支持邮箱、中国大陆手机号（+86 验证码）、Google 登录与 Sign in with Apple。手机号在服务端经带密钥哈希与加密存储；Google 与 Apple 登录仅保存提供方主体标识，以及首次授权时提供的姓名或已验证的非中转邮箱（Apple 登录用于后续撤销授权的 refresh token 亦经加密保存）。客户端登录令牌保存在本机系统安全存储（如 iOS / macOS 钥匙串、Windows 系统加密存储或 Android Keystore）中。</li>
 <li><strong>你的内容</strong>：对话、上传的文件与图片、待办、记忆、例行任务，以及你配置的模型凭据和连接器凭据。凭据加密保存在你的工作区。</li>
 <li><strong>语音听写音频</strong>：仅当你主动按住输入框旁的麦克风按钮说话时采集，经加密连接实时传输至 Core 服务并转发给 Google Cloud Speech-to-Text 转为可编辑草稿。原始音频不在服务器持久化保存，也不用于训练模型。</li>
 <li><strong>照片与文件</strong>：仅当你主动选择附件上传或点击保存对话中的图片/视频到系统相册时访问对应内容，不会后台扫描你的相册。</li>
@@ -74,10 +74,11 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 </ul>
 
 <h2>3. 服务商与存储位置</h2>
-<p>托管服务运行在运营方维护的专用 Core 主机上，经 Cloudflare 与中继节点提供 HTTPS 加密访问；你也可以在客户端切换为你自行托管的 Core 服务地址。登录由 NexorAI 账号服务提供。你自行配置的 AI 模型服务商会接收你发送给该模型的对话与上下文内容，语音听写功能会将实时音频流发送至 Google Cloud Speech-to-Text 进行转写。</p>
+<p>托管服务运行在运营方维护的专用 Core 主机上，经 Cloudflare 与中继节点提供 HTTPS 加密访问；你也可以在客户端切换为你自行托管的 Core 服务地址。账号注册、登录与身份绑定由 NexorAI 账号服务提供，按你选择的登录方式分别接入阿里云号码认证服务（仅用于发送中国大陆登录或绑定短信验证码）、Google 登录（OIDC）与 Apple 登录（Sign in with Apple）。你上传的文件、图片与语音附件可能存储于阿里云 OSS。你自行配置的 AI 模型服务商会接收你发送给该模型的对话与上下文内容，语音听写功能会将实时音频流发送至 Google Cloud Speech-to-Text 进行转写。</p>
 
 <h2>4. 保留与删除</h2>
 <ul>
+<li><strong>App 内自助注销</strong>：在「设置 → 账号与登录设备 → 注销账号」确认后，账号立即失效、全部登录会话被撤销、已绑定的手机号 / Google / Apple 身份随即释放，你的工作区数据、已连接的 Gmail / GitHub 授权、飞书绑定及阿里云 OSS 附件在后台异步删除且不可恢复。服务器运维与发布备份中可能保留历史快照，将按备份保留期自然过期清除。</li>
 <li><strong>断开 Gmail</strong>：在 设置 → 连接器 中断开，本地凭据和对 Agent 的授权会立即删除，并尝试向 Google 撤销授权。已写入对话历史的内容不会因断开而自动删除。</li>
 <li><strong>在 Google 撤销</strong>：你也可以随时在 <a href="https://myaccount.google.com/permissions">Google 账号的第三方访问页面</a>撤销 NexBot 的访问。</li>
 <li><strong>删除数据</strong>：删除相关对话，或发邮件给我们请求删除你的账号数据。我们会先核实你对该账号的控制权。为安全、防滥用或法律要求，可能保留最少量记录。</li>
@@ -95,13 +96,13 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 
 <section id="en">
 <h1>NexBot Privacy Policy</h1>
-<p class="meta">Last updated: 2026-12-04 · Operator: NexorAI · Contact: <a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
+<p class="meta">Last updated: 2026-12-19 · Operator: NexorAI · Contact: <a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
 
 <p>NexBot (<code>bot.nexorai.com.cn</code>) and its native/web clients (iOS, macOS, Windows, Android, and Web) provide a personal AI assistant service. This policy explains what we collect, how we use it, and the controls you have, including voice dictation and the Gmail connector.</p>
 
 <h2>1. Information we handle</h2>
 <ul>
-<li><strong>Account data</strong>: the identifier and email of the NexorAI account (<code>user.nexorai.com.cn</code>) you sign in with. Session credentials are stored in your device’s secure storage (such as the iOS Keychain).</li>
+<li><strong>Account data</strong>: the identifier of the NexorAI account (<code>user.nexorai.com.cn</code>) you register or sign in with, supporting email, Mainland China mobile numbers (+86 SMS verification codes), Google Sign-In, and Sign in with Apple. Mobile numbers are stored using keyed hashes and encryption on our servers; for Google and Apple sign-in we store only the provider subject identifier along with the name or verified non-relay email supplied on initial authorization (for Apple, a refresh token used for authorization revocation is also stored encrypted). Session credentials are stored in your device’s secure storage (such as the iOS/macOS Keychain, Windows encrypted storage, or Android Keystore).</li>
 <li><strong>Your content</strong>: conversations, uploaded files and images, to-dos, memories, routines, and the model and connector credentials you configure. Credentials are stored encrypted in your workspace.</li>
 <li><strong>Voice dictation audio</strong>: captured only while you press and hold the microphone button. Audio is streamed over an encrypted connection through the Core server to Google Cloud Speech-to-Text solely to transcribe speech into an editable draft. Raw audio is not stored permanently on our servers and is not used to train models.</li>
 <li><strong>Photos and files</strong>: accessed only when you choose files/images to attach or save media from a conversation to your photo library. NexBot does not scan your photo library in the background.</li>
@@ -139,10 +140,11 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 </ul>
 
 <h2>3. Providers and location</h2>
-<p>The hosted service runs on dedicated Core infrastructure operated by NexorAI and is served over HTTPS through Cloudflare and relay nodes; you may alternatively connect the client to your own self-hosted Core server. Sign-in is provided by the NexorAI account service. The AI model provider you configure receives the prompts and content you send to that model, and voice dictation streams audio to Google Cloud Speech-to-Text for transcription.</p>
+<p>The hosted service runs on dedicated Core infrastructure operated by NexorAI and is served over HTTPS through Cloudflare and relay nodes; you may alternatively connect the client to your own self-hosted Core server. Sign-in and account linking are provided by the NexorAI account service, using Alibaba Cloud Phone Number Verification Service (solely to send Mainland China SMS verification codes for sign-in and account binding), Google Sign-In (OIDC), and Sign in with Apple depending on the method you choose. Files, images, and voice attachments you upload may be stored in Alibaba Cloud OSS. The AI model provider you configure receives the prompts and content you send to that model, and voice dictation streams audio to Google Cloud Speech-to-Text for transcription.</p>
 
 <h2>4. Retention and deletion</h2>
 <ul>
+<li><strong>In-app account deletion</strong>: after you confirm under Settings → Account &amp; Signed-In Devices → Delete Account, your account is disabled immediately, all sessions are revoked, and linked phone number, Google, and Apple identities are released. Your workspace data, connected Gmail/GitHub grants, Feishu bindings, and Alibaba Cloud OSS attachments are deleted asynchronously in the background and cannot be recovered. Operational and release backups on our servers may retain historical snapshots until they expire naturally under our backup retention schedule.</li>
 <li><strong>Disconnect Gmail</strong> in Settings → Connectors: local credentials and Agent grants are removed immediately and we attempt to revoke the grant with Google. Content already written into conversation history is not automatically deleted by disconnecting.</li>
 <li><strong>Revoke at Google</strong> at any time on your <a href="https://myaccount.google.com/permissions">Google Account third-party access page</a>.</li>
 <li><strong>Delete data</strong> by deleting the relevant conversations, or by emailing us to delete your account data. We will first verify that you control the account. We may keep the minimum records needed for security, abuse prevention or legal obligations.</li>

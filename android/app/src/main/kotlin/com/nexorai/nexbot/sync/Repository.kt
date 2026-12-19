@@ -27,6 +27,7 @@ import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
 import java.io.IOException
 import java.net.URI
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -75,6 +76,7 @@ class Repository(
     /** Opens a URL in the system browser (never a WebView); false when nothing could open it. */
     private val openBrowser: (String) -> Boolean = { false },
     private val onSessionEnd: () -> Unit = {},
+    private val onClearWorkspaceData: (namespace: String, webOrigin: String) -> Unit = { _, _ -> },
 ) {
     enum class Phase { Starting, Login, Ready }
 
@@ -412,16 +414,20 @@ class Repository(
     fun linkAccount(email: String, password: String) {
         val account = email.trim()
         if (account.isEmpty() || password.isEmpty()) return
-        submitChoice(account) { it.prepared.core.linkAccount(it.step, account, password) }
+        submitChoice(account, isLinkChoice = true) { it.prepared.core.linkAccount(it.step, account, password) }
     }
 
     fun registerAccount() {
-        submitChoice(null) { it.prepared.core.registerAccount(it.step) }
+        submitChoice(null, isLinkChoice = false) { it.prepared.core.registerAccount(it.step) }
     }
 
-    private fun submitChoice(account: String?, respond: suspend (PendingChoice) -> SessionInfo) {
+    private fun submitChoice(
+        account: String?,
+        isLinkChoice: Boolean,
+        respond: suspend (PendingChoice) -> SessionInfo,
+    ) {
         val pending = pendingChoice ?: return
-        runLogin(choice = pending) {
+        runLogin(choice = pending, isLinkChoice = isLinkChoice) {
             val session = respond(pending)
             finishLogin(pending.prepared, account ?: pending.account, session)
         }
@@ -485,6 +491,7 @@ class Repository(
     private fun runLogin(
         isCurrent: () -> Boolean = { true },
         choice: PendingChoice? = null,
+        isLinkChoice: Boolean = false,
         block: suspend () -> Unit,
     ): Job = scope.launch {
         if (choice != null) expireChoiceIfNeeded()
@@ -497,10 +504,18 @@ class Repository(
             throw cancelled
         } catch (failure: CoreException) {
             if (!isCurrent()) return@launch
-            // A bad password can also be 401. Keep the verified step for another attempt.
-            if (choice != null && (failure.status == 410 || failure.message.startsWith("登录事务") ||
-                    failure.message.contains("已过期") || failure.message.contains("已超时"))) {
-                clearChoice(failure.message)
+            val text = failure.message.trim()
+            val hasServerText = text.isNotEmpty() && text != "请求失败（${failure.status}）"
+            if (choice != null && failure.status in setOf(401, 409, 410)) {
+                val fallback = when (failure.status) {
+                    409 -> "此登录方式已绑定其他账号，请重新登录"
+                    410 -> CHOICE_EXPIRED
+                    else -> "登录事务无效或已过期，请重新登录"
+                }
+                clearChoice(if (hasServerText) text else fallback)
+            } else if (choice != null && isLinkChoice && failure.status == 400) {
+                val shown = if (hasServerText) text else "原邮箱或密码不正确，请重新输入"
+                _state.update { it.copy(busy = false, browserLogin = null, error = shown) }
             } else {
                 _state.update { it.copy(busy = false, browserLogin = null, error = failure.message) }
             }
@@ -525,7 +540,8 @@ class Repository(
         // Drop local authority immediately. The old client's network request must
         // never clear a new login if it finishes late.
         val previous = client
-        expire(null, null)
+        val ended = _state.value.connection
+        expire(clearedConnection(ended), null, endedForCleanup = ended)
         if (previous != null) scope.launch { runCatching { previous.logout() } }
     }
 
@@ -543,21 +559,33 @@ class Repository(
         }
     }
 
+    private fun clearedConnection(previous: StoredConnection?): StoredConnection? =
+        previous?.origin?.takeIf { it.isNotBlank() }?.let { StoredConnection(origin = it) }
+
     /**
      * Losing the session must not lose the app: state changes first, then the
      * live jobs stop. `stopLive()` cancels the stream this function may be
      * running in, so anything that must happen (clear the token, show login)
      * happens before that cancellation can reach a suspension point.
      */
-    private fun expire(connection: StoredConnection?, message: String?) {
+    private fun expire(
+        connection: StoredConnection?,
+        message: String?,
+        endedForCleanup: StoredConnection? = null,
+    ) {
         client = null
         loadedSync = null
         localHistory.clear()
         cursor = null
         selectedSeq = 0
         synchronized(syncLock) { syncGeneration++ }
-        _state.value = UiState(phase = Phase.Login, connection = connection, notice = message)
+        val sanitized = connection?.copy(token = "", sessionId = "")
+        _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
         synchronized(store) { store.clear() }
+        if (endedForCleanup != null && endedForCleanup.origin.isNotBlank()) {
+            val namespace = workspaceNamespace(endedForCleanup)
+            onClearWorkspaceData(namespace, workspaceWebOrigin(namespace))
+        }
         onSessionEnd()
         stopLive()
     }
@@ -568,7 +596,8 @@ class Repository(
     private fun workspaceToken(saved: StoredConnection): String? {
         val current = _state.value
         return if (current.phase == Phase.Ready && current.connection?.origin == saved.origin &&
-            current.connection.account == saved.account) client?.token else null
+            current.connection.account == saved.account &&
+            current.connection.sessionId == saved.sessionId) client?.token else null
     }
 
     val imagePrivacyEpoch get() = loadedSync?.privacyEpoch
@@ -586,7 +615,10 @@ class Repository(
 
     fun workspaceEvents(cursor: String?, query: String) = requireNotNull(client).events(cursor, query)
 
-    fun forgetWorkspace() { expire(_state.value.connection, null) }
+    fun forgetWorkspace() {
+        val ended = _state.value.connection
+        expire(clearedConnection(ended), null, endedForCleanup = ended)
+    }
 
     fun selectBot(botId: String) {
         nativeChatVisible = true
@@ -1402,3 +1434,13 @@ class Repository(
         const val BROWSER_LOGIN_MAX_MS = 15 * 60_000L
     }
 }
+
+internal fun workspaceNamespace(connection: StoredConnection): String {
+    val scope = connection.account.ifBlank { connection.sessionId }.ifBlank { connection.publicCoreId }
+    return MessageDigest.getInstance("SHA-256")
+        .digest("${connection.origin}\n$scope".toByteArray())
+        .take(16)
+        .joinToString("") { "%02x".format(it) }
+}
+
+internal fun workspaceWebOrigin(namespace: String): String = "https://$namespace.nexbot.invalid"

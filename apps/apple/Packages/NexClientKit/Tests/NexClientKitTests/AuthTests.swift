@@ -373,6 +373,28 @@ final class AuthTests: XCTestCase {
         await model.logout()
     }
 
+    @MainActor func testAccountChoiceExitsWithCoreMessageOn409410And401() async throws {
+        for (status, serverMessage) in [
+            (409, "此邮箱已被其他账号使用"),
+            (410, "验证已失效，请重新登录"),
+            (401, "登录事务无效或已过期，请重新登录"),
+        ] {
+            let core = methodsCore(respond: { call in
+                call == 1 ? AuthTests.choice("phone") : .json(["error": serverMessage], status: status)
+            })
+            let store = InMemoryCredentialStore()
+            let model = appModel(core, store: store)
+            await model.start()
+            await model.sendSMSCode(phone: "13800138000")
+            await model.verifySMSCode("123456")
+            XCTAssertNotNil(model.accountChoice)
+            try await model.completeAccountChoice(.link(email: "old@example.com", password: "secret"))
+            XCTAssertNil(model.accountChoice)
+            XCTAssertEqual(model.phase, .loggedOut(error: serverMessage))
+            XCTAssertNil(try store.load())
+        }
+    }
+
     @MainActor func testBrowserChoiceCanCancelAndNativeAppleCanRegister() async throws {
         let core = methodsCore(respond: { $0 == 1 ? AuthTests.choice("apple") : .json(AuthTests.session) },
                                poll: { _ in AuthTests.choice("google") })
@@ -432,6 +454,12 @@ final class AuthTests: XCTestCase {
         core.handle { _ in .json([:], status: 404) }
         let unsupported = try await client.accountMethods()
         XCTAssertNil(unsupported)
+
+        core.handle { _ in
+            .json(["email": "", "phone": "138****8000", "google": true, "apple": false, "canBind": false, "available": ["apple"]])
+        }
+        let readOnly = try await client.accountMethods()
+        XCTAssertEqual(readOnly?.providers, [.phone, .google])
     }
 
     @MainActor func testDeleteAccountClearsTheLoginOrShowsCoreRefusal() async throws {

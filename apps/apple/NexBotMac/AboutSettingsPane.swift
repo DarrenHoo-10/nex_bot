@@ -68,13 +68,24 @@ struct AboutSettingsPane: View {
                         Text("检查更新失败：\(checkError)").font(Theme.font(12)).foregroundStyle(Theme.danger)
                     }
                     Hairline()
-                    Text("本软件使用了 MiSans 字体（小米，依 MiSans 字体知识产权许可协议使用）与 Inter（SIL Open Font License 1.1）")
-                        .font(Theme.font(12))
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("本软件使用了 MiSans 字体（小米，依 MiSans 字体知识产权许可协议使用）与 Inter（SIL Open Font License 1.1）")
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 16)
+                        Link("隐私政策", destination: privacyURL)
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.brand)
+                            .fixedSize()
+                    }
                 }
             }
         }
+    }
+
+    private var privacyURL: URL {
+        URL(string: "\(workspace.client.origin.string)/privacy.html") ?? URL(string: "\(CoreOrigin.defaultString)/privacy.html")!
     }
 
     private var hasStatus: Bool {

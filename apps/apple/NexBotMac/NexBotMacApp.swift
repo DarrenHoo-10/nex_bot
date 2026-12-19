@@ -173,7 +173,9 @@ struct NexBotMacApp: App {
         .defaultSize(width: 1440, height: 960)
         .commands {
             CommandGroup(replacing: .appSettings) {
-                Button("设置…") { ui.openSettings() }.keyboardShortcut(",", modifiers: .command)
+                Button("设置…") { ui.openSettings() }
+                    .keyboardShortcut(",", modifiers: .command)
+                    .disabled(model.workspace == nil)
             }
             CommandGroup(replacing: .newItem) {
                 Button("新消息") { ui.composerFocusTick += 1 }
@@ -247,7 +249,11 @@ struct RootView: View {
         .frame(minWidth: 760, idealWidth: 1280, minHeight: 600, idealHeight: 880)
         .background(Theme.background)
         .background(WindowSizer())
-        .onChange(of: ui.settingsTick) { NSApp.activate(); openWindow(id: "settings") }
+        .onChange(of: ui.settingsTick) {
+            guard model.workspace != nil else { return }
+            NSApp.activate()
+            openWindow(id: "settings")
+        }
     }
 }
 

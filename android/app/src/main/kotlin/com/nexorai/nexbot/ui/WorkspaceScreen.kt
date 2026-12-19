@@ -83,6 +83,8 @@ import com.nexorai.nexbot.core.LiveFrame
 import com.nexorai.nexbot.core.WorkspaceTransport
 import com.nexorai.nexbot.phone.PhoneAppPickerDialog
 import com.nexorai.nexbot.sync.Repository
+import com.nexorai.nexbot.sync.workspaceNamespace
+import com.nexorai.nexbot.sync.workspaceWebOrigin
 import com.nexorai.nexbot.update.AppUpdater
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -111,9 +113,8 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val connection = requireNotNull(state.connection)
     // Separate persistent web preferences for every account/server, with no credential in the URL.
-    val namespace = remember(connection.origin, connection.account) {
-        MessageDigest.getInstance("SHA-256").digest("${connection.origin}\n${connection.account}".toByteArray())
-            .take(16).joinToString("") { "%02x".format(it) }
+    val namespace = remember(connection.origin, connection.account, connection.sessionId, connection.publicCoreId) {
+        workspaceNamespace(connection)
     }
     var webGeneration by remember(namespace) { mutableStateOf(0) }
     var lastRecoveryAt by remember(namespace) { mutableStateOf(-2_000L) }
@@ -122,7 +123,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         AndroidWorkspace(
             context = context,
             repository = repository,
-            origin = "https://$namespace.nexbot.invalid",
+            origin = workspaceWebOrigin(namespace),
             coreOrigin = connection.origin,
             onRenderGone = { didCrash, priority ->
                 CrashLog.record(context.applicationContext, "webview-render-gone", "didCrash=$didCrash priority=$priority")
@@ -959,7 +960,13 @@ internal class AndroidWorkspace(
             if (!isActivePort(generation, port)) return@launch
             try {
                 when (name) {
-                    "forget" -> repository.forgetWorkspace()
+                    "forget" -> {
+                        runCatching {
+                            web.clearCache(true)
+                            web.clearHistory()
+                        }
+                        repository.forgetWorkspace()
+                    }
                     "copy" -> {
                         if (!isActivePort(generation, port)) return@launch
                         (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("NexBot", value))
@@ -1477,6 +1484,6 @@ private object SensitiveClipboardCleaner {
 internal fun openWorkspaceExternal(context: Context, url: String) {
     val uri = Uri.parse(url)
     require(uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank() && uri.userInfo.isNullOrEmpty()) { "链接无效" }
-    try { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+    try { context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     catch (_: Exception) { throw IllegalStateException("无法打开浏览器，请重试") }
 }

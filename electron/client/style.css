@@ -35,6 +35,9 @@ body.login-host { margin: 0; font-family: "Inter", -apple-system, BlinkMacSystem
 .login-screen .login-signup { display: flex; align-items: center; justify-content: center; gap: 4px; margin-top: 24px; color: var(--login-muted); font-size: 12.5px; }
 .login-screen .login-signup button, .login-screen .login-signup a { border: 0; padding: 4px 2px; background: transparent; color: var(--login-blue); font-size: 12.5px; font-weight: 550; text-decoration: none; }
 .login-screen .login-signup a:focus-visible { outline: 2px solid var(--login-blue); outline-offset: 3px; }
+.login-screen .login-privacy { display: flex; justify-content: center; margin-top: 12px; font-size: 12px; }
+.login-screen .login-privacy button, .login-screen .login-privacy a { border: 0; padding: 4px 2px; background: transparent; color: var(--login-muted); font-size: 12px; text-decoration: none; }
+.login-screen .login-privacy button:hover, .login-screen .login-privacy a:hover { color: var(--login-blue); text-decoration: underline; text-underline-offset: 3px; }
 .login-screen .login-error { color: #dc2626; font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; margin: 16px 0 0; }
 .login-screen .login-error:empty { display: none; }
 .login-screen .login-registration-notice { margin: 12px 0 0; font-size: 12.5px; line-height: 1.7; color: var(--login-muted); text-align: center; }
@@ -47,7 +50,7 @@ body.login-host:not(.ready) { visibility: hidden; }
 .login-screen #retry { margin-top: 14px; }
 .login-screen .spin { width: 16px; height: 16px; border: 2px solid rgba(53, 105, 232, 0.22); border-top-color: var(--login-blue); border-radius: 50%; animation: login-spin .8s linear infinite; }
 .login-screen.resuming #resuming { display: flex; }
-.login-screen.resuming form, .login-screen.resuming #retry, .login-screen.resuming .login-signup, .login-screen.resuming .login-registration-notice { display: none; }
+.login-screen.resuming form, .login-screen.resuming #retry, .login-screen.resuming .login-signup, .login-screen.resuming .login-privacy, .login-screen.resuming .login-registration-notice { display: none; }
 /* Login choices: phone or email, then browser sign-in. The web login carries the same rules in home.css. */
 .login-screen .login-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; margin: 0 0 22px; padding: 4px; border-radius: 12px; background: rgba(24, 52, 108, 0.06); }
 .login-screen .login-tabs button { height: 34px; padding: 0 12px; border: 0; border-radius: 9px; background: transparent; color: var(--login-muted); font-size: 13px; font-weight: 550; }

@@ -48,6 +48,8 @@
 .preferences-facts > div { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 18px; padding: 9px 0; line-height: 1.7; }
 .preferences-facts dt { color: var(--muted-foreground); }
 .preferences-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.preferences-facts dd a { color: light-dark(#285cce, #91b3ff); text-decoration: none; }
+.preferences-facts dd a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .rk-workspace .preferences-account .ds-account-row { display: flex; align-items: center; gap: 13px; }
 .rk-workspace .preferences-account .account-avatar { width: 44px; height: 44px; flex-basis: 44px; }
 .rk-workspace .preferences-account .ds-account-meta { min-width: 0; flex: 1; }
