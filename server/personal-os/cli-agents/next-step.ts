@@ -191,6 +191,12 @@ interface PendingNativeSuggestion {
   at: number;
 }
 
+interface SuspendedNativeSuggestion {
+  id: string;
+  text: string;
+  turnId: string;
+}
+
 interface DeferredCoreResult {
   suggestion: string;
   turnId?: string;
@@ -213,13 +219,15 @@ interface SessionState {
   nativeCompletedTurnId?: string;
   /** Native prediction received before its turn settled or matched latest; resolved once confirmed. */
   pendingNative?: PendingNativeSuggestion;
+  /** Non-empty native suggestion temporarily hidden by a delayed `running` confirmation or transient block; restored with its stable `id` once idle on the same turn. */
+  suspendedNative?: SuspendedNativeSuggestion;
   /** Bounded recheck timer while awaiting local items/ledger to catch up to an early native prediction. */
   pendingNativeTimer?: NodeJS.Timeout;
   /** Already-paid Core result deferred briefly because `hub.busy(key)` held the input lock at delivery time. */
   deferredCore?: DeferredCoreResult;
   cache?: CachedCliSuggestion;
-  /** Fingerprint that finished with a confirmed final outcome (suggestion or confirmed empty). */
-  completedFingerprint?: string;
+  /** Fingerprint that finished with an explicit empty (`""`) Core outcome (kept distinct from revocable non-empty Core cache entries). */
+  emptyCompletedFingerprint?: string;
   lastCallAt: number;
   timer?: NodeJS.Timeout;
   inFlight?: AbortController;
@@ -278,7 +286,7 @@ export class CliNextStepService {
           const session = this.hub.session(key);
           // Steering or answering inside an already running/waiting turn keeps the same turn open; only idle/stopped starts a new turn.
           if (session && (session.state === "running" || session.state === "waiting")) {
-            this.suspendForBlock(key, true);
+            this.suspendForBlock(key, true, false);
           } else {
             this.advanceTurn(key, true, true);
           }
@@ -372,6 +380,13 @@ export class CliNextStepService {
     return state.lastCallAt > 0 && this.clock() - state.lastCallAt < this.cooldownMs;
   }
 
+  private hasActiveRunConfirm(state: SessionState): boolean {
+    if (state.awaitingRunConfirmAt === undefined) return false;
+    if (this.clock() - state.awaitingRunConfirmAt <= RUN_CONFIRM_TTL_MS) return true;
+    state.awaitingRunConfirmAt = undefined;
+    return false;
+  }
+
   private clearPendingNativeTimer(state: SessionState): void {
     if (state.pendingNativeTimer) {
       clearTimeout(state.pendingNativeTimer);
@@ -381,11 +396,11 @@ export class CliNextStepService {
 
   private pruneSessions(targetSize = MAX_SESSIONS): void {
     if (this.sessions.size <= targetSize) return;
-    // First pass: evict oldest unwatched entries outside active cooldown.
+    // First pass: evict oldest unwatched entries outside active cooldown / pending send confirmation.
     for (const [candidateKey, candidate] of this.sessions) {
       if (this.sessions.size <= targetSize) return;
       if (candidate.inFlight || candidate.timer || candidate.pendingNativeTimer || this.hub.isWatched(candidateKey)) continue;
-      if (this.isInCooldown(candidate)) continue;
+      if (this.isInCooldown(candidate) || this.hasActiveRunConfirm(candidate) || candidate.supersededOnSendTurnId) continue;
       this.sessions.delete(candidateKey);
     }
     // Second pass: enforce hard cap even if remaining unwatched entries are in cooldown.
@@ -451,6 +466,13 @@ export class CliNextStepService {
     }
   }
 
+  private suspendVisibleNativeCache(state: SessionState): void {
+    const entry = state.cache;
+    if (!entry || entry.source !== "native" || !entry.text || !entry.turnId) return;
+    if (this.isTurnStale(state, entry.turnId)) return;
+    state.suspendedNative = { id: entry.id, text: entry.text, turnId: entry.turnId };
+  }
+
   /** Records observation of the latest canonical turn and marks only confirmed superseded prior turns stale. */
   private observeLatestTurn(key: CliSessionKey, state: SessionState): LatestTurnInfo | undefined {
     const latest = this.latestTurnInfo(key, state);
@@ -468,17 +490,68 @@ export class CliNextStepService {
     if (state.nativeCompletedTurnId && state.nativeCompletedTurnId !== latest.turnId) {
       state.nativeCompletedTurnId = undefined;
     }
+    if (state.suspendedNative && state.suspendedNative.turnId !== latest.turnId) {
+      state.suspendedNative = undefined;
+    }
     state.latestTurnId = latest.turnId;
     return latest;
+  }
+
+  private restoreSuspendedNativeCache(key: CliSessionKey, state: SessionState, broadcast: boolean): CachedCliSuggestion | null {
+    const saved = state.suspendedNative;
+    if (!saved) return null;
+    if (this.isTurnStale(state, saved.turnId)) {
+      state.suspendedNative = undefined;
+      return null;
+    }
+    const latest = this.observeLatestTurn(key, state);
+    if (!latest || latest.turnId !== saved.turnId) {
+      if (latest && this.isKnownOlderTurn(key, saved.turnId, latest.turnId)) {
+        state.suspendedNative = undefined;
+      }
+      return null;
+    }
+    if (!this.isIdleEligible(key)) {
+      if (this.sessionReadyIgnoringInputLock(key) && this.hub.busy(key) && this.hub.isWatched(key)) {
+        this.registerAfterInput(key, state);
+      }
+      return null;
+    }
+    state.suspendedNative = undefined;
+    const fingerprint = this.safeTurnFingerprint(key);
+    state.latestTurnId = saved.turnId;
+    state.nativeCompletedTurnId = saved.turnId;
+    state.emptyCompletedFingerprint = undefined;
+    const restored: CachedCliSuggestion = {
+      id: saved.id,
+      text: saved.text,
+      turnId: saved.turnId,
+      fingerprint: fingerprint ?? `native:${saved.turnId}`,
+      source: "native",
+      at: this.clock(),
+    };
+    state.cache = restored;
+    if (broadcast && !this.closed) {
+      this.hub.publishSuggestion(key, restored.text, {
+        id: restored.id,
+        turnId: restored.turnId,
+        source: "native",
+      });
+    }
+    return restored;
   }
 
   private cachedForSubscribe(key: CliSessionKey): { id: string; text: string; turnId?: string; source?: CliSuggestionSource } | null {
     try {
       if (!this.isEnabled()) return null;
       const state = this.getSession(key);
-      const entry = state?.cache;
-      if (!state || !entry || !entry.text) return null;
+      if (!state) return null;
       if (!this.isIdleEligible(key)) return null;
+      let entry = state.cache;
+      if (!entry?.text && state.suspendedNative) {
+        entry = this.restoreSuspendedNativeCache(key, state, false) ?? undefined;
+      }
+      if (!entry || !entry.text) return null;
       if (entry.turnId && (state.staleTurnIds.has(entry.turnId) || state.supersededOnSendTurnId === entry.turnId)) {
         this.clearCacheAndBroadcast(key, state, true);
         return null;
@@ -511,7 +584,7 @@ export class CliNextStepService {
    * Suspends display and cancels pending work when a session is temporarily blocked (approval/question card,
    * device offline, archived/hidden, or resuming/steering an already-open turn) WITHOUT marking the current turn stale.
    */
-  private suspendForBlock(key: CliSessionKey, broadcast = true): void {
+  private suspendForBlock(key: CliSessionKey, broadcast = true, preserveNative = true): void {
     const existing = this.sessions.get(key);
     if (!existing) {
       if (broadcast && !this.closed && this.hub.isWatched(key)) {
@@ -522,6 +595,11 @@ export class CliNextStepService {
     const state = this.touchSession(key, existing);
     state.generation++;
     this.cancelPending(key, state);
+    if (preserveNative) {
+      this.suspendVisibleNativeCache(state);
+    } else {
+      state.suspendedNative = undefined;
+    }
     this.clearCacheAndBroadcast(key, state, broadcast);
   }
 
@@ -543,12 +621,14 @@ export class CliNextStepService {
     }
 
     // Delayed `idle -> running` snapshot confirming an explicit `onSend` that already advanced this turn:
-    // keep generation, pendingNative, pendingNativeTimer, and nativeCompletedTurnId intact.
+    // keep generation, pendingNative, pendingNativeTimer, and nativeCompletedTurnId intact, and stash any
+    // non-empty native suggestion (with its stable `id`) so it restores cleanly when returning to idle on the same turn.
     if (!fromSend && state.awaitingRunConfirmAt !== undefined) {
       const withinConfirmWindow = this.clock() - state.awaitingRunConfirmAt <= RUN_CONFIRM_TTL_MS;
       state.awaitingRunConfirmAt = undefined;
       if (withinConfirmWindow) {
         this.cancelPending(key, state, { keepPendingNativeTimer: true });
+        this.suspendVisibleNativeCache(state);
         this.clearCacheAndBroadcast(key, state, broadcast);
         return;
       }
@@ -586,11 +666,12 @@ export class CliNextStepService {
       // Explicit new user send: clear pre-send native state (without poisoning pendingNative.turnId) and expect running confirmation.
       state.awaitingRunConfirmAt = this.clock();
       state.pendingNative = undefined;
+      state.suspendedNative = undefined;
       state.nativeCompletedTurnId = undefined;
     } else {
       state.awaitingRunConfirmAt = undefined;
       // Delayed/external `idle -> running` confirmation: only drop native state that is confirmed obsolete;
-      // preserve and rebind still-valid pendingNative / nativeCompletedTurnId for the active/new turn.
+      // preserve and rebind still-valid pendingNative / suspendedNative / nativeCompletedTurnId for the active/new turn.
       if (state.pendingNative) {
         const pending = state.pendingNative;
         const obsolete =
@@ -601,6 +682,21 @@ export class CliNextStepService {
         } else {
           pending.generation = state.generation;
         }
+      }
+      if (state.cache?.source === "native" && state.cache.text && state.cache.turnId) {
+        const cacheObsolete =
+          this.isTurnStale(state, state.cache.turnId) ||
+          Boolean(latest && latest.turnId !== state.cache.turnId);
+        if (!cacheObsolete) {
+          this.suspendVisibleNativeCache(state);
+        }
+      }
+      if (
+        state.suspendedNative &&
+        (this.isTurnStale(state, state.suspendedNative.turnId) ||
+          Boolean(latest && latest.turnId !== state.suspendedNative.turnId))
+      ) {
+        state.suspendedNative = undefined;
       }
       if (
         state.nativeCompletedTurnId &&
@@ -619,9 +715,10 @@ export class CliNextStepService {
     if (existing) {
       existing.awaitingRunConfirmAt = undefined;
       existing.pendingNative = undefined;
+      existing.suspendedNative = undefined;
       existing.supersededOnSendTurnId = undefined;
     }
-    this.suspendForBlock(key, broadcast);
+    this.suspendForBlock(key, broadcast, false);
   }
 
   private cancelAllAndClear(): void {
@@ -880,17 +977,18 @@ export class CliNextStepService {
 
   private deliverCoreResult(key: CliSessionKey, state: SessionState, suggestion: string, fingerprint: string, turnId?: string): void {
     const at = this.clock();
-    state.completedFingerprint = fingerprint;
     if (turnId) state.latestTurnId = turnId;
     state.deferredCore = undefined;
 
     if (!suggestion) {
       state.cache = undefined;
+      state.emptyCompletedFingerprint = fingerprint;
       // Unconditionally clear subscribers on a confirmed empty suggestion so stale UI never lingers.
       this.hub.publishSuggestion(key, "", { ...(turnId ? { turnId } : {}), source: "core" });
       return;
     }
 
+    state.emptyCompletedFingerprint = undefined;
     const id = this.allocateSuggestionId(turnId);
     state.cache = {
       id,
@@ -955,20 +1053,21 @@ export class CliNextStepService {
       state.supersededOnSendTurnId = undefined;
     }
     state.pendingNative = undefined;
+    state.suspendedNative = undefined;
     this.clearPendingNativeTimer(state);
     state.generation++;
     this.cancelPending(key, state);
 
-    if (fingerprint) state.completedFingerprint = fingerprint;
-
     if (!text) {
       state.cache = undefined;
+      if (fingerprint) state.emptyCompletedFingerprint = fingerprint;
       if (this.hub.isWatched(key)) {
         this.hub.publishSuggestion(key, "", { turnId, source: "native" });
       }
       return;
     }
 
+    state.emptyCompletedFingerprint = undefined;
     const id = this.allocateSuggestionId(turnId);
     state.cache = {
       id,
@@ -988,9 +1087,17 @@ export class CliNextStepService {
    *   (suppresses starting a 1.5s Core fallback timer on stale prior turn A).
    * - `"none"`: no active pending native prediction (or wait window expired); caller may schedule Core.
    */
+  private resolveSuspendedNative(key: CliSessionKey, state: SessionState): PendingNativeResolution {
+    if (!state.suspendedNative) return "none";
+    if (this.restoreSuspendedNativeCache(key, state, true)) return "adopted";
+    return state.suspendedNative ? "pending" : "none";
+  }
+
   private tryAdoptPendingNative(key: CliSessionKey, state: SessionState): PendingNativeResolution {
     const pending = state.pendingNative;
-    if (!pending) return "none";
+    if (!pending) {
+      return this.resolveSuspendedNative(key, state);
+    }
     if (
       pending.generation !== state.generation ||
       state.staleTurnIds.has(pending.turnId) ||
@@ -998,20 +1105,20 @@ export class CliNextStepService {
     ) {
       state.pendingNative = undefined;
       this.clearPendingNativeTimer(state);
-      return "none";
+      return this.resolveSuspendedNative(key, state);
     }
     const age = this.clock() - pending.at;
     if (age > PENDING_NATIVE_TTL_MS) {
       state.pendingNative = undefined;
       this.clearPendingNativeTimer(state);
-      return "none";
+      return this.resolveSuspendedNative(key, state);
     }
     const latest = this.observeLatestTurn(key, state);
     if (latest && pending.turnId !== latest.turnId) {
       if (this.isKnownOlderTurn(key, pending.turnId, latest.turnId)) {
         state.pendingNative = undefined;
         this.clearPendingNativeTimer(state);
-        return "none";
+        return this.resolveSuspendedNative(key, state);
       }
       // Early native prediction for a newer turn B while local items/ledger are still at A:
       // suppress stale Core scheduling within the bounded wait window, then recheck automatically.
@@ -1081,6 +1188,7 @@ export class CliNextStepService {
         state.timer = undefined;
       }
       this.clearPendingNativeTimer(state);
+      state.suspendedNative = undefined;
       state.pendingNative = {
         text,
         turnId: canonical,
@@ -1145,13 +1253,16 @@ export class CliNextStepService {
       const state = this.sessions.get(key);
       if (state) {
         this.cancelPending(key, state);
-        // Preserve active cooldown and turn-completion markers across quick unsubscribe/resubscribe;
-        // let bounded LRU pruning evict stale entries when capacity requires it.
+        // Preserve active cooldown, pending send/confirm guards, turn-completion markers, and recoverable native state
+        // across quick unsubscribe/resubscribe; let bounded LRU pruning evict stale entries when capacity requires it.
         const keepState = Boolean(
           this.isInCooldown(state) ||
-          state.completedFingerprint ||
+          this.hasActiveRunConfirm(state) ||
+          state.supersededOnSendTurnId ||
+          state.emptyCompletedFingerprint ||
           state.nativeCompletedTurnId ||
           state.cache?.text ||
+          state.suspendedNative ||
           state.pendingNative ||
           state.staleTurnIds.size > 0,
         );
@@ -1212,7 +1323,9 @@ export class CliNextStepService {
       const existing = this.sessions.get(view.key);
       const prev = existing?.prevState;
       if (view.archived || view.hidden || !view.online) {
-        if (existing || this.hub.isWatched(view.key)) this.suspendForBlock(view.key, true);
+        if (existing || this.hub.isWatched(view.key)) {
+          this.suspendForBlock(view.key, true, !view.archived && !view.hidden);
+        }
         if (existing) existing.prevState = view.state;
         continue;
       }
@@ -1308,7 +1421,7 @@ export class CliNextStepService {
     }
     if (this.isTurnStale(state, context.turnId)) return;
     if (state.cache?.fingerprint === context.fingerprint) return;
-    if (state.completedFingerprint === context.fingerprint) return;
+    if (state.emptyCompletedFingerprint === context.fingerprint) return;
     this.scheduleTimer(key, state, delayMs, false);
   }
 
@@ -1344,7 +1457,7 @@ export class CliNextStepService {
         }
         if (this.isTurnStale(current, context.turnId)) return;
         if (current.cache?.fingerprint === context.fingerprint) return;
-        if (current.completedFingerprint === context.fingerprint) return;
+        if (current.emptyCompletedFingerprint === context.fingerprint) return;
 
         this.enqueueJob({ key, fingerprint: context.fingerprint, generation });
       } catch {
@@ -1393,7 +1506,7 @@ export class CliNextStepService {
         }
         if (this.isTurnStale(state, context.turnId)) continue;
         if (context.fingerprint !== job.fingerprint) continue;
-        if (state.cache?.fingerprint === context.fingerprint || state.completedFingerprint === context.fingerprint) continue;
+        if (state.cache?.fingerprint === context.fingerprint || state.emptyCompletedFingerprint === context.fingerprint) continue;
 
         this.active++;
         void this.runJobSafe(job);
