@@ -2563,9 +2563,6 @@ struct AgentSessionList: View {
                             VStack(alignment: .leading, spacing: 0) {
                                 folderRows(renderedFolder: renderedFolder, group: group, folderNodeId: folderNodeId, sessions: sessions, pending: pending, childWaiting: childWaiting)
                             }
-                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             #endif
                         }
                     }
@@ -2587,21 +2584,13 @@ struct AgentSessionList: View {
         pending: [CliSessionKey: Int],
         childWaiting: Set<CliSessionKey> = []
     ) -> some View {
-        #if os(macOS)
-        let firstId = renderedFolder.rows.first?.id
-        #endif
         ForEach(renderedFolder.rows) { entry in
             switch entry {
             case .session(let s, let depth, let childCount, let guides, let historyStyle, let parent):
-                #if os(macOS)
-                if depth == 0 && entry.id != firstId {
-                    Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
-                }
-                #endif
                 sessionTreeRow(s, team: teamActivity(s.key, sessions: sessions, pending: pending), deviceId: group.device.id, rows: renderedFolder.rows, folderNodeId: folderNodeId, parent: parent, asked: pending[s.key] ?? 0, depth: depth, childCount: childCount, guides: guides, historyStyle: historyStyle, childWaiting: childWaiting.contains(s.key))
             case .pendingFork(_, let title, let depth, let guides, let hasFollowing):
                 #if os(macOS)
-                macPendingForkRow(title: title, depth: depth, guides: guides, hasFollowing: hasFollowing, inFolderCard: true)
+                macPendingForkRow(title: title, depth: depth, guides: guides, hasFollowing: hasFollowing, inFolderCard: false)
                 #else
                 HStack(spacing: 7) {
                     Color.clear.frame(width: 16, height: 14)
@@ -2823,7 +2812,12 @@ struct AgentSessionList: View {
         historyStyle: Bool,
         childWaiting: Bool = false
     ) -> some View {
-        let rowView = row(session, asked: asked, context: nil, snippet: contentHits[session.key], depth: depth, hasChildren: childCount > 0, childCount: childCount, guides: guides, historyStyle: historyStyle, teamSummary: team, childWaiting: childWaiting, inFolderCard: true, section: "folder:\(folderNodeId)")
+        #if os(iOS)
+        let inCard = true
+        #else
+        let inCard = false
+        #endif
+        let rowView = row(session, asked: asked, context: nil, snippet: contentHits[session.key], depth: depth, hasChildren: childCount > 0, childCount: childCount, guides: guides, historyStyle: historyStyle, teamSummary: team, childWaiting: childWaiting, inFolderCard: inCard, section: "folder:\(folderNodeId)")
         let movable = query.isEmpty && !archivedMode && !historyStyle && !CliLaunches.isLaunchKey(session.key)
         if movable {
             let dropHere = sessionDropTarget?.key == session.key

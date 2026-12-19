@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 const css = readFileSync(fileURLToPath(new URL("./workbench.css", import.meta.url)), "utf8");
 const themeCss = readFileSync(fileURLToPath(new URL("../theme.css", import.meta.url)), "utf8");
 const plushCss = readFileSync(fileURLToPath(new URL("../plush.css", import.meta.url)), "utf8");
+const toneCss = readFileSync(fileURLToPath(new URL("../tone.css", import.meta.url)), "utf8");
 const cliAgentsCss = readFileSync(fileURLToPath(new URL("./cli-agents.css", import.meta.url)), "utf8");
 const planCss = readFileSync(fileURLToPath(new URL("../plan.css", import.meta.url)), "utf8");
 const requestModalCss = readFileSync(fileURLToPath(new URL("./request-modal.css", import.meta.url)), "utf8");
@@ -96,5 +97,10 @@ describe("workbench tree styles", () => {
     expect(requestModalCss).toMatch(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\.na-request-modal-overlay\s*\{[^}]*top:\s*var\(--na-request-overlay-top,\s*var\(--workspace-title-height,\s*56px\)\)/);
     expect(requestModalCss).toMatch(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\.na-request-detail-overlay\s*\{[^}]*top:\s*var\(--na-request-overlay-top,\s*var\(--workspace-title-height,\s*56px\)\)/);
     expect(homeCss).toContain(".home-auth:focus, .home-auth :is(a, button):focus:not(:focus-visible) { outline: none; }");
+  });
+
+  it("keeps the Agent main pane on warm-paper canvas and avoids desktop white project slabs", () => {
+    expect(toneCss).toMatch(/\.na-stage\s+\.cli-app\[data-page="cli"\]\s+\.cli-content\.glass\s*\{[^}]*background:\s*var\(--na-canvas\)/);
+    expect(plushCss).not.toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.na-project\s*>\s*\.na-branch\s*\{[^}]*background:\s*var\(--na-paper\)/);
   });
 });

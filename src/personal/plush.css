@@ -820,28 +820,9 @@
   background: color-mix(in srgb, var(--na-warn) 20%, transparent);
 }
 
-/* Directory mode: paper card container around project sessions. */
+/* Directory mode on desktop: keep project sessions on the warm-paper sidebar surface (same rows/selection as Recent mode, no white card slab). */
 .na-stage .cli-app .cli-list .na-project { margin-bottom: 8px; }
-.na-stage .cli-app .cli-list .na-project > .na-branch {
-  background: var(--na-paper);
-  border: 1px solid var(--na-line);
-  border-radius: 14px;
-  overflow: hidden;
-  margin-top: 3px;
-}
-.na-stage .cli-app .cli-list .na-project > .na-branch > .na-node + .na-node {
-  border-top: 1px solid var(--na-line);
-}
-.na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-level="0"] {
-  margin-block: 0;
-  border-radius: 0;
-}
-.na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-level="0"][data-parent]:not(.is-selected, :hover) {
-  background: transparent;
-}
-.na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-level][data-end] {
-  border-radius: 0;
-}
+.na-stage .cli-app .cli-list .na-project > .na-branch { margin-top: 2px; }
 
 /* Row tags become words; running, waiting, and failed keep semantic status colour. */
 .na-stage .cli-app .cli-row .cli-chip,

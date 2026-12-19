@@ -319,6 +319,9 @@
   .na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-parent]:not(.is-selected) {
     background: transparent;
   }
+  .na-stage .cli-app .cli-list .na-project > .na-branch .cli-row[data-level][data-end] {
+    border-radius: 0;
+  }
   .na-stage .cli-app .cli-list .na-flat .cli-row[data-level="0"] {
     min-height: 58px;
     border-radius: 14px;
