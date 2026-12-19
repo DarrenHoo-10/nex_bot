@@ -1,4 +1,4 @@
-const main = document.querySelector("main"), form = document.getElementById("connection"), button = document.getElementById("connect"), error = document.getElementById("error"), retry = document.getElementById("retry"), other = document.getElementById("other");
+const main = document.querySelector("main"), form = document.getElementById("connection"), button = document.getElementById("connect"), error = document.getElementById("error"), retry = document.getElementById("retry");
 const checking = document.getElementById("checking"), tabs = document.getElementById("tabs"), others = document.getElementById("others"), waiting = document.getElementById("waiting"), reopen = document.getElementById("reopen");
 const smsForm = document.getElementById("sms"), phone = document.getElementById("phone"), code = document.getElementById("code"), sendButton = document.getElementById("send-code"), smsButton = document.getElementById("sms-login");
 const PROVIDER_NAMES = { google: "Google", apple: "Apple" };
@@ -164,7 +164,11 @@ for (const provider of others.querySelectorAll("[data-provider]")) provider.addE
 reopen.addEventListener("click", () => { if (waitingFor) void window.nex.openExternal(waitingFor.url).catch(() => { error.textContent = "无法打开登录页，请稍后重试"; }); });
 document.getElementById("cancel-browser").addEventListener("click", () => { attempt++; waitingFor = undefined; render(); void window.nex.cancelLogin(); });
 retry.addEventListener("click", () => void connect({ resume: true }));
-other.addEventListener("click", () => { setResuming(false); void window.nex.cancelResume(); });
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !main.classList.contains("resuming")) return;
+  setResuming(false);
+  void window.nex.cancelResume();
+});
 function privacyUrl() {
   try {
     const value = document.getElementById("origin").value.trim();

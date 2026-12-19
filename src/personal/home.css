@@ -425,7 +425,6 @@ html:has(.home-auth[open]) { overflow: hidden; }
 }
 @media (prefers-reduced-motion: no-preference) {
   html:has(.home) { scroll-behavior: smooth; }
-  .home-splash :is(.nex-brand-mark, .nex-brand-icon) { animation: home-breathe 1.6s ease-in-out infinite; }
   .home-command { --drift: 6s ease-in-out infinite alternate; --depth: 32%; }
   .home-prompt { --drift: 4.8s ease-in-out infinite alternate-reverse; --depth: -24%; }
   .home-command, .home-prompt { animation: home-drift var(--drift); }
@@ -482,7 +481,6 @@ html:has(.home-auth[open]) { overflow: hidden; }
     }
   }
   @keyframes home-depth { to { translate: 0 var(--depth); } }
-  @keyframes home-breathe { 50% { opacity: .55; transform: scale(.96); } }
   @keyframes home-inhale { 50% { transform: scale(.992, 1.018) rotate(.65deg); } }
   @keyframes home-bob { 50% { transform: translate(1%, -2.6%) rotate(2deg) scale(1.01); } }
   @keyframes home-blink {

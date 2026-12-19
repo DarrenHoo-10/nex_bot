@@ -231,19 +231,12 @@ struct RootView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Group {
-            switch model.phase {
-            case .launching:
-                ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .resuming, .loggedOut:
+        LaunchSurface(model: model) {
+            if case .loggedOut = model.phase {
                 LoginView()
-            case .connected:
-                if let workspace = model.workspace {
-                    MainView(workspace: workspace)
-                        .environment(workspace)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+            } else if let workspace = model.workspace {
+                MainView(workspace: workspace)
+                    .environment(workspace)
             }
         }
         .frame(minWidth: 760, idealWidth: 1280, minHeight: 600, idealHeight: 880)

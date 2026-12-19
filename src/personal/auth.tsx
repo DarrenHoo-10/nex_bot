@@ -1,5 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
-import { BrandMark } from "./components/BrandMark";
+import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { LogOut, UserX } from "lucide-react";
 import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -191,6 +191,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
     {home && <HomePage signedIn/>}
     {confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
   </Account.Provider>;
+  if (loading && !status) return <main className={desktop ? "boot" : "home-splash"} aria-busy="true"><LaunchMascot/></main>;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
   const privacyLink = <div className="login-privacy"><a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer" onClick={(event) => {
     if (desktop?.openExternal) {
@@ -200,6 +201,6 @@ export function LoginGate({ children }: { children: ReactNode }) {
   }}>隐私政策</a></div>;
   const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink setError={setError}/></> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink setError={setError}/></> : <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish}/>}{privacyLink}</section>;
   // Browsers get the public homepage; desktop and Android shells keep the bare login screen.
-  if (!desktop) return loading && !status ? <main className="home-splash" aria-busy="true"><BrandMark size={48}/></main> : <HomePage login={card}/>;
+  if (!desktop) return <HomePage login={card}/>;
   return <main className="login-screen">{card}</main>;
 }
