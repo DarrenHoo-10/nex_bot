@@ -736,11 +736,12 @@ struct AgentSubmissionFingerprint: Equatable {
     let goal: String?
 }
 
-/// Request fingerprint sent to Core so retries reuse `requestId` only when `(key, queued, message)` match.
+/// Retries reuse a request ID only when the delivery, payload and settings still match.
 struct AgentSendRequestShape: Equatable {
     let key: CliSessionKey
     let queued: Bool
     let message: String
+    var claudeSettings: CliClaudeSettings? = nil
 }
 
 /// Immutable/self-contained snapshot of a failed send so retries preserve idempotency IDs, cached uploads,
@@ -8677,6 +8678,24 @@ private struct AgentComposer: View {
         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
     }
 
+    @State private var pendingSettings: (key: CliSessionKey, id: String, change: CliClaudeSettings)?
+
+    private func recordSettings(_ change: CliClaudeSettings, for key: CliSessionKey) {
+        if let name = change.model {
+            AgentDrafts.appliedModels[key] = name
+            AgentDrafts.appliedEfforts[key] = nil
+        }
+        if let level = change.effort { AgentDrafts.appliedEfforts[key] = level }
+        pendingSettings = nil
+    }
+
+    private func settleSettings() {
+        guard let pendingSettings, pendingSettings.key == canonicalSessionKey,
+              let row = queueSnapshot?.entries.first(where: { $0.id == pendingSettings.id }),
+              row.status == "sent" || row.status == "confirmed" else { return }
+        recordSettings(pendingSettings.change, for: pendingSettings.key)
+    }
+
     private var queueSnapshot: CliSessionQueue? { model.queueState(for: session.key).queue }
     private var trayMessages: [AgentQueuedMessage] {
         let guided = Set(guides.filter { $0.key == session.key }.map(\.id))
@@ -9233,6 +9252,7 @@ private struct AgentComposer: View {
         )
         composerWithSendSyncObservers
         .onChange(of: queueSnapshot?.entries.map { "\($0.id):\($0.status)" } ?? []) { _, _ in
+            settleSettings()
             guard let entries = queueSnapshot?.entries, !guides.isEmpty else { return }
             let dropped = Set(entries.filter { $0.status == "uncertain" || $0.status == "withdrawn" }.map(\.id))
             if !dropped.isEmpty {
@@ -10129,14 +10149,15 @@ private struct AgentComposer: View {
         text: String,
         clientMessageId: String? = nil,
         requestId: String? = nil,
-        preserveWhitespace: Bool = false
+        preserveWhitespace: Bool = false,
+        claudeSettings: CliClaudeSettings? = nil
     ) async throws -> CliSendResult? {
         let payload = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !payload.isEmpty else { return nil }
         guard payload.utf8.count <= CoreClient.cliMaxSendBytes else {
             throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large")
         }
-        return try await client.cliSend(key: key, text: payload, clientMessageId: clientMessageId, requestId: requestId)
+        return try await client.cliSend(key: key, text: payload, clientMessageId: clientMessageId, requestId: requestId, claudeSettings: claudeSettings)
     }
 
     private static func storeDrafts(
@@ -10630,7 +10651,6 @@ private struct AgentComposer: View {
                 lockToken: lockToken,
                 wasStopped: wasStopped,
                 canDispatchQueued: canDispatchQueued,
-                compactPending: compactPending,
                 queued: queued
             )
         }
@@ -10752,7 +10772,6 @@ private struct AgentComposer: View {
                 lockToken: lockToken,
                 wasStopped: wasStopped,
                 canDispatchQueued: canDispatchQueued,
-                compactPending: compactPending,
                 queued: queued
             )
         }
@@ -10765,7 +10784,6 @@ private struct AgentComposer: View {
         lockToken: UUID,
         wasStopped: Bool,
         canDispatchQueued: Bool,
-        compactPending: Bool,
         queued: Bool
     ) async {
         var attempt = initialAttempt
@@ -11070,14 +11088,15 @@ private struct AgentComposer: View {
                     deferredUnavailableCleanup = (submittedKey, submittedSelectionVersion, submittedChosenModel, submittedEffort, level == nil)
                 }
             }
-            if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.compactBlocksMessages(targetKey) {
+            var claudeSettings: CliClaudeSettings?
+            if canDispatchQueued && !wasStopped && canSetOnSend {
                 guard isAttemptAlive() else { return }
                 let canonicalTarget = AgentSendStore.shared.canonicalKey(for: targetKey)
                 let applied = AgentDrafts.appliedModels[canonicalTarget]
                 let activeModel = effectiveChosenModel
                 let wanted = activeModel.isEmpty ? (applied == nil ? nil : activeCatalog.current) : activeModel
                 let needModel = wanted != nil && wanted != applied
-                let needEffort = effectiveEffort != nil && resolvedEffort != nil && AgentDrafts.appliedEfforts[canonicalTarget] != resolvedEffort
+                let needEffort = effectiveEffort != nil && resolvedEffort != nil && (needModel || AgentDrafts.appliedEfforts[canonicalTarget] != resolvedEffort)
                 if model.workbenchMeta[targetKey]?.hasPendingHandoff == true && (needModel || needEffort || pendingPermission != nil) {
                     guard isAttemptAlive() else { return }
                     let requestedKey = targetKey
@@ -11097,30 +11116,11 @@ private struct AgentComposer: View {
                         if let level = resolvedEffort, needEffort { AgentDrafts.appliedEfforts[updatedCanonical] = level }
                         if let mode = pendingPermission { tookPermission(updatedCanonical, mode) }
                     }
-                } else {
-                    if let wanted, needModel {
-                        let liveClient = try activeScopedClient()
-                        if queued {
-                            _ = try await liveClient.cliEnqueue(key: targetKey, text: "/model " + wanted, clientMessageId: UUID(), requestId: UUID().uuidString)
-                        } else {
-                            _ = try await Self.sendWithScopedClient(liveClient, key: targetKey, text: "/model " + wanted)
-                        }
-                        guard isAttemptAlive() else { return }
-                        let updatedCanonical = AgentSendStore.shared.canonicalKey(for: targetKey)
-                        AgentDrafts.appliedModels[updatedCanonical] = wanted
-                        AgentDrafts.appliedEfforts[updatedCanonical] = nil
+                } else if needModel || needEffort {
+                    guard features.contains("claudeSettings") else {
+                        throw CoreError(kind: .http, message: "电脑端版本过旧，升级后可用")
                     }
-                    if let level = resolvedEffort, needEffort {
-                        let liveClient = try activeScopedClient()
-                        if queued {
-                            _ = try await liveClient.cliEnqueue(key: targetKey, text: "/effort " + level, clientMessageId: UUID(), requestId: UUID().uuidString)
-                        } else {
-                            _ = try await Self.sendWithScopedClient(liveClient, key: targetKey, text: "/effort " + level)
-                        }
-                        guard isAttemptAlive() else { return }
-                        let updatedCanonical = AgentSendStore.shared.canonicalKey(for: targetKey)
-                        AgentDrafts.appliedEfforts[updatedCanonical] = level
-                    }
+                    claudeSettings = CliClaudeSettings(model: needModel ? wanted : nil, effort: needEffort ? resolvedEffort : nil)
                 }
             }
 
@@ -11183,10 +11183,13 @@ private struct AgentComposer: View {
                 liveState.pending[index].queueSubmission = useQueue
             }
 
+            if message.trimmingCharacters(in: .whitespacesAndNewlines).range(of: #"^/(?:model|effort)[ \t]+\S+\z"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                claudeSettings = nil
+            }
             let receipt: CliSendResult?
             switch strategy {
             case .workbenchQueue:
-                let shape = AgentSendRequestShape(key: targetKey, queued: true, message: message)
+                let shape = AgentSendRequestShape(key: targetKey, queued: true, message: message, claudeSettings: claudeSettings)
                 if attempt.lastSentShape != shape {
                     attempt.requestId = UUID().uuidString
                     attempt.lastSentShape = shape
@@ -11197,10 +11200,11 @@ private struct AgentComposer: View {
                     key: targetKey,
                     text: message,
                     clientMessageId: attempt.clientMessageId,
-                    requestId: attempt.requestId
+                    requestId: attempt.requestId,
+                    claudeSettings: claudeSettings
                 )
             case .workbenchSend:
-                let shape = AgentSendRequestShape(key: targetKey, queued: false, message: message)
+                let shape = AgentSendRequestShape(key: targetKey, queued: false, message: message, claudeSettings: claudeSettings)
                 if attempt.lastSentShape != shape {
                     attempt.requestId = UUID().uuidString
                     attempt.lastSentShape = shape
@@ -11213,9 +11217,11 @@ private struct AgentComposer: View {
                     text: message,
                     clientMessageId: attempt.clientMessageId,
                     requestId: attempt.requestId,
-                    preserveWhitespace: attempt.preserveWhitespace
+                    preserveWhitespace: attempt.preserveWhitespace,
+                    claudeSettings: claudeSettings
                 )
             case .direct:
+                claudeSettings = nil
                 usedDirectStrategy = true
                 dispatchedThisAttempt = true
                 attempt.sendAttempted = true
@@ -11229,6 +11235,17 @@ private struct AgentComposer: View {
                 )
             }
             guard isAttemptAlive() else { return }
+            if let change = claudeSettings, let receipt {
+                let key = AgentSendStore.shared.canonicalKey(for: targetKey)
+                if receipt.dispatched {
+                    recordSettings(change, for: key)
+                } else if let id = receipt.messageId {
+                    if change.model != nil { AgentDrafts.appliedModels[key] = nil }
+                    AgentDrafts.appliedEfforts[key] = nil
+                    pendingSettings = (key, id, change)
+                    settleSettings()
+                }
+            }
             if let cleanup = deferredUnavailableCleanup {
                 let selectionUnchanged = session.key == cleanup.submittedKey
                     && modelSelectionVersion == cleanup.version

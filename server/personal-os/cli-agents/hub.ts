@@ -2244,6 +2244,10 @@ export class CliAgentHub {
     if (this.closed || !this.caps.has(deviceId)) return { opId: "", promise: Promise.reject(new CliOpError("device_offline")) };
     const parsed = parseCliOpArgs(op, args) as CliOpArgs[K] | null;
     if (!parsed) return { opId: "", promise: Promise.reject(new CliOpError("invalid")) };
+    // An executor can reconnect during context preparation. Older ones silently drop unknown send fields.
+    if (op === "send" && (parsed as CliOpArgs["send"]).claudeSettings && !this.hasFeature(deviceId, "claudeSettings")) {
+      return { opId: "", promise: Promise.reject(new CliOpError("invalid", CLI_OUTDATED_TEXT)) };
+    }
     let lock: Set<string> | undefined;
     if (mutating && sessionKey) {
       // Only a claimed terminal choice may unblock a guarded Codex input. Keep

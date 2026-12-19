@@ -1925,7 +1925,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
@@ -2386,43 +2386,78 @@ describe("media localization and startup prompts", () => {
     expect(fake.pressed).toEqual(["enter"]);
   });
 
-  it("auto-confirms Claude's /effort cache-loss confirmation before delivering the next user message", async () => {
+  async function settingSession() {
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, rowWaitMs: 60 });
     await t.start();
     const started = await t.call("start", { engine: "claude", cwd: workDir });
-    expect(started.ok).toBe(true);
     const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
     const fake = hc.terminals.get(terminal)!;
+    fake.status = { state: "idle" };
     fake.screen = "❯ ";
-    let sentWhileConfirmOpen = false;
-    hc.onSend = (term, params) => {
-      if (params.text === "/effort max") {
-        term.status = { state: "blocked", app: "claude" };
-        term.screen = [
-          " Change effort level?",
-          " Your next response will be slower and use more tokens",
-          " ❯ 1. Yes",
-          "   2. No",
-          " Enter to confirm · Esc to cancel",
-        ].join("\n");
-      } else if (term.screen?.includes("Change effort level?")) {
-        sentWhileConfirmOpen = true;
-      }
-    };
-    hc.onKeys = (term) => {
-      term.status = { state: "idle", app: "claude" };
-      term.screen = "❯ ";
-    };
+    return { ...t, fake, ref };
+  }
 
-    const [effortRes, msgRes] = await Promise.all([
-      t.call("send", { ref, text: "/effort max" }),
-      t.call("send", { ref, text: "继续排查" }),
-    ]);
-    expect(effortRes).toMatchObject({ ok: true, result: { started: false } });
-    expect(msgRes).toMatchObject({ ok: true });
-    expect(fake.pressed).toEqual(["enter"]);
-    expect(sentWhileConfirmOpen).toBe(false);
-    expect(fake.sent.map((item) => item.text)).toEqual(["/effort max", "继续排查"]);
-    expect(t.messages.filter((m) => m.type === "cli.request" && m.ref === ref)).toHaveLength(0);
+  const slider = "❯ /effort\n Effort\n low medium high xhigh max\n ←/→ to adjust · Enter to use this session only · Esc to cancel";
+  const cacheDialog = [
+    " Switch model?", " Your next response will be slower and use more tokens",
+    " ❯ 1. No, keep current model", "   2. Yes, switch to sonnet", " Enter to confirm · Esc to cancel",
+  ].join("\n");
+
+  it("waits for model and session-only effort receipts before sending a single user prompt", async () => {
+    const t = await settingSession();
+    hc.onSend = (term, { text }) => {
+      if (text === "继续") return;
+      term.status = { state: "blocked" };
+      term.screen = text === "/model sonnet" ? cacheDialog : slider;
+    };
+    hc.onKeys = (term, keys) => {
+      if (keys[0] === "left") {
+        term.screen = slider.replace("Enter to use this session only", "s to use this session\n only · Enter to save");
+        return;
+      }
+      term.status = { state: "idle" };
+      term.screen = keys[0] === "s" ? "❯ /effort\n ⎿ Set effort level to high (this session only)\n❯ "
+        : "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ ";
+    };
+    const result = await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet", effort: "high" }, text: "继续" });
+    expect(result).toMatchObject({ ok: true, result: { started: true } });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet", "/effort", "继续"]);
+    expect(t.fake.pressed).toEqual(["down", "enter", ...Array(6).fill("left"), "right", "right", "s"]);
+    expect(t.messages.filter(m => m.type === "cli.request")).toHaveLength(0);
+  });
+
+  it("never approves a tool or sends the message when a tool dialog replaces the cache prompt", async () => {
+    const t = await settingSession();
+    hc.onSend = term => { term.screen = cacheDialog; term.status = { state: "blocked" }; };
+    const guarded = hc.keysGuarded.bind(hc);
+    hc.keysGuarded = async (...args) => {
+      t.fake.screen = " Bash command\n $ whoami\n Do you want to proceed?\n ❯ 1. Yes\n   2. No";
+      return guarded(...args);
+    };
+    const result = await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" });
+    expect(result).toMatchObject({ ok: false, error: { code: "read_only" } });
+    expect(t.fake.pressed).toEqual([]);
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet"]);
+    await until(() => t.messages.some(m => m.type === "cli.request" && m.kind === "permission"));
+  });
+
+  it("rejects an old screen receipt and a new refusal rather than delivering under the old model", async () => {
+    const t = await settingSession();
+    t.fake.screen = "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ ";
+    hc.onSend = term => { term.screen += "/model sonnet\n ⎿ Invalid model\n❯ "; };
+    const result = await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" });
+    expect(result).toMatchObject({ ok: false, error: { code: "read_only" } });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet"]);
+  });
+
+  it("uses the session picker even for an older client's standalone effort switch", async () => {
+    const t = await settingSession();
+    hc.onSend = term => { term.screen = slider; };
+    hc.onKeys = (term, keys) => {
+      if (keys[0] === "enter") term.screen = "❯ /effort\n ⎿ Set effort level to max (this session only)\n❯ ";
+    };
+    expect(await t.call("send", { ref: t.ref, text: "/effort max" })).toMatchObject({ ok: true, result: { started: false } });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/effort"]);
+    expect(t.fake.pressed.at(-1)).toBe("enter");
   });
 });

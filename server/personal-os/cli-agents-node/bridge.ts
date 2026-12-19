@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CLAUDE_SETTING_HINT,
   CLI_ATTACH_MAX_BYTES,
   CLI_COMPACT_BUSY_HINTS,
   CLI_ENGINES,
@@ -42,6 +43,7 @@ import {
   parseCoreCliMessage,
   resolveCliEffort,
   utf8ByteLength,
+  type ClaudeSessionSettings,
   type CliAgentsCapability,
   type CliEngine,
   type CliErrorCode,
@@ -81,6 +83,7 @@ import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
 import { codexTurnClosed, lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { codexComposerContainsDraft, inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
+import { applyClaudeSetting, legacyClaudeSettings, readyForClaudeInput } from "./claude-settings.ts";
 import { compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
 import { canQueueCodexAnswer, CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
 import { dispatchChecks } from "./dispatch-checks.ts";
@@ -149,6 +152,7 @@ export interface HcLike {
   /** presses keys (`enter`, `esc`, `1`...); answers approval dialogs read off the screen */
   keys?(terminal: string, keys: string[]): Promise<unknown>;
   enterGuarded?: HerdrCore["enterGuarded"];
+  keysGuarded?: HerdrCore["keysGuarded"];
   /** `send` that fails with kind `hc_draft` instead of merging into a local draft */
   sendGuarded(params: HcSendParams, options?: { beforeSend?: () => Promise<void>; giveUpMs?: number; signal?: AbortSignal }): Promise<HcSendResult>;
   interrupt(terminal: string, params?: { timeout?: number }): Promise<{ outcome: string }>;
@@ -426,6 +430,7 @@ function claudeRecordsThrough(text: string, itemId: string): string {
 export class CliAgentBridge {
   private readonly platform: NodeJS.Platform;
   private readonly store: CliLocalStore;
+  private readonly settingChanges = new Map<CliSessionRef, AbortController>();
   private readonly regenerating = new Set<CliSessionRef>();
   private readonly regenerationStops = new Map<CliSessionRef, (reason: string) => void>();
   private readonly agy: AgyRuntime;
@@ -652,6 +657,7 @@ export class CliAgentBridge {
       terminals: () => this.screenTerminals(),
       reported: (ref, prompt) =>
         (this.hooks?.pendingFor(ref) ?? 0) > 0 ||
+        (prompt?.settingConfirm === true && this.settingChanges.has(ref)) ||
         (prompt?.mode === "choice" && !prompt.trust && this.codexQuestions.matches(ref, prompt.question)) ||
         (ref.startsWith("codex:") && this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1))),
       maybeWaiting: (terminal) => this.maybeWaiting(terminal),
@@ -3860,6 +3866,7 @@ export class CliAgentBridge {
   private cancelTerminalGuards(): void {
     this.lostTerminals.clear();
     for (const op of this.compactions.values()) op.abort();
+    for (const op of this.settingChanges.values()) op.abort();
     this.codexRecovery.abort();
     this.codexRecovery = new AbortController();
   }
@@ -4518,7 +4525,7 @@ export class CliAgentBridge {
     if (!steer && !args.regenerateFrom && !resumedAddress) await this.healStale(args.ref, deadline - Date.now() - 5000);
     if (args.recoverTerminal && !steer && !args.regenerateFrom && !checkQuestion && !this.addressFor(args.ref)) {
       resumedAddress = await this.resumeLostTerminal(args.ref, args.recoverTerminal, deadline);
-      args = { ref: args.ref, text: args.text };
+      args = { ref: args.ref, text: args.text, claudeSettings: args.claudeSettings };
     }
     const managedAddress = this.addressFor(args.ref);
     if (resumedAddress && managedAddress !== resumedAddress) throw new OpFailure("stopped");
@@ -4528,6 +4535,7 @@ export class CliAgentBridge {
       if (localized !== args.text) args = { ...args, text: localized };
     }
     checkQuestion?.();
+    if (args.claudeSettings && !managedAddress) throw new OpFailure("not_in_terminal");
     if (!managedAddress && outsideRow) {
       const sent = await this.driver(outsideRow.engine)?.sendOutside?.(args, outsideRow);
       if (sent) return sent;
@@ -4536,7 +4544,7 @@ export class CliAgentBridge {
     const address = this.terminalOf(args.ref);
     if (resumedAddress && (address !== resumedAddress || this.link_ !== link)) throw new OpFailure("stopped");
     // Managed Claude sessions with a live native inbox can receive multiline/team messages directly without PTY paste (Phase 0 verified).
-    if (!steer && args.ref.startsWith("claude:") && !args.text.trimStart().startsWith("/") && utf8ByteLength(args.text) <= 8192) {
+    if (!steer && !args.claudeSettings && args.ref.startsWith("claude:") && !args.text.trimStart().startsWith("/") && utf8ByteLength(args.text) <= 8192) {
       const row = this.discovery.get(args.ref);
       const route = this.discovery.routeFor(args.ref);
       if (row && route?.via === "inbox" && args.text.includes("<!-- nexagent-team:")) {
@@ -4573,11 +4581,13 @@ export class CliAgentBridge {
       return this.sendToEmptyCodex(terminalArgs, address, this.terminals.get(address)?.firstCodexInput, deadline, { steer, checkQuestion });
     }
     const hc = await this.requireHc();
-    const isClaudeSettingCmd = args.ref.startsWith("claude:") && isHiddenQueueCommand(terminalText);
-    if (args.ref.startsWith("claude:") && this.screens.hasExpectedSettingConfirm(args.ref)) {
-      await this.dismissPendingClaudeSettingPrompt(hc, args.ref, address, deadline, !isClaudeSettingCmd);
+    const legacy = !steer && !args.regenerateFrom && args.ref.startsWith("claude:") ? legacyClaudeSettings(terminalText) : null;
+    const settings = args.claudeSettings ?? legacy;
+    if (settings) {
+      if (link !== this.link_ || address !== managedAddress) throw new OpFailure("stopped");
+      if (legacy && args.claudeSettings) throw new OpFailure("invalid");
+      return this.sendWithClaudeSettings(hc, args.ref, address, settings, legacy ? undefined : terminalText, deadline);
     }
-    if (isClaudeSettingCmd) this.screens.expectSettingConfirm(args.ref);
     let writingResumed = false;
     try {
       const result = resumedAddress
@@ -4600,14 +4610,10 @@ export class CliAgentBridge {
             writingResumed = true;
           } })
         : await hc.sendGuarded({ terminal: address, text: terminalText });
-      if (isClaudeSettingCmd) {
-        await this.settleClaudeSettingPrompt(hc, args.ref, address, deadline);
-      }
       // Local `/model` and `/effort` switches echo in the PTY without opening an LLM turn.
       const started = !isHiddenQueueCommand(terminalText) && result.started === true;
       return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started };
     } catch (error) {
-      if (isClaudeSettingCmd) this.screens.clearSettingConfirm(args.ref);
       if (writingResumed) {
         if (refusedBeforeTyping(error) || (error instanceof HcError && error.kind === "blocked")) throw new OpFailure("read_only");
         throw new OpFailure("unknown");
@@ -4618,97 +4624,73 @@ export class CliAgentBridge {
     }
   }
 
-  private claudeScreenTerminal(ref: CliSessionRef, address: string): ScreenTerminal | null {
-    const info = this.terminals.get(address);
-    if (!info || info.engine !== "claude") return null;
-    return { ref, engine: "claude", address, instance: info.instance };
-  }
-
-  private async waitClaudeSettingPromptCleared(
-    hc: HcLike,
-    ref: CliSessionRef,
-    address: string,
-    instance: string | undefined,
-    deadline: number,
-  ): Promise<void> {
-    const clearUntil = Math.min(deadline, Date.now() + 1500);
-    while (!this.detached && Date.now() < clearUntil) {
-      try {
-        const [term, frame] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
-        if (this.detached || this.hc !== hc || this.addressFor(ref) !== address || term.state !== "live" || terminalInstance(term) !== instance) return;
-        if (!parsePromptScreen(frame.text)?.settingConfirm && (!frame.text || emptyClaudePrompt(frame.text) || terminalStatus(term) !== "blocked")) return;
-      } catch (error) {
-        this.log("debug", `wait Claude setting confirm clear of ${ref}: ${String(error)}`);
-        return;
-      }
-      await delay(Math.min(100, Math.max(1, clearUntil - Date.now())));
-    }
-  }
-
-  private async dismissPendingClaudeSettingPrompt(
-    hc: HcLike,
-    ref: CliSessionRef,
-    address: string,
-    deadline: number,
-    clearAfter: boolean,
-  ): Promise<void> {
-    const terminal = this.claudeScreenTerminal(ref, address);
-    if (!hc.keys || !terminal) {
-      if (clearAfter) this.screens.clearSettingConfirm(ref);
-      return;
-    }
+  private async sendWithClaudeSettings(
+    hc: HcLike, ref: CliSessionRef, address: string, settings: ClaudeSessionSettings, text: string | undefined, deadline: number,
+  ): Promise<CliOpResult["send"]> {
+    const link = this.link_, owner = this.terminals.get(address), since = hc.state().since;
+    const nativeId = parseCliRef(ref)?.nativeId;
+    if (!link || !nativeId || owner?.engine !== "claude" || owner.nativeId !== nativeId || !hc.keysGuarded) throw new OpFailure("stopped");
+    const op = new AbortController();
+    const failed = () => new OpFailure("read_only", CLAUDE_SETTING_HINT);
+    const check = (term?: HcTerminal) => {
+      if (this.detached || this.link_ !== link || this.hc !== hc || hc.state().status !== "ready" || hc.state().since !== since ||
+          op.signal.aborted || Date.now() >= deadline || this.addressFor(ref) !== address || this.terminals.get(address)?.instance !== owner.instance ||
+          (term && (term.state !== "live" || term.address !== address || terminalInstance(term) !== owner.instance ||
+            term.labels.nexbot !== "1" || term.labels["nexbot.engine"] !== "claude" || term.labels["nexbot.native"] !== nativeId))) throw new OpFailure("stopped");
+      if (this.streams.hasWriter(address) || this.hooks?.pendingFor(ref) || this.screens.hasPendingFor(ref)) throw failed();
+    };
+    const inspect = async () => {
+      check();
+      const [term, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+      check(term);
+      if (!screen.complete) throw failed();
+      const state = terminalStatus(term);
+      return { text: screen.text, idle: state === "idle" || state === "done", done: state === "done", turn: term.turn };
+    };
+    const write = async (input: string) => {
+      const params: HcSendParams = { terminal: address, text: input, if: "idle" };
+      let before = "";
+      const result = await hc.sendGuarded(params, { signal: op.signal, beforeSend: async () => {
+        const frame = await inspect();
+        if (!readyForClaudeInput(frame)) throw failed();
+        // herdr has no "if done". Require a stable completed turn and an unchanged empty composer.
+        if (frame.done) {
+          await delay(120);
+          const current = await inspect();
+          if (!readyForClaudeInput(current) || current.text !== frame.text || current.turn !== frame.turn) throw failed();
+          if (current.done) delete params.if;
+        }
+        before = frame.text;
+      } });
+      return { before, result };
+    };
+    const submit = async (command: string) => (await write(command)).before;
+    const press = async (keys: string[], expected: string) => {
+      let matched = false;
+      await hc.keysGuarded!(address, keys, Math.min(deadline, Date.now() + 2000), (term, screen) => {
+        check(term);
+        matched = screen === expected;
+        return matched;
+      }, op.signal);
+      if (!matched) throw failed();
+    };
+    const control = { inspect, submit, press, nativeId, transcript: this.discovery.transcriptFor(ref) ?? undefined, deadline };
+    const timer = setTimeout(() => op.abort(), Math.max(1, deadline - Date.now()));
+    this.settingChanges.set(ref, op);
     try {
-      const [term, frame] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
-      if (this.detached || this.hc !== hc || this.addressFor(ref) !== address || term.state !== "live" || terminalInstance(term) !== terminal.instance) return;
-      const prompt = frame.text ? parsePromptScreen(frame.text) : null;
-      if (prompt?.settingConfirm && prompt.allow) {
-        if ((await this.screens.confirmSettingPrompt(terminal, prompt)) !== "failed") {
-          await this.waitClaudeSettingPromptCleared(hc, ref, address, terminal.instance, deadline);
-          if (clearAfter) this.screens.clearSettingConfirm(ref);
-        }
-        return;
-      }
+      if (settings.model && !await applyClaudeSetting(control, { model: settings.model })) throw failed();
+      if (settings.effort && !await applyClaudeSetting(control, { effort: settings.effort })) throw failed();
+      if (!text) return { started: false, turn: 0 };
+      const { result } = await write(text);
+      return { started: result.started === true, turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0 };
     } catch (error) {
-      this.log("debug", `check pending Claude setting confirm of ${ref}: ${String(error)}`);
-      return;
-    }
-    if (clearAfter) this.screens.clearSettingConfirm(ref);
-  }
-
-  /** Claude Code may show a cache-loss confirmation (`Change effort level?` / `Switch model?`)
-   * right after NexBot types `/effort` or `/model`. Confirm it before the next user message sends. */
-  private async settleClaudeSettingPrompt(hc: HcLike, ref: CliSessionRef, address: string, deadline: number): Promise<void> {
-    const terminal = this.claudeScreenTerminal(ref, address);
-    if (!hc.keys || !terminal) return;
-    const settleUntil = Math.min(deadline, Date.now() + 1500);
-    let stableIdle = 0;
-    for (let attempt = 0; !this.detached && Date.now() < settleUntil; attempt += 1) {
-      if (attempt > 0) await delay(Math.min(120, Math.max(1, settleUntil - Date.now())));
-      if (this.detached || this.hc !== hc || this.addressFor(ref) !== address) return;
-      let term: HcTerminal;
-      let frame: { text: string; complete: boolean };
-      try {
-        [term, frame] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
-      } catch (error) {
-        this.log("debug", `settle Claude setting confirm of ${ref}: ${String(error)}`);
-        return;
-      }
-      if (term.state !== "live" || terminalInstance(term) !== terminal.instance || !frame.text) return;
-      const prompt = parsePromptScreen(frame.text);
-      if (prompt?.settingConfirm && prompt.allow) {
-        if ((await this.screens.confirmSettingPrompt(terminal, prompt)) !== "failed") {
-          await this.waitClaudeSettingPromptCleared(hc, ref, address, terminal.instance, deadline);
-          this.screens.clearSettingConfirm(ref);
-        }
-        return;
-      }
-      if (prompt) return;
-      if (attempt > 0 && terminalStatus(term) !== "blocked" && emptyClaudePrompt(frame.text)) {
-        stableIdle += 1;
-        if (stableIdle >= 2) return;
-      } else {
-        stableIdle = 0;
-      }
+      if (refusedBeforeTyping(error) || (error instanceof HcError && error.kind === "blocked")) throw failed();
+      if (error instanceof HcError && error.kind === "hc_draft") throw new OpFailure("unknown");
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      op.abort();
+      this.settingChanges.delete(ref);
     }
   }
 
@@ -4916,7 +4898,7 @@ export class CliAgentBridge {
       this.sendJson({ type: "cli.term.error", sid: message.sid, code: "not_found" });
       return;
     }
-    if (!message.observe && this.regenerating.has(message.ref)) {
+    if (!message.observe && (this.regenerating.has(message.ref) || this.settingChanges.has(message.ref))) {
       this.sendJson({ type: "cli.term.error", sid: message.sid, code: "busy" });
       return;
     }

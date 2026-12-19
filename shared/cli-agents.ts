@@ -854,10 +854,10 @@ export interface CliError {
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1197,6 +1197,23 @@ export function isCliOp(value: unknown): value is CliOp {
   return typeof value === "string" && (CLI_OPS as readonly string[]).includes(value);
 }
 
+export interface ClaudeSessionSettings {
+  model?: string;
+  effort?: string;
+}
+
+export const CLAUDE_SETTING_HINT = "未确认 Claude 设置已生效，请检查终端后重试";
+
+export function parseClaudeSettings(value: unknown): ClaudeSessionSettings | null {
+  return guard(() => {
+    const o = rec(value);
+    if (!Object.keys(o).length || Object.keys(o).some(key => key !== "model" && key !== "effort")) fail();
+    const { model, effort } = launchOptions(o, "claude");
+    if (!model && !effort) fail();
+    return pick({ model, effort });
+  });
+}
+
 export interface CliOpArgs {
   /** `before` is an item id; the page ends right before that item */
   /** A newly created source resumes Core's last accepted epoch. In-flight replies keep their original epoch. */
@@ -1242,7 +1259,7 @@ export interface CliOpArgs {
   /** `permissions` absent: the CLI keeps its own settings */
   continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode; accountId?: string };
   /** Core pins recovery of a human message to the managed terminal it was composed for. */
-  send: { ref: CliSessionRef; text: string; clientMessageId?: string; regenerateFrom?: string; recoverTerminal?: string };
+  send: { ref: CliSessionRef; text: string; clientMessageId?: string; regenerateFrom?: string; recoverTerminal?: string; claudeSettings?: ClaudeSessionSettings };
   compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
    * while the session has an active turn (workbench plan section 3) */
@@ -2498,7 +2515,10 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   send: (o) => {
     const text = str(o.text, MAX_SEND_TEXT, 1);
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
-    return pick({ ref: ref(o.ref), text, clientMessageId: optStr(o, "clientMessageId", 128, 1), regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1),
+    const target = ref(o.ref);
+    const claudeSettings = present(o, "claudeSettings") ? parseClaudeSettings(o.claudeSettings) : undefined;
+    if (claudeSettings === null || (claudeSettings && (!target.startsWith("claude:") || present(o, "regenerateFrom")))) fail();
+    return pick({ ref: target, text, clientMessageId: optStr(o, "clientMessageId", 128, 1), claudeSettings, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1),
       recoverTerminal: optStr(o, "recoverTerminal", CLI_LIMITS.terminal, 1) });
   },
   compact: (o) => {

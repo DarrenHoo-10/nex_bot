@@ -836,6 +836,16 @@ public struct CliLaunchEcho: Sendable, Equatable {
 }
 
 struct CliKeyResult: Decodable, Sendable { let key: String }
+public struct CliClaudeSettings: Encodable, Equatable, Sendable {
+    public let model: String?
+    public let effort: String?
+
+    public init(model: String?, effort: String?) {
+        self.model = model
+        self.effort = effort
+    }
+}
+
 public struct CliSendResult: Decodable, Sendable {
     public let messageId: String?
     let turn: Int?
