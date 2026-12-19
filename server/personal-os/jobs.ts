@@ -94,9 +94,8 @@ export class JobModule {
       const conversation = this.store.createConversation(botId, `后台任务：${title}`), jobId = id(), clientId = `job:${jobId}:1`;
       this.store.insert("agent_jobs", { id: jobId, bot_id: botId, conversation_id: conversation, origin_task_id: input.originTaskId ?? null, todo_id: input.todoId ?? null, title, brief_json: JSON.stringify({ sources: sources.map((row) => `message:${row.id}`), note, deviceId }), source_key: sourceKey, created_at: now() });
       if(input.originTaskId) this.runtime.inheritTopic(input.originTaskId,conversation);
-      const inherited=input.originTaskId?this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',input.originTaskId):undefined;
-      const taskId = this.store.accept(conversation, brief, clientId, sessionId,inherited?JSON.parse(String(inherited.selection_json)):undefined);
-      if(input.originTaskId)this.runtime.inheritTaskModel(input.originTaskId,taskId);
+      const inherited = input.originTaskId ? this.store.taskModelOverride(input.originTaskId) : undefined;
+      const taskId = this.store.accept(conversation, brief, clientId, sessionId, inherited);
       // accept names the conversation after its first input; the job keeps its title.
       this.store.run("UPDATE conversations SET title=? WHERE id=?", `后台任务：${title}`, conversation);
       this.store.insert("agent_task_links", { task_id: taskId, bot_id: botId, origin: "job", source_key: `job-task:${taskId}` });

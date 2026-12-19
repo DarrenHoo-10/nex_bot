@@ -32,11 +32,20 @@ import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schem
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
-import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
+import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 
 export type Row = Record<string, string | number | null>;
+export interface TaskModelSelection {
+  connectionId: string;
+  provider: string;
+  endpoint: string;
+  model: string;
+  reasoning: ReasoningChoice;
+  /** Only explicit per-input overrides propagate to another Bot or a new retry. */
+  botDefault?: true;
+}
 export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
 export interface ModelStatus {
   ready: boolean;
@@ -1435,28 +1444,40 @@ CREATE TABLE personal_connector_deliveries (
     const reasoning = resolveReasoning(savedReasoning == null || savedReasoning === "off" ? null : String(savedReasoning), offered);
     return { ...scope, contextWindow: limits.contextWindow, maxOutputTokens: limits.maxOutputTokens, contextBudget: limits.contextBudget, apiKey: this.decrypt(String(secret.ciphertext)), version: Number(usable.version), connectionId: String(usable.id), reasoning, imageInput };
   }
-  /** Resolve a turn override through the same owned provider/configuration entry points as normal chat. No secret is persisted. */
-  resolveInputModel(botId:string,value:unknown){
-    if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('单轮模型选择无效');
-    const input=value as Record<string,unknown>;
-    const connectionId=input.connectionId===undefined?this.botModelSelection(botId)?.selected_connection:text(input.connectionId,100);
-    if(!connectionId)throw new Error('请先配置模型连接');
-    const row=this.connection(connectionId);
-    if(!row||row.workspace_id!==this.workspace||row.owner_user_id!==this.owner||!row.enabled)throw new Error('单轮模型连接不可用');
-    const model=this.modelConfig(botId,{connectionId,...(input.model!==undefined&&input.model!==''?{model:text(input.model,200)}:{})});
-    const enabled=this.modelVisibility(connectionId).models;
-    if(enabled&&!enabled.includes(model.model))throw new Error('此模型未在本人连接中启用');
-    if(input.provider!==undefined&&input.provider!==model.provider||input.endpoint!==undefined&&input.endpoint!==model.endpoint)throw new Error('单轮模型连接已变化');
-    const reasoning=input.reasoning===undefined?model.reasoning:parseReasoningChoice(input.reasoning)!;
-    return {connectionId,model:model.model,reasoning,provider:model.provider,endpoint:model.endpoint};
+  botTaskModel(botId: string): TaskModelSelection {
+    const { connectionId, model, reasoning, provider, endpoint } = this.modelConfig(botId);
+    return { connectionId, model, reasoning, provider, endpoint, botDefault: true };
   }
-  taskModelConfig(taskId:string){
-    const task=this.get('SELECT bot_id FROM tasks WHERE id=?',taskId);
-    if(!task)throw new Error('任务不存在');
-    const saved=this.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId);
-    if(!saved)return this.modelConfig(String(task.bot_id));
-    const selection=this.resolveInputModel(String(task.bot_id),JSON.parse(String(saved.selection_json)));
-    return {...this.modelConfig(String(task.bot_id),{connectionId:selection.connectionId,model:selection.model}),reasoning:selection.reasoning};
+  resolveInputModel(botId: string, value: unknown): TaskModelSelection {
+    const { connectionId, model, reasoning, provider, endpoint } = this.selectionConfig(botId, value, true);
+    return { connectionId, model, reasoning, provider, endpoint };
+  }
+  private selectionConfig(botId: string, value: unknown, checkVisibility: boolean) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("单轮模型选择无效");
+    const input = value as Record<string, unknown>;
+    const connectionId = input.connectionId === undefined ? this.botModelSelection(botId)?.selected_connection : text(input.connectionId, 100);
+    if (!connectionId) throw new Error("请先配置模型连接");
+    const row = this.connection(connectionId);
+    if (!row || row.workspace_id !== this.workspace || row.owner_user_id !== this.owner || !row.enabled) throw new Error("单轮模型连接不可用");
+    const model = this.modelConfig(botId, { connectionId, model: input.model === undefined || input.model === "" ? undefined : text(input.model, 200) });
+    if (checkVisibility && this.modelVisibility(connectionId).models?.includes(model.model) === false) throw new Error("此模型未在本人连接中启用");
+    if ((input.provider !== undefined && input.provider !== model.provider) || (input.endpoint !== undefined && input.endpoint !== model.endpoint)) throw new Error("单轮模型连接已变化");
+    return { ...model, reasoning: parseReasoningChoice(input.reasoning) ?? model.reasoning };
+  }
+  private taskSelection(taskId: string): TaskModelSelection | undefined {
+    const saved = this.get("SELECT selection_json FROM task_model_selections WHERE task_id=?", taskId);
+    return saved ? JSON.parse(String(saved.selection_json)) : undefined;
+  }
+  taskModelOverride(taskId: string) {
+    const selection = this.taskSelection(taskId);
+    return selection?.botDefault ? undefined : selection;
+  }
+  taskModelConfig(taskId: string) {
+    const task = this.get("SELECT bot_id FROM tasks WHERE id=?", taskId);
+    if (!task) throw new Error("任务不存在");
+    const selection = this.taskSelection(taskId);
+    if (!selection) return this.modelConfig(String(task.bot_id));
+    return this.selectionConfig(String(task.bot_id), selection, !selection.botDefault);
   }
   userAvatar(): UserAvatarPreference {
     const row = this.get("SELECT version,value_json FROM user_preferences WHERE key='user.avatar'");
@@ -1588,22 +1609,23 @@ CREATE TABLE personal_connector_deliveries (
     });
     return conversationId;
   }
-  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?:{connectionId?:string;model?:string}, role: "user" | "system" = "user") {
+  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?: TaskModelSelection, role: "user" | "system" = "user") {
     content = text(content); clientId = text(clientId, 200);
     const requestHash = hash(content);
     const conv = this.get("SELECT * FROM conversations WHERE id=? AND status='open' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", conversationId);
     if (!conv) throw new Error("对话不存在");
     const old = this.get("SELECT * FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", conversationId, clientId);
     if (old) { if (old.request_hash !== requestHash) throw new Error("消息标识已用于不同内容"); return String(old.task_id); }
-    this.modelConfig(String(conv.bot_id),modelUse);
     return this.transaction(() => {
       let task = this.get("SELECT * FROM tasks WHERE conversation_id=? AND ended_at IS NULL", conversationId);
       let kind = "start";
       if (!task) {
         const taskId = id(), createdAt = now();
+        const { connectionId, provider, endpoint, model, reasoning, botDefault } = modelUse ?? this.botTaskModel(String(conv.bot_id));
         // Compatibility fields satisfy the frozen v1 checks only. No effective
         // task limit, deadline or large finite substitute for infinity exists.
         this.insert("tasks", { id: taskId, ...this.scope(), conversation_id: conversationId, bot_id: conv.bot_id, initiated_by_session_id: sessionId, authorized_session_id: sessionId, objective: content, status: "queued", legacy_max_model_calls: 1, legacy_max_tool_calls: 1, legacy_token_budget: 1, legacy_deadline_at: createdAt + 1, created_at: createdAt });
+        this.insert("task_model_selections", { task_id: taskId, selection_json: JSON.stringify({ connectionId, provider, endpoint, model, reasoning, botDefault }) });
         task = this.get("SELECT * FROM tasks WHERE id=?", taskId)!;
       } else {
         if (task.status === "needs_reconciliation" || task.status === "cancelling") throw new Error("该任务须先处理不确定结果或取消");

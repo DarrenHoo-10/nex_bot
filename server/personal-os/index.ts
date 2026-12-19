@@ -556,6 +556,16 @@ export async function createPersonalApp(options: AppOptions) {
     files,
     imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
   });
+  // Model choices are per task. Only changing the transport of a live run can mix credentials or endpoints.
+  function protectRunningConnection(connection: Row | undefined, change?: Record<string, unknown>) {
+    if (!connection || !store.get("SELECT 1 FROM task_runs WHERE model_connection_id=? AND ended_at IS NULL LIMIT 1", connection.id)) return;
+    if (change && change.provider === connection.provider_id &&
+        connectionEndpoint(change.endpoint, { allowPrivate: !store.restrictPrivateNetwork }) === connection.endpoint &&
+        change.enabled !== false && (typeof change.apiKey !== "string" || !change.apiKey.trim() ||
+          change.apiKey.trim() === store.connectionSecret(String(connection.id))?.apiKey)) return;
+    throw new Error("该供应商正在使用，暂不能更换连接、停用或删除");
+  }
+
   function ownerSocketSession(session: Row | undefined) {
     if (!session) return { ok: false, status: 401 } as const;
     if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 } as const;
@@ -1931,19 +1941,20 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname.startsWith("/api/connections/")) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有修改模型配置的权限" }); return; }
-        // Changing a provider under a running model request would mix keys or endpoints within one task.
-        if (url.pathname !== "/api/connections/model" && runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
         if (url.pathname === "/api/connections/save") {
           if (store.restrictPrivateNetwork) {
             const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
             await assertPublicUrl(ep, modelNetOptions);
             if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
-            if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
           }
+          if (data.id) protectRunningConnection(store.connection(text(data.id, 100)), data);
           const connectionId = store.saveConnection(data); cliHub.summaryConnectionChanged(connectionId); changed(); json(response, 200, { id: connectionId }); return;
         }
         if (url.pathname === "/api/connections/default") { store.setDefaultConnection(data); changed(); json(response, 200, { ok: true }); return; }
-        if (url.pathname === "/api/connections/remove") { store.removeConnection(data); cliHub.summaryConnectionChanged(data.id); changed(); json(response, 200, { ok: true }); return; }
+        if (url.pathname === "/api/connections/remove") {
+          protectRunningConnection(store.connection(text(data.id, 100)));
+          store.removeConnection(data); cliHub.summaryConnectionChanged(data.id); changed(); json(response, 200, { ok: true }); return;
+        }
         if (url.pathname === "/api/connections/model") { const options = store.saveModelOptions(data); changed(); json(response, 200, options); return; }
       }
       if (url.pathname === "/api/models/list") {
@@ -1960,13 +1971,12 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, result); return;
       }
       if (url.pathname === "/api/config") {
-        if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型");
         if (store.restrictPrivateNetwork) {
           const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
           await assertPublicUrl(ep, modelNetOptions);
           if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
-          if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型");
         }
+        protectRunningConnection(store.defaultConnection(), data);
         store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return;
       }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.

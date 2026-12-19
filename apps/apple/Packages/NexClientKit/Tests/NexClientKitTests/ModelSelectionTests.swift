@@ -47,8 +47,8 @@ final class ModelSelectionTests: XCTestCase {
         XCTAssertEqual(j["endpoint"] as? String, "https://api.example.com/v1"); XCTAssertEqual(j["version"] as? Int, 2)
         try await store.setAgentModel(botID: "b2", model: "")
         j = core.recorded("/api/bots/model")[1].json; XCTAssertEqual(j["model"] as? String, ""); XCTAssertEqual(j["version"] as? Int, 0)
-        let (_, busy) = await loaded { r in r.path == "/api/bots/model" ? .json(["error": "请等待当前任务结束或停止任务后切换模型"], status: 400) : .json(["ok": true]) }
-        do { try await busy.setAgentModel(botID: "b1", model: "x"); XCTFail() } catch let e as CoreError { XCTAssertEqual(e.message, "请等待当前任务结束或停止任务后切换模型") }
+        let (_, stale) = await loaded { r in r.path == "/api/bots/model" ? .json(["error": "模型已在其他设备更新，请重新选择"], status: 400) : .json(["ok": true]) }
+        do { try await stale.setAgentModel(botID: "b1", model: "x"); XCTFail() } catch let e as CoreError { XCTAssertEqual(e.message, "模型已在其他设备更新，请重新选择") }
     }
 
     func testSaveModelVisibility() async throws {

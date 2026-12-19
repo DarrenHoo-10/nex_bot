@@ -617,9 +617,8 @@ extension WorkspaceStore {
 // MARK: - Per-assistant model, visible models and unified memory
 
 extension WorkspaceStore {
-    /// Sets the model one assistant chats with; `model == ""` follows the default model. Echoes the assistant's
-    /// `modelSelectionVersion` plus provider and endpoint of the current connection. Core refuses while the assistant has an
-    /// unfinished task (请等待当前任务结束或停止任务后切换模型) and when the version or connection is stale.
+    /// Sets the assistant's choice for new tasks. An empty model follows the provider default.
+    /// Core checks the connection and model selection version, not whether a task is running.
     public func setAgentModel(botID: String, model: String) async throws {
         guard let b = bot(botID) else { throw CoreError(kind: .unsupported, message: "Agent 不存在") }
         guard let config = state?.config else { throw CoreError(kind: .unsupported, message: "请先配置模型连接") }
