@@ -495,7 +495,7 @@ describe("time view", () => {
     expect(titles(project("main"))).toEqual(["主任务", "实现", "联调"]);
   });
 
-  it("defaults to recent on desktop when unset and switches between recent and directory", async () => {
+  it("defaults to recent hierarchy on desktop when unset, folds branches, and switches between recent and directory", async () => {
     localStorage.removeItem("nexagent.timeSort");
     await mount([
       session({ nativeId: "a", title: "甲", cwd: String.raw`D:\work\alpha`, lastActivityAt: recent(5) }),
@@ -506,13 +506,28 @@ describe("time view", () => {
     expect(modeButtons().map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["最近", "true"], ["目录", "false"]]);
     expect(folders()).toEqual([]);
     expect(container.querySelector(".cli-device")).toBeNull();
-    expect(titles()).toEqual(["甲的分支", "乙", "甲"]);
+    // The newest child lifts its parent branch to the top and nests under it.
+    expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
+    const tops = [...container.querySelectorAll(".na-flat > .na-node")];
+    expect(tops).toHaveLength(2);
+    expect(titles(tops[0].querySelector(":scope > .na-branch")!)).toEqual(["甲的分支"]);
+    expect(tops[0].querySelector(":scope > .cli-row .na-row-context")?.textContent).toBe("alpha");
+    expect(tops[0].querySelector(":scope > .na-branch .na-row-context")).toBeNull();
+    // Folding hides nested children; searching expands the matched path again.
+    await click(tops[0].querySelector(":scope > .cli-row button.na-twist"));
+    expect(titles()).toEqual(["甲", "乙"]);
+    await search("分支");
+    expect(titles()).toEqual(["甲", "甲的分支"]);
+    await search("");
+    expect(titles()).toEqual(["甲", "乙"]);
+    await click(container.querySelector(".na-flat > .na-node > .cli-row button.na-twist"));
+    expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
     await click(modeButtons()[1]);
     expect(localStorage.getItem("nexagent.timeSort")).toBe("0");
     expect(folders()).toEqual(["alpha", "beta"]);
     await click(modeButtons()[0]);
     expect(localStorage.getItem("nexagent.timeSort")).toBe("1");
-    expect(titles()).toEqual(["甲的分支", "乙", "甲"]);
+    expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
   });
 });
 
