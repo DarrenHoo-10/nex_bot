@@ -327,6 +327,19 @@ describe("list and transcript", () => {
     await until(() => f.app.cliStream.size === 0, "detached");
   });
 
+  it("pushes a renamed device alias to Agent-mode list subscribers", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f.origin, f.call, undefined, "DarrenHoo's MacBook Air");
+    device.sessions([wire("a")], { full: true });
+    const browser = await connectBrowser(f.origin, { cookie: OWNER });
+    browser.send({ type: "sub.list" });
+    await browser.find("list", (message) => message.devices?.some((item: { id: string }) => item.id === device.id));
+
+    expect((await f.call("devices/rename", { deviceId: device.id, name: "mac-air" })).status).toBe(200);
+    const delta = await browser.find("list.delta", (message) => message.devices?.some((item: { id: string; name: string }) => item.id === device.id && item.name === "mac-air"));
+    expect(delta.devices).toContainEqual(expect.objectContaining({ id: device.id, name: "mac-air" }));
+  });
+
   it("sends the first transcript page, then live items, and unwatches on unsub", async () => {
     const f = await fixture();
     const device = await connectDevice(f.origin, f.call, undefined, "mac");

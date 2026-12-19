@@ -3368,6 +3368,12 @@ export class CliAgentHub {
       this.emitList({upserts:[], removes:[], summarySettingsChanged:true});
   }
 
+  /** Pushes the current device aliases to every Agent-mode list subscriber. */
+  deviceNamesChanged() {
+    if (this.closed) return;
+    this.emitList({ upserts: [], removes: [], devices: this.listDevices() });
+  }
+
   private emitList(delta: ListDelta, bypassHold = false) {
     let upserts = delta.upserts;
     if (upserts.length) {

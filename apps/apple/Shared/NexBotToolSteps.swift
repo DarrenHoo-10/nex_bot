@@ -31,8 +31,7 @@ enum NexBotToolStyle {
     }
 }
 
-/// Expandable "思考" row for `AgentMessage.streamProgress`, open by default
-/// (docs/plans/2026-12-16-tone-ui-redesign.md §11.3, `ThinkingRow` in `ToolSteps.tsx`).
+/// Expandable "思考" row for `AgentMessage.streamProgress`.
 struct NexBotThinkingSection<Content: View>: View {
     let preview: String
     @State private var open: Bool

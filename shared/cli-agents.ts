@@ -1242,7 +1242,7 @@ export interface CliOpArgs {
   /** `permissions` absent: the CLI keeps its own settings */
   continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode; accountId?: string };
   /** Core pins recovery of a human message to the managed terminal it was composed for. */
-  send: { ref: CliSessionRef; text: string; regenerateFrom?: string; recoverTerminal?: string };
+  send: { ref: CliSessionRef; text: string; clientMessageId?: string; regenerateFrom?: string; recoverTerminal?: string };
   compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
    * while the session has an active turn (workbench plan section 3) */
@@ -2498,7 +2498,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   send: (o) => {
     const text = str(o.text, MAX_SEND_TEXT, 1);
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
-    return pick({ ref: ref(o.ref), text, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1),
+    return pick({ ref: ref(o.ref), text, clientMessageId: optStr(o, "clientMessageId", 128, 1), regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1),
       recoverTerminal: optStr(o, "recoverTerminal", CLI_LIMITS.terminal, 1) });
   },
   compact: (o) => {

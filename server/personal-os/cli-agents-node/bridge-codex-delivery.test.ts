@@ -45,12 +45,17 @@ async function fixture(labelled: boolean) {
   bridge.setScope("https://core.test", "fixture");
   bridge.link({ json(message) { if (message.type === "cli.reply") replies.push(message); return true; }, binary: () => true });
   await vi.waitFor(() => expect(bridge.sessions().some(row => row.terminal === address)).toBe(true), { timeout: 3000 });
-  const call = async (opId: string, text: string) => {
-    bridge.handle({ type: "cli.op", opId, op: "send", args: { ref: `codex:${id}`, text }, deadlineMs: 10_000 });
+  const call = async (opId: string, text: string, clientMessageId?: string) => {
+    bridge.handle({ type: "cli.op", opId, op: "send", args: { ref: `codex:${id}`, text, ...(clientMessageId ? { clientMessageId } : {}) }, deadlineMs: 10_000 });
     await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 3000 });
     return replies.shift()!;
   };
-  return { hc, terminal, call, record, fallback };
+  const interrupt = async (opId: string) => {
+    bridge.handle({ type: "cli.op", opId, op: "interrupt", args: { ref: `codex:${id}` }, deadlineMs: 10_000 });
+    await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 3000 });
+    return replies.shift()!;
+  };
+  return { hc, terminal, call, interrupt, record, fallback };
 }
 
 describe("managed Codex terminal fallback", () => {
@@ -89,5 +94,48 @@ describe("managed Codex terminal fallback", () => {
     expect(await call("ambiguous", "later")).toMatchObject({ ok: false, error: { code: "unknown" } });
     expect(terminal.sent).toHaveLength(1);
     expect(terminal.pressed).toEqual([]);
+  });
+
+  it("sends once when Codex is idle but the terminal screen is still repainting", async () => {
+    const { hc, terminal, call, record } = await fixture(true);
+    const guarded = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const result = await guarded(params, options);
+      record(params.text);
+      return result;
+    };
+    const read = hc.read.bind(hc);
+    hc.read = async address => ({ ...(await read(address)), complete: false });
+    expect(await call("refreshing", "send while repainting")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
+    expect(terminal.sent).toHaveLength(1);
+  });
+
+  it("replays the durable client receipt instead of pasting a duplicate after a lost op reply", async () => {
+    const { hc, terminal, call, record } = await fixture(true);
+    const guarded = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const result = await guarded(params, options);
+      record(params.text);
+      return result;
+    };
+    const first = await call("first-op", "same client message", "client-message-1");
+    const retry = await call("retry-op", "same client message", "client-message-1");
+    expect(retry).toEqual(first);
+    expect(terminal.sent).toHaveLength(1);
+  });
+
+  it("continues after an acknowledged interrupt when the queue probe cannot confirm empty", async () => {
+    const { hc, terminal, call, interrupt, record } = await fixture(true);
+    const guarded = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const result = await guarded(params, options);
+      record(params.text);
+      return result;
+    };
+
+    expect(await call("initial", "first")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
+    expect(await interrupt("stop")).toMatchObject({ ok: true, result: { outcome: "interrupted" } });
+    expect(await call("follow-up", "continue")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
+    expect(terminal.sent.map((entry) => entry.text)).toEqual(["first", "continue"]);
   });
 });

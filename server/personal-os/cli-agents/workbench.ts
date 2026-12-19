@@ -2231,8 +2231,12 @@ export class CliAgentWorkbench {
         isHumanSendActor(actor) && typeof body.recoverTerminal === "string" && this.hub.hasFeature(deviceId, "terminalRecovery")
         ? body.recoverTerminal : undefined;
       const { result, opId } = regenerate
-        ? await this.hub.opTracked(actor, deviceId, targetKey, "send", { ref: targetRef, text, regenerateFrom: revisesMessageId }, recordOpId)
-        : await this.hub.opTracked(actor, deviceId, targetKey, interruptWaiting ? "send" : op, { ref: targetRef, text, ...(recoverTerminal ? { recoverTerminal } : {}) }, recordOpId);
+        ? await this.hub.opTracked(actor, deviceId, targetKey, "send", {
+          ref: targetRef, text, clientMessageId: String(entry.client_message_id), regenerateFrom: revisesMessageId,
+        }, recordOpId)
+        : await this.hub.opTracked(actor, deviceId, targetKey, interruptWaiting ? "send" : op, {
+          ref: targetRef, text, clientMessageId: String(entry.client_message_id), ...(recoverTerminal ? { recoverTerminal } : {}),
+        }, recordOpId);
       const { started, turn } = result as { started?: boolean; turn?: number };
       if (outcome) {
         outcome.started = started === true;

@@ -2011,6 +2011,7 @@ export async function createPersonalApp(options: AppOptions) {
         if (!deviceId && !sessionId) { json(response, 400, { error: "请指定要重命名的设备" }); return; }
         try {
           const name = deviceId ? gateway.rename(deviceId, data.name) : clients.rename(sessionId!, data.name);
+          cliHub.deviceNamesChanged();
           changed();
           json(response, 200, { ok: true, name });
         } catch (error) {

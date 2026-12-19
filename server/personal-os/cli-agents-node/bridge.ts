@@ -311,6 +311,18 @@ interface TerminalInfo {
   usedAt?: number;
 }
 
+interface SessionOperation {
+  controller: AbortController;
+  work: () => Promise<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+}
+
+interface SessionLane {
+  active: SessionOperation | null;
+  queue: SessionOperation[];
+}
+
 interface PendingClaim {
   address: string;
   cwd: string;
@@ -430,6 +442,11 @@ export class CliAgentBridge {
   private readonly pendingReplies = new Map<string, StoredReply>();
   private readonly activeStarts = new Map<string, Promise<CliOpResult["start"]>>();
   private readonly busyRefs = new Set<string>();
+  /** One mutation lane per session. Interrupts are control work and are placed
+   * ahead of queued messages. The active message is cancelled before the
+   * interrupt starts so a late terminal paste cannot race the control write. */
+  private readonly sessionLanes = new Map<string, SessionLane>();
+  private readonly sessionSignals = new Map<string, AbortSignal>();
   private readonly upgradingHarnesses = new Set<CliEngine>();
   /** Like an exclusive operation, except Stop must still reach the terminal while we await a receipt. */
   private readonly compactions = new Map<string, AbortController>();
@@ -2216,10 +2233,18 @@ export class CliAgentBridge {
   private async execute(message: Extract<CoreCliMessage, { type: "cli.op" }>): Promise<StoredReply> {
     const { opId, op } = message;
     const mutating = CLI_OP_MUTATING.has(op);
+    const sendArgs = op === "send" ? message.args as CliOpArgs["send"] : undefined;
     if (mutating) {
       const entry = this.store.beginOp(opId, op);
       if (entry.state === "done") return entry.reply;
       if (entry.state === "running") return { ok: false, error: { code: "unknown", message: CLI_ERROR_TEXT.unknown } };
+    }
+    if (sendArgs?.clientMessageId) {
+      const previous = this.store.clientMessage(sendArgs.ref, sendArgs.clientMessageId);
+      if (previous) {
+        if (mutating) this.store.finishOp(opId, previous);
+        return previous;
+      }
     }
     let reply: StoredReply;
     let keepRunningInStore = false;
@@ -2262,6 +2287,9 @@ export class CliAgentBridge {
       }
       reply = { ok: false, error: this.failure(error) };
       if (!(error instanceof OpFailure) && !(error instanceof DeadlineError)) this.log("warn", `${op} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (sendArgs?.clientMessageId && (reply.ok || reply.error?.code === "unknown")) {
+      this.store.rememberClientMessage(sendArgs.ref, sendArgs.clientMessageId, sendArgs.text, reply);
     }
     if (mutating && !keepRunningInStore) this.store.finishOp(opId, reply);
     return reply;
@@ -2314,7 +2342,7 @@ export class CliAgentBridge {
       case "compact":
         return this.opCompact(message.args, Date.now() + Math.min(budget, message.deadlineMs) - 100);
       case "interrupt":
-        return this.exclusive(message.args.ref, () => this.opInterrupt(message.args), true);
+        return this.exclusive(message.args.ref, () => this.opInterrupt(message.args, Date.now() + budget), true);
       case "answer":
         return this.opAnswer(args as CliOpArgs["answer"], budget);
       case "dispatch_checks":
@@ -2519,14 +2547,55 @@ export class CliAgentBridge {
   }
 
   private async exclusive<T>(ref: string, work: () => Promise<T>, interrupt = false): Promise<T> {
-    if (this.busyRefs.has(ref) || (!interrupt && this.compactions.has(ref))) throw new OpFailure("busy");
+    if (!interrupt && this.compactions.has(ref)) throw new OpFailure("busy");
     if (interrupt) this.compactions.get(ref)?.abort();
-    this.busyRefs.add(ref);
-    try {
-      return await work();
-    } finally {
-      this.busyRefs.delete(ref);
+    const lane = this.sessionLanes.get(ref) ?? { active: null, queue: [] } satisfies SessionLane;
+    this.sessionLanes.set(ref, lane);
+    const controller = new AbortController();
+    const promise = new Promise<T>((resolve, reject) => {
+      const operation: SessionOperation = {
+        controller, work,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      };
+      if (interrupt) {
+        lane.active?.controller.abort();
+        lane.queue.unshift(operation);
+      } else {
+        lane.queue.push(operation);
+      }
+      this.drainSessionLane(ref, lane);
+    });
+    return promise;
+  }
+
+  private drainSessionLane(ref: string, lane: SessionLane): void {
+    if (lane.active) return;
+    const operation = lane.queue.shift();
+    if (!operation) {
+      this.sessionLanes.delete(ref);
+      return;
     }
+    lane.active = operation;
+    this.busyRefs.add(ref);
+    this.sessionSignals.set(ref, operation.controller.signal);
+    void Promise.resolve()
+      .then(operation.work)
+      .then(operation.resolve, operation.reject)
+      .finally(() => {
+        if (lane.active === operation) lane.active = null;
+        this.busyRefs.delete(ref);
+        if (this.sessionSignals.get(ref) === operation.controller.signal) this.sessionSignals.delete(ref);
+        this.drainSessionLane(ref, lane);
+      });
+  }
+
+  private sessionSignal(ref: CliSessionRef): AbortSignal | undefined {
+    return this.sessionSignals.get(ref);
+  }
+
+  private throwIfSessionAborted(ref: CliSessionRef): void {
+    if (this.sessionSignal(ref)?.aborted) throw new OpFailure("busy");
   }
 
   private session(ref: CliSessionRef): CliSessionWire {
@@ -3971,7 +4040,7 @@ export class CliAgentBridge {
     return this.screens.hasPendingFor(ref) || this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1));
   }
 
-  /** Paste once into a stable empty composer. Complete a verified stuck paste
+  /** Paste once after an owner/state check. Complete a verified stuck paste
    * with one guarded Enter, never by erasing a draft or pasting a second time. */
   private async sendToEmptyCodex(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean } | undefined, deadline: number, { steer = false, validateTerminal, checkQuestion }: { steer?: boolean; validateTerminal?: (current: HcTerminal) => void; checkQuestion?: () => void } = {}): Promise<CliOpResult["send"]> {
     // A lost receipt or a native queue ACK must not restart a 30 s startup
@@ -3985,6 +4054,8 @@ export class CliAgentBridge {
     const confirmMs = this.options.codexReceiptMs ?? 4000;
     const link = this.link_;
     const recoverySignal = this.codexRecovery.signal;
+    const operationSignal = this.sessionSignal(args.ref);
+    const sendSignal = operationSignal ? AbortSignal.any([recoverySignal, operationSignal]) : recoverySignal;
     const nativeId = parseCliRef(args.ref)?.nativeId;
     let reason: CodexInputBlock = "unavailable";
     const notReady = (block: CodexInputBlock = reason) => new CodexInputBlocked(block);
@@ -4000,6 +4071,7 @@ export class CliAgentBridge {
     const ownsTerminal = (hc: HcLike) => {
       const known = this.terminals.get(address);
       return !expired && !!link && !this.detached && this.link_ === link && this.hc === hc && !!nativeId &&
+        !operationSignal?.aborted &&
         known?.nativeId === nativeId && known.instance === instance && known.firstCodexInput === gate && this.addressFor(args.ref) === address;
     };
     const inspectTerminal = (terminal: HcTerminal) => {
@@ -4024,29 +4096,39 @@ export class CliAgentBridge {
         Number.isSafeInteger(prior.turn) && priorFile && await codexTurnClosed(priorFile).catch(() => false);
       const check = () => {
         if (expired || Date.now() >= readyBy) throw notReady();
+        this.throwIfSessionAborted(args.ref);
         if (!ownsTerminal(hc)) throw new OpFailure("stopped");
         checkQuestion?.();
       };
-      return hc.sendGuarded(params, { giveUpMs, beforeSend: async () => {
-        let previous: string | null = null;
+      return hc.sendGuarded(params, { giveUpMs, signal: sendSignal, beforeSend: async () => {
         let turn: unknown;
         for (;;) {
           check();
           const [terminal, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
           check();
           const { state, blocked } = inspectTerminal(terminal);
-          if (prior && (prior.turn !== terminal.turn || blocked || !screen.complete || this.streams.hasWriter(address) ||
+          if (prior && (prior.turn !== terminal.turn || blocked || this.streams.hasWriter(address) ||
               !receipt?.unchangedSinceSubmit() || parsePromptScreen(screen.text))) throw notReady("unstable");
           if (steer && (state === "idle" || state === "done" || (turn !== undefined && turn !== terminal.turn))) throw new OpFailure("turn_changed");
           turn = terminal.turn;
           const target = nativeId ? { cwd: terminal.cwd, nativeId } : undefined;
           const composer = inspectCodexComposer(screen.text, terminal.cols, steer ? "working" : "idle", target);
           const ready = steer ? state === "working" : state === "idle" || state === "done";
-          if (prior && composer.frame === null) throw notReady(composer.reason);
-          const frame = !blocked && ready && screen.complete && composer.frame ? `${terminal.cols}:${composer.frame}` : null;
+          const composerReason = composer.frame === null ? composer.reason : undefined;
+          const hardBlock = composerReason === "draft" || composerReason === "dialog" || composerReason === "selection"
+            || (composerReason === "working" && state !== "idle" && state !== "done");
+          if (prior && (composer.frame === null && hardBlock)) throw notReady(composer.reason);
+          // Persona's terminal path fences the write to the owning process and
+          // checks the live process state at the mutation boundary. A Codex
+          // screen may still be repainting while the process is already idle.
+          // Do not make a second identical screen frame a prerequisite for sending.
+          const screenSafe = !parsePromptScreen(screen.text) && !hardBlock;
+          const frame = !blocked && ready && screenSafe
+            ? `${terminal.cols}:${terminal.turn}:${state}:${composer.frame ?? "screen-refreshing"}`
+            : null;
           reason = blocked ? "dialog" : !steer && state === "working" ? "working" : !ready ? "unavailable" :
-            !screen.complete ? "unstable" : composer.frame === null ? composer.reason : "unstable";
-          if (frame && frame === previous) {
+            !screenSafe ? (composerReason ?? "unstable") : "unstable";
+          if (frame) {
             // Baseline at the write boundary, not on the first (possibly
             // stale) frame. A receipt that arrived during preflight is old.
             const file = this.discovery.transcriptFor(args.ref);
@@ -4058,8 +4140,7 @@ export class CliAgentBridge {
             pastedIn = terminal;
             break;
           }
-          previous = frame;
-          await sleep(Math.min(200, Math.max(1, readyBy - Date.now())));
+          await delay(Math.min(200, Math.max(1, readyBy - Date.now())), undefined, { signal: sendSignal });
         }
         // Recheck at the mutation boundary, even if a read / connection finished after the op expired.
         check();
@@ -4126,6 +4207,7 @@ export class CliAgentBridge {
       if (gate && delivery === "confirmed" && owner?.firstCodexInput === gate && owner.nativeId === nativeId) gate.confirmed = true;
       return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started: !steer && delivery === "confirmed", delivery };
     } catch (error) {
+      if (operationSignal?.aborted) throw new OpFailure("busy");
       if (error instanceof OpFailure) throw error;
       if (error instanceof HcError) {
         if (error.kind === "status_mismatch") throw steer ? new OpFailure("turn_changed") : notReady("unstable");
@@ -4147,6 +4229,7 @@ export class CliAgentBridge {
 
   private async sendManagedCodex(args: CliOpArgs["send"], address: string, deadline: number,
     { checkQuestion, queueOnly = false }: { checkQuestion?: () => void; queueOnly?: boolean } = {}): Promise<CliOpResult["send"] | null> {
+    this.throwIfSessionAborted(args.ref);
     const link = this.link_;
     const row = this.discovery.get(args.ref);
     if (!row || row.engine !== "codex") return null;
@@ -4184,8 +4267,8 @@ export class CliAgentBridge {
     const interrupted = !!args.regenerateFrom || Date.now() - stoppedAt < 5000 || await lastCodexTurnAborted(this.discovery.transcriptFor(args.ref));
     if (queueOnly && interrupted) return null;
     const onFallback = (reason: string) => this.log("debug", `Codex queue unavailable: ${reason}`);
-    if (!version || !canConsumeCodexQueue(version) || !file || !paths.isAbsolute(file) || !/^codex(?:\.exe)?$/i.test(paths.basename(file))) {
-      onFallback(!canConsumeCodexQueue(version) ? "consumer" : "executable");
+    if (!file || !paths.isAbsolute(file) || !/^codex(?:\.exe)?$/i.test(paths.basename(file))) {
+      onFallback("executable");
       if (interrupted) throw new OpFailure("read_only", CODEX_INPUT_HINTS.queueUnknown);
       return null;
     }
@@ -4194,8 +4277,12 @@ export class CliAgentBridge {
     const resolvedCodex = termAccId ? this.accounts.resolveById(termAccId, "codex") : null;
     const queueEnv = resolvedCodex ? this.accounts.buildIsolatedEnv(resolvedCodex, this.options.env ?? process.env) : this.options.env;
     if (interrupted) {
-      const empty = await (this.options.codexQueueEmpty ?? codexQueueEmpty)({ codexPath: async () => file, platform: this.platform, env: queueEnv }, effectiveHome, terminal.cwd, row.nativeId).catch(() => null);
-      if (empty !== true) throw new OpFailure("read_only", empty === false ? CODEX_INPUT_HINTS.queuePending : CODEX_INPUT_HINTS.queueUnknown);
+      // The interrupted turn and the user's previous acknowledged message are the
+      // ownership proof for a personal NexAgent session. Do not perform a
+      // second app-server queue probe here. That probe can take several seconds
+      // and was the old gate that stranded follow-up messages. The native queue
+      // or the guarded terminal send below owns the only write attempt, and its
+      // receipt decides whether delivery is confirmed.
       const text = args.text.startsWith("<!-- nexagent-team:") ? TEAM_TERMINAL_INBOX_LINE : args.text;
       // A native queue payload is data. Never reinterpret it as a shell shortcut or terminal control sequence.
       if (!plainCodexInput(text)) throw new OpFailure("read_only", CODEX_INPUT_HINTS.unsafe);
@@ -4207,6 +4294,7 @@ export class CliAgentBridge {
     const queued = await (this.options.managedCodexQueue ?? tryManagedCodexQueue)({
       file, version, home: effectiveHome, threadId: row.nativeId, cwd: terminal.cwd, platform: this.platform, env: queueEnv, text: args.text, onFallback,
     }, async () => {
+      this.throwIfSessionAborted(args.ref);
       if (checkQuestion) {
         const file = this.discovery.transcriptFor(args.ref);
         if (!file || !(await this.codexQuestions.check(args.ref, file))) throw new CodexInputBlocked("receipt");
@@ -4516,7 +4604,7 @@ export class CliAgentBridge {
     throw new OpFailure(row?.state === "running" || row?.state === "waiting" ? "invalid" : "turn_changed");
   }
 
-  private async opInterrupt(args: CliOpArgs["interrupt"]): Promise<{ outcome: string }> {
+  private async opInterrupt(args: CliOpArgs["interrupt"], settleDeadline = Date.now() + 1500): Promise<{ outcome: string }> {
     const address = this.addressFor(args.ref);
     if (!address) {
       const row = this.discovery.get(args.ref);
@@ -4531,6 +4619,18 @@ export class CliAgentBridge {
     const result = await hc.interrupt(address, { timeout: 5 });
     const known = this.terminals.get(address);
     if (known?.engine === "codex" && (result.outcome === "stopped" || result.outcome === "interrupted")) known.codexStoppedAt = Date.now();
+    if (known?.engine === "codex" && (result.outcome === "stopped" || result.outcome === "interrupted")) {
+      // herdr-core's interrupt reply acknowledges the control request. Give
+      // Codex a short settle window before the next message starts, so the
+      // following send observes the post-interrupt terminal state instead of
+      // racing the stale working frame.
+      for (;;) {
+        const current = await hc.get(address).catch(() => null);
+        const state = current ? terminalStatus(current) : undefined;
+        if (!current || state === "idle" || state === "done" || Date.now() >= settleDeadline) break;
+        await sleep(Math.min(50, Math.max(1, settleDeadline - Date.now())));
+      }
+    }
     return { outcome: String(result.outcome ?? "unknown").slice(0, 100) };
   }
 
