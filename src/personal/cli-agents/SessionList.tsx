@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
-import { activeWorkingWorkers, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
+import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
@@ -14,6 +14,7 @@ import { useReview } from "./WorkbenchReview";
 import type { BackStep } from "../android-back";
 import { isUnreadResult, type AttentionSnapshot, type CliAttentionPhase } from "./attention";
 import { AttentionStatus, DispatchMenuItems, focusMenuItem, type DispatchActions } from "./SessionDispatch";
+import { SESSION_LIST_LAYOUT_EVENT } from "./SessionPeek";
 import { isLaunchKey } from "./launch-key";
 import { formatRelativeTime } from "./board";
 
@@ -168,6 +169,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   /** the device whose projects the manager dialog is open for */
   const [managing,setManaging]=useState<string|null>(null);
   const listRef=useRef<HTMLElement>(null);
+  const activeBeforeCommitRef=useRef<HTMLElement|null>(null);
+  const currentActiveEl=typeof document!=="undefined"?document.activeElement:null;
+  activeBeforeCommitRef.current=currentActiveEl instanceof HTMLElement && listRef.current?.contains(currentActiveEl)?currentActiveEl:null;
   const searchRef=useRef<HTMLInputElement>(null);
   const [menu,setMenu]=useState<Selection|null>(null),[dialog,setDialog]=useState<{row:CliSessionView;action:Exclude<Action,"fork"|"rename">}|null>(null);
   /** the project row whose ⋮ menu is open, with its anchor position */
@@ -363,9 +367,12 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const workerLiveNow=useCallback((s:CliSessionView,binding:TeamWorkerBinding|undefined)=>{
     const asked=pending?.get(s.key)||0;
     const shown=askedSession(s,asked);
-    return asked>0 || (shown.online && (shown.state==="running"||shown.state==="waiting")) || binding?.worker.status==="waiting";
+    if(asked>0 || (shown.online && (shown.state==="running"||shown.state==="waiting")))return true;
+    return Boolean(binding?.isActiveRun && (binding.worker.status==="waiting" || isWorkerWorking(binding.worker.status)));
   },[pending]);
-  const treeIndent = (depth: number) => 35 + (depth > 1 ? 35 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11;
+  const treeIndent = (depth: number) => narrow
+    ? 35 + (depth > 1 ? 35 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11
+    : 34 + (depth > 1 ? 24 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 10;
   type SessionOrderCtx={deviceId:string;projectKey:string};
   type SessionTreeIndex={childCounts:Map<CliSessionKey,number>;byParent:Map<CliSessionKey|null,CliSessionView[]>};
   function sessions(rows:CliSessionView[],parents:ReadonlyMap<CliSessionKey,CliSessionKey|null>,parent:CliSessionKey|null,depth:number,ancestors:Set<string>,orderCtx:SessionOrderCtx, guides:number[]=[], treeIndex?:SessionTreeIndex):ReactNode {
@@ -386,12 +393,16 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       index={childCounts,byParent};
     }
     const {childCounts,byParent}=index;
+    const isHistoricalWorker=(entry:CliSessionView,hasParent:boolean)=>{
+      const binding=workerBinding(entry.key);
+      return Boolean(hasParent && binding && !childCounts.has(entry.key) && !binding.inPrimaryGroup && !filter && !archived && entry.key!==selectedKey && !workerLiveNow(entry,binding));
+    };
     const siblings=(byParent.get(parent)??EMPTY_SESSIONS).filter(s=>!ancestors.has(s.key));
     const primary:CliSessionView[]=[];
     const historical:Array<{session:CliSessionView;binding:TeamWorkerBinding}>=[];
     for(const entry of siblings){
       const binding=workerBinding(entry.key);
-      if(parent && binding && !(narrow && childCounts.has(entry.key)) && !binding.inPrimaryGroup && !filter && !archived && entry.key!==selectedKey && !workerLiveNow(entry,binding)){
+      if(isHistoricalWorker(entry,Boolean(parent)) && binding){
         historical.push({session:entry,binding});
       } else {
         primary.push(entry);
@@ -400,15 +411,21 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const ordered=orderSessions(primary,pendingOrders);
     const renderNode=(s:CliSessionView,historyStyle=false,continues=false)=>{
       const creatingChild=forking?.parent.key===s.key && !forkReady;
-      const childCount = (childCounts.get(s.key) ?? 0) + Number(creatingChild);
-      const has = childCount > 0;
-      const rails = narrow && depth > 0 && depth <= 4 && continues
+      const kids=(byParent.get(s.key)??EMPTY_SESSIONS).filter(kid=>!ancestors.has(kid.key) && kid.key!==s.key);
+      const rawCount=kids.length + Number(creatingChild);
+      const historicalCount=kids.reduce((n,kid)=>n+Number(isHistoricalWorker(kid,true)),0);
+      const primaryCount=rawCount - historicalCount;
+      const childCount = primaryCount > 0 ? primaryCount : rawCount;
+      const has = rawCount > 0;
+      const rails = depth > 0 && depth <= 4 && continues
         ? [...guides, depth] : guides;
       const movableSession=!byTime && !filter && !archived && !historyStyle && !isLaunchKey(s.key) && editing?.key!==s.key && ordered.length>1;
       const canDropSession=movableSession && !!sessionDrag && sessionDrag.device===orderCtx.deviceId && sessionDrag.project===orderCtx.projectKey && sessionDrag.parent===parent && sessionDrag.key!==s.key;
       const dropHere=canDropSession && sessionDrop?.key===s.key;
+      const placeholderDepth = depth + 1;
+      const placeholderGuides = kids.length > 0 && placeholderDepth <= 4 ? [...rails, placeholderDepth] : rails;
       return <div key={s.key} className="na-node" data-drop={dropHere?(sessionDrop.after?"after":"before"):undefined}
-        onDragOver={canDropSession?e=>{e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect="move";const box=e.currentTarget.getBoundingClientRect();const after=e.clientY>box.top+Math.min(box.height,36)/2;if(sessionDrop?.key!==s.key||sessionDrop.after!==after)setSessionDrop({key:s.key,after})}:undefined}
+        onDragOver={canDropSession?e=>{e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect="move";const rowEl=e.currentTarget.querySelector(":scope > .cli-row");const box=(rowEl??e.currentTarget).getBoundingClientRect();const after=e.clientY>box.top+box.height/2;if(sessionDrop?.key!==s.key||sessionDrop.after!==after)setSessionDrop({key:s.key,after})}:undefined}
         onDrop={canDropSession?e=>{e.preventDefault();e.stopPropagation();const withOverrides=ordered.filter(entry=>!isLaunchKey(entry.key)).map(entry=>{const ov=pendingOrders.get(entry.key);return ov===undefined?entry:{...entry,sortOrder:ov}});const updates=computeSessionSortUpdates(withOverrides,sessionDrag.key,s.key,!!sessionDrop?.after);if(updates.length){setPendingOrders(current=>{const next=new Map(current);for(const {key,sortOrder} of updates){if(sortOrder===null)next.delete(key);else next.set(key,sortOrder)}return next});if(!review)void reorderSessions(updates).catch(cause=>{setPendingOrders(current=>{const next=new Map(current);for(const {key} of updates)next.delete(key);return next});setError(userErrorText(cause))})}setSessionDrag(null);setSessionDrop(null)}:undefined}>
         {row(s,has,undefined,{
           historyStyle, depth, childCount, guides: rails,
@@ -418,7 +435,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           onDragEnd:movableSession?()=>{setSessionDrag(null);setSessionDrop(null)}:undefined,
         })}
         {has&&(filter||!closed.has(s.key))&&depth<24?<div className="na-branch">
-          {creatingChild && <div className="na-node"><div className="cli-row" role="status" aria-label="正在创建分支"><span className="na-twist"/>
+          {creatingChild && <div className="na-node"><div className="cli-row" data-level={placeholderDepth} data-end={!kids.length && !rails.length ? "1" : undefined} role="status" aria-label="正在创建分支"
+            style={{ "--tree-indent": String(treeIndent(placeholderDepth)) + "px" } as CSSProperties}>
+            {placeholderGuides.map(level =>
+              <span className="na-tree-guide" aria-hidden key={level}
+                style={{ insetInlineStart: treeIndent(level) - 11, top: level === placeholderDepth ? "var(--tree-joint)" : 0 }} />)}
             <div className="cli-row-main"><LoaderCircle className="na-busy-icon" size={14}/><span className="cli-row-title">{forking.title}</span></div>
           </div></div>}
           {sessions(rows,parents,s.key,depth+1,new Set([...ancestors,s.key]),orderCtx,rails,index)}
@@ -458,9 +479,20 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   // publish committed renders, with a pinned session taking its first position.
   const visibleKeys = new Set<CliSessionKey>();
   const previousOrder = useRef<CliSessionKey[] | null>(null);
+  const previousLayoutSig = useRef<string | null>(null);
+  const sectionSigRef = useRef<string>("");
   useLayoutEffect(() => {
-    if (!onVisibleOrder) return;
+    const prev = activeBeforeCommitRef.current;
+    if (prev && prev.isConnected && listRef.current?.contains(prev) && document.activeElement !== prev && (document.activeElement === document.body || document.activeElement === null)) {
+      prev.focus({ preventScroll: true });
+    }
     const order = [...visibleKeys];
+    const layoutSig = `${sectionSigRef.current}|${order.join(",")}`;
+    if (previousLayoutSig.current !== null && previousLayoutSig.current !== layoutSig) {
+      window.dispatchEvent(new Event(SESSION_LIST_LAYOUT_EVENT));
+    }
+    previousLayoutSig.current = layoutSig;
+    if (!onVisibleOrder) return;
     if (previousOrder.current && sameList(previousOrder.current, order)) return;
     previousOrder.current = order;
     onVisibleOrder(order);
@@ -468,14 +500,16 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const spacePeek = canSpacePeek ?? !narrow;
   const now = Date.now();
   /** One session row, and under it the conversation line a content search matched. */
-  function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;reserveTwist?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
+  function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
       visibleKeys.add(s.key);
       const view = attention?.byKey.get(s.key);
       const asked=pending?.get(s.key)||0;
       const binding=workerBinding(s.key);
       const shown=askedSession(s,asked);
       const baseTone=sessionTone(shown);
-      const workerState=binding?.worker.status;
+      // Historical (non-active) collaboration runs only retain terminal worker outcomes;
+      // stale starting/running/waiting statuses yield to the real session state and pending requests.
+      const workerState=binding && (binding.isActiveRun || !isWorkerLive(binding.worker.status)) ? binding.worker.status : undefined;
       const waiting=asked>0 || baseTone==="waiting" || workerState==="waiting";
       const tone=waiting ? "waiting"
         : baseTone==="running" || (binding && workerState==="starting" && shown.online) ? "running"
@@ -486,16 +520,17 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         ? (tone==="running"||tone==="waiting"||tone==="reported"||tone==="failed" ? TEAM_WORKER_STATUS_LABEL[tone==="running"?"running":tone==="waiting"?"waiting":tone==="reported"?"reported":"failed"] : baseTone==="offline"?"电脑离线":"")
         : (["waiting","running","offline"].includes(baseTone)?sessionStatusLabel(shown):"");
       const snippet=query?contentHits.get(s.key):undefined;
-      const detail = narrow && !snippet
+      const detail = !snippet
         ? phoneSummary(view?.error || (waiting && s.waitingFor) || view?.dispatch?.question || view?.dispatch?.title || binding?.worker.summary)
         : undefined;
       const depth = options?.depth ?? 0;
       const role = binding?.worker.role || (isWorker(s) ? "协作" : "");
-      const child = narrow && isWorker(s);
-      const team = narrow && has && !filter && !archived ? teams?.activeRunByLead.get(s.key) : undefined;
+      const child = isWorker(s);
+      const team = !filter && !archived ? teams?.activeRunByLead.get(s.key) : undefined;
       const counts = team ? activeWorkingWorkers(team, listedByKey, pending) : undefined;
-      const progress = counts && (counts.working || counts.waiting)
-        ? [counts.waiting && `${counts.waiting} 项待处理`, counts.working && `${counts.working} 个 Agent 工作中`].filter(Boolean).join(" · ")
+      const teamPaused = team?.status === "paused";
+      const progress = counts && (counts.working || counts.waiting || teamPaused)
+        ? [counts.waiting && `${counts.waiting} 项待处理`, teamPaused ? "协作已暂停" : counts.working && `${counts.working} 个 Agent 工作中`].filter(Boolean).join(" · ")
         : undefined;
       const summary = waiting || view?.phase === "error" ? detail : progress || detail;
       const open = filter || !closed.has(s.key);
@@ -504,29 +539,48 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       const slot:RowSlot="tree";
       const rowClass="cli-row "+(s.key===selectedKey?"is-selected":"")+(binding?" is-worker":"")+(options?.historyStyle?" is-team-history":"");
       const engineMark = <span className={"na-engine "+s.engine} data-tone={tone} title={AGENT_LABEL[s.engine]+(status?" · "+status:"")}>
-        <HarnessMark agentId={s.engine} size={narrow && !depth ? "md" : "sm"}/>
+        <HarnessMark agentId={s.engine} size={!depth ? "md" : "sm"}/>
       </span>;
       const rowLabel=context ? `${label(s)} · ${context}` : undefined;
-      const attentionTag = view && view.phase !== "idle" && view.phase !== "working" && (!waiting || view.counted)
-        ? <AttentionStatus view={view} asked={asked}/>
+      const showAttentionTag = Boolean(view && view.phase !== "idle" && view.phase !== "working" && (!waiting || view.counted));
+      const attentionTag = showAttentionTag
+        ? <AttentionStatus view={view!} asked={asked}/>
         : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
         : binding && tone==="failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
         : null;
+      const attentionIsDoneDot = showAttentionTag && view?.phase === "done";
       const childStatus = status || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
+      const devAccounts = deviceById.get(s.deviceId)?.accounts;
+      const accountList = engineAccounts(devAccounts, s.engine);
+      const account = accountList.length > 1
+        ? resolveAccount(accountList, s.engine, workbench?.get(s.key)?.activeAccountId ?? s.accountId)
+        : undefined;
+      const accountBadge = account && !account.isDefault
+        ? <span className="na-worker-role na-row-account" title={account.name}>{account.name}</span>
+        : null;
+      const statusChip = !child && status && !(progress && tone==="running") && tone!=="waiting" && !(binding && (tone==="reported" || tone==="failed"))
+        ? <span className="na-sr cli-chip" data-tone={tone}>{status}</span>
+        : null;
+      const cleanSummary = summary && summary !== label(s) ? summary : undefined;
+      const subline = !child && depth === 0
+        ? (context && cleanSummary ? `${context} · ${cleanSummary}` : context || cleanSummary)
+        : cleanSummary;
+      const timeText = !child && depth === 0 && byTime && s.lastActivityAt > 1_000_000_000_000
+        ? formatRelativeTime(s.lastActivityAt, now)
+        : "";
+      const hasChildWaiting = Boolean(counts?.waiting) || childWaitingKeys.has(s.key);
       return <>
-        <div className={rowClass} data-level={narrow ? depth : undefined}
-          data-parent={narrow && has ? "1" : undefined} data-end={narrow && !options?.guides?.length && (!has || !open) ? "1" : undefined}
-          data-waiting={narrow && waiting ? "1" : undefined}
+        <div className={rowClass} data-level={depth}
+          data-parent={has ? "1" : undefined} data-end={!options?.guides?.length && (!has || !open) ? "1" : undefined}
+          data-waiting={waiting ? "1" : undefined}
           data-worker={child ? "1" : undefined}
-          data-child-waiting={counts?.waiting ? "1" : undefined}
-          style={narrow && depth ? { "--tree-indent": String(treeIndent(depth)) + "px" } as CSSProperties : undefined}
+          data-child-waiting={hasChildWaiting ? "1" : undefined}
+          style={depth ? { "--tree-indent": String(treeIndent(depth)) + "px" } as CSSProperties : undefined}
           draggable={options?.draggable||undefined} data-dragging={options?.dragging?"1":undefined} onDragStart={options?.onDragStart} onDragEnd={options?.onDragEnd} onContextMenu={e=>{if(!activeRef.current)return;e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
-          {narrow && options?.guides?.map(level =>
+          {options?.guides?.map(level =>
             <span className="na-tree-guide" aria-hidden key={level}
               style={{ insetInlineStart: treeIndent(level) - 11, top: level === depth ? "var(--tree-joint)" : 0 }} />)}
-          {!narrow && (has?twist(s.key,label(s)):options?.reserveTwist===false?null:<span className="na-twist"/>)}
           {editing?.key===s.key && editing.slot===slot ? <div className="cli-row-main na-editing-name">
-            <HarnessMark agentId={s.engine} size="sm"/>
             <input autoFocus aria-label="会话名称" maxLength={200} value={editing.title}
               onFocus={e=>e.target.select()} onChange={e=>{setEditing({key:s.key,title:e.target.value,slot});setError("")}}
               onBlur={()=>{if(!saving.current){setEditing(null);setError("")}}}
@@ -550,59 +604,42 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
               }
             }}
             aria-current={selectedKey===s.key?"true":undefined} onClick={()=>{if(narrow&&Date.now()<menuDismissGuard.current)return;held.current=activeFilter&&matchesStatus(s.key)?{key:s.key,filter:activeFilter.id}:null;setMenu(null);setProjectMenu(null);onSelect(s.key)}}>
-            {!narrow && engineMark}
-            {(() => {
-              const phoneRoot = narrow && !child && depth === 0;
-              const cleanSummary = summary && summary !== label(s) ? summary : undefined;
-              const subline = phoneRoot
-                ? (context && cleanSummary ? `${context} · ${cleanSummary}` : context || cleanSummary)
-                : cleanSummary;
-              if (child) {
-                return <span className="na-row-copy">
+            {child ? (
+              <span className="na-row-copy">
+                {title}
+                <span className="na-worker-line">
+                  {attentionTag}
+                  {(!attentionTag || attentionIsDoneDot) && <span data-tone={tone}>{childStatus}</span>}
+                  <span>{AGENT_LABEL[s.engine]}{role && role !== "协作" ? ` · ${role}` : ""}</span>
+                  {accountBadge}
+                </span>
+                {detail && detail !== label(s) && (waiting || view?.phase === "error") && <span className="na-row-sub">{detail}</span>}
+              </span>
+            ) : (
+              <span className="na-row-copy">
+                <span className="na-row-top">
                   {title}
-                  <span className="na-worker-line">
+                  {accountBadge}
+                  {timeText ? <time className="na-row-time">{timeText}</time> : null}
+                  {!subline ? statusChip : null}
+                  {!subline ? attentionTag : null}
+                </span>
+                {subline ? (
+                  <span className="na-row-bottom">
+                    <span className="na-row-sub">{subline}</span>
+                    {statusChip}
                     {attentionTag}
-                    {(!attentionTag || view?.phase === "done") && <span data-tone={tone}>{childStatus}</span>}
-                    <span>{AGENT_LABEL[s.engine]}{role && role !== "协作" ? ` · ${role}` : ""}</span>
                   </span>
-                  {detail && detail !== label(s) && (waiting || view?.phase === "error") && <span className="na-row-sub">{detail}</span>}
-                </span>;
-              }
-              return subline
-                ? <span className="na-row-copy">{title}<span className="na-row-sub">{subline}</span></span>
-                : title;
-            })()}
-            {(() => {
-              const devAccounts = deviceById.get(s.deviceId)?.accounts;
-              const list = engineAccounts(devAccounts, s.engine);
-              if (list.length <= 1) return null;
-              const meta = workbench?.get(s.key);
-              const acc = resolveAccount(list, s.engine, meta?.activeAccountId ?? s.accountId);
-              return acc && !acc.isDefault ? <span className="na-worker-role na-row-account" title={acc.name}>{acc.name}</span> : null;
-            })()}
-            {!narrow && binding?.worker.role && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
-            {(() => {
-              const statusChip = !child&&status&&!(narrow && progress && tone==="running")&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))
-                ? <span className="na-sr cli-chip" data-tone={tone}>{status}</span>
-                : null;
-              if (narrow && !child && depth === 0) {
-                const timeText = byTime && s.lastActivityAt > 1_000_000_000_000 ? formatRelativeTime(s.lastActivityAt, now) : "";
-                const hasMeta = Boolean(timeText || statusChip || attentionTag);
-                return hasMeta ? <span className="na-row-aside">{timeText ? <time className="na-row-time">{timeText}</time> : null}{statusChip}{attentionTag}</span> : null;
-              }
-              return <>
-                {statusChip}
-                {context?<small className="na-row-context">{context}</small>:null}
-                {!child && attentionTag}
-              </>;
-            })()}
+                ) : null}
+              </span>
+            )}
           </button>}
-          {narrow && has && <button type="button" className="na-child-count" disabled={filter}
-            aria-label={(open ? "收起" : "展开") + label(s) + "的 " + childCount + " 个子会话"}
+          {has && <button type="button" className="na-child-count" disabled={filter}
+            aria-label={(open ? "收起" : "展开") + label(s) + "的 " + childCount + " 个子会话" + (hasChildWaiting ? "，有待处理" : "")}
             aria-expanded={open} onClick={() => toggle(s.key)}>
             <span>{childCount}{open ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}</span>
           </button>}
-          <button type="button" className="icon-button na-more" title="会话操作" aria-haspopup="menu" aria-expanded={menu?.row.key===s.key} aria-label={label(s)+"的操作"} onClick={e=>{if(!activeRef.current||(narrow&&Date.now()<menuDismissGuard.current))return;if(menu?.row.key===s.key){setMenu(null);return}trigger.current=e.currentTarget;const b=e.currentTarget.getBoundingClientRect();setMenu({row:s,x:b.right,y:b.bottom,slot})}}>{narrow ? engineMark : <Ellipsis size={15}/>}</button>
+          <button type="button" className="icon-button na-more" title={`会话操作 · ${AGENT_LABEL[s.engine]}`} aria-haspopup="menu" aria-expanded={menu?.row.key===s.key} aria-label={label(s)+"的操作"} onClick={e=>{if(!activeRef.current||(narrow&&Date.now()<menuDismissGuard.current))return;if(menu?.row.key===s.key){setMenu(null);return}trigger.current=e.currentTarget;const b=e.currentTarget.getBoundingClientRect();setMenu({row:s,x:b.left,y:b.bottom+4,slot})}}>{engineMark}</button>
         </div>
         {snippet?<p className="na-snippet" title={snippet}>{snippet}</p>:null}
       </>;
@@ -704,9 +741,32 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const showDeviceBar=!single&&groups.length>0&&!emptyMessage&&!archived;
   const manageDeviceId=single?groups[0].device.id:(activeDeviceId??null);
   const listedByKey=useMemo(
-    ()=>new Map(narrow && teams?.activeRunByLead.size ? allListedSessions.map(s => [s.key, s] as const) : []),
-    [narrow,teams?.activeRunByLead.size,allListedSessions],
+    ()=>new Map(teams?.activeRunByLead.size ? allListedSessions.map(s => [s.key, s] as const) : []),
+    [teams?.activeRunByLead.size,allListedSessions],
   );
+  const allParents=useMemo(
+    ()=>treeParents(allListedSessions,parentOf),
+    [allListedSessions,parentOf],
+  );
+  const childWaitingKeys=useMemo(()=>{
+    const out=new Set<CliSessionKey>();
+    for(const s of allListedSessions){
+      const asked=pending?.get(s.key)||0;
+      const shown=askedSession(s,asked);
+      const binding=workerBinding(s.key);
+      const view=attention?.byKey.get(s.key);
+      const activeRun=teams?.activeRunByLead.get(s.key);
+      const leadWaiting=Boolean(activeRun && isRunLive(activeRun.status) && activeWorkingWorkers(activeRun,listedByKey,pending).waiting > 0);
+      const needs=asked>0 || sessionTone(shown)==="waiting" || (binding?.isActiveRun && binding.worker.status==="waiting") || Boolean(view?.counted) || leadWaiting;
+      if(!needs)continue;
+      const seen=new Set<CliSessionKey>([s.key]);
+      for(let p=allParents.get(s.key);p&&!seen.has(p);p=allParents.get(p)){
+        seen.add(p);
+        out.add(p);
+      }
+    }
+    return out;
+  },[allListedSessions,allParents,pending,workerBinding,attention,teams,listedByKey]);
   const filterPills=useMemo(()=>(searchOpen && !archived && attention ? ATTENTION_FILTERS
     .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
     .filter(item => item.count || item.id === activeFilter?.id) : []),[searchOpen,archived,attention,allListedSessions,activeFilter?.id]);
@@ -767,72 +827,82 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return recentSessionOutline(allListedSessions,flat,parentOf,key=>!filter&&closed.has(key));
   },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed]);
   const splitOutline=useMemo(()=>{
-    if(!narrow||!outline||filter||archived)return null;
+    if(!outline||filter||archived)return null;
     const pinned:typeof outline=[], rest:typeof outline=[];
     let pinnedRoots=0, restRoots=0;
-    const isLive=(s:CliSessionView)=>Boolean(attention?.byKey.get(s.key)?.counted)||workerLiveNow(s,workerBinding(s.key));
+    const isLive=(s:CliSessionView)=>{
+      if(attention?.byKey.get(s.key)?.counted || workerLiveNow(s,workerBinding(s.key)))return true;
+      const activeRun=teams?.activeRunByLead.get(s.key);
+      if(activeRun && isRunLive(activeRun.status)){
+        const counts=activeWorkingWorkers(activeRun,listedByKey,pending);
+        if(counts.working>0 || counts.waiting>0 || activeRun.status==="paused")return true;
+      }
+      return false;
+    };
+    const byParent=new Map<CliSessionKey,CliSessionView[]>();
+    for(const session of allListedSessions){
+      const parent=allParents.get(session.key);
+      if(!parent)continue;
+      const kids=byParent.get(parent);
+      if(kids)kids.push(session);
+      else byParent.set(parent,[session]);
+    }
+    const hasLiveDescendant=(rootKey:CliSessionKey)=>{
+      const stack=[rootKey];
+      const seen=new Set<CliSessionKey>();
+      while(stack.length){
+        const key=stack.pop()!;
+        if(seen.has(key))continue;
+        seen.add(key);
+        const kids=byParent.get(key);
+        if(!kids)continue;
+        for(const kid of kids){
+          if(isLive(kid))return true;
+          stack.push(kid.key);
+        }
+      }
+      return false;
+    };
     for(let i=0;i<outline.length;){
       let end=i+1;
       while(end<outline.length&&outline[end]!.depth>0)end++;
       const branch=outline.slice(i,end);
-      if(branch.some(entry=>isLive(entry.session))){pinned.push(...branch);pinnedRoots++}
+      if(branch.some(entry=>isLive(entry.session))||hasLiveDescendant(branch[0]!.session.key)){pinned.push(...branch);pinnedRoots++}
       else{rest.push(...branch);restRoots++}
       i=end;
     }
     return pinnedRoots>0?{pinned,rest,pinnedRoots,restRoots}:null;
-  },[narrow,outline,filter,archived,attention,workerLiveNow,workerBinding]);
-  const hasDesktopHierarchy = !narrow && Boolean(
-    outline?.some(entry => entry.childCount > 0 || entry.depth > 0)
-    || (forking && !forkReady && outline?.some(entry => entry.session.key === forking.parent.key)),
-  );
-  function desktopRecentContext(s: CliSessionView): string {
-    const binding = workerBinding(s.key);
-    if (binding) {
-      const role = binding.worker.role ?? "";
-      const asked = pending?.get(s.key) || 0;
-      const shown = askedSession(s, asked);
-      const baseTone = sessionTone(shown);
-      const waiting = asked > 0 || baseTone === "waiting" || binding.worker.status === "waiting";
-      const failed = binding.worker.status === "failed";
-      const showsRoleBadge = Boolean(role) && !waiting && !failed;
-      return showsRoleBadge || !role ? "协作" : `协作 · ${role}`;
-    }
-    return sessionContext(s);
-  }
-  function renderDesktopOutline(items: NonNullable<typeof outline>, reserveTwist: boolean): ReactNode {
-    let cursor = 0;
-    const renderLevel = (targetDepth: number): ReactNode[] => {
-      const nodes: ReactNode[] = [];
-      while (cursor < items.length && items[cursor]!.depth === targetDepth) {
-        const { session: s, depth, childCount } = items[cursor]!;
-        cursor++;
-        const creatingChild = forking?.parent.key === s.key && !forkReady;
-        const totalChildren = childCount + Number(creatingChild);
-        const has = totalChildren > 0;
-        const binding = workerBinding(s.key);
-        const ctx = depth === 0 ? desktopRecentContext(s) : undefined;
-        const historyStyle = depth > 0 && Boolean(binding) && !binding!.isActiveRun;
-        const branchOpen = has && (filter || !closed.has(s.key));
-        // Call row() before recursing so visibleKeys records top-to-bottom preorder.
-        const rowNode = row(s, has, ctx, { depth, childCount: totalChildren, historyStyle, reserveTwist });
-        const children = cursor < items.length && items[cursor]!.depth > targetDepth
-          ? renderLevel(targetDepth + 1)
-          : null;
-        nodes.push(
-          <div key={s.key} className="na-node">
-            {rowNode}
-            {branchOpen && (creatingChild || (children && children.length > 0)) ? <div className="na-branch">
-              {creatingChild && <div className="na-node"><div className="cli-row" role="status" aria-label="正在创建分支"><span className="na-twist"/>
-                <div className="cli-row-main"><LoaderCircle className="na-busy-icon" size={14}/><span className="cli-row-title">{forking.title}</span></div>
-              </div></div>}
-              {children}
-            </div> : null}
+  },[outline,filter,archived,allListedSessions,allParents,attention,workerLiveNow,workerBinding,teams,listedByKey,pending]);
+  sectionSigRef.current = `${byTime ? (splitOutline ? `split:${splitOutline.pinnedRoots}:${splitOutline.restRoots}` : "flat") : "dir"}:${Number(showDeviceBar)}:${Number(searchOpen)}:${filterPills.length}`;
+  function renderOutlineNodes(items: NonNullable<typeof outline>): ReactNode[] {
+    const out: ReactNode[] = [];
+    for (const { session, childCount, depth, guides } of items) {
+      const creatingChild = forking?.parent.key === session.key && !forkReady;
+      const totalChildren = childCount + Number(creatingChild);
+      const binding = workerBinding(session.key);
+      const historyStyle = depth > 0 && Boolean(binding) && !binding!.isActiveRun;
+      out.push(
+        <div key={session.key} className="na-node">
+          {row(session, totalChildren > 0, depth === 0 ? sessionContext(session) : undefined, { childCount: totalChildren, depth, guides, historyStyle })}
+        </div>,
+      );
+      if (creatingChild && (filter || !closed.has(session.key))) {
+        const placeholderDepth = depth + 1;
+        const placeholderGuides = childCount > 0 && placeholderDepth <= 4 ? [...guides, placeholderDepth] : guides;
+        out.push(
+          <div key={`fork:${session.key}`} className="na-node">
+            <div className="cli-row" data-level={placeholderDepth} data-end={!childCount && !guides.length ? "1" : undefined} role="status" aria-label="正在创建分支"
+              style={{ "--tree-indent": String(treeIndent(placeholderDepth)) + "px" } as CSSProperties}>
+              {placeholderGuides.map(level =>
+                <span className="na-tree-guide" aria-hidden key={level}
+                  style={{ insetInlineStart: treeIndent(level) - 11, top: level === placeholderDepth ? "var(--tree-joint)" : 0 }} />)}
+              <div className="cli-row-main"><LoaderCircle className="na-busy-icon" size={14}/><span className="cli-row-title">{forking.title}</span></div>
+            </div>
           </div>,
         );
       }
-      return nodes;
-    };
-    return renderLevel(0);
+    }
+    return out;
   }
   const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - (onPeek || onPin ? 320 : 265))) : 0;
   const updateDeviceStripMask=()=>{
@@ -929,20 +999,20 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         <span>{item.label}</span><small>{item.count}</small>
       </button>)}
     </div>}
-    {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat" data-flat-only={!narrow && !hasDesktopHierarchy ? "1" : undefined}>{outline ? (narrow ? (splitOutline ? <>
-      <div className="na-section-label">进行中 · {splitOutline.pinnedRoots}</div>
-      {splitOutline.pinned.map(({ session, childCount, depth, guides }) => (
-        <div key={session.key} className="na-node">{row(session, childCount > 0, depth === 0 ? sessionContext(session) : undefined, { childCount, depth, guides })}</div>
-      ))}
-      {splitOutline.restRoots > 0 && <>
-        <div className="na-section-label">最近 · {splitOutline.restRoots}</div>
-        {splitOutline.rest.map(({ session, childCount, depth, guides }) => (
-          <div key={session.key} className="na-node">{row(session, childCount > 0, depth === 0 ? sessionContext(session) : undefined, { childCount, depth, guides })}</div>
-        ))}
-      </>}
-    </> : outline.map(({ session, childCount, depth, guides }) => (
-      <div key={session.key} className="na-node">{row(session, childCount > 0, depth === 0 ? sessionContext(session) : undefined, { childCount, depth, guides })}</div>
-    ))) : renderDesktopOutline(outline, hasDesktopHierarchy)) : null}
+    {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{outline ? (() => {
+      const flatNodes: ReactNode[] = [];
+      if (splitOutline) {
+        flatNodes.push(<div key="__sec:live" className="na-section-label">进行中 · {splitOutline.pinnedRoots}</div>);
+        flatNodes.push(...renderOutlineNodes(splitOutline.pinned));
+        if (splitOutline.restRoots > 0) {
+          flatNodes.push(<div key="__sec:recent" className="na-section-label">最近 · {splitOutline.restRoots}</div>);
+          flatNodes.push(...renderOutlineNodes(splitOutline.rest));
+        }
+      } else {
+        flatNodes.push(...renderOutlineNodes(outline));
+      }
+      return flatNodes;
+    })() : null}
       {!flat.length&&!archived?<p className="cli-empty">{filter?"没有匹配的会话":<>{groups.length===1||activeDeviceId?"这台电脑上还没有会话":"电脑上还没有会话"}{onCreate?<button type="button" className="text-button cli-empty-action" onClick={()=>activeDeviceId?onNew(activeDeviceId):onCreate()}>新建会话</button>:null}</>}</p>:null}
     </div>:directorySections?.sections.map(({device,grouped,saved,projects})=>{
       const hideDeviceHeader=single||showDeviceBar||!!activeDeviceId;
@@ -992,7 +1062,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     {review||wbActions?<button className="text-button na-archive-toggle" onClick={()=>{setStatusFilter(null);setArchived(!archived)}}><Archive size={14}/>{archived?"返回会话目录":"已归档"}</button>:null}
     {active&&menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={focusMenuItem}
       onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) && !trigger.current?.contains(e.relatedTarget))setMenu(null)}}
-      style={{left:Math.max(5,Math.min(menu.x-140,innerWidth-198)),top:menuTop,
+      style={{left:Math.max(8,Math.min(menu.x,innerWidth-198)),top:menuTop,
         maxHeight:(attention || onPeek || onPin) ? Math.max(0, innerHeight-menuTop-5) : undefined, overflowY:(attention || onPeek || onPin) ? "auto" : undefined}}>
       <small>{AGENT_LABEL[menu.row.engine]}</small>
       {onPeek && !isLaunchKey(menu.row.key) && <button type="button" role="menuitem" onClick={() => {

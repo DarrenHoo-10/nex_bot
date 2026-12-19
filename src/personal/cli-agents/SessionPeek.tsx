@@ -29,6 +29,8 @@ import { cachedTranscript } from "./transcript-cache";
 import { useReview } from "./WorkbenchReview";
 import "./session-peek.css";
 
+export const SESSION_LIST_LAYOUT_EVENT = "nex-session-list-layout";
+
 const PEEK_WIDTH = 380;
 const PEEK_MARGIN = 12;
 const PEEK_GAP = 8;
@@ -280,14 +282,20 @@ export function SessionPeek({
     };
     position();
     const el = panelRef.current;
-    const observer = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(position) : null;
+    const target = anchor?.closest?.(".cli-row") ?? anchor;
+    const listRoot = anchor?.closest?.(".cli-list") ?? null;
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(position) : null;
     if (el && observer) observer.observe(el);
+    if (target && target !== el && observer) observer.observe(target);
+    if (listRoot && listRoot !== el && listRoot !== target && observer) observer.observe(listRoot);
     window.addEventListener("resize", position);
     window.addEventListener("scroll", position, true);
+    window.addEventListener(SESSION_LIST_LAYOUT_EVENT, position);
     return () => {
       observer?.disconnect();
       window.removeEventListener("resize", position);
       window.removeEventListener("scroll", position, true);
+      window.removeEventListener(SESSION_LIST_LAYOUT_EVENT, position);
     };
   }, [narrow, anchor, session.key, loading, error, fetched]);
 

@@ -1527,9 +1527,9 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     const resize = async (key: string) => act(async () => {
       rail().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
     });
-    expect(width()).toBe("252px");
+    expect(width()).toBe("320px");
     await resize("ArrowRight");
-    expect(width()).toBe("264px");
+    expect(width()).toBe("332px");
     // Switch into NexAgent mode via the Agent tab and let the session snapshot populate the left sidebar.
     expect(container.querySelector(".mode-switcher-button")).toBeNull();
     await clickTab("agent");
@@ -1539,12 +1539,12 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
 
     const directoryReads = () => fetchSpy.mock.calls.filter(([url]) => url === "/api/cli-agents").length;
     expect(directoryReads()).toBe(1);
-    expect(width()).toBe("264px");
+    expect(width()).toBe("332px");
     await resize("ArrowLeft");
-    expect(rail().getAttribute("aria-valuenow")).toBe("252");
+    expect(rail().getAttribute("aria-valuenow")).toBe("320");
     await clickTab("bot");
     expect(container.querySelector('[data-page="cli"]')).toBeNull();
-    expect(width()).toBe("252px");
+    expect(width()).toBe("320px");
     await clickTab("agent");
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);

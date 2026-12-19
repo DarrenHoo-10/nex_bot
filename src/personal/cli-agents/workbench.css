@@ -159,8 +159,8 @@
 .na-stage .cli-app .na-editing-name input{flex:1;min-width:0;width:0;border:1px solid var(--na-accent);border-radius:5px;padding:2px 4px;font:inherit;color:var(--na-ink);background:var(--na-paper);outline:none}
 /* the app-wide `button` rule centres its content: rows start at the left edge whatever the title length */
 .na-stage .cli-app .cli-row .cli-row-main{flex:1;display:flex;align-items:center;justify-content:flex-start;gap:6px;padding:4px 0;min-width:0;text-align:left;container:session-row / inline-size}
-/* The components layer resets the title minimum and context cap after this legacy sheet. */
-.na-stage .cli-app .cli-row-title{font-size:13px;flex:1 1 4em;min-width:4em!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* The components/plush layers reset the title minimum and context cap after this legacy sheet. */
+.na-stage .cli-app .cli-row-title{font-size:13px;flex:1 1 4em;min-width:4em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-twist,.na-more{width:16px;min-width:16px;height:24px;display:inline-grid;place-items:center;padding:0!important;border:0;background:transparent;color:var(--na-muted)}
 .na-stage .cli-app .na-more{width:22px;min-width:22px;height:26px}.na-more{opacity:0}.cli-row:hover .na-more,.cli-row:focus-within .na-more,.cli-row.is-selected .na-more{opacity:1}
 .na-harness-samples{margin:10px 4px 0;padding-top:8px;border-top:1px solid var(--na-line)}

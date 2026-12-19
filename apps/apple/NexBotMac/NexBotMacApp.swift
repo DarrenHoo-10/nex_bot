@@ -58,7 +58,7 @@ final class UIState {
     static let railWidths: ClosedRange<CGFloat> = 220...520
     var railWidth: CGFloat = {
         let saved = CGFloat(UserDefaults.standard.double(forKey: UIState.railWidthKey))
-        return UIState.railWidths.contains(saved) ? saved : 252
+        return UIState.railWidths.contains(saved) ? saved : 320
     }() {
         didSet { UserDefaults.standard.set(Double(railWidth), forKey: UIState.railWidthKey) }
     }

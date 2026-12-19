@@ -32,4 +32,45 @@ final class CliSessionOutlineTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), ["b", "a", "c"])
         XCTAssertEqual(rows.map(\.depth), [0, 1, 0])
     }
+
+    func testSessionReorderDragRejectsExternalPlainTextAfterCancelledDrag() throws {
+        let dragA = CliSessionReorderDrag(deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, key: "d1:claude:a")
+        // Same sibling scope with dedicated reorder item is accepted.
+        XCTAssertTrue(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, hasReorderItem: true))
+        // Cross-project, cross-parent, and self targets are rejected before drop.
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:beta", parent: nil, hasReorderItem: true))
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: "d1:claude:p", hasReorderItem: true))
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:a", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, hasReorderItem: true))
+        // Even if dragA remains active after an Escape-cancelled drag, an external plain-text drag
+        // does not advertise the dedicated reorder type and must neither show an indicator nor reorder.
+        XCTAssertFalse(dragA.canDrop(onto: "d1:claude:c", deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, hasReorderItem: false))
+        XCTAssertNil(CliSessionReorderDrag.verifiedDrop(
+            data: Data("plain text from another app".utf8),
+            active: dragA,
+            targetKey: "d1:claude:c",
+            deviceId: "d1",
+            folderNodeId: "proj:d1:alpha",
+            parent: nil
+        ))
+        // A stale drag token from an earlier drag cannot satisfy a newer drag.
+        let staleData = try JSONEncoder().encode(CliSessionReorderDrag(deviceId: "d1", folderNodeId: "proj:d1:alpha", parent: nil, key: "d1:claude:a"))
+        XCTAssertNil(CliSessionReorderDrag.verifiedDrop(
+            data: staleData,
+            active: dragA,
+            targetKey: "d1:claude:c",
+            deviceId: "d1",
+            folderNodeId: "proj:d1:alpha",
+            parent: nil
+        ))
+        // Matching in-process token verifies cleanly.
+        let matchingData = try JSONEncoder().encode(dragA)
+        XCTAssertEqual(CliSessionReorderDrag.verifiedDrop(
+            data: matchingData,
+            active: dragA,
+            targetKey: "d1:claude:c",
+            deviceId: "d1",
+            folderNodeId: "proj:d1:alpha",
+            parent: nil
+        ), dragA)
+    }
 }
