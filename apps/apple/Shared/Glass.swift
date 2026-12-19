@@ -449,6 +449,7 @@ struct DocumentCard<Content: View>: View {
                 .background(GeometryReader { Color.clear.preference(key: DocumentHeightKey.self, value: $0.size.height) })
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .frame(maxHeight: clamped ? clamp : nil, alignment: .top)
+                .contentShape(Rectangle()) // Clipping alone leaves the hidden text view hit-testable.
                 .clipped()
                 .mask {
                     if clamped {

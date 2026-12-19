@@ -45,7 +45,7 @@ struct MarkdownText: View, Equatable {
         if let html = document.staticHTML {
             StaticHTMLMessage(fragment: html, fontSize: fontSize, pending: pending)
         } else {
-            ChatMarkdownBlocks(blocks: document.blocks, fontSize: fontSize, selectionScope: partOffset == 0 ? "" : "m\(partOffset).")
+            ChatMarkdownBlocks(blocks: document.blocks, fontSize: fontSize, hug: hug, selectionScope: partOffset == 0 ? "" : "m\(partOffset).")
                 .textSelection(.enabled)
                 .frame(maxWidth: hug ? nil : .infinity, alignment: .leading)
         }

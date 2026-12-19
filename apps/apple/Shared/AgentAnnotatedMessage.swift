@@ -1964,12 +1964,13 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
 
 struct AgentSelectionFloatingOverlay: View {
     @Bindable var coordinator: AgentSelectionCoordinator
-    let notes: [CliNote]
-    let canSide: Bool
+    var notes: [CliNote] = []
+    var canSide = false
     let onCopy: (String) -> Void
-    let onSaveNote: (CliNote, String?, AgentNoteContext?) -> Void
-    let onDeleteNote: (String) -> Void
-    let onOpenSide: ((String) -> Void)?
+    var onSaveNote: ((CliNote, String?, AgentNoteContext?) -> Void)?
+    var onDeleteNote: ((String) -> Void)?
+    var onOpenSide: ((String) -> Void)?
+    var onQuote: ((_ messageID: String, _ text: String) -> Void)?
 
     @FocusState private var noteFieldFocused: Bool
     @State private var menuSize: CGSize = .zero
@@ -2065,8 +2066,15 @@ struct AgentSelectionFloatingOverlay: View {
                 coordinator.dismissAll(clearNativeSelection: true)
             }
 
-            AgentSelectionPillButton(title: "添加注释", systemImage: "text.bubble", disabled: coordinator.sidePending) {
-                coordinator.startWritingNote(currentNotes: notes)
+            if let onQuote {
+                AgentSelectionPillButton(title: "引用", systemImage: "arrow.turn.up.left", disabled: false) {
+                    coordinator.dismissAll()
+                    onQuote(selection.messageID, selection.quote)
+                }
+            } else if onSaveNote != nil {
+                AgentSelectionPillButton(title: "添加注释", systemImage: "text.bubble", disabled: coordinator.sidePending) {
+                    coordinator.startWritingNote(currentNotes: notes)
+                }
             }
 
             if canSide, let onOpenSide {
@@ -2144,7 +2152,7 @@ struct AgentSelectionFloatingOverlay: View {
             guard !body.isEmpty else { return }
             var saved = current.note
             saved.body = body
-            onSaveNote(saved, current.blockID, current.context)
+            onSaveNote?(saved, current.blockID, current.context)
             coordinator.dismissAll(clearNativeSelection: true)
         }
 
@@ -2161,7 +2169,7 @@ struct AgentSelectionFloatingOverlay: View {
             if editing.isExisting {
                 AgentSelectionDeleteButton {
                     let id = editing.note.id
-                    onDeleteNote(id)
+                    onDeleteNote?(id)
                     coordinator.dismissAll(clearNativeSelection: true)
                 }
             }

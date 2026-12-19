@@ -40,7 +40,7 @@ struct ChatMarkdown: View, Equatable {
         if let html = document.staticHTML {
             StaticHTMLMessage(fragment: html, fontSize: fontSize, pending: pending)
         } else {
-            ChatMarkdownBlocks(blocks: document.blocks, fontSize: fontSize)
+            ChatMarkdownBlocks(blocks: document.blocks, fontSize: fontSize, hug: hug)
                 .textSelection(.enabled)
                 .frame(maxWidth: hug ? nil : .infinity, alignment: .leading)
         }

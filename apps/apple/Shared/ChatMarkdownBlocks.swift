@@ -265,6 +265,7 @@ struct ChatMarkdownBlocks: View {
 
     let blocks: [ChatBlock]
     let fontSize: CGFloat
+    var hug = false
     var listDepth: Int = 0
     var unorderedDepth: Int = 0
     var inList: Bool = false
@@ -347,6 +348,7 @@ struct ChatMarkdownBlocks: View {
                             blockID: "\(selectionScope)r\(startIndex)",
                             blocks: runBlocks,
                             fontSize: fontSize,
+                            hug: hug,
                             ink: ink,
                             onAccent: onAccent,
                             linkFiles: localFiles,
@@ -376,6 +378,7 @@ private struct ChatSelectableProseRun: View {
     let blockID: String
     let blocks: [ChatBlock]
     let fontSize: CGFloat
+    let hug: Bool
     let ink: Color
     let onAccent: Bool
     let linkFiles: Bool
@@ -414,7 +417,7 @@ private struct ChatSelectableProseRun: View {
             blockID: blockID,
             attributed: attributed,
             styleSignature: styleSignature,
-            hug: false,
+            hug: hug,
             coordinator: coordinator
         )
     }

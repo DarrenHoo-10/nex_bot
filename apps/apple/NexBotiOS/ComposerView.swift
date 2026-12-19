@@ -3,17 +3,6 @@ import PhotosUI
 import UniformTypeIdentifiers
 import NexClientKit
 
-/// A message the next send quotes.
-struct QuoteDraft: Equatable {
-    var author: String
-    var text: String
-    /// `> {author}：{text, whitespace collapsed, first 140 characters}` followed by a blank line.
-    var prefix: String {
-        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return "> \(author)：\(flat.prefix(140))\n\n"
-    }
-}
-
 /// Persists pasted text cards per assistant while switching conversations on iOS.
 @MainActor
 private enum IOSPastedTextDrafts {

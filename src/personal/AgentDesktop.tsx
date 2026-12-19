@@ -1,7 +1,7 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
-import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
+import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { AssistantActionDialog } from "./components/AssistantActions";
 import { MemoryUpdateDetail, type MemoryUpdateNotice } from "./components/MemoryUpdateDetail";
 import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
@@ -808,7 +808,7 @@ export function AgentDesktop() {
   useEffect(() => {
     if (modelReady) setModelChooserOpen(false);
   }, [modelReady]);
-  const [quote, setQuote] = useState<{ author: string; text: string }>(), [copiedId, setCopiedId] = useState(""), [exported, setExported] = useState(false);
+  const [quote, setQuote] = useState<MessageQuote>(), [copiedId, setCopiedId] = useState(""), [exported, setExported] = useState(false);
   // A reply to a background job goes straight to that job, not to the main chat.
   const [replyJob, setReplyJob] = useState<{ id: string; title: string }>(), [jobView, setJobView] = useState<string>();
   const [showScrollPill, setShowScrollPill] = useState(false);
@@ -1988,7 +1988,7 @@ export function AgentDesktop() {
     }
     const originKey = draftKey;
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => !isExternalGroupTopic(t) && t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
-    const prefix = quote ? `> ${quote.author}：${quote.text.replace(/\s+/g, " ").slice(0, 140)}\n\n` : "";
+    const prefix = quote ? quotePrefix(quote) : "";
     const content = prefix + raw, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, editInput, content, attachmentIds]);
     const existingRetry = retries.current.get(originKey);
     const retryEntry = existingRetry && existingRetry.botId === target && existingRetry.text === requestKey
@@ -2521,28 +2521,22 @@ export function AgentDesktop() {
       setChatGallery({ items, index: matchIndex });
     },
   }), []);
-  // Quoting selected words of a message: the same quote bar, holding only those words (§11).
-  const quoteSelection = useCallback((text: string, messageId: string) => {
+  const handleQuoteMessage = useCallback((message: RecordRow, excerpt?: string) => {
     const targetKey = destination.current;
-    const message = messagesRef.current.find((row) => str(row.id) === messageId);
     const currentBots = botsRef.current, currentBot = currentBots.find((entry) => entry.id === selected.current);
+    const author = senderLabel(message, currentBot, currentBots);
+    const parsed = excerpt === undefined ? parseMessageMedia(str(message.content)) : undefined;
+    const text = excerpt ?? (parsed?.text || (parsed?.images.length ? "图片" : ""));
     bumpDraftRevision(targetKey);
     replyJobDrafts.current.delete(targetKey);
     setReplyJob(undefined);
-    setQuote({ author: message ? senderLabel(message, currentBot, currentBots) : "", text });
+    setQuote({ author, text, isSelection: excerpt !== undefined });
     composerRef.current?.focus();
   }, []);
-  const handleQuoteMessage = useCallback((message: RecordRow) => {
-    const targetKey = destination.current;
-    const currentBots = botsRef.current;
-    const currentBot = currentBots.find((entry) => entry.id === selected.current);
-    const author = senderLabel(message, currentBot, currentBots), parsed = parseMessageMedia(str(message.content));
-    bumpDraftRevision(targetKey);
-    replyJobDrafts.current.delete(targetKey);
-    setReplyJob(undefined);
-    setQuote({ author, text: parsed.text || (parsed.images.length ? "图片" : "") });
-    composerRef.current?.focus();
-  }, []);
+  const quoteSelection = useCallback((text: string, messageId: string) => {
+    const message = messagesRef.current.find((row) => str(row.id) === messageId);
+    if (message) handleQuoteMessage(message, text);
+  }, [handleQuoteMessage]);
   const openCliSession = useCallback((key: CliSessionKey) => {
     if (!agentSection) return;
     setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
@@ -2836,7 +2830,7 @@ export function AgentDesktop() {
           />
         ) : null}
         <ImageGalleryContext.Provider value={chatGalleryController}>
-        <SelectionBar root={scroll} onQuote={quoteSelection}/>
+        {!messageSelection && <SelectionBar key={draftKey} root={scroll} onQuote={quoteSelection}/>}
         <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll}>
           <div className="transcript-inner" ref={transcriptInner}>
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
