@@ -196,22 +196,56 @@ struct AgentMessageTimeline: View {
             .animation(.easeOut(duration: 0.14), value: previewID)
             .onChange(of: sessionKey) { _, _ in
                 previewID = nil
+                hoveringCard = false
                 closeTask?.cancel()
             }
-            .onDisappear { closeTask?.cancel() }
+            .onDisappear {
+                closeTask?.cancel()
+                hoveringCard = false
+            }
         }
+    }
+
+    private func selectTurn(_ id: String) {
+        closeTask?.cancel()
+        previewID = nil
+        hoveringCard = false
+        onJump(id)
     }
 
     #if os(macOS)
     private func dotRail(activeID: String?) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 2) {
+            LazyVStack(spacing: 2) {
                 ForEach(turns) { turn in
-                    macDotRow(turn, activeID: activeID)
+                    Button {
+                        selectTurn(turn.id)
+                    } label: {
+                        Self.dotCircle(isActive: turn.id == activeID, isPreview: turn.id == previewID, dotSize: Self.dotSize)
+                            .frame(width: Self.railWidth, height: Self.rowHeight - 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("第 \(turn.index) 条用户消息：\(turn.question)")
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location):
+                    guard !turns.isEmpty, location.y.isFinite else { return }
+                    let raw = floor(location.y / Self.rowHeight)
+                    let idx = Int(max(0, min(CGFloat(turns.count - 1), raw)))
+                    let hitID = turns[idx].id
+                    closeTask?.cancel()
+                    if previewID != hitID { previewID = hitID }
+                case .ended:
+                    scheduleClose(milliseconds: 150)
                 }
             }
             .padding(.vertical, 6)
         }
+        .scrollBounceBehavior(.basedOnSize)
         .frame(width: Self.railWidth, height: railHeight)
     }
     #else
@@ -281,34 +315,14 @@ struct AgentMessageTimeline: View {
     }
     #endif
 
-    #if os(macOS)
-    private func macDotRow(_ turn: AgentTimelineTurn, activeID: String?) -> some View {
-        Button {
-            closeTask?.cancel()
-            previewID = nil
-            onJump(turn.id)
-        } label: {
-            dotGlyph(turn, activeID: activeID)
-                .frame(width: Self.railWidth, height: Self.rowHeight - 2)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("第 \(turn.index) 条用户消息：\(turn.question)")
-        .onHover { inside in
-            if inside {
-                closeTask?.cancel()
-                previewID = turn.id
-            } else {
-                scheduleClose(milliseconds: 150)
-            }
-        }
+    #if os(iOS)
+    private func dotGlyph(_ turn: AgentTimelineTurn, activeID: String?) -> some View {
+        Self.dotCircle(isActive: turn.id == activeID, isPreview: turn.id == previewID, dotSize: Self.dotSize)
     }
     #endif
 
-    private func dotGlyph(_ turn: AgentTimelineTurn, activeID: String?) -> some View {
-        let isActive = turn.id == activeID
-        let isPreview = turn.id == previewID
-        let diameter: CGFloat = isPreview ? Self.dotSize * 1.32 : (isActive ? Self.dotSize * 1.18 : Self.dotSize)
+    fileprivate static func dotCircle(isActive: Bool, isPreview: Bool, dotSize: CGFloat) -> some View {
+        let diameter: CGFloat = isPreview ? dotSize * 1.32 : (isActive ? dotSize * 1.18 : dotSize)
         let color: Color = if isPreview {
             Theme.nexAgentInk
         } else if isActive {
@@ -324,9 +338,7 @@ struct AgentMessageTimeline: View {
 
     private func previewCard(for turn: AgentTimelineTurn) -> some View {
         Button {
-            closeTask?.cancel()
-            previewID = nil
-            onJump(turn.id)
+            selectTurn(turn.id)
         } label: {
             Text(turn.question)
                 .font(Theme.font(12.5, weight: .medium))

@@ -2979,7 +2979,7 @@ private struct AgentTranscript: View {
         #endif
 
         let lastAssistantItem: CliItem? = t.items.last(where: { $0.kind == .assistant })
-        let lastItemCount: Int? = t.items.last?.text.count
+        let lastItemCount: Int? = t.items.last?.text.utf8.count
         #if os(macOS)
         let activeFindScrollID: String? = findOpen ? activeFindMatch?.scrollID : nil
         let findScrollHits: Set<String> = findOpen ? findMatchedScrollIDs : []
@@ -3192,7 +3192,11 @@ private struct AgentTranscript: View {
         )
         .onChange(of: FollowChange(rowID: displayList.last?.id, messageID: messageID, working: working,
                                    livePreview: livePreview, lastItemCount: lastItemCount)) {
+            #if os(macOS)
+            follow.refreshIfNeeded(proxy)
+            #else
             follow.refresh(proxy)
+            #endif
         }
         .onChange(of: messageID) { previous, _ in
             if let previous { follow.received(newReplies(after: previous, in: display.rows)) }
@@ -3265,7 +3269,7 @@ private struct AgentTranscript: View {
             }
             #else
             ScrollView { stack }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused)
+                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
                 .onTapGesture { selectedMessageID = nil }
                 .onKeyPress(.escape) {
                     guard selectedMessageID != nil else { return .ignored }
@@ -3276,11 +3280,7 @@ private struct AgentTranscript: View {
         }
         .onAppear {
             guard !followPaused, !follow.reading else { return }
-            #if os(iOS)
             follow.refreshIfNeeded(proxy)
-            #else
-            follow.latest(proxy)
-            #endif
         }
         .task(id: "\(t.epoch)|\(t.loaded)|\(!displayList.isEmpty || echo != nil || !sent.isEmpty)") {
             await settleInitialScroll(proxy: proxy, loaded: t.loaded, hasContent: !displayList.isEmpty || echo != nil || !sent.isEmpty)
@@ -3322,18 +3322,17 @@ private struct AgentTranscript: View {
         }
         if loaded && !initialScrollSettled { initialScrollSettled = true }
         #else
-        let delays: [UInt64] = loaded ? [0, 50_000_000, 250_000_000] : [0, 50_000_000]
-        for delay in delays {
-            if delay == 0 {
-                await Task.yield()
-            } else {
-                try? await Task.sleep(nanoseconds: delay)
+        // Rely on the bottom anchor and observed geometry instead of fixed-delay sleeps.
+        for _ in 0..<3 {
+            if !follow.atBottom {
+                follow.refreshIfNeeded(proxy)
             }
+            await follow.waitForFrame()
             // A gesture, search jump or edit owns the position from that point on.
             guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-            follow.refresh(proxy)
+            if follow.hasMeasured && follow.atBottom { break }
         }
-        if loaded { initialScrollSettled = true }
+        if loaded && !initialScrollSettled { initialScrollSettled = true }
         #endif
     }
 
@@ -3437,11 +3436,7 @@ private struct AgentTranscript: View {
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
-        #if os(iOS)
         .transcriptContent(follow, proxy: proxy, anchorSizeChanges: true)
-        #else
-        .transcriptContent(follow, proxy: proxy)
-        #endif
     }
 
     private var claudeInbox: Bool { session.engine == .claude && session.sendVia == "inbox" && model.device(session.deviceId)?.cliAgents?.features.contains("inboxSteer") == true }

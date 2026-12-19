@@ -761,11 +761,33 @@ struct AgentImageMessage: View {
         }
     }
 
+    private struct ParsedContents {
+        let caption: String
+        let images: [(name: String, path: String)]
+    }
+
+    private static let contentsCache = BoundedValueCache<UTF8StringKey, ParsedContents>(
+        countLimit: 128,
+        maxEntryCost: 100_000,
+        maxTotalCost: 1_000_000
+    )
+
+    private static func trimmed(_ text: String) -> String {
+        guard let first = text.unicodeScalars.first, let last = text.unicodeScalars.last else { return text }
+        let set = CharacterSet.whitespacesAndNewlines
+        guard set.contains(first) || set.contains(last) else { return text }
+        return text.trimmingCharacters(in: set)
+    }
+
     /// The inline editor reuses the displayed media paths, never expiring delivery tickets.
     static func contents(of text: String) -> (caption: String, images: [(name: String, path: String)]) {
         // Both image syntaxes require this literal path. Avoid four regex passes over plain replies.
         guard text.contains("/api/cli-agents/images/") else {
-            return (text.trimmingCharacters(in: .whitespacesAndNewlines), [])
+            return (trimmed(text), [])
+        }
+        let key = UTF8StringKey(text)
+        if let hit = contentsCache.get(key) {
+            return (hit.caption, hit.images)
         }
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
         let matches = text.matches(of: Self.pattern).map {
@@ -775,8 +797,10 @@ struct AgentImageMessage: View {
         }
         var seen = Set<String>()
         let images = matches.sorted { $0.start < $1.start }.filter { seen.insert($0.path).inserted }
-        let caption = withoutMarkdown.replacing(Self.standalone, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (caption, images.map { ($0.name, $0.path) })
+        let caption = trimmed(withoutMarkdown.replacing(Self.standalone, with: ""))
+        let pairs = images.map { (name: $0.name, path: $0.path) }
+        contentsCache.set(ParsedContents(caption: caption, images: pairs), for: key, cost: text.utf8.count)
+        return (caption, pairs)
     }
 
     var body: some View {
@@ -1160,6 +1184,7 @@ private struct AgentImagePreview: View {
     var onOpen: ((Data, CGImage) -> Void)? = nil
     @State private var thumbnail: CGImage?
     @State private var data: Data?
+    @State private var loadedPath: String?
     @State private var failed = false
     @State private var open = false
     @State private var saveError = ""
@@ -1232,16 +1257,25 @@ private struct AgentImagePreview: View {
         } message: {
             Text(saveError)
         }
-        .task(id: path) {
+        .task(id: UTF8StringKey(path)) {
+            let samePath = loadedPath.map { UTF8StringKey.equals($0, path) } == true
+            if samePath, thumbnail != nil { return }
+            if !samePath {
+                thumbnail = nil
+                data = nil
+                failed = false
+            }
+            let target = path
             do {
-                let bytes = try await load(path)
+                let bytes = try await load(target)
                 let preview = await Task.detached { agentPreview(bytes, pixels: 480) }.value
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, UTF8StringKey.equals(path, target) else { return }
                 thumbnail = preview
                 data = preview == nil ? nil : bytes
+                loadedPath = preview == nil ? nil : target
                 failed = preview == nil
             } catch {
-                if !Task.isCancelled { failed = true }
+                if !Task.isCancelled, UTF8StringKey.equals(path, target) { failed = true }
             }
         }
         .sheet(isPresented: $open) {
