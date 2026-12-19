@@ -1044,8 +1044,17 @@ internal class AndroidWorkspace(
         }.getOrDefault(false)
     }
 
-    private fun shouldRetryBridgeAfterRefresh(route: String, response: WorkspaceTransport.Reply): Boolean =
-        response.status == 401 || isUnauthenticatedStatusReply(route, response)
+    private fun isSafeReadOnlyMethod(method: String): Boolean =
+        method.equals("GET", ignoreCase = true) ||
+            method.equals("HEAD", ignoreCase = true) ||
+            method.equals("OPTIONS", ignoreCase = true)
+
+    private fun isExplicitLogoutRoute(method: String, route: String): Boolean =
+        method.equals("POST", ignoreCase = true) &&
+            (route == "/api/auth/logout" || route == "/api/client/logout" || route == "/api/account/delete")
+
+    private fun shouldRetryBridgeAfterRefresh(method: String, route: String, response: WorkspaceTransport.Reply): Boolean =
+        isSafeReadOnlyMethod(method) && (response.status == 401 || isUnauthenticatedStatusReply(route, response))
 
     private fun recordBridgeAuthEvidence(
         route: String,
@@ -1054,7 +1063,7 @@ internal class AndroidWorkspace(
         snap: Repository.SessionSnapshot?,
     ) {
         if (explicitExitRequested) return
-        if (method == "POST" && (route == "/api/auth/logout" || route == "/api/account/delete") && response.status in 200..299) {
+        if (isExplicitLogoutRoute(method, route) && response.status in 200..299) {
             explicitExitRequested = true
             return
         }
@@ -1075,10 +1084,17 @@ internal class AndroidWorkspace(
                     val route = path.substringBefore('?')
                     val query = path.substringAfter('?', "")
                     val compact = method == "GET" && (WorkspaceTransport.isCliImagePreview(route, query) || WorkspaceTransport.isCompactAttachment(route, query))
-                    val (snap, response) = repository.executeBridgeRequestWithRefreshRetry(
-                        shouldRetry = { shouldRetryBridgeAfterRefresh(route, it) },
-                    ) {
-                        executeBridgeRequest(compact, route, path, method, body)
+                    val (snap, response) = if (isExplicitLogoutRoute(method, route)) {
+                        repository.withExplicitLogoutBarrier(sessionId) { barrierSnap ->
+                            barrierSnap to executeBridgeRequest(compact, route, path, method, body)
+                        }
+                    } else {
+                        repository.executeBridgeRequestWithRefreshRetry(
+                            method = method,
+                            shouldRetry = { shouldRetryBridgeAfterRefresh(method, route, it) },
+                        ) {
+                            executeBridgeRequest(compact, route, path, method, body)
+                        }
                     }
                     if (!isActivePort(generation, port)) return@withContext null
                     recordBridgeAuthEvidence(route, method, response, snap)

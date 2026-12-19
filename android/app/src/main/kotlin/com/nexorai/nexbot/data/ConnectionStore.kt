@@ -31,7 +31,14 @@ interface ConnectionStore {
 
     fun loadPendingCleanupNamespaces(): Set<String> = emptySet()
 
-    fun savePendingCleanupNamespaces(namespaces: Set<String>) {}
+    fun savePendingCleanupNamespaces(namespaces: Set<String>): Boolean = true
+
+    fun clearConnectionAndRecordCleanup(pendingNamespaces: Set<String>, nextEpoch: Long): Boolean {
+        val savedPending = savePendingCleanupNamespaces(pendingNamespaces)
+        if (webStorageEpoch() < nextEpoch) bumpWebStorageEpoch()
+        clear()
+        return savedPending
+    }
 
     fun load(): StoredConnection?
 
@@ -56,19 +63,28 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
     override fun webStorageEpoch(): Long = prefs.getLong(STORAGE_EPOCH_KEY, 0L)
 
     override fun bumpWebStorageEpoch(): Long {
-        val next = prefs.getLong(STORAGE_EPOCH_KEY, 0L) + 1L
-        prefs.edit().putLong(STORAGE_EPOCH_KEY, next).commit()
-        return next
+        val current = prefs.getLong(STORAGE_EPOCH_KEY, 0L)
+        val next = current + 1L
+        return if (prefs.edit().putLong(STORAGE_EPOCH_KEY, next).commit()) next else current
     }
 
     override fun loadPendingCleanupNamespaces(): Set<String> =
         prefs.getStringSet(PENDING_CLEANUP_KEY, null)?.toSet().orEmpty()
 
-    override fun savePendingCleanupNamespaces(namespaces: Set<String>) {
+    override fun savePendingCleanupNamespaces(namespaces: Set<String>): Boolean {
         val editor = prefs.edit()
         if (namespaces.isEmpty()) editor.remove(PENDING_CLEANUP_KEY)
         else editor.putStringSet(PENDING_CLEANUP_KEY, HashSet(namespaces))
-        editor.commit()
+        return editor.commit()
+    }
+
+    override fun clearConnectionAndRecordCleanup(pendingNamespaces: Set<String>, nextEpoch: Long): Boolean {
+        val editor = prefs.edit()
+            .remove(KEY)
+            .putLong(STORAGE_EPOCH_KEY, maxOf(prefs.getLong(STORAGE_EPOCH_KEY, 0L), nextEpoch))
+        if (pendingNamespaces.isEmpty()) editor.remove(PENDING_CLEANUP_KEY)
+        else editor.putStringSet(PENDING_CLEANUP_KEY, HashSet(pendingNamespaces))
+        return editor.commit()
     }
 
     override fun load(): StoredConnection? {
@@ -88,7 +104,9 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
     }
 
     override fun clear() {
-        prefs.edit().remove(KEY).commit()
+        if (!prefs.edit().remove(KEY).commit()) {
+            prefs.edit().remove(KEY).apply()
+        }
     }
 
     private companion object {

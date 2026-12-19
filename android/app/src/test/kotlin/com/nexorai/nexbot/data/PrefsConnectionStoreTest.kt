@@ -9,6 +9,7 @@ import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -68,11 +69,18 @@ class PrefsConnectionStoreTest {
     fun `persists and clears pending cleanup namespaces and storage epoch`() {
         val subject = store()
         assertEquals(emptySet(), subject.loadPendingCleanupNamespaces())
-        subject.savePendingCleanupNamespaces(setOf("ns-1", "ns-2"))
+        assertTrue(subject.savePendingCleanupNamespaces(setOf("ns-1", "ns-2")))
         assertEquals(setOf("ns-1", "ns-2"), subject.loadPendingCleanupNamespaces())
         assertEquals(1L, subject.bumpWebStorageEpoch())
         assertEquals(1L, subject.webStorageEpoch())
-        subject.savePendingCleanupNamespaces(emptySet())
+        assertTrue(subject.savePendingCleanupNamespaces(emptySet()))
         assertEquals(emptySet(), subject.loadPendingCleanupNamespaces())
+
+        subject.save(StoredConnection(origin = "https://bot.example.test", token = "tok", sessionId = "s1", storageEpoch = 1L))
+        assertNotNull(subject.load())
+        assertTrue(subject.clearConnectionAndRecordCleanup(setOf("ns-atomic"), 2L))
+        assertNull(subject.load())
+        assertEquals(setOf("ns-atomic"), subject.loadPendingCleanupNamespaces())
+        assertEquals(2L, subject.webStorageEpoch())
     }
 }

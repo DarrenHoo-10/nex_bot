@@ -149,6 +149,7 @@ class Repository(
     @Volatile private var foreground = true
     @Volatile private var refreshInFlight = false
     private var refreshDeferred: CompletableDeferred<Unit>? = null
+    private val logoutBarrierCounts = mutableMapOf<String, Int>()
     @Volatile private var streamGeneration = 0L
     private val _sessionStreamEpoch = MutableStateFlow(0L)
     val sessionStreamEpoch: StateFlow<Long> = _sessionStreamEpoch.asStateFlow()
@@ -159,10 +160,21 @@ class Repository(
     private val persistenceLock = Any()
     @Volatile private var persistenceGeneration = 0L
     private val workspaceStorageGeneration = AtomicLong(0L)
+    private data class PendingStoreCommit(
+        val epoch: Long,
+        val expectedGeneration: Long,
+    )
     private data class PendingCleanupSpec(
         val namespaces: List<String>,
         val webOrigins: List<String>,
         val teardown: (suspend () -> Boolean)? = null,
+        val pendingStoreCommit: PendingStoreCommit? = null,
+    )
+    private data class LogoutContext(
+        val client: CoreClient?,
+        val sessionKey: String,
+        val initialToken: String,
+        val inFlightRefresh: CompletableDeferred<Unit>?,
     )
     private val cleanupLock = Any()
     private var pendingCleanupJob: Job? = null
@@ -244,7 +256,11 @@ class Repository(
     // ---- session ---------------------------------------------------------
 
     private suspend fun bootstrap() {
-        val saved = withContext(persistDispatcher) { synchronized(persistenceLock) { store.load() } }
+        val (saved, persistedEpoch, persistedPending) = withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                Triple(store.load(), store.webStorageEpoch(), store.loadPendingCleanupNamespaces())
+            }
+        }
         if (saved == null || saved.origin.isEmpty() || saved.token.isEmpty()) {
             val cleaned = ensureWorkspaceCleanupComplete()
             _state.update {
@@ -252,6 +268,28 @@ class Repository(
                     phase = Phase.Login,
                     error = if (cleaned) null else "清理上一账号本地数据失败，请重试",
                 )
+            }
+            return
+        }
+        val savedNamespaces = workspaceCleanupNamespaces(saved)
+        val staleSavedConnection = saved.storageEpoch < persistedEpoch ||
+            savedNamespaces.any { it in persistedPending }
+        if (staleSavedConnection) {
+            // An interrupted prior logout left an obsolete credential alongside a bumped epoch
+            // or pending cleanup set: never resume it; invalidate atomically and finish cleanup.
+            _state.update { it.copy(connection = saved, phase = Phase.Starting, error = null) }
+            expire(
+                connection = saved,
+                message = "登录已过期，请重新登录",
+                endedForCleanup = saved,
+                clearAccount = true,
+                expectedStartingConnection = saved,
+            )
+            val cleaned = ensureWorkspaceCleanupComplete()
+            if (!cleaned) {
+                _state.update {
+                    if (it.phase == Phase.Login) it.copy(error = "清理上一账号本地数据失败，请重试") else it
+                }
             }
             return
         }
@@ -602,21 +640,21 @@ class Repository(
         val previous = synchronized(persistenceLock) { _state.value.connection }
         if (previous != null && (previous.token.isNotBlank() || previous.sessionId.isNotBlank())) {
             val prevNamespaces = workspaceCleanupNamespaces(previous)
-            val pendingNamespaces = withContext(persistDispatcher) {
+            val (pendingNamespaces, failedCommit) = withContext(persistDispatcher) {
                 synchronized(persistenceLock) {
-                    val merged = if (prevNamespaces.isNotEmpty()) {
-                        (store.loadPendingCleanupNamespaces() + prevNamespaces).also {
-                            store.savePendingCleanupNamespaces(it)
-                        }
-                    } else {
-                        store.loadPendingCleanupNamespaces()
+                    val merged = linkedSetOf<String>().apply {
+                        addAll(store.loadPendingCleanupNamespaces())
+                        addAll(prevNamespaces)
                     }
+                    val nextEpoch = maxOf(store.webStorageEpoch(), previous.storageEpoch) + 1L
+                    persistenceGeneration++
+                    val gen = persistenceGeneration
                     workspaceStorageGeneration.incrementAndGet()
-                    store.bumpWebStorageEpoch()
-                    merged.toList()
+                    val committed = store.clearConnectionAndRecordCleanup(merged, nextEpoch)
+                    merged.toList() to (if (committed) null else PendingStoreCommit(nextEpoch, gen))
                 }
             }
-            scheduleWorkspaceCleanup(pendingNamespaces)
+            scheduleWorkspaceCleanup(pendingNamespaces, failedStoreCommit = failedCommit)
         }
         if (!ensureWorkspaceCleanupComplete()) {
             throw IllegalStateException("清理上一账号本地数据超时，请重试")
@@ -705,12 +743,63 @@ class Repository(
         return requireNotNull(client).phoneTicket()
     }
 
+    private fun isLogoutInFlightForLocked(sessionId: String): Boolean =
+        (logoutBarrierCounts[sessionId] ?: 0) > 0 || (logoutBarrierCounts[""] ?: 0) > 0
+
+    private fun enterLogoutBarrierLocked(sessionKey: String) {
+        logoutBarrierCounts[sessionKey] = (logoutBarrierCounts[sessionKey] ?: 0) + 1
+    }
+
+    private fun exitLogoutBarrierLocked(sessionKey: String) {
+        val remaining = (logoutBarrierCounts[sessionKey] ?: 0) - 1
+        if (remaining > 0) logoutBarrierCounts[sessionKey] = remaining
+        else logoutBarrierCounts.remove(sessionKey)
+    }
+
+    fun isLogoutInFlight(sessionId: String? = null): Boolean = synchronized(persistenceLock) {
+        if (sessionId == null) logoutBarrierCounts.isNotEmpty() else isLogoutInFlightForLocked(sessionId)
+    }
+
     fun logout() {
-        // Drop local authority immediately. The old client's network request must
-        // never clear a new login if it finishes late.
-        val previous = client
-        expire(connection = null, message = null, clearAccount = true)
-        if (previous != null) scope.launch { runCatching { previous.logout() } }
+        // Block any concurrent refresh from starting, drop local authority immediately,
+        // and revoke on the server using the latest token (including any just-rotated token).
+        val ctx = synchronized(persistenceLock) {
+            val prev = client
+            val active = _state.value.connection
+            val sessionKey = active?.sessionId.orEmpty()
+            enterLogoutBarrierLocked(sessionKey)
+            val initialToken = prev?.token ?: active?.token.orEmpty()
+            val deferred = if (refreshInFlight) refreshDeferred else null
+            LogoutContext(prev, sessionKey, initialToken, deferred)
+        }
+        var launched = false
+        try {
+            expire(connection = null, message = null, clearAccount = true)
+            val previous = ctx.client
+            if (previous != null) {
+                launched = true
+                scope.launch {
+                    try {
+                        ctx.inFlightRefresh?.await()
+                        val tokenBeforeCall = previous.token.orEmpty()
+                        runCatching { previous.logout() }
+                        val tokenAfterCall = previous.token.orEmpty()
+                        if (tokenAfterCall.isNotBlank() &&
+                            tokenAfterCall != tokenBeforeCall &&
+                            tokenAfterCall != ctx.initialToken
+                        ) {
+                            runCatching { previous.logout() }
+                        }
+                    } finally {
+                        synchronized(persistenceLock) { exitLogoutBarrierLocked(ctx.sessionKey) }
+                    }
+                }
+            }
+        } finally {
+            if (!launched) {
+                synchronized(persistenceLock) { exitLogoutBarrierLocked(ctx.sessionKey) }
+            }
+        }
     }
 
     private suspend fun enterReady(expectedClient: CoreClient) {
@@ -858,14 +947,20 @@ class Repository(
         return if (revoked) BridgeInterruptionAction.FORWARD_REVOKED else BridgeInterruptionAction.ERROR_BACKOFF
     }
 
+    private fun isSafeReadOnlyMethod(method: String): Boolean =
+        method.equals("GET", ignoreCase = true) ||
+            method.equals("HEAD", ignoreCase = true) ||
+            method.equals("OPTIONS", ignoreCase = true)
+
     internal suspend fun <T> executeBridgeRequestWithRefreshRetry(
+        method: String,
         shouldRetry: (T) -> Boolean,
         execute: suspend () -> T,
     ): Pair<SessionSnapshot?, T> {
         awaitRefreshIfInFlight()
         val before = currentSessionSnapshot()
         val first = execute()
-        if (before != null && shouldRetry(first)) {
+        if (before != null && isSafeReadOnlyMethod(method) && shouldRetry(first)) {
             awaitRefreshIfInFlight()
             val after = currentSessionSnapshot()
             if (after != null &&
@@ -877,6 +972,68 @@ class Repository(
             }
         }
         return before to first
+    }
+
+    private suspend fun revokeIfSessionRotated(sessionId: String, usedToken: String) {
+        val rotatedClient = synchronized(persistenceLock) {
+            val activeClient = client ?: return@synchronized null
+            val active = _state.value.connection ?: return@synchronized null
+            val currentToken = activeClient.token ?: active.token
+            if (active.sessionId == sessionId && currentToken.isNotBlank() && currentToken != usedToken) {
+                activeClient
+            } else {
+                null
+            }
+        } ?: return
+        runCatching { rotatedClient.logout() }
+    }
+
+    /**
+     * Serializes explicit logout/delete requests against token refresh: prevents any new refresh
+     * from starting while logout is active, awaits any already-in-flight refresh first, and issues
+     * a compensatory logout if the same session's token rotated around the call.
+     */
+    internal suspend fun <T> withExplicitLogoutBarrier(
+        expectedSessionId: String? = null,
+        block: suspend (SessionSnapshot?) -> T,
+    ): T {
+        val sessionKey = expectedSessionId ?: synchronized(persistenceLock) {
+            _state.value.connection?.sessionId.orEmpty()
+        }
+        synchronized(persistenceLock) { enterLogoutBarrierLocked(sessionKey) }
+        try {
+            awaitRefreshIfInFlight()
+            val (entered, usedToken) = synchronized(persistenceLock) {
+                val current = _state.value
+                val active = current.connection
+                val activeClient = client
+                if (current.phase == Phase.Ready &&
+                    activeClient != null &&
+                    active != null &&
+                    (expectedSessionId == null || active.sessionId == expectedSessionId)
+                ) {
+                    val snap = SessionSnapshot(
+                        origin = active.origin,
+                        sessionId = active.sessionId,
+                        token = active.token,
+                        persistenceGeneration = persistenceGeneration,
+                        storageEpoch = active.storageEpoch,
+                        streamEpoch = streamGeneration,
+                    )
+                    snap to (activeClient.token ?: active.token)
+                } else {
+                    null to ""
+                }
+            }
+            val result = block(entered)
+            awaitRefreshIfInFlight()
+            if (entered != null) {
+                revokeIfSessionRotated(entered.sessionId, usedToken)
+            }
+            return result
+        } finally {
+            synchronized(persistenceLock) { exitLogoutBarrierLocked(sessionKey) }
+        }
     }
 
     internal fun registerActiveWorkspace(teardown: suspend () -> Boolean): () -> Unit {
@@ -891,23 +1048,49 @@ class Repository(
     private fun clearedConnection(previous: StoredConnection?): StoredConnection? =
         previous?.origin?.takeIf { it.isNotBlank() }?.let { StoredConnection(origin = it) }
 
-    private suspend fun markPendingCleanupCompleted(cleanedNamespaces: Collection<String>) {
-        if (cleanedNamespaces.isEmpty()) return
+    private suspend fun markPendingCleanupCompleted(cleanedNamespaces: Collection<String>): Boolean {
+        if (cleanedNamespaces.isEmpty()) return true
         val cleanedSet = cleanedNamespaces.toSet()
-        withContext(persistDispatcher) {
+        return withContext(persistDispatcher) {
             synchronized(persistenceLock) {
                 val current = store.loadPendingCleanupNamespaces()
                 val remaining = current - cleanedSet
                 if (remaining.size != current.size) {
                     store.savePendingCleanupNamespaces(remaining)
+                } else {
+                    true
                 }
             }
         }
     }
 
-    private fun scheduleWorkspaceCleanup(namespaces: List<String>) {
+    private suspend fun retryFailedStoreCommitIfNeeded(
+        namespaces: Collection<String>,
+        pendingCommit: PendingStoreCommit?,
+    ): Boolean {
+        if (pendingCommit == null) return true
+        return withContext(persistDispatcher) {
+            synchronized(persistenceLock) {
+                if (persistenceGeneration != pendingCommit.expectedGeneration) {
+                    false
+                } else {
+                    val merged = linkedSetOf<String>().apply {
+                        addAll(store.loadPendingCleanupNamespaces())
+                        addAll(namespaces)
+                    }
+                    val targetEpoch = maxOf(store.webStorageEpoch(), pendingCommit.epoch)
+                    store.clearConnectionAndRecordCleanup(merged, targetEpoch)
+                }
+            }
+        }
+    }
+
+    private fun scheduleWorkspaceCleanup(
+        namespaces: List<String>,
+        failedStoreCommit: PendingStoreCommit? = null,
+    ) {
         val teardown = synchronized(workspaceLock) { activeWorkspaceTeardown.also { activeWorkspaceTeardown = null } }
-        if (namespaces.isEmpty() && teardown == null) return
+        if (namespaces.isEmpty() && teardown == null && failedStoreCommit == null) return
         val job = synchronized(cleanupLock) {
             val previous = pendingCleanupJob
             val priorFailed = failedCleanupSpec
@@ -917,18 +1100,22 @@ class Repository(
             }.toList()
             val mergedOrigins = mergedNamespaces.map(::workspaceWebOrigin)
             val mergedTeardown = teardown ?: priorFailed?.teardown
+            val mergedFailedCommit = failedStoreCommit ?: priorFailed?.pendingStoreCommit
             scope.launch(start = CoroutineStart.LAZY) {
                 previous?.join()
+                val storeCommitOk = retryFailedStoreCommitIfNeeded(mergedNamespaces, mergedFailedCommit)
                 val teardownOk = mergedTeardown?.let { runCatching { it() }.getOrDefault(false) } ?: true
                 val dataOk = if (mergedNamespaces.isEmpty()) {
                     true
                 } else {
                     runCatching { onClearWorkspaceData(mergedNamespaces, mergedOrigins) }.getOrDefault(false)
                 }
-                val completed = teardownOk && dataOk
-                if (completed) {
+                val pendingClearedOk = if (storeCommitOk && teardownOk && dataOk) {
                     markPendingCleanupCompleted(mergedNamespaces)
+                } else {
+                    false
                 }
+                val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
                 val cleanedSet = mergedNamespaces.toSet()
                 synchronized(cleanupLock) {
                     failedCleanupSpec = if (completed) {
@@ -938,8 +1125,9 @@ class Repository(
                         } else {
                             val remainingNs = existing.namespaces.filterNot { it in cleanedSet }
                             val remainingTeardown = if (existing.teardown === mergedTeardown) null else existing.teardown
-                            if (remainingNs.isEmpty() && remainingTeardown == null) null
-                            else PendingCleanupSpec(remainingNs, remainingNs.map(::workspaceWebOrigin), remainingTeardown)
+                            val remainingCommit = if (existing.pendingStoreCommit == mergedFailedCommit) null else existing.pendingStoreCommit
+                            if (remainingNs.isEmpty() && remainingTeardown == null && remainingCommit == null) null
+                            else PendingCleanupSpec(remainingNs, remainingNs.map(::workspaceWebOrigin), remainingTeardown, remainingCommit)
                         }
                     } else {
                         val existing = failedCleanupSpec
@@ -952,7 +1140,12 @@ class Repository(
                         } else {
                             mergedTeardown ?: existing?.teardown
                         }
-                        PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown)
+                        val nextCommit = if (storeCommitOk) {
+                            if (existing?.pendingStoreCommit == mergedFailedCommit) null else existing?.pendingStoreCommit
+                        } else {
+                            existing?.pendingStoreCommit ?: mergedFailedCommit
+                        }
+                        PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown, nextCommit)
                     }
                 }
             }.also { pendingCleanupJob = it }
@@ -980,26 +1173,30 @@ class Repository(
                 if (failed != null) addAll(failed.namespaces)
             }.toList()
             val pendingTeardown = failed?.teardown
-            if (mergedNamespaces.isEmpty() && pendingTeardown == null) {
+            val pendingCommit = failed?.pendingStoreCommit
+            if (mergedNamespaces.isEmpty() && pendingTeardown == null && pendingCommit == null) {
                 null
             } else {
-                PendingCleanupSpec(mergedNamespaces, mergedNamespaces.map(::workspaceWebOrigin), pendingTeardown)
+                PendingCleanupSpec(mergedNamespaces, mergedNamespaces.map(::workspaceWebOrigin), pendingTeardown, pendingCommit)
             }
         } ?: return true
         val retryJob = synchronized(cleanupLock) {
             val previous = pendingCleanupJob
             scope.launch(start = CoroutineStart.LAZY) {
                 previous?.join()
+                val storeCommitOk = retryFailedStoreCommitIfNeeded(retrySpec.namespaces, retrySpec.pendingStoreCommit)
                 val teardownOk = retrySpec.teardown?.let { runCatching { it() }.getOrDefault(false) } ?: true
                 val dataOk = if (retrySpec.namespaces.isEmpty()) {
                     true
                 } else {
                     runCatching { onClearWorkspaceData(retrySpec.namespaces, retrySpec.webOrigins) }.getOrDefault(false)
                 }
-                val completed = teardownOk && dataOk
-                if (completed) {
+                val pendingClearedOk = if (storeCommitOk && teardownOk && dataOk) {
                     markPendingCleanupCompleted(retrySpec.namespaces)
+                } else {
+                    false
                 }
+                val completed = storeCommitOk && teardownOk && dataOk && pendingClearedOk
                 val cleanedSet = retrySpec.namespaces.toSet()
                 synchronized(cleanupLock) {
                     failedCleanupSpec = if (completed) {
@@ -1009,8 +1206,9 @@ class Repository(
                         } else {
                             val remainingNs = existing.namespaces.filterNot { it in cleanedSet }
                             val remainingTeardown = if (existing.teardown === retrySpec.teardown) null else existing.teardown
-                            if (remainingNs.isEmpty() && remainingTeardown == null) null
-                            else PendingCleanupSpec(remainingNs, remainingNs.map(::workspaceWebOrigin), remainingTeardown)
+                            val remainingCommit = if (existing.pendingStoreCommit == retrySpec.pendingStoreCommit) null else existing.pendingStoreCommit
+                            if (remainingNs.isEmpty() && remainingTeardown == null && remainingCommit == null) null
+                            else PendingCleanupSpec(remainingNs, remainingNs.map(::workspaceWebOrigin), remainingTeardown, remainingCommit)
                         }
                     } else {
                         val existing = failedCleanupSpec
@@ -1023,7 +1221,12 @@ class Repository(
                         } else {
                             retrySpec.teardown ?: existing?.teardown
                         }
-                        PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown)
+                        val nextCommit = if (storeCommitOk) {
+                            if (existing?.pendingStoreCommit == retrySpec.pendingStoreCommit) null else existing?.pendingStoreCommit
+                        } else {
+                            existing?.pendingStoreCommit ?: retrySpec.pendingStoreCommit
+                        }
+                        PendingCleanupSpec(nextNs, nextNs.map(::workspaceWebOrigin), nextTeardown, nextCommit)
                     }
                 }
             }.also { pendingCleanupJob = it }
@@ -1081,6 +1284,7 @@ class Repository(
         var ignored = false
         var deferredToComplete: CompletableDeferred<Unit>? = null
         var nextStreamEpoch = 0L
+        var failedStoreCommit: PendingStoreCommit? = null
         val cleanupNamespaces = synchronized(persistenceLock) {
             val current = _state.value
             val active = current.connection
@@ -1106,18 +1310,19 @@ class Repository(
                 addAll(store.loadPendingCleanupNamespaces())
                 addAll(targetNamespaces)
             }
+            val nextEpoch = maxOf(store.webStorageEpoch(), target?.storageEpoch ?: 0L) + 1L
             persistenceGeneration++
+            val currentGen = persistenceGeneration
             nextStreamEpoch = ++streamGeneration
             refreshInFlight = false
             deferredToComplete = refreshDeferred.also { refreshDeferred = null }
             workspaceStorageGeneration.incrementAndGet()
-            // Persist pending cleanup namespaces and bumped epoch BEFORE clearing credentials
-            // and publishing Phase.Login so restarts never lose cleanup and observers see store cleared.
-            if (mergedPending.isNotEmpty()) {
-                store.savePendingCleanupNamespaces(mergedPending)
+            // Atomically record pending cleanup namespaces, bump webStorageEpoch, and remove stored
+            // credentials in a single SharedPreferences.Editor.commit() before publishing Phase.Login.
+            val committed = store.clearConnectionAndRecordCleanup(mergedPending, nextEpoch)
+            if (!committed) {
+                failedStoreCommit = PendingStoreCommit(nextEpoch, currentGen)
             }
-            store.bumpWebStorageEpoch()
-            store.clear()
             client = null
             val sanitized = if (clearAccount) clearedConnection(target) else (connection ?: active)?.copy(token = "", sessionId = "")
             _state.value = UiState(phase = Phase.Login, connection = sanitized, notice = message)
@@ -1136,7 +1341,7 @@ class Repository(
             selectedSeq = 0
             syncGeneration++
         }
-        scheduleWorkspaceCleanup(cleanupNamespaces)
+        scheduleWorkspaceCleanup(cleanupNamespaces, failedStoreCommit = failedStoreCommit)
         onSessionEnd()
         stopLive()
         return true
@@ -2146,6 +2351,7 @@ class Repository(
             val current = _state.value
             val activeConnection = current.connection ?: return
             if (current.phase != Phase.Ready) return
+            if (isLogoutInFlightForLocked(activeConnection.sessionId)) return
             if (activeConnection.expiresAt <= refreshCeiling) return
             if (!SyncPolicy.shouldRefresh(clock(), activeConnection.expiresAt)) return
             refreshInFlight = true
@@ -2160,7 +2366,13 @@ class Repository(
                 val refreshing = captured.client
                 try {
                     val session = refreshing.refresh()
-                    if (client !== refreshing) return@launch
+                    if (client !== refreshing) {
+                        if (session.token.isNotBlank() && session.token != connection.token) {
+                            // Session ended while refresh was in flight; revoke the newly rotated token.
+                            scope.launch { runCatching { refreshing.logout() } }
+                        }
+                        return@launch
+                    }
                     if (SyncPolicy.shouldRefresh(clock(), session.expiresAt)) {
                         refreshCeiling = session.expiresAt
                     } else {
@@ -2172,7 +2384,7 @@ class Repository(
                     ) {
                         return@launch
                     }
-                    withContext(persistDispatcher) {
+                    val orphanRotatedClient = withContext(persistDispatcher) {
                         synchronized(persistenceLock) {
                             val state = _state.value
                             val active = state.connection
@@ -2192,8 +2404,16 @@ class Repository(
                                 persistenceGeneration++
                                 store.save(updated)
                                 _state.update { it.copy(connection = updated) }
+                                null
+                            } else if (session.token.isNotBlank() && session.token != connection.token) {
+                                refreshing
+                            } else {
+                                null
                             }
                         }
+                    }
+                    if (orphanRotatedClient != null) {
+                        scope.launch { runCatching { orphanRotatedClient.logout() } }
                     }
                 } catch (failure: CoreException) {
                     if (failure.status == 401) {
@@ -2223,8 +2443,9 @@ class Repository(
                         }
                         if (client === refreshing) {
                             val stillReady = _state.value.phase == Phase.Ready
-                            shouldRestartStream = foreground && stillReady && streamJob?.isActive != true
-                            shouldNotifyBridge = stillReady
+                            val loggingOut = isLogoutInFlightForLocked(connection.sessionId)
+                            shouldRestartStream = !loggingOut && foreground && stillReady && streamJob?.isActive != true
+                            shouldNotifyBridge = !loggingOut && stillReady
                             if (stillReady) afterEpoch = ++streamGeneration
                         }
                     }
