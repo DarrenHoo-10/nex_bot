@@ -3227,12 +3227,14 @@ struct AgentSessionDetail: View {
 
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Text(model.displayTitle(for: session))
-                    .font(Theme.font(15, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(1)
-                    .help(metaText)
-                AgentEngineIcon(engine: session.engine, tone: tone, size: 20)
+                HStack(spacing: 8) {
+                    AgentEngineIcon(engine: session.engine, tone: tone, size: 20)
+                    Text(model.displayTitle(for: session))
+                        .font(Theme.font(15, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(1)
+                }
+                .help(metaText)
                 if let branch = session.gitBranch, !branch.isEmpty {
                     Text(branch)
                         .font(Theme.font(11, weight: .medium))
