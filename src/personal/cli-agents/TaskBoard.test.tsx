@@ -39,7 +39,8 @@ const DISP_KEY: CliSessionKey = "dev1:codex:disp";
 const WORKER_KEY: CliSessionKey = "dev1:agy:worker-1";
 const ENDED_KEY: CliSessionKey = "dev1:claude:done";
 
-const NOW = 10_000_000;
+// The oldest sample predates NOW by four hours. Parsed timestamps must be non-negative.
+const NOW = Date.UTC(2026, 0, 1, 12);
 
 function sampleBoard(): CliBoard {
   return {
