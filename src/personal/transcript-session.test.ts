@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { topicTimeline } from "./FinanceTopics";
+import { groupExternalTopics, externalGroupSummary, topicContextBarSubtitle, topicDisplayTitle, topicTimeline } from "./FinanceTopics";
 import {
   SCROLL_TO_BOTTOM_THRESHOLD,
   findUnreadJumpTarget,
@@ -85,8 +85,8 @@ describe("transcript session", () => {
         {
           conversationId: "topic-unread-early",
           title: "较早未读话题",
-          audience: "public",
-          sourceContext: { channel: "feishu", chatName: "反馈群" },
+          audience: "private",
+          sourceContext: { channel: "feishu", chatType: "p2p" },
           last_activity_at: 30,
           message_count: 3,
           messages: [{ id: "tm1", role: "assistant", content: "查到了。**NexBot macOS** 已修复" }],
@@ -128,5 +128,120 @@ describe("transcript session", () => {
     expect(shouldShowScrollToBottom({ following: false, distanceFromBottom: SCROLL_TO_BOTTOM_THRESHOLD, hasMessages: true })).toBe(true);
     expect(shouldShowScrollToBottom({ following: false, distanceFromBottom: 600, hasMessages: false })).toBe(false);
     expect(shouldShowScrollToBottom({ following: true, distanceFromBottom: 0, hasMessages: true, focused: true })).toBe(true);
+  });
+
+  it("excludes external group chats from the main timeline and groups them by chat for the inspector", () => {
+    const topics = [
+      {
+        conversationId: "priv-1",
+        title: "私人分支",
+        audience: "private" as const,
+        sourceContext: { channel: "nexbot" },
+        last_activity_at: 100,
+        message_count: 2,
+        unread_count: 1,
+        activeTask: null,
+      },
+      {
+        conversationId: "feishu-inline",
+        title: "键盘收回去的bug还没修复",
+        audience: "public" as const,
+        sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_feedback", chatName: "nex_bot问题反馈群", inline: true },
+        last_activity_at: 300,
+        message_count: 22,
+        unread_count: 0,
+        activeTask: null,
+      },
+      {
+        conversationId: "feishu-mixed-inline",
+        title: "值班主群对话",
+        audience: "public" as const,
+        sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_oncall", chatName: "研发值班群", inline: true },
+        last_activity_at: 200,
+        message_count: 8,
+        unread_count: 0,
+        activeTask: null,
+      },
+      {
+        conversationId: "feishu-mixed-thread",
+        title: "数据库连接池告警",
+        audience: "public" as const,
+        sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_oncall", chatName: "研发值班群" },
+        last_activity_at: 400,
+        message_count: 5,
+        unread_count: 0,
+        activeTask: null,
+      },
+      {
+        conversationId: "wecom-group-a1",
+        title: "企微订单异常",
+        audience: "public" as const,
+        sourceContext: { channel: "wecom", chatType: "group", chatId: "wr_alpha_001122" },
+        last_activity_at: 260,
+        message_count: 5,
+        unread_count: 0,
+        activeTask: null,
+      },
+      {
+        conversationId: "wecom-group-a2",
+        title: "企微退款核对",
+        audience: "public" as const,
+        sourceContext: { channel: "wecom", chatType: "group", chatId: "wr_alpha_001122" },
+        last_activity_at: 240,
+        message_count: 4,
+        unread_count: 0,
+        activeTask: null,
+      },
+      {
+        conversationId: "wecom-group-b",
+        title: "企微合作咨询",
+        audience: "public" as const,
+        sourceContext: { channel: "wecom", chatType: "group", chatId: "wr_beta_998877" },
+        last_activity_at: 220,
+        message_count: 3,
+        unread_count: 0,
+        activeTask: null,
+      },
+    ];
+    const timeline = topicTimeline(
+      [
+        { id: "m1", seq: 1, role: "assistant", kind: "message", content: "私聊回复", created_at: 50 },
+        { id: "gm1", seq: 2, role: "assistant", kind: "message", content: "群消息不应混入主对话", conversation_id: "feishu-inline", created_at: 300 },
+      ],
+      topics,
+    );
+    expect(timeline.map((row) => row.id)).toEqual(["m1", "priv-1"]);
+
+    const groups = groupExternalTopics(topics);
+    expect(groups.map((g) => g.name)).toEqual(["研发值班群", "nex_bot问题反馈群", "企业微信群 · 001122", "企业微信群 · 998877"]);
+    expect(groups[0].topics.map((t) => t.conversationId)).toEqual(["feishu-mixed-inline", "feishu-mixed-thread"]);
+    expect(externalGroupSummary(groups[0])).toBe("飞书 · 主群 + 1 个话题");
+    expect(externalGroupSummary(groups[1])).toBe("飞书 · 22 条消息");
+    expect(externalGroupSummary(groups[2])).toBe("企微 · 2 个话题");
+    expect(externalGroupSummary(groups[3])).toBe("企微 · 3 条消息");
+    expect(topicDisplayTitle(groups[1].topics[0], groups[1])).toBe("nex_bot问题反馈群");
+    expect(topicContextBarSubtitle(groups[1].topics[0], groups[1])).toBe("回复到飞书群");
+    expect(topicDisplayTitle(groups[0].topics[1], groups[0])).toBe("数据库连接池告警");
+    expect(topicContextBarSubtitle(groups[0].topics[1], groups[0])).toBe("回复到飞书话题 · 研发值班群");
+    // Multi-topic and unnamed WeCom groups preserve each topic's own title and show distinguishable group labels.
+    expect(topicDisplayTitle(groups[2].topics[0], groups[2])).toBe("企微订单异常");
+    expect(topicContextBarSubtitle(groups[2].topics[0], groups[2])).toBe("企业微信群 · 001122");
+    expect(topicDisplayTitle(groups[3].topics[0], groups[3])).toBe("企微合作咨询");
+
+    // Non-string chatName values from untrusted JSON must not throw TypeError.
+    const malformed = {
+      conversationId: "bad-name",
+      title: "异常字段群",
+      audience: "public" as const,
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_bad_123456", chatName: 42 as unknown as string, inline: true },
+      last_activity_at: 500,
+      message_count: 1,
+      unread_count: 0,
+      activeTask: null,
+    };
+    const [badGroup] = groupExternalTopics([malformed]);
+    expect(badGroup.name).toBe("飞书群 · 123456");
+    expect(topicDisplayTitle(malformed, badGroup)).toBe("飞书群 · 123456");
+    expect(topicContextBarSubtitle(malformed, badGroup)).toBe("回复到飞书群");
   });
 });

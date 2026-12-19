@@ -3,7 +3,7 @@ import { looksSecret, maskText } from "../../shared/secrets.ts";
 import type { ApnsProvider } from "./apns.ts";
 import type { CliAttention } from "./cli-agents/attention.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
-import { hash, now, type CoreStore, type Row } from "./store.ts";
+import { hash, isExternalGroupConversationSql, now, type CoreStore, type Row } from "./store.ts";
 import type { Vault } from "./vault.ts";
 
 type Alert = { title: string; body: string; event: string } & (
@@ -113,14 +113,16 @@ export class WorkspacePush {
 
   approval(callId: string) {
     const row = this.store.get(`SELECT a.id,b.id bot_id,b.name FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id
-      JOIN bots b ON b.id=t.bot_id WHERE t.id=? AND a.status='pending' AND b.status='active'`, callId);
+      JOIN bots b ON b.id=t.bot_id WHERE t.id=? AND a.status='pending' AND b.status='active'
+      AND NOT ${isExternalGroupConversationSql("t.conversation_id", "gp")}`, callId);
     if (row) this.enqueue({ event: "approval:" + row.id, title: "需要你批准", body: String(row.name) + " · 等待审批", botID: String(row.bot_id), kind: "approval" });
   }
 
   published(messageId: string) {
     const row = this.store.get(`SELECT b.id,b.name,m.content FROM visible_agent_messages m JOIN bots b ON b.id=m.bot_id
-      JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN agent_topics p ON p.bot_id=b.id AND p.conversation_id=m.conversation_id
+      JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN agent_topics p ON p.conversation_id=m.conversation_id
       WHERE m.id=? AND b.status='active' AND m.role='assistant' AND m.seq>COALESCE(p.read_seq,i.read_seq)
+      AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}
       AND (m.source_key LIKE 'answer:%' OR m.source_key LIKE 'routine-report:%' OR m.source_key LIKE 'job-report:%')`, messageId);
     if (row && String(row.content).trim()) this.enqueue({ event: "reply:" + messageId, title: String(row.name), body: String(row.content), botID: String(row.id), kind: "reply" });
   }

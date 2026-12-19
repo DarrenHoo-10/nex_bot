@@ -1,7 +1,7 @@
 import { publicMessage, publicModelFailure, publicTask, publicToolFailure } from "./model-errors.ts";
 import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
-import { CoreStore, hash, id, now, optionalText, text, canonical, type Row } from "./store.ts";
+import { CoreStore, externalGroupTopicSql, hash, id, isExternalGroupConversationSql, now, optionalText, text, canonical, type Row } from "./store.ts";
 import { taskReferences } from "./task-references.ts";
 import { CARD_GUIDANCE, type CardAction } from "../../shared/task-asks.ts";
 import { askFromCall, type TaskAsk } from "./task-asks.ts";
@@ -27,6 +27,16 @@ const visibleInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_me
 // Dispatch wakeups are durable input for the reviewing Bot. Keep them in the
 // transcript without a second human badge or a reply push from the inbox.
 const humanUnread = "m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.source_key NOT LIKE 'cli-dispatch:%' AND m.source_key NOT LIKE 'cli-dispatch-start:%' AND m.source_key NOT LIKE 'cli-dispatch-approval:%' AND m.source_key NOT LIKE 'cli-approval:%'";
+// External group chats (Feishu / WeCom groups) live in the right-hand inspector and stay silent.
+const externalGroupTopic = externalGroupTopicSql("p");
+function parseSourceContext(raw: unknown): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(String(raw ?? "{}"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
 const computerOpLabels: Record<string, string> = {
   tools: "查询界面能力",
   check_permissions: "检查系统权限",
@@ -385,7 +395,30 @@ export class AgentModule {
   }
   topics(botId: string, compact = false, conversationId?: string) {
     this.ensure(botId);
-    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN ${humanUnread} AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,kind,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse().map(publicMessage)) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
+    const hasFeishuGroups = Boolean(this.store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='feishu_group_settings'"));
+    const groupNames = new Map<string, string>();
+    const feishuGroupName = (appId: string, chatId: string): string | undefined => {
+      if (!hasFeishuGroups) return undefined;
+      const cacheKey = `${appId}:${chatId}`;
+      if (groupNames.has(cacheKey)) return groupNames.get(cacheKey) || undefined;
+      const found = appId
+        ? this.store.get("SELECT name FROM feishu_group_settings WHERE app_id=? AND chat_id=? AND name IS NOT NULL AND TRIM(name)!='' LIMIT 1", appId, chatId)
+        : this.store.get("SELECT name FROM feishu_group_settings WHERE chat_id=? AND name IS NOT NULL AND TRIM(name)!='' ORDER BY COALESCE(refreshed_at, updated_at) DESC LIMIT 1", chatId);
+      const name = typeof found?.name === "string" ? found.name.trim() : "";
+      groupNames.set(cacheKey, name);
+      return name || undefined;
+    };
+    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN NOT ${externalGroupTopic} AND ${humanUnread} AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => {
+      const sourceContext = parseSourceContext(row.source_context);
+      const isFeishuGroup = sourceContext.channel === "feishu" && (row.audience === "public" || sourceContext.chatType === "group");
+      const chatId = typeof sourceContext.chatId === "string" ? sourceContext.chatId.trim() : "";
+      if (isFeishuGroup && chatId) {
+        const appId = typeof sourceContext.appId === "string" ? sourceContext.appId.trim() : "";
+        const liveName = feishuGroupName(appId, chatId);
+        if (liveName) sourceContext.chatName = liveName;
+      }
+      return {...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext,messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,kind,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse().map(publicMessage)) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null};
+    });
   }
   topicMessages(botId: string, conversationId: string, before = Number.MAX_SAFE_INTEGER, after = -1, limit = 200, until?: number) {
     this.topic(botId,conversationId);
@@ -690,7 +723,7 @@ export class AgentModule {
   searchConversations(query: string, before?: number) {
     const value = text(query,200), needle = '%' + value.replace(/[\\%_]/g,'\\$&') + '%';
     if (before!==undefined && (!Number.isSafeInteger(before)||before<=0)) throw new Error('搜索位置无效');
-    const rows = this.store.all("SELECT m.rowid position,m.id,m.bot_id,m.seq,m.role,m.kind,m.content,m.created_at,b.name bot_name FROM " + visibleInbox + " m JOIN bots b ON b.id=m.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' AND m.rowid<? AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND m.content LIKE ? ESCAPE '\\' ORDER BY m.rowid DESC LIMIT 51",this.store.workspace,this.store.owner,before??Number.MAX_SAFE_INTEGER,needle);
+    const rows = this.store.all(`SELECT m.rowid position,m.id,m.bot_id,m.seq,m.role,m.kind,m.content,m.created_at,b.name bot_name FROM ${visibleInbox} m JOIN bots b ON b.id=m.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' AND m.rowid<? AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")} AND m.content LIKE ? ESCAPE '\\' ORDER BY m.rowid DESC LIMIT 51`,this.store.workspace,this.store.owner,before??Number.MAX_SAFE_INTEGER,needle);
     const page=rows.slice(0,50);
     return { results:page.map(row=>{
       const content=String(publicMessage(row).content),index=content.toLowerCase().indexOf(value.toLowerCase()),start=Math.max(0,index-45);
@@ -699,10 +732,14 @@ export class AgentModule {
   }
   messagesAround(botId: string, messageId: string) {
     this.ensure(botId);
-    const target=this.store.get("SELECT seq FROM " + visibleInbox + " m WHERE bot_id=? AND id=? AND content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id)",botId,messageId);
+    const target=this.store.get(`SELECT seq,conversation_id FROM ${visibleInbox} m WHERE bot_id=? AND id=? AND content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}`,botId,messageId);
     if (!target) throw new IdentityError(404,'该消息已不存在或已遗忘');
-    const before=this.store.all('SELECT * FROM (SELECT * FROM ' + visibleInbox + ' WHERE bot_id=? AND seq<? ORDER BY seq DESC LIMIT 40) ORDER BY seq',botId,target.seq);
-    const after=this.store.all('SELECT * FROM ' + visibleInbox + ' WHERE bot_id=? AND seq>=? ORDER BY seq LIMIT 60',botId,target.seq);
+    const convId = target.conversation_id == null ? null : String(target.conversation_id);
+    const targetIsTopic = Boolean(convId && this.store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", convId));
+    const scopeFilter = targetIsTopic ? " AND conversation_id=?" : withoutTopics;
+    const scopeParams = targetIsTopic ? [convId] : [];
+    const before=this.store.all(`SELECT * FROM (SELECT * FROM ${visibleInbox} agent_messages_scope WHERE bot_id=? AND seq<?${scopeFilter} ORDER BY seq DESC LIMIT 40) ORDER BY seq`,botId,target.seq,...scopeParams);
+    const after=this.store.all(`SELECT * FROM ${visibleInbox} agent_messages_scope WHERE bot_id=? AND seq>=?${scopeFilter} ORDER BY seq LIMIT 60`,botId,target.seq,...scopeParams);
     return this.projectMessages([...before,...after]);
   }
   read(botId: string, seq: number, conversationId?: string) {
@@ -883,10 +920,11 @@ export class AgentModule {
   }
   contacts(compact = false) {
     const preview = compact ? "SUBSTR(content,1,180)" : "content";
-    const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))`;
-    const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND ${humanUnread})`;
+    const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id))`;
+    const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND NOT ${externalGroupTopic} AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
-    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
+    const previewInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages m WHERE NOT ${isExternalGroupConversationSql("m.conversation_id", "p")})`;
+    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
       .map((row): Row => row.last_message_kind === "error" ? { ...row, last_message: publicModelFailure(String(row.last_message ?? "")) } : row);
   }
 }

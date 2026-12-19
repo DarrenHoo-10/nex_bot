@@ -1557,14 +1557,27 @@ export async function createPersonalApp(options: AppOptions) {
         // An initial page is bounded by wall time. Between pages the sequence is
         // authoritative so delayed imports with older timestamps are still delivered.
         const until = windowed && before === Number.MAX_SAFE_INTEGER ? at : undefined;
-        const rows = conversationId ? agents.topicMessages(botId,text(conversationId,100),before,after,limit === undefined ? undefined : limit + 1,until) : around ? agents.messagesAround(botId,text(around,100)) : after === undefined ? agents.messages(botId, before, limit === undefined ? undefined : limit + 1, until, windowed) : agents.messagesAfter(botId, after, limit === undefined ? undefined : limit + 1, windowed);
-        const extra = limit !== undefined && !around && rows.length > limit;
+        const aroundId = around ? text(around, 100) : undefined;
+        const rows = conversationId ? agents.topicMessages(botId,text(conversationId,100),before,after,limit === undefined ? undefined : limit + 1,until) : aroundId ? agents.messagesAround(botId,aroundId) : after === undefined ? agents.messages(botId, before, limit === undefined ? undefined : limit + 1, until, windowed) : agents.messagesAfter(botId, after, limit === undefined ? undefined : limit + 1, windowed);
+        const extra = limit !== undefined && !aroundId && rows.length > limit;
         const messages = extra ? (after === undefined ? rows.slice(1) : rows.slice(0, limit)) : rows;
+        const aroundTarget = aroundId ? store.get("SELECT conversation_id FROM visible_agent_messages WHERE bot_id=? AND id=?", botId, aroundId) : undefined;
+        const aroundConv = aroundTarget?.conversation_id == null ? null : String(aroundTarget.conversation_id);
+        const aroundIsTopic = Boolean(aroundConv && store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", aroundConv));
         const streaming = [...runtime.workers.values()].flatMap(worker => {
           const task = store.get("SELECT t.bot_id,t.conversation_id FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE t.id=? AND l.origin='owner'", worker.taskId);
           if (task?.bot_id !== botId) return [];
-          if (conversationId ? task.conversation_id !== conversationId
-            : windowed && !around && store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", task.conversation_id)) return [];
+          if (conversationId) {
+            if (task.conversation_id !== conversationId) return [];
+          } else if (aroundId) {
+            if (aroundIsTopic) {
+              if (task.conversation_id !== aroundConv) return [];
+            } else if (store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", task.conversation_id)) {
+              return [];
+            }
+          } else if (windowed && store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", task.conversation_id)) {
+            return [];
+          }
           return [{ taskId: worker.taskId, text: worker.streaming }];
         });
         json(response, 200, { sync: sync.snapshot(), messages, hasMore: after !== undefined && (windowed ? extra : messages.length === 200), ...(windowed && before !== undefined ? { hasOlder: extra } : {}), streaming }); return;

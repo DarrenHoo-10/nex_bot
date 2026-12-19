@@ -6,7 +6,7 @@ extension WorkspaceStore {
     func appearance(of bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
 
     func companionState(of botID: String) -> CompanionState {
-        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID }, connected: connection != .resyncing)
+        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection != .resyncing)
     }
 
     /// `animated: nil` follows the web sidebar: move only while thinking or working. Detail passes `true`.

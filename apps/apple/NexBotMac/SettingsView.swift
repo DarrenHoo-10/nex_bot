@@ -60,7 +60,7 @@ struct SettingsView: View {
             if loggedOut { dismissWindow(id: "settings") }
         }
         .onDisappear { model.workspace?.setResourceVisible("settings", false) }
-        .logoutConfirmation(isPresented: $confirmingLogout) { AppUpdater.shared.stop(); await device.stop(revoke: true); await model.logout(); return model.workspace == nil }
+        .logoutConfirmation(isPresented: $confirmingLogout) { AppUpdater.shared.stop(); await device.stop(revoke: true); ui.openTopics.removeAll(); await model.logout(); return model.workspace == nil }
     }
 
     private func scroll<C: View>(@ViewBuilder _ content: () -> C) -> some View {

@@ -74,6 +74,75 @@ public final class WorkspaceStore {
 
     @ObservationIgnored private var topicWindows: [String: [AgentMessage]] = [:]
     @ObservationIgnored private var recentTopicKeys: [String] = []
+    private var topicDrafts: [String: String] = [:]
+    private var editingTopicMessageIDs: [String: String] = [:]
+    private var pendingTopicInputs: [String: TopicInput] = [:]
+    private var sendingTopicBots: Set<String> = []
+
+    private static func topicStateKey(botID: String, topicID: String?) -> String {
+        botID + ":" + (topicID ?? "new")
+    }
+
+    public func topicDraft(botID: String, topicID: String?) -> String {
+        topicDrafts[Self.topicStateKey(botID: botID, topicID: topicID)] ?? ""
+    }
+
+    public func setTopicDraft(_ text: String, botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        if text.isEmpty { topicDrafts.removeValue(forKey: key) }
+        else { topicDrafts[key] = text }
+    }
+
+    public func editingTopicMessageID(botID: String, topicID: String?) -> String? {
+        editingTopicMessageIDs[Self.topicStateKey(botID: botID, topicID: topicID)]
+    }
+
+    public func setEditingTopicMessageID(_ messageID: String?, botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        if let messageID, !messageID.isEmpty { editingTopicMessageIDs[key] = messageID }
+        else { editingTopicMessageIDs.removeValue(forKey: key) }
+    }
+
+    public func cancelTopicEdit(botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        editingTopicMessageIDs.removeValue(forKey: key)
+        topicDrafts.removeValue(forKey: key)
+        pendingTopicInputs.removeValue(forKey: key)
+    }
+
+    public func pendingTopicInput(botID: String, topicID: String?) -> TopicInput? {
+        pendingTopicInputs[Self.topicStateKey(botID: botID, topicID: topicID)]
+    }
+
+    public func setPendingTopicInput(_ input: TopicInput?, botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        if let input { pendingTopicInputs[key] = input }
+        else { pendingTopicInputs.removeValue(forKey: key) }
+    }
+
+    public func isTopicSending(botID: String) -> Bool {
+        sendingTopicBots.contains(botID)
+    }
+
+    public func setTopicSending(_ sending: Bool, botID: String) {
+        if sending { sendingTopicBots.insert(botID) }
+        else { sendingTopicBots.remove(botID) }
+    }
+
+    /// Refreshes the full compact topic directory for `botID` without overwriting it with single-topic fetches.
+    public func refreshTopics(for botID: String) async {
+        guard connection == .connected, let expectedSync = sync else { return }
+        guard let fetched = try? await client.financeTopics(botID: botID) else { return }
+        guard sync?.sameGeneration(as: expectedSync) == true else { return }
+        conversation(for: botID).setTopics(fetched)
+    }
+
+    private func discardTopicDrafts(for botID: String) {
+        let prefix = botID + ":"
+        topicDrafts = topicDrafts.filter { !$0.key.hasPrefix(prefix) }
+        editingTopicMessageIDs = editingTopicMessageIDs.filter { !$0.key.hasPrefix(prefix) }
+        pendingTopicInputs = pendingTopicInputs.filter { !$0.key.hasPrefix(prefix) }
+    }
 
     public func cachedTopicMessages(botID: String, topicID: String) -> [AgentMessage] {
         topicWindows[botID + ":" + topicID] ?? []
@@ -699,6 +768,9 @@ public final class WorkspaceStore {
         cliNextStepInFlightSaves = 0
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
+        if invalidateDisk {
+            topicDrafts.removeAll(); editingTopicMessageIDs.removeAll(); pendingTopicInputs.removeAll(); sendingTopicBots.removeAll()
+        }
         for c in conversations.values { c.reset(keepAcceptedOptimistic: preserveAcceptedOptimistic) }
     }
 
@@ -770,11 +842,15 @@ public final class WorkspaceStore {
         for (id, epoch) in memoryEpochs where nextEpochs[id] != epoch {
             conversations[id]?.discardDraft()
             conversations[id]?.focusedMessageID = nil
+            discardTopicDrafts(for: id)
         }
         memoryEpochs = nextEpochs
         if let old = sync, !old.sameGeneration(as: next.sync) {
             clearLocalAssets()
             topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
+            if !old.sameDurableStore(as: next.sync) {
+                topicDrafts.removeAll(); editingTopicMessageIDs.removeAll(); pendingTopicInputs.removeAll(); sendingTopicBots.removeAll()
+            }
             for c in conversations.values { c.reset() }
         }
         if let current, let conv {
@@ -810,7 +886,11 @@ public final class WorkspaceStore {
             var older = same ? (memoryHit ? conv.hasOlder : cached?.hasOlder) : feed.map { $0.hasOlder ?? ($0.messages.count >= 100) }
             while let page = feed {
                 guard request == serial, selectedBotID == current else { return }
-                guard page.sync.sameGeneration(as: next.sync) else { clearContent(); scheduleRefresh(after: 0); return }
+                guard page.sync.sameGeneration(as: next.sync) else {
+                    clearContent(invalidateDisk: !page.sync.sameDurableStore(as: next.sync))
+                    scheduleRefresh(after: 0)
+                    return
+                }
                 let last = history.last?.seq ?? 0
                 history += page.messages.filter { $0.seq > last }
                 guard page.hasMore, let lastRow = page.messages.last, lastRow.seq > last else { break }
@@ -867,12 +947,29 @@ public final class WorkspaceStore {
                     conv.streaming.first(where: { $0.taskId == partial.taskId && $0.text.hasPrefix(partial.text) }) ?? partial
                 }
             } ?? conv.streaming
-            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: nextTopics)
+            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: target == nil ? nextTopics : nil)
             if target == nil, feed != nil, let scope = diskCacheScope {
                 let page = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
                 Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: "history:" + current) }
             }
             if conv.focusedMessageID == nil { Task { await conv.markReadIfNeeded() } }
+        }
+        // Keep the full compact topic/group directory fresh even for Finance Assistant (`startsNewTopic`),
+        // open topics (`activeTopic != nil`), search focus, or when the work panel is visible.
+        let directoryBotID = topic?.bot ?? current
+        if let dirBotID = directoryBotID, let dirBot = next.bots.first(where: { $0.id == dirBotID }) {
+            let alreadyFetchedFullTopics = showingChat && target == nil && dirBotID == current
+            if !alreadyFetchedFullTopics {
+                let dirHasTopics = dirBot.startsNewTopic || dirBot.topicCount > 0 || hasTopics(for: dirBotID)
+                if dirHasTopics {
+                    if let fetched = try? await client.financeTopics(botID: dirBotID) {
+                        guard request == serial else { return }
+                        conversation(for: dirBotID).setTopics(fetched)
+                    }
+                } else {
+                    conversation(for: dirBotID).setTopics([])
+                }
+            }
         }
         // Publish task status and the matching transcript in one MainActor turn.
         // Otherwise a finished task hides the typing row while its reply is still loading.
@@ -891,7 +988,7 @@ public final class WorkspaceStore {
 
     private func emitNotifications(previous: WorkspaceState, next: WorkspaceState, notify: @MainActor (String, String, String, String) -> Void) {
         let oldApprovals = Set(previous.approvals.map(\.id))
-        for approval in next.approvals where !oldApprovals.contains(approval.id) {
+        for approval in next.approvals where !approval.isExternalGroup && !oldApprovals.contains(approval.id) {
             let botName = next.bots.first(where: { $0.id == approval.botID })?.name ?? "助手"
             notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, "approval")
         }
