@@ -2,16 +2,6 @@ import SwiftUI
 import AppKit
 import NexClientKit
 
-/// Port of the web `senderLabel`: 我 / 系统 / peer name or 同伴 Agent / bot name or Agent.
-@MainActor func senderLabel(_ message: AgentMessage, bot: Bot?, workspace: WorkspaceStore) -> String {
-    switch message.role {
-    case "user": return "我"
-    case "system": return "系统"
-    case "peer": return (message.a2aPeerID ?? message.senderBotID).flatMap { workspace.bot($0)?.name } ?? "同伴 Agent"
-    default: return bot?.name ?? "Agent"
-    }
-}
-
 struct ConversationView: View {
     let workspace: WorkspaceStore
     let botID: String
@@ -669,6 +659,13 @@ private struct MessageList: View {
                     welcome
                 }
             }
+            .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil) { id, text in
+                guard let message = conversation.messages.first(where: { $0.id == id }) else { return }
+                actionMessageID = nil
+                conversation.replyJob = nil
+                AgentUI.shared.quotes[botID] = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
+                ui.composerFocusTick += 1
+            })
             .overlay(alignment: .bottomTrailing) {
                 if showsScrollPill {
                     let showBadge = focusedID == nil && unseenCount > 0
@@ -1242,6 +1239,7 @@ private struct MessageRow: View {
             if !parsed.body.isEmpty {
                 ChatMarkdown(source: parsed.body, hug: true)
                     .equatable()
+                    .environment(\.agentAnnotationMessageID, message.id)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(Theme.userBubble, in: Bubble.user)
@@ -1312,7 +1310,11 @@ private struct MessageRow: View {
                     let media = AttachmentLink.embeddedImages(content)
                     // Markdown indentation and blank lines inside code must survive the streaming handoff.
                     let body = message.role == "assistant" && media.isEmpty ? content : AttachmentLink.stripped(content)
-                    if !body.allSatisfy(\.isWhitespace) { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
+                    if !body.allSatisfy(\.isWhitespace) {
+                        replyCard(body)
+                            .environment(\.agentAnnotationMessageID, message.id)
+                            .chatActionTrigger(message.id, active: $actionMessageID)
+                    }
                     if !media.isEmpty {
                         mediaQueueView(media, trailing: false)
                     }

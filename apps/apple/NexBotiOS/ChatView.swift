@@ -514,6 +514,7 @@ struct ChatView: View {
         }
         .onChange(of: botID) {
             messageSelection = nil
+            quote = nil
             dismissedPromptIDs = []
             sheetError = nil
             closeChatOverlays()
@@ -691,6 +692,12 @@ struct ChatView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) { jumpToBottomButton(conv, proxy: proxy) }
+        .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil) { id, text in
+            guard let message = conv.messages.first(where: { $0.id == id }) else { return }
+            conv.replyJob = nil
+            quote = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
+            composerFocused = true
+        })
     }
 
     private func openConversationGallery(conv: ConversationStore, messageID: String, link: AttachmentLink, image: UIImage, data: Data?) {

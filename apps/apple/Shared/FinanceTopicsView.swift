@@ -287,6 +287,13 @@ struct FinanceTopicsView: View {
                             .padding(.trailing, 14).padding(.bottom, 10)
                         }
                     }
+                    .modifier(ChatTextSelection(scope: selected ?? botID, selectingMessages: messageSelection != nil,
+                                                canQuote: !sending && pending == nil) { id, text in
+                        guard let message = messages.first(where: { $0.id == id }) else { return }
+                        let quote = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
+                        draft.wrappedValue = quote.prefix + draft.wrappedValue
+                        composerFocused = true
+                    })
                     .onChange(of: unreadTopicAnchor) { _, target in
                         guard selected == nil, let target else { return }
                         DispatchQueue.main.async { proxy.scrollTo(target, anchor: .top) }
@@ -646,6 +653,7 @@ struct FinanceTopicsView: View {
             if message.isFromUser {
                 if !body.isEmpty {
                     MarkdownText(source: body, hug: true)
+                        .environment(\.agentAnnotationMessageID, message.id)
                         .environment(\.chatInk, Theme.onUserBubble)
                         .environment(\.chatOnAccent, true)
                         .padding(.horizontal, 15).padding(.vertical, 9)
@@ -669,6 +677,7 @@ struct FinanceTopicsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         if !body.isEmpty {
                             MarkdownText(source: body, hug: true)
+                                .environment(\.agentAnnotationMessageID, message.id)
                                 .padding(.horizontal, 15).padding(.vertical, 10)
                                 .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                         }
