@@ -759,11 +759,12 @@ public struct CliItemsPage: Sendable, Decodable {
     public var epoch: Int?
     public var view: String?
     public var translationEnabled: Bool
+    public var translationAuto: Bool
     public var translationVerdicts: [String: CliTranslationVerdict]
-    public init(items: [CliItem], more: Bool, nextBefore: String? = nil, epoch: Int? = nil, view: String? = nil, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
-        self.items = items; self.more = more; self.nextBefore = nextBefore; self.epoch = epoch; self.view = view; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
+    public init(items: [CliItem], more: Bool, nextBefore: String? = nil, epoch: Int? = nil, view: String? = nil, translationEnabled: Bool = false, translationAuto: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
+        self.items = items; self.more = more; self.nextBefore = nextBefore; self.epoch = epoch; self.view = view; self.translationEnabled = translationEnabled; self.translationAuto = translationAuto; self.translationVerdicts = translationVerdicts
     }
-    enum CodingKeys: String, CodingKey { case items, more, nextBefore, epoch, view, translationEnabled, translationVerdicts }
+    enum CodingKeys: String, CodingKey { case items, more, nextBefore, epoch, view, translationEnabled, translationAuto, translationVerdicts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         view = try c.decodeIfPresent(String.self, forKey: .view)
@@ -772,6 +773,7 @@ public struct CliItemsPage: Sendable, Decodable {
         nextBefore = try? c.decodeIfPresent(String.self, forKey: .nextBefore)
         epoch = try? c.decodeIfPresent(Int.self, forKey: .epoch)
         translationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .translationEnabled)) == true
+        translationAuto = (try? c.decodeIfPresent(Bool.self, forKey: .translationAuto)) == true
         translationVerdicts = (try? c.decodeIfPresent([String: CliTranslationVerdict].self, forKey: .translationVerdicts)) ?? [:]
     }
 }

@@ -133,15 +133,34 @@ final class CliAgentsTests: XCTestCase {
             ]
         ])
         XCTAssertEqual(page.translationVerdicts["a1"], CliTranslationVerdict(verdict: "chinese", offerManual: false, decidedBy: "jev"))
+        XCTAssertFalse(page.translationAuto)
+        let autoPage: CliItemsPage = try decode(CliItemsPage.self, [
+            "items": [],
+            "more": false,
+            "translationEnabled": true,
+            "translationAuto": true,
+        ])
+        XCTAssertTrue(autoPage.translationAuto)
+        let passiveSettings: CliTranslationSettings = try decode(CliTranslationSettings.self, [
+            "available": true,
+            "version": 1,
+        ])
+        XCTAssertFalse(passiveSettings.auto)
+        let autoSettings: CliTranslationSettings = try decode(CliTranslationSettings.self, [
+            "available": true,
+            "version": 1,
+            "auto": true,
+        ])
+        XCTAssertTrue(autoSettings.auto)
     }
 
     @MainActor
     func testTranslationRevisionChangesWithoutTogglingTheService() async throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "translation-\(UUID().uuidString)"))
         let model = CliAgentsModel(client: { fatalError("unexpected request") }, defaults: defaults)
-        model.applyTranslationEnabled(true, version: 1)
-        model.applyTranslationEnabled(true, version: 2)
-        model.applyTranslationEnabled(false, version: 1)
+        model.applyTranslationEnabled(true, auto: false, version: 1)
+        model.applyTranslationEnabled(true, auto: true, version: 2)
+        model.applyTranslationEnabled(false, auto: false, version: 1)
         XCTAssertEqual(model.translationVersion, 2)
         model.stop()
         XCTAssertEqual(model.translationVersion, 0)

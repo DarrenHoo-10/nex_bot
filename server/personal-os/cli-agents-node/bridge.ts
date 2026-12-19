@@ -1310,7 +1310,11 @@ export class CliAgentBridge {
       // An unmarked reply can become final on idle without another byte on disk.
       for (const row of diff.upserts) {
         const watch = this.watches.get(cliRef(row.engine, row.nativeId));
-        if (watch?.compact) this.track(this.updateConversation(watch, index => index.state(isActive(row))));
+        if (!watch) continue;
+        const active = isActive(row);
+        if (watch.compact) this.track(this.updateConversation(watch, index => index.state(active)));
+        if (watch.app) this.track(watch.app.poll().catch(() => {}));
+        else if (active && watch.reader) this.track(watch.reader.poll().catch(() => {}));
       }
     }
     if (this.ledger) for (const row of diff.upserts) {

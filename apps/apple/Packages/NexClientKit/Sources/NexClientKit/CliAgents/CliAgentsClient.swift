@@ -69,6 +69,24 @@ public struct CliTranslationSettings: Decodable, Sendable, Equatable {
     public let selection: CliTranslationSelection?
     public let available: Bool
     public let version: Int
+    public let auto: Bool
+
+    public init(selection: CliTranslationSelection?, available: Bool, version: Int, auto: Bool = false) {
+        self.selection = selection
+        self.available = available
+        self.version = version
+        self.auto = auto
+    }
+
+    enum CodingKeys: String, CodingKey { case selection, available, version, auto }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        selection = try c.decodeIfPresent(CliTranslationSelection.self, forKey: .selection)
+        available = try c.decode(Bool.self, forKey: .available)
+        version = try c.decode(Int.self, forKey: .version)
+        auto = (try? c.decodeIfPresent(Bool.self, forKey: .auto)) == true
+    }
 }
 
 extension CoreClient {

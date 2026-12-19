@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as previewEncoder from "./image-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, readLocalCache, sentPreview } from "../local-content-cache";
 import { CLI_ERROR_TEXT, CLI_TRANSLATION_POLICY_VERSION } from "../../../shared/cli-agents";
-import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchItems, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
+import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchItems, fetchTranslationPolicy, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
 
 const reply = (status: number, body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
 
@@ -111,11 +111,17 @@ describe("search, launch options and attachments", () => {
     const tag = { verdict: "chinese", offerManual: false, decidedBy: "jev", decision: "skip",
       policyVersion: CLI_TRANSLATION_POLICY_VERSION, sourceHash: "a".repeat(64), confidence: 0.98 };
     const temporary = { ...tag, decidedBy: "rule", retryAt: Date.now() + 30_000 };
-    capture({ items: [], more: false, translationVerdicts: {
+    capture({ items: [], more: false, translationEnabled: true, translationAuto: true, translationVerdicts: {
       valid: tag, temporary, old: { ...tag, policyVersion: 1 }, corrupt: { ...tag, sourceHash: "invalid" },
       invalidRetry: { ...temporary, retryAt: "later" }, invalidScore: { ...tag, confidence: 1.9 },
     } });
-    expect((await fetchItems(key)).translationVerdicts).toEqual({ valid: tag, temporary });
+    const page = await fetchItems(key);
+    expect(page.translationVerdicts).toEqual({ valid: tag, temporary });
+    expect(page.translationAuto).toBe(true);
+    capture({ selection: { connectionId: "c1", model: "m1" }, version: 1, available: true });
+    expect(await fetchTranslationPolicy()).toEqual({ enabled: true, auto: false });
+    capture({ selection: { connectionId: "c1", model: "m1" }, version: 1, available: true, auto: true });
+    expect(await fetchTranslationPolicy()).toEqual({ enabled: true, auto: true });
   });
 
   it("scopes detail reads by turn and epoch, rejecting classic, wrong-turn and rewound pages", async () => {

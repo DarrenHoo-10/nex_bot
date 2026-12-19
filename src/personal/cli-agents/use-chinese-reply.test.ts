@@ -25,8 +25,8 @@ function install(state: string) {
   vi.stubGlobal("Translator", { availability, create });
   (window as unknown as { Translator: unknown }).Translator = { availability, create };
 }
-async function render(source: string, supplied?: string) {
-  await act(async () => { root.render(createElement(ReplyText, { source, supplied })); });
+async function render(source: string, supplied?: string, localAuto = false) {
+  await act(async () => { root.render(createElement(ReplyText, { source, supplied, localAuto })); });
 }
 async function advance(ms: number) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -104,7 +104,7 @@ describe("isEnglishReply", () => {
 });
 
 describe("Core reply translation", () => {
-  it("shows original before completion and while waiting, then toggles the Core translation", async () => {
+  it("stays passive by default until clicked, then toggles the Core translation", async () => {
     const fetchTranslation = vi.fn<typeof fetch>();
     let finish!: (response: Response) => void;
     fetchTranslation.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
@@ -113,6 +113,30 @@ describe("Core reply translation", () => {
     await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false })); });
     expect(shown()).toBe(ENGLISH);
     expect(fetchTranslation).not.toHaveBeenCalled();
+    await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false, core })); });
+    expect(shown()).toBe(ENGLISH);
+    expect(fetchTranslation).not.toHaveBeenCalled();
+    expect(button()).toContain("翻译成中文");
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(fetchTranslation.mock.calls[0]?.[0]).toBe("/api/cli-agents/translate");
+    expect(JSON.parse(String(fetchTranslation.mock.calls[0]?.[1]?.body))).toMatchObject({ itemId: "reply", manual: true });
+    await act(async () => finish(Response.json({ translation: "请重启服务器，然后再检查一次日志。" })));
+    expect(shown()).toBe("请重启服务器，然后再检查一次日志。");
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(shown()).toBe(ENGLISH);
+    // Switching models resets to original without auto-fetching in passive mode.
+    await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false, core: { ...core, generation: 2 } })); });
+    expect(shown()).toBe(ENGLISH);
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+    expect(button()).toContain("翻译成中文");
+  });
+
+  it("shows original while waiting and toggles when auto-translation is explicitly enabled", async () => {
+    const fetchTranslation = vi.fn<typeof fetch>();
+    let finish!: (response: Response) => void;
+    fetchTranslation.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    vi.stubGlobal("fetch", fetchTranslation);
+    const core = { key: "fixture:claude:session" as CliSessionKey, id: "reply", auto: true };
     await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false, core })); });
     expect(shown()).toBe(ENGLISH);
     expect(fetchTranslation.mock.calls[0]?.[0]).toBe("/api/cli-agents/translate");
@@ -221,7 +245,7 @@ describe("Core reply translation", () => {
     await advance(STABLE_MS + 10);
     expect(availability).not.toHaveBeenCalled();
     const core = {
-      key: "fixture:claude:session" as CliSessionKey, id: "technical",
+      key: "fixture:claude:session" as CliSessionKey, id: "technical", auto: true,
       verdict: { verdict: "non_chinese" as const, offerManual: true, decidedBy: "rule" as const },
     };
     await act(async () => { root.render(createElement(ReplyText, { source: "已完成。\n```sh\nnpm run build\n```", core })); });
@@ -271,7 +295,7 @@ describe("Core reply translation", () => {
     const source = "提示：Retry later.";
     const skip = skipTagFor(source);
     const core = {
-      key: "fixture:codex:session" as CliSessionKey, id: "retry",
+      key: "fixture:codex:session" as CliSessionKey, id: "retry", auto: true,
       verdict: { ...skip, decidedBy: "rule" as const, retryAt: Date.now() + 4_000 },
     };
     const approved = { ...skip, decision: "translate", verdict: "non_chinese", offerManual: true };
@@ -297,7 +321,7 @@ describe("Core reply translation", () => {
     const source = "检查完毕。Hook failed";
     const skip = skipTagFor(source);
     const core = {
-      key: "fixture:claude:session" as CliSessionKey, id: "fallback",
+      key: "fixture:claude:session" as CliSessionKey, id: "fallback", auto: true,
       verdict: { verdict: "chinese" as const, offerManual: false, decidedBy: "rule" as const },
     };
     const fetchTranslation = vi.fn<typeof fetch>()
@@ -379,9 +403,41 @@ describe("ReplyText Chinese reading", () => {
     } finally { bounds.mockRestore(); }
   });
 
-  it("translates automatically once the text is stable and offers the original", async () => {
+  it("waits for a click by default even when the browser translator is available", async () => {
     install("available");
     await render(ENGLISH);
+    await advance(STABLE_MS + 10);
+    expect(shown()).toBe(ENGLISH);
+    expect(create).not.toHaveBeenCalled();
+    expect(translate).not.toHaveBeenCalled();
+    expect(button()).toContain("翻译成中文");
+    await act(async () => { container.querySelector("button")!.click(); });
+    await advance(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(translate).toHaveBeenCalledTimes(1);
+    expect(shown()).toBe(zh(ENGLISH));
+    expect(button()).toContain("查看原文");
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(shown()).toBe(ENGLISH);
+    expect(button()).toContain("查看中文");
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(shown()).toBe(zh(ENGLISH));
+
+    // Reopening waits for a click, then serves the cached translation without re-translating.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render(ENGLISH);
+    await advance(0);
+    expect(shown()).toBe(ENGLISH);
+    expect(button()).toContain("翻译成中文");
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(shown()).toBe(zh(ENGLISH));
+    expect(translate).toHaveBeenCalledTimes(1);
+  });
+
+  it("translates automatically when localAuto is enabled and offers the original", async () => {
+    install("available");
+    await render(ENGLISH, undefined, true);
     expect(shown()).toBe(ENGLISH);
     expect(translate).not.toHaveBeenCalled();
     await advance(STABLE_MS + 10);
@@ -394,16 +450,16 @@ describe("ReplyText Chinese reading", () => {
     expect(shown()).toBe(zh(ENGLISH));
   });
 
-  it("also auto-translates when the older API reports readily", async () => {
+  it("also auto-translates when localAuto is enabled and the older API reports readily", async () => {
     install("readily");
-    await render(ENGLISH);
+    await render(ENGLISH, undefined, true);
     await advance(STABLE_MS + 10);
     expect(shown()).toBe(zh(ENGLISH));
   });
 
   it("waits for the user when a language pack must be downloaded", async () => {
     install("downloadable");
-    await render(ENGLISH);
+    await render(ENGLISH, undefined, true);
     await advance(STABLE_MS + 10);
     expect(shown()).toBe(ENGLISH);
     expect(create).not.toHaveBeenCalled();
@@ -431,7 +487,10 @@ describe("ReplyText Chinese reading", () => {
     install("available");
     translate.mockRejectedValueOnce(new Error("boom"));
     await render(ENGLISH);
-    await advance(STABLE_MS + 10);
+    await advance(0);
+    expect(button()).toContain("翻译成中文");
+    await act(async () => { container.querySelector("button")!.click(); });
+    await advance(0);
     expect(shown()).toBe(ENGLISH);
     expect(button()).toContain("重试翻译");
     await act(async () => { container.querySelector("button")!.click(); });
@@ -451,7 +510,9 @@ describe("ReplyText Chinese reading", () => {
       "- Edit src/app/main.ts and read [the guide](https://example.com/guide) carefully.",
     ].join("\n");
     await render(source);
-    await advance(STABLE_MS + 10);
+    await advance(0);
+    await act(async () => { container.querySelector("button")!.click(); });
+    await advance(0);
     const sent = translate.mock.calls.map((call) => call[0]);
     expect(sent.join("\n")).not.toMatch(/npm run build|example\.com|echo hello|main\.ts/);
     const text = shown()!;
@@ -476,13 +537,13 @@ describe("ReplyText Chinese reading", () => {
     expect(availability).not.toHaveBeenCalled();
   });
 
-  it("does not translate streaming text until it stops changing", async () => {
+  it("does not translate streaming text until it stops changing when localAuto is enabled", async () => {
     install("available");
-    await render("Please restart the server");
+    await render("Please restart the server", undefined, true);
     await advance(STABLE_MS - 300);
-    await render("Please restart the server and check");
+    await render("Please restart the server and check", undefined, true);
     await advance(STABLE_MS - 300);
-    await render(ENGLISH);
+    await render(ENGLISH, undefined, true);
     await advance(STABLE_MS - 300);
     expect(translate).not.toHaveBeenCalled();
     expect(shown()).toBe(ENGLISH);
@@ -494,13 +555,13 @@ describe("ReplyText Chinese reading", () => {
 
   it("serves a cached translation without translating again, including after the in-memory copy is gone", async () => {
     install("available");
-    await render(ENGLISH);
+    await render(ENGLISH, undefined, true);
     await advance(STABLE_MS + 10);
     expect(translate).toHaveBeenCalledTimes(1);
 
     await act(async () => root.unmount());
     root = createRoot(container);
-    await render(ENGLISH);
+    await render(ENGLISH, undefined, true);
     expect(shown()).toBe(zh(ENGLISH));
     await advance(STABLE_MS + 10);
     expect(translate).toHaveBeenCalledTimes(1);
@@ -513,7 +574,7 @@ describe("ReplyText Chinese reading", () => {
     root = createRoot(container);
     resetReplyTranslations();
     window.sessionStorage.setItem(keyName, saved);
-    await render(ENGLISH);
+    await render(ENGLISH, undefined, true);
     expect(shown()).toBe(zh(ENGLISH));
     expect(translate).toHaveBeenCalledTimes(1);
   });

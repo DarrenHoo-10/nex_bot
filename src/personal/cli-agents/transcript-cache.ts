@@ -8,7 +8,7 @@ export const HOT_SESSION_LIMIT = 20;
 const DIRECTORY_CACHE_KEY = "cli-dir";
 const PREFETCH_TIMEOUT_MS = 4000;
 
-type Settings = { translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
+type Settings = { translationEnabled?: boolean | null; translationAuto?: boolean; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
 export type StoredTail = Settings & { items: CliItem[]; marks: string[]; epoch?: number; view?: "conversation"; syncedActivityAt?: number };
 export type StoredDirectory = { devices: CliDeviceView[]; sessions: CliSessionView[]; savedAt: number };
 export type StoredOlderPage = { items: CliItem[]; more: boolean; epoch?: number; view?: "conversation"; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; nextBefore?: string };
@@ -126,7 +126,7 @@ function tailPage(page: TranscriptSyncState & Settings, limit: number, disk: boo
     const verdict = page.translationVerdicts?.[item.id];
     if (verdict) translationVerdicts[item.id] = verdict;
   }
-  return { items, translationEnabled: page.translationEnabled, translationVerdicts, epoch: page.epoch, view };
+  return { items, translationEnabled: page.translationEnabled, translationAuto: page.translationAuto, translationVerdicts, epoch: page.epoch, view };
 }
 
 export function rememberTranscript(stream: CliStream, key: CliSessionKey, page: TranscriptSyncState & Settings, known: StoredTail | undefined, refreshedAt: number, position?: ReadingPosition) {

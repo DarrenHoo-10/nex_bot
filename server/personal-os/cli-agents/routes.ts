@@ -43,7 +43,7 @@ import { CliOpError, type CliAgentHub } from "./hub.ts";
 import type { CliAttention, CliInputGuard } from "./attention.ts";
 import { CliFiles } from "./files.ts";
 import { parseSettings, type CliAgentSupervisor } from "./supervisor.ts";
-import { MAX_TRANSLATION_SOURCE, CliTranslation } from "./translation.ts";
+import { MAX_TRANSLATION_SOURCE, CliTranslation, isAutoTranslationEnabled } from "./translation.ts";
 import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
@@ -867,7 +867,7 @@ export class CliAgentRoutes {
         items,
         more,
         ...(nextBefore !== undefined ? { nextBefore } : {}),
-        ...(translation.version ? { translationEnabled: translation.available } : {}),
+        ...(translation.version ? { translationEnabled: translation.available, translationAuto: translation.auto } : translation.auto ? { translationAuto: true } : {}),
         ...(Object.keys(translationVerdicts).length ? { translationVerdicts } : {}),
       },
     };
@@ -882,6 +882,9 @@ export class CliAgentRoutes {
     if (settled !== undefined && typeof settled !== "boolean") return cliErrorResult("invalid");
     if (source.length > MAX_TRANSLATION_SOURCE) return { status: 200, body: { translation: null } };
     const isManual = manual === true;
+    // Automatic translation stays gated off by default while model resources are tight;
+    // older clients sending non-manual requests fall back to showing the manual button.
+    if (!isManual && !isAutoTranslationEnabled()) return { status: 200, body: { translation: null } };
     const isSettled = settled === true;
     let targetKey = key;
     let targetItemId = itemId;

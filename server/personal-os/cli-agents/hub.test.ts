@@ -375,12 +375,17 @@ describe("assistant translation", () => {
     const translated = "仅在迁移成功后运行 `pnpm test`。否则，回滚。\n\n```sh\necho secret test command\n```";
     const itemsRoute = `cli-agents/items?key=${encodeURIComponent(key)}`;
     expect((await f.call(itemsRoute)).data.translationEnabled).toBeUndefined();
-    expect((await f.call("cli-agents/translation-settings", { version: 0, selection: { connectionId: minimax, model: "MiniMax-M3.1-Flash" } })).status).toBe(200);
+    expect((await f.call(itemsRoute)).data.translationAuto).toBeUndefined();
+    const savedSettings = await f.call("cli-agents/translation-settings", { version: 0, selection: { connectionId: minimax, model: "MiniMax-M3.1-Flash" } });
+    expect(savedSettings.status).toBe(200);
+    expect(savedSettings.data.auto).toBe(false);
     const page = await f.call(itemsRoute);
     expect(page.data.translationEnabled).toBe(true);
+    expect(page.data.translationAuto).toBe(false);
     device.send({ type: "cli.items", ref: "claude:a", items: [assistant] });
     await until(() => f.app.store.get("SELECT body FROM cli_agent_items WHERE session_key=? AND item_id=?", key, assistant.id), "cached");
     const body = { key, itemId: assistant.id, source };
+    const manualBody = { ...body, manual: true };
     expect((await f.call("cli-agents/translate", body, "bad-token")).status).toBe(401);
     expect((await f.call("cli-agents/translate", body)).data.translation).toBeNull();
     expect(requests).toHaveLength(0);
@@ -388,20 +393,23 @@ describe("assistant translation", () => {
     const ended = { kind: "turn", id: "ended", ts: 1002, phase: "ended" };
     device.send({ type: "cli.items", ref: "claude:a", items: [ended] });
     await until(() => f.app.store.get("SELECT body FROM cli_agent_items WHERE session_key=? AND item_id=?", key, ended.id), "turn ended");
-    const results = await Promise.all([f.call("cli-agents/translate", body), f.call("cli-agents/translate", body)]);
+    // By default automatic translation is gated off; non-manual calls return null without touching the provider.
+    expect((await f.call("cli-agents/translate", body)).data.translation).toBeNull();
+    expect(requests).toHaveLength(0);
+    const results = await Promise.all([f.call("cli-agents/translate", manualBody), f.call("cli-agents/translate", manualBody)]);
     expect(results.map(result => result.data.translation)).toEqual([translated, translated]);
-    expect((await f.call("cli-agents/translate", body)).data.translation).toBe(translated);
+    expect((await f.call("cli-agents/translate", manualBody)).data.translation).toBe(translated);
     expect(requests).toEqual([{
       prompt: "Only run [[NEX_0]] if the migration succeeds. Otherwise, roll back.",
       model: "MiniMax-M3.1-Flash", effort: "low", key: "Bearer minimax-fixture-key", path: "/v1/chat/completions",
     }]);
-    expect((await f.call("cli-agents/translate", { ...body, source: "a spoofed version" })).data.translation).toBeNull();
+    expect((await f.call("cli-agents/translate", { ...manualBody, source: "a spoofed version" })).data.translation).toBeNull();
     expect(requests).toHaveLength(1);
 
     expect((await f.call("cli-agents/translation-settings", {
       version: 1, selection: { connectionId: claude, model: "claude-fixture" },
     })).status).toBe(200);
-    expect((await f.call("cli-agents/translate", body)).data.translation).toBe(translated);
+    expect((await f.call("cli-agents/translate", manualBody)).data.translation).toBe(translated);
     expect(requests.at(-1)).toMatchObject({ model: "claude-fixture", key: "claude-fixture-key", path: "/anthropic/v1/messages" });
     expect(requests).toHaveLength(2);
 
@@ -409,11 +417,11 @@ describe("assistant translation", () => {
     const next = item(3, "Keep `src/cache.ts` as it is.");
     device.send({ type: "cli.items", ref: "claude:a", items: [next, { ...ended, id: "ended2", ts: 1004 }] });
     await until(() => f.app.store.get("SELECT body FROM cli_agent_items WHERE session_key=? AND item_id='ended2'", key), "second turn ended");
-    expect(await f.call("cli-agents/translate", { key, itemId: next.id, source: next.text })).toEqual({ status: 422, data: { error: "翻译失败" } });
+    expect(await f.call("cli-agents/translate", { key, itemId: next.id, source: next.text, manual: true })).toEqual({ status: 422, data: { error: "翻译失败" } });
     expect(requests.at(-1)?.prompt).not.toContain("src/cache.ts");
     expect((await f.call("cli-agents/translation-settings", { version: 2, selection: null })).status).toBe(200);
     expect((await f.call(itemsRoute)).data.translationEnabled).toBe(false);
-    expect((await f.call("cli-agents/translate", body)).data.translation).toBeNull();
+    expect((await f.call("cli-agents/translate", manualBody)).data.translation).toBeNull();
   });
 
   it("judges only eligible prose and keeps the session usable while Jev is pending", async () => {
@@ -427,10 +435,12 @@ describe("assistant translation", () => {
       apiKey: "translation-fixture-key", defaultModel: "fixture-model",
     });
     expect((await f.call("cli-agents/translation-settings", { version: 0, selection: { connectionId, model: "fixture-model" } })).status).toBe(200);
+    vi.stubEnv("NEX_CLI_AUTO_TRANSLATION", "1");
     vi.stubEnv("TYPESAFE_API_KEY", "jev-fixture-key");
     vi.stubEnv("NEX_TRANSLATION_JEV_CORE_ID", String(f.app.store.get("SELECT core_id FROM workspaces")?.core_id));
     vi.stubEnv("NEX_TRANSLATION_JEV_PROXY", "");
     cleanups.push(() => { vi.unstubAllEnvs(); });
+    expect((await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`)).data.translationAuto).toBe(true);
 
     const originalFetch = globalThis.fetch;
     const judgeRequests: Array<{ model: string; state: { paragraphs: Record<string, string> } }> = [];
@@ -543,6 +553,7 @@ describe("assistant translation", () => {
   });
 
   it("persists encrypted translations in SQLite and supports streaming settlement and manual trigger", async () => {
+    vi.stubEnv("NEX_CLI_AUTO_TRANSLATION", "1");
     vi.stubEnv("TYPESAFE_API_KEY", "");
     cleanups.push(() => { vi.unstubAllEnvs(); });
     let upstreamCalls = 0;

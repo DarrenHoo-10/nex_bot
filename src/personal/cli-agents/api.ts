@@ -247,6 +247,7 @@ export async function fetchItems(key: CliSessionKey, before?: string, signal?: A
   nextBefore?: string;
   epoch?: number;
   translationEnabled?: boolean;
+  translationAuto?: boolean;
   translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
 }> {
   const query = `?key=${encodeURIComponent(key)}&view=conversation${before ? `&before=${encodeURIComponent(before)}` : ""}`;
@@ -262,13 +263,26 @@ export async function fetchItems(key: CliSessionKey, before?: string, signal?: A
     ...(data.view === "conversation" ? { view: data.view } : {}),
     ...(epoch !== undefined ? { epoch } : {}),
     ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}),
+    ...(typeof data.translationAuto === "boolean" ? { translationAuto: data.translationAuto } : {}),
     ...(translationVerdicts ? { translationVerdicts } : {}),
   };
 }
 
+export interface CliTranslationPolicy {
+  enabled: boolean | null;
+  auto: boolean;
+}
+
+export async function fetchTranslationPolicy(signal?: AbortSignal): Promise<CliTranslationPolicy> {
+  const data = await call<{ version?: unknown; available?: unknown; auto?: unknown }>("/translation-settings", undefined, "GET", signal);
+  return {
+    enabled: typeof data.version === "number" && data.version > 0 ? data.available === true : null,
+    auto: data.auto === true,
+  };
+}
+
 export async function fetchTranslationEnabled(signal?: AbortSignal): Promise<boolean | null> {
-  const data = await call<{ version?: unknown; available?: unknown }>("/translation-settings", undefined, "GET", signal);
-  return typeof data.version === "number" && data.version > 0 ? data.available === true : null;
+  return (await fetchTranslationPolicy(signal)).enabled;
 }
 
 export interface CliTranslationReplyOutcome extends Partial<CliTranslationVerdictRecord> {

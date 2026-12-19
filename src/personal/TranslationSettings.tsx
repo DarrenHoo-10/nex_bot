@@ -5,7 +5,7 @@ import { api, modelName, type Connection } from "./api";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
 
 interface Selection { connectionId: string; model: string }
-interface Settings { selection: Selection | null; available: boolean; version: number }
+interface Settings { selection: Selection | null; available: boolean; version: number; auto?: boolean }
 const emptyChoice: ModelChoice = { connectionId: "", model: "", reasoning: null };
 
 export function TranslationSettings({ connections, summary = false }: { connections: Connection[]; summary?: boolean }) {
@@ -38,8 +38,10 @@ export function TranslationSettings({ connections, summary = false }: { connecti
     try {
       const saved = await api<Settings>(route, { selection, version: settings.version }, undefined, summary ? "PUT" : "POST");
       setSettings(saved);
-      window.dispatchEvent(new CustomEvent<boolean | null>(summary ? "nex-summary-settings" : "nex-translation-settings", {
-        detail: saved.version > 0 ? saved.available : null,
+      window.dispatchEvent(new CustomEvent(summary ? "nex-summary-settings" : "nex-translation-settings", {
+        detail: summary
+          ? (saved.version > 0 ? saved.available : null)
+          : { enabled: saved.version > 0 ? saved.available : null, auto: saved.auto === true },
       }));
     } catch (failure) {
       setError(userErrorText(failure, "保存失败"));

@@ -29,6 +29,13 @@ const MAX_PERSISTED = 4000;
 const MAX_PENDING = 64;
 const CONCURRENCY = 3;
 
+/** Auto-translation is off by default while model resources are tight.
+ * Set `NEX_CLI_AUTO_TRANSLATION=1` (or `true`) on Core to re-enable it without rebuilding clients. */
+export function isAutoTranslationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.NEX_CLI_AUTO_TRANSLATION?.trim().toLowerCase();
+  return value === "1" || value === "true";
+}
+
 export interface TranslateOptions {
   sessionKey?: string;
   itemId?: string;
@@ -185,7 +192,12 @@ export class CliTranslation {
 
   settings() {
     const { selection, version } = this.readSettings();
-    return { selection, version, available: !!(selection && selectedConnection(this.store, selection)) };
+    return {
+      selection,
+      version,
+      available: !!(selection && selectedConnection(this.store, selection)),
+      auto: isAutoTranslationEnabled(),
+    };
   }
 
   saveSettings(data: Record<string, unknown>) {

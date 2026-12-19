@@ -13,6 +13,7 @@ const fixture = vi.hoisted(() => ({
   fetchSnapshot: vi.fn(),
   fetchTeams: vi.fn(async () => []),
   fetchTranslationEnabled: vi.fn(async () => false),
+  fetchTranslationPolicy: vi.fn(async () => ({ enabled: false, auto: false })),
   fetchItems: vi.fn(),
   fetchTurnDetails: vi.fn(),
   fetchQueue: vi.fn(),
@@ -1385,6 +1386,31 @@ describe("session pane", () => {
       expect(footers()).toHaveLength(2);
     }
     expect(indicator()).toBeNull();
+  });
+
+  it("keeps the previous turn's collapsed streaming prose hidden when sending flips session state to running before the new prompt lands", async () => {
+    const row = session({ state: "idle" }), key = row.key;
+    const now = Date.now();
+    fixture.fetchItems.mockResolvedValue({
+      items: [
+        userItem("u1", now - 20_000, "第一轮"),
+        assistantItem("a1", now - 15_000, "之前的流式中间输出"),
+        toolItem("t1", now - 14_000, "ok"),
+        assistantItem("a2", now - 10_000, "第一轮最终结论"),
+      ],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    expect(transcript().textContent).toContain("第一轮最终结论");
+    expect(transcript().textContent).not.toContain("之前的流式中间输出");
+
+    await typeText(container.querySelector("textarea")!, "第二轮问题");
+    await click(container.querySelector('button[type="submit"]'));
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, state: "running" }], removes: [] }));
+    expect(transcript().textContent).toContain("第一轮最终结论");
+    expect(transcript().textContent).toContain("第二轮问题");
+    expect(transcript().textContent).not.toContain("之前的流式中间输出");
   });
 
   it.each(["terminal", "desktop"] as const)("shows Codex working dots from send through the receipt (%s)", async (surface) => {

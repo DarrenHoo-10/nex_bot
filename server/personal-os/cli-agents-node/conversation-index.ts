@@ -38,6 +38,16 @@ function startsTurn(item: CliItem, explicit: boolean): boolean {
     !isInterruptRecord(item.text) && !isCliCommandRecord(item.text) && normalizeCliTaskItem(item).kind === "user";
 }
 
+function isActiveAgentOutput(raw: CliItem): boolean {
+  const item = normalizeCliTaskItem(raw);
+  return item.kind === "assistant" || item.kind === "tool" || item.kind === "thinking";
+}
+
+function isSettledTurn(turn?: ProjectedTurn): boolean {
+  if (!turn) return false;
+  return turn.details.length > 0 || turn.items.some(item => item.kind !== "user" && item.kind !== "turn");
+}
+
 function difference(previous: readonly ProjectedTurn[], next: readonly ProjectedTurn[]): ConversationDelta {
   const old = new Map(previous.flatMap(turn => turn.items.map(item => [item.id, item] as const)));
   const items: CliItem[] = [];
@@ -61,6 +71,10 @@ export class ConversationIndex {
   private turns: ProjectedTurn[] = [];
   private more = false;
   private active: boolean;
+  /** Last turn already settled while inactive. Turning `active` back on (e.g. when the user
+   * sends a follow-up before the CLI writes the new prompt) must not re-open it and briefly
+   * re-expand its collapsed streaming/thinking output until that turn gets new work or a new turn begins. */
+  private sealedTurnId?: string;
   private closed = false;
 
   constructor(source: ConversationSource, active: boolean) {
@@ -73,6 +87,7 @@ export class ConversationIndex {
     this.raw = [];
     this.turns = [];
     this.detail = undefined;
+    this.sealedTurnId = undefined;
     this.positions.clear();
     this.successors.clear();
   }
@@ -127,6 +142,8 @@ export class ConversationIndex {
     this.raw = window.raw;
     this.turns = window.turns;
     this.more = window.more;
+    const last = this.turns.at(-1);
+    this.sealedTurnId = !this.active && isSettledTurn(last) ? last!.turnId : undefined;
     this.trim(true);
   }
 
@@ -191,12 +208,34 @@ export class ConversationIndex {
   }
 
   /** Only the changed turn and its successors need a new revision. */
-  private reproject(firstChange: number, rebuild = false): ConversationDelta {
+  private reproject(firstChange: number, rebuild = false, changed: readonly CliItem[] = []): ConversationDelta {
     let cut = this.turns.length - 1;
     while (cut > 0 && (this.positions.get(this.turns[cut].turnId) ?? 0) >= firstChange && this.positions.has(this.turns[cut - 1].turnId)) cut--;
     const start = cut > 0 ? this.positions.get(this.turns[cut].turnId)! : 0;
     const previous = this.turns.splice(Math.max(0, cut));
-    const next = projectConversation(this.raw.slice(start), this.active);
+    const slice = this.raw.slice(start);
+    let next: ProjectedTurn[];
+    if (this.active && this.sealedTurnId) {
+      if (changed.some(isActiveAgentOutput)) {
+        this.sealedTurnId = undefined;
+        next = projectConversation(slice, true);
+      } else {
+        const settled = projectConversation(slice, false);
+        const tailId = settled.at(-1)?.turnId;
+        if (tailId && tailId !== this.sealedTurnId) {
+          this.sealedTurnId = undefined;
+          next = projectConversation(slice, true);
+        } else {
+          next = settled;
+        }
+      }
+    } else {
+      next = projectConversation(slice, this.active);
+      if (!this.active) {
+        const last = next.at(-1);
+        this.sealedTurnId = isSettledTurn(last) ? last!.turnId : undefined;
+      }
+    }
     const delta = difference(previous, next);
     this.remember(next);
     this.turns = this.turns.concat(next);
@@ -207,7 +246,20 @@ export class ConversationIndex {
   state(active: boolean): ConversationDelta {
     if (this.active === active || this.closed) return { items: [] };
     this.active = active;
-    return this.reproject(this.raw.length);
+    if (active) {
+      const last = this.turns.at(-1);
+      if (isSettledTurn(last)) {
+        this.sealedTurnId = last!.turnId;
+        return { items: [] };
+      }
+      this.sealedTurnId = undefined;
+      return this.reproject(this.raw.length);
+    }
+    this.sealedTurnId = undefined;
+    const delta = this.reproject(this.raw.length);
+    const last = this.turns.at(-1);
+    this.sealedTurnId = isSettledTurn(last) ? last!.turnId : undefined;
+    return delta;
   }
 
   /** JSONL is append-only except for same-id completion of a running tool. */
@@ -220,7 +272,7 @@ export class ConversationIndex {
       this.positions.set(item.id, at);
       this.raw[at] = item;
     }
-    return this.reproject(first);
+    return this.reproject(first, false, batch);
   }
 
   /** A changed database marker gives us a new raw tail, not an append event.
@@ -247,7 +299,8 @@ export class ConversationIndex {
     // the stable prefix alone even when the raw window is shorter than a turn.
     while (cut < next.length && cut < this.raw.length && JSON.stringify(next[cut]) === JSON.stringify(this.raw[cut])) cut++;
     if (cut === next.length && cut === this.raw.length) return { items: [] };
+    const changed = next.slice(cut);
     this.raw = next;
-    return this.reproject(cut, true);
+    return this.reproject(cut, true, changed);
   }
 }
