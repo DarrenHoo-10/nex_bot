@@ -271,6 +271,8 @@ export interface CliSessionWire {
    * (a /btw question in the desktop app): shown in that session's side tabs, not as a row */
   sideOf?: string;
   model?: string;
+  /** Effort passed to the running CLI or confirmed by a later session setting, not the launch request. */
+  effort?: string;
   cliVersion?: string;
   /** what the last request of the session carried; absent until the CLI wrote one down */
   context?: CliContextUsage;
@@ -1915,8 +1917,10 @@ function deviceIdOf(value: unknown): string {
 function sessionWire(value: unknown): CliSessionWire {
   const o = rec(value);
   const lastActivityAt = int(o.lastActivityAt, 0, COUNTER_MAX);
+  const engine = oneOf(o.engine, CLI_ENGINES);
   return pick({
-    engine: oneOf(o.engine, CLI_ENGINES),
+    engine,
+    effort: isCliEffort(engine, o.effort) ? o.effort : undefined,
     nativeId: nativeIdOf(o.nativeId),
     configDir: str(o.configDir, CLI_LIMITS.configDir),
     cwd: str(o.cwd, CLI_LIMITS.cwd),

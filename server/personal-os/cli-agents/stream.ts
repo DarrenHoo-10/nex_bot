@@ -105,6 +105,7 @@ function sessionFingerprint(view: CliSessionView): KnownSessionFingerprint {
       view.sendVia ?? "",
       view.writerUnknown === true,
       view.permissions ?? "",
+      view.effort ?? "",
       view.commands ?? null,
     ]),
   };

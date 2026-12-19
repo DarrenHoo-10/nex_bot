@@ -226,6 +226,7 @@ export interface ComposerProps {
   features?: readonly string[];
   /** the model and effort chosen for this session, and where the choice goes */
   launch?: LaunchChoice;
+  appliedEffort?: string;
   onLaunch?(next: LaunchChoice): void;
   notes?:Note[];
   onNotes?(notes:Note[]):void;
@@ -269,7 +270,7 @@ export interface ComposerProps {
   onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, header, suggestion, onDismissSuggestion }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, header, suggestion, onDismissSuggestion }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -387,10 +388,14 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const hasDraftOption = Boolean(draft);
   const draftModel = draft?.model;
   const draftEffort = draft?.effort;
-  const choice: LaunchChoice = useMemo(
-    () => (hasDraftOption ? { model: draftModel ?? "", effort: draftEffort ?? "" } : launch ?? EMPTY_CHOICE),
-    [hasDraftOption, draftModel, draftEffort, launch],
-  );
+  const reportedEffort = starter ? undefined : session.effort;
+  const choice: LaunchChoice = useMemo(() => {
+    if (hasDraftOption) return { model: draftModel ?? "", effort: draftEffort ?? "" };
+    const local = launch ?? EMPTY_CHOICE;
+    // Reported settings are display-only unless the user explicitly edits the choice.
+    if (!reportedEffort || (local.effort && local.effort !== appliedEffort)) return local;
+    return { ...local, effort: reportedEffort };
+  }, [hasDraftOption, draftModel, draftEffort, launch, reportedEffort, appliedEffort]);
   const launchOptions=!!features?.includes("launchOptions");
   /** a Claude in a NexBot terminal switches at once (/model, /effort); anything else on its next start */
   const switchesNow=!draft && !starter && mode.kind==="send" && !mode.outside && session.engine==="claude";
@@ -1240,7 +1245,7 @@ const ComposerToolbar = memo(function ComposerToolbar({
           <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
         </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={deviceId} engine={engine} live={liveModels}
           triggerClassName={modelTrigger} open={modelOpen} onOpenChange={onModelOpenChange}
-          choice={choice} onChange={onChoose} running={runningModel} disabled={pickerOff} note={pickerNote}
+          choice={choice} onChange={onChoose} running={runningModel} existingSession={showSessionMeta} disabled={pickerOff} note={pickerNote}
           accountId={accountId} accounts={accounts}
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}/>}

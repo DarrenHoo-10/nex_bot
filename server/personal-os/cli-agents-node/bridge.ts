@@ -320,6 +320,7 @@ interface TerminalInfo {
   /** Last send, steer, interrupt, answer or terminal view from a user, for idle hibernation. */
   accountId?: string | null;
   permissions?: CliPermissionMode;
+  effort?: string;
   usedAt?: number;
 }
 
@@ -703,6 +704,7 @@ export class CliAgentBridge {
       ...options.discovery,
       extraSources: [this.zcode, ...(options.discovery?.extraSources ?? [])],
       nexbotTerminals: () => this.nexbotTerminals(),
+      terminalEffort: address => this.terminals.get(address)?.effort,
       resolveAccountId: (row) => {
         const ref = cliRef(row.engine, row.nativeId);
         for (const info of this.terminals.values()) {
@@ -1919,7 +1921,10 @@ export class CliAgentBridge {
         nativeId = known?.nativeId ?? (stored && stored !== PENDING_NATIVE_ID ? stored : null);
       }
       const termAccountId = known?.accountId ?? storedRow?.accountId ?? null;
-      const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true, accountId: termAccountId,
+      const instance = terminalInstance(terminal);
+      const sameTerminal = storedRow?.instance === instance && storedRow.engine === engine && storedRow.nativeId === (nativeId ?? PENDING_NATIVE_ID);
+      const info: TerminalInfo = { address: terminal.address, instance, engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true, accountId: termAccountId,
+        ...(sameTerminal && storedRow.effort ? { effort: storedRow.effort } : {}),
         ...(known?.permissions ? { permissions: known.permissions } : {}),
         ...(labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: known?.firstCodexInput ?? { confirmed: false } } : {}),
         ...(known?.nativeId === nativeId && known?.codexStoppedAt ? { codexStoppedAt: known.codexStoppedAt } : {}),
@@ -1929,8 +1934,8 @@ export class CliAgentBridge {
       };
       this.lostTerminals.delete(terminal.address);
       this.terminals.set(terminal.address, info);
-      if (!storedRow) {
-        this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd: terminal.cwd });
+      if (!sameTerminal) {
+        this.store.upsertTerminal({ address: terminal.address, instance, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd: terminal.cwd });
       }
     }
     for (const [address, info] of Array.from(this.terminals)) {
@@ -3312,19 +3317,20 @@ export class CliAgentBridge {
     return this.requireHc();
   }
 
-  private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string, accountId?: string | null, permissions?: CliPermissionMode): TerminalInfo {
+  private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string, accountId: string | null, { permissions, effort }: CliLaunchOptions): TerminalInfo {
     for (const [address, lost] of this.lostTerminals) {
       if (address === terminal.address || (lost.owner.engine === engine && lost.owner.nativeId === nativeId)) this.lostTerminals.delete(address);
     }
     const now = Date.now();
     const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now, accountId: accountId ?? null,
       ...(permissions ? { permissions } : {}),
+      ...(effort ? { effort } : {}),
       ...(terminal.labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: { confirmed: false } } : {}),
       ...(terminal.labels[TEAM_RUN_LABEL] ? { teamRun: terminal.labels[TEAM_RUN_LABEL] } : {}),
       ...(terminal.labels[RELAY_LABEL] ? { relay: terminal.labels[RELAY_LABEL] } : {}),
     };
     this.terminals.set(terminal.address, info);
-    this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd, accountId: accountId ?? null });
+    this.store.upsertTerminal({ address: terminal.address, instance: info.instance, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd, accountId, effort });
     if (accountId && nativeId && nativeId !== PENDING_NATIVE_ID) {
       this.store.setSessionAccount(cliRef(engine, nativeId), accountId);
     }
@@ -3743,7 +3749,7 @@ export class CliAgentBridge {
     }
     const launchedAt = Date.now();
     const terminal = await this.runTerminal(hc, args.engine, plan, size);
-    this.register(terminal, args.engine, nativeId ?? null, plan.cwd, resolvedAccount?.row.id ?? null, launchOptions.permissions);
+    this.register(terminal, args.engine, nativeId ?? null, plan.cwd, resolvedAccount?.row.id ?? null, launchOptions);
     this.discovery.reapply({ flush: true });
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
@@ -3861,7 +3867,7 @@ export class CliAgentBridge {
     }
     beforeRecoveryLaunch?.();
     const terminal = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows));
-    this.register(terminal, parsed.engine, parsed.nativeId, plan.cwd, resolvedContinueAccount?.row.id ?? null, launchOptions.permissions);
+    this.register(terminal, parsed.engine, parsed.nativeId, plan.cwd, resolvedContinueAccount?.row.id ?? null, launchOptions);
     if (features?.unknownWriterCheck && writer === "unknown") await this.checkEarlyExit(hc, terminal.address);
     await this.awaitRow(args.ref, budget - 1000, terminal.address);
     this.discovery.reapply({ flush: true });
@@ -4729,11 +4735,25 @@ export class CliAgentBridge {
       if (!matched) throw failed();
     };
     const control = { inspect, submit, press, nativeId, transcript: this.discovery.transcriptFor(ref) ?? undefined, deadline };
+    const recordEffort = (effort: string | undefined) => {
+      const current = this.terminals.get(address);
+      if (this.detached || current?.instance !== owner.instance || current.nativeId !== nativeId || current.effort === effort) return;
+      this.store.setTerminalEffort(address, current.instance, effort);
+      current.effort = effort;
+      this.discovery.reapply({ flush: true });
+    };
     const timer = setTimeout(() => op.abort(), Math.max(1, deadline - Date.now()));
     this.settingChanges.set(ref, op);
     try {
-      if (settings.model && !await applyClaudeSetting(control, { model: settings.model })) throw failed();
-      if (settings.effort && !await applyClaudeSetting(control, { effort: settings.effort })) throw failed();
+      if (settings.model) {
+        if (!await applyClaudeSetting(control, { model: settings.model })) throw failed();
+        // A model switch can reset the effort even if the subsequent /effort fails.
+        recordEffort(undefined);
+      }
+      if (settings.effort) {
+        if (!await applyClaudeSetting(control, { effort: settings.effort })) throw failed();
+        recordEffort(settings.effort);
+      }
       if (!text) return { started: false, turn: 0 };
       const { result } = await write(text);
       return { started: result.started === true, turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0 };

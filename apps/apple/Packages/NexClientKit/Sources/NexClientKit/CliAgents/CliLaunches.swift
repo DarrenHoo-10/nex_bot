@@ -202,6 +202,12 @@ public enum CliLaunches {
     ]
     public static let reasoningLevels = ["low", "medium", "high", "xhigh", "max"]
 
+    public static func sessionEffort(reported: String?, chosen: String?, applied: String?) -> String {
+        let pending = chosen != nil && chosen != applied
+        guard let level = pending ? chosen : (reported ?? chosen), !level.isEmpty else { return "" }
+        return reasoningChoice(level)
+    }
+
     public static func reasoningChoice(_ value: String?) -> String {
         if value == "minimal" { return "low" }
         if value == "ultra" { return "max" }

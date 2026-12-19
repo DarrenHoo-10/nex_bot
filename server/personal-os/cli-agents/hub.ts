@@ -334,6 +334,7 @@ export class CliAgentHub {
   private readonly writerUnknown = new Set<string>();
   /** `sendVia` has no column either: the device reports it again on every connection. */
   private readonly sendVia = new Map<string, CliSendVia>();
+  private readonly sessionEfforts = new Map<string, string>();
   /** `repoRoot` and `forkOf` have no column either (no migration): same lifetime as `sendVia`. */
   private readonly placement = new Map<string, { repoRoot?: string; forkOf?: string; sideOf?: string }>();
   /** what each session's last request carried; it changes every turn, so it is kept here and not in the table */
@@ -580,6 +581,7 @@ export class CliAgentHub {
     }
     for (const key of [...this.writerUnknown]) if (key.startsWith(deviceId + ":")) this.writerUnknown.delete(key);
     for (const key of [...this.sendVia.keys()]) if (key.startsWith(deviceId + ":")) this.sendVia.delete(key);
+    for (const key of [...this.sessionEfforts.keys()]) if (key.startsWith(deviceId + ":")) this.sessionEfforts.delete(key);
     for (const key of [...this.placement.keys()]) if (key.startsWith(deviceId + ":")) this.placement.delete(key);
     for (const key of [...this.contexts.keys()]) if (key.startsWith(deviceId + ":")) this.contexts.delete(key);
     for (const key of [...this.telemetries.keys()]) if (key.startsWith(deviceId + ":")) this.telemetries.delete(key);
@@ -1167,6 +1169,8 @@ export class CliAgentHub {
         const via = this.sendVia.get(key);
         const viaChanged = via !== wire.sendVia;
         if (wire.sendVia) this.sendVia.set(key, wire.sendVia); else this.sendVia.delete(key);
+        const effortChanged = this.sessionEfforts.get(key) !== wire.effort;
+        if (wire.effort) this.sessionEfforts.set(key, wire.effort); else this.sessionEfforts.delete(key);
         const place = this.placement.get(key);
         const placeChanged = place?.repoRoot !== wire.repoRoot || place?.forkOf !== wire.forkOf || place?.sideOf !== wire.sideOf;
         if (wire.repoRoot || wire.forkOf || wire.sideOf) this.placement.set(key, { ...(wire.repoRoot ? { repoRoot: wire.repoRoot } : {}), ...(wire.forkOf ? { forkOf: wire.forkOf } : {}), ...(wire.sideOf ? { sideOf: wire.sideOf } : {}) });
@@ -1205,7 +1209,7 @@ export class CliAgentHub {
         if (!previous) {
           this.store.insert("cli_agent_sessions", { key, ...values, created_at: nextCreated, hidden: 0, first_seen_at: now(), updated_at: now() });
           upserts.push(key);
-        } else if (SESSION_COLUMNS.some((column) => (previous[column] ?? null) !== values[column]) || createdChanged || unknownChanged || viaChanged || placeChanged || contextChanged || archivedChanged) {
+        } else if (SESSION_COLUMNS.some((column) => (previous[column] ?? null) !== values[column]) || createdChanged || unknownChanged || viaChanged || effortChanged || placeChanged || contextChanged || archivedChanged) {
           this.store.run(
             `UPDATE cli_agent_sessions SET ${SESSION_COLUMNS.map((column) => `${column}=?`).join(",")},created_at=?,updated_at=? WHERE key=?`,
             ...SESSION_COLUMNS.map((column) => values[column]), nextCreated, now(), key,
@@ -1238,7 +1242,7 @@ export class CliAgentHub {
         }
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); this.sessionLiveGens.delete(key); this.freshAutoContextKeys.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.sessionEfforts.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); this.sessionLiveGens.delete(key); this.freshAutoContextKeys.delete(key); }
     });
     for (const key of droppedManagedKeys) {
       this.freshAutoContextKeys.delete(key);
@@ -2543,6 +2547,7 @@ export class CliAgentHub {
     this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key);
     this.writerUnknown.delete(key);
     this.sendVia.delete(key);
+    this.sessionEfforts.delete(key);
     this.placement.delete(key);
     this.contexts.delete(key);
     this.telemetries.delete(key);
@@ -2955,6 +2960,8 @@ export class CliAgentHub {
     if (row.account_id !== null && row.account_id !== undefined) view.accountId = String(row.account_id);
     const via = this.sendVia.get(key);
     if (via) view.sendVia = via;
+    const effort = this.sessionEfforts.get(key);
+    if (effort) view.effort = effort;
     const place = this.placement.get(key);
     if (place?.repoRoot) view.repoRoot = place.repoRoot;
     if (place?.forkOf) view.forkOf = place.forkOf;

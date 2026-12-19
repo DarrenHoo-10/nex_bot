@@ -8421,6 +8421,9 @@ private struct AgentComposer: View {
     }
     private var offered: [String] { offeredEfforts(for: effectiveChosenModel) }
     private func selectModel(_ nextModel: String) {
+        if let reported = session.effort, effectiveEffort == AgentDrafts.appliedEfforts[canonicalSessionKey], effectiveEffort != reported {
+            setEffort(reported)
+        }
         modelSelectionVersion &+= 1
         chosenModel = nextModel
         chosenModelFromUser = true
@@ -8447,13 +8450,12 @@ private struct AgentComposer: View {
     }
     private var effortLevels: [String] { session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
     private var selectedEffort: String {
-        let preferred = effectiveEffort ?? activeCatalog.currentEffort
-        if session.engine == .agy || session.engine == .zcode {
-            return CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: preferred ?? "high") ?? ""
+        if isDynamicCatalogEngine {
+            let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
+            return CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: preferred) ?? ""
         }
-        return CliLaunches.reasoningChoice(preferred)
+        return CliLaunches.sessionEffort(reported: session.effort, chosen: effectiveEffort, applied: AgentDrafts.appliedEfforts[canonicalSessionKey])
     }
-    private var resolvedEffort: String? { CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: selectedEffort) }
 
     private var effectivePermission: CliPermissionMode? {
         if permission?.pending == true { return permission?.mode }
@@ -10098,6 +10100,7 @@ private struct AgentComposer: View {
 
     private func setEffort(_ level: String) {
         modelSelectionVersion &+= 1
+        if let reported = session.effort { AgentDrafts.appliedEfforts[canonicalSessionKey] = reported }
         let value = level.isEmpty ? nil : level
         effort = value
         AgentDrafts.efforts[canonicalSessionKey] = value
@@ -11105,7 +11108,9 @@ private struct AgentComposer: View {
                 let activeModel = effectiveChosenModel
                 let wanted = activeModel.isEmpty ? (applied == nil ? nil : activeCatalog.current) : activeModel
                 let needModel = wanted != nil && wanted != applied
-                let needEffort = effectiveEffort != nil && resolvedEffort != nil && (needModel || AgentDrafts.appliedEfforts[canonicalTarget] != resolvedEffort)
+                let appliedEffort = AgentDrafts.appliedEfforts[canonicalTarget]
+                let resolvedEffort = outboundEffort
+                let needEffort = resolvedEffort != nil && (needModel || (effectiveEffort != appliedEffort && resolvedEffort != appliedEffort))
                 if model.workbenchMeta[targetKey]?.hasPendingHandoff == true && (needModel || needEffort || pendingPermission != nil) {
                     guard isAttemptAlive() else { return }
                     let requestedKey = targetKey
