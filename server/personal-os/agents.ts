@@ -14,6 +14,8 @@ import { universalActions } from '../../shared/personal-capabilities.ts';
 import { parseAppearance } from "../../shared/personal-appearance.ts";
 import { phoneOperationLabel } from "../../shared/phone-control.ts";
 import { secretRefsIn } from "../../shared/secrets.ts";
+import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
+import { notificationText } from "./notification-preview.ts";
 import { Vault } from "./vault.ts";
 
 // The contact and its inbox survive any number of execution contexts. Pi
@@ -918,13 +920,27 @@ export class AgentModule {
       return publicMessage(projected as Row);
     });
   }
-  contacts(compact = false) {
+  contacts(compact = false, mobilePreviews = false) {
     const preview = compact ? "SUBSTR(content,1,180)" : "content";
     const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id))`;
     const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND NOT ${externalGroupTopic} AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
     const previewInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages m WHERE NOT ${isExternalGroupConversationSql("m.conversation_id", "p")})`;
     return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
-      .map((row): Row => row.last_message_kind === "error" ? { ...row, last_message: publicModelFailure(String(row.last_message ?? "")) } : row);
+      .map((row): Row => {
+        if (row.last_message_kind === "error") row.last_message = publicModelFailure(String(row.last_message ?? ""));
+        if (mobilePreviews && this.runtime.vault) {
+          row.notification_title = notificationText(this.runtime.vault, String(row.name)) || "助手";
+          if (Number(row.unread_count) > 0) {
+            // Unread counts also grow for internal receipts. Only a newer eligible message should alert.
+            const message = unreadBotMessage(this.store, { botId: String(row.id) });
+            const preview = message && botMessagePreview(this.runtime.vault, message);
+            row.notification_seq = message?.seq ?? 0;
+            row.notification_preview = preview?.body ?? null;
+            row.notification_urgent = preview?.urgent ? 1 : 0;
+          }
+        }
+        return row;
+      });
   }
 }

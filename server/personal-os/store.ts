@@ -1102,6 +1102,16 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliNextStepUsageSchema);
       this.insert("schema_migrations", { version: 109, checksum: hash(cliNextStepUsageSchema), applied_at: now() });
     });
+    const activityTokenSchema = `ALTER TABLE apns_devices ADD COLUMN activity_token TEXT;
+        ALTER TABLE apns_devices ADD COLUMN activity_hash TEXT;`;
+    const activityBotSchema = "ALTER TABLE apns_devices ADD COLUMN activity_bot_enabled INTEGER NOT NULL DEFAULT 0;";
+    // Preview databases used 110/111 for APNs. Only move exact DDL matches, before checking main's migration IDs.
+    for (const [preview, version, schema] of [[110, 112, activityTokenSchema], [111, 113, activityBotSchema]] as const) {
+      const checksum = hash(schema);
+      if (this.get("SELECT 1 FROM schema_migrations WHERE version=? AND checksum=?", preview, checksum)) {
+        this.run("UPDATE schema_migrations SET version=? WHERE version=? AND checksum=?", version, preview, checksum);
+      }
+    }
     if (!this.get("SELECT version FROM schema_migrations WHERE version=111")) this.transaction(() => {
       const schema = `CREATE TABLE cli_agent_pastes (
         op_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, sent_at INTEGER NOT NULL,
@@ -1110,6 +1120,14 @@ CREATE TABLE personal_connector_deliveries (
       CREATE INDEX cli_agent_pending_pastes ON cli_agent_pastes(session_key, sent_at) WHERE item_id IS NULL;`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 111, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=112")) this.transaction(() => {
+      applyCliAdditions(activityTokenSchema);
+      this.insert("schema_migrations", { version: 112, checksum: hash(activityTokenSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=113")) this.transaction(() => {
+      applyCliAdditions(activityBotSchema);
+      this.insert("schema_migrations", { version: 113, checksum: hash(activityBotSchema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

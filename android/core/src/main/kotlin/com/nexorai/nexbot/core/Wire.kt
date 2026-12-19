@@ -141,6 +141,10 @@ data class BotRow(
     /** `standard` asks before risky tools; `full` applies them directly. */
     @SerialName("approval_setting") val approvalSetting: String = "full",
     @SerialName("approval_setting_version") val approvalSettingVersion: Long = 0,
+    @SerialName("notification_seq") val notificationSeq: Long? = null,
+    @SerialName("notification_preview") val notificationPreview: String? = null,
+    @SerialName("notification_title") val notificationTitle: String? = null,
+    @SerialName("notification_urgent") val notificationUrgent: Boolean? = null,
 )
 
 @Serializable
@@ -168,6 +172,7 @@ data class ApprovalRow(
     @SerialName("conversation_id") val conversationId: String = "",
     @SerialName("task_id") val taskId: String = "",
     @SerialName("call_id") val callId: String = "",
+    @SerialName("external_group") val externalGroup: Int = 0,
 )
 
 @Serializable

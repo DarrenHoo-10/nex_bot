@@ -26,6 +26,7 @@ private data class RootProjection(
     val phase: Repository.Phase,
     val connection: StoredConnection?,
     val selectedBotId: String?,
+    val pendingNavigation: Repository.NavigationRequest?,
     val startingError: String?,
 )
 
@@ -47,6 +48,7 @@ private fun Repository.UiState.toRootProjection(): RootProjection = RootProjecti
     phase = phase,
     connection = connection,
     selectedBotId = selectedBotId,
+    pendingNavigation = pendingNavigation,
     startingError = if (phase == Repository.Phase.Starting) error else null,
 )
 
@@ -82,6 +84,7 @@ fun NexBotRoot(repository: Repository) {
                             phase = root.phase,
                             connection = root.connection,
                             selectedBotId = root.selectedBotId,
+                            pendingNavigation = root.pendingNavigation,
                         )
                     }
                     WorkspaceScreen(workspaceState, repository)

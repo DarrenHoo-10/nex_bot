@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Globe, KeyRound, Laptop, Monitor, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
+import { Bell, Globe, KeyRound, Laptop, Monitor, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
 import type { CliAccountView } from "../../shared/cli-agents";
 import { inferClientPlatform, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
 import { userErrorText } from "../lib/http-errors";
 import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
+import { disableNotifications, enableNotifications, isAndroidCliNotifyEnabled } from "./cli-agents/notifications";
 import { fetchAccounts } from "./cli-agents/api";
 import { DeviceManageDialog, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
 
@@ -263,6 +264,8 @@ export function Devices({
 }) {
   const { status } = useAccount();
   const [local, setLocal] = useState<LocalDeviceState>();
+  const [mainAlerts, setMainAlerts] = useState(isAndroidCliNotifyEnabled);
+  const [permission, setPermission] = useState<boolean>();
   const [phone, setPhone] = useState<{ status: string; count: number; review: boolean }>();
   const [devices, setDevices] = useState<ManagedDeviceView[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -280,8 +283,10 @@ export function Devices({
       api<ClientsResponse>("clients"),
       desktop?.deviceState?.() ?? Promise.resolve(undefined),
       desktop?.phoneState?.() ?? Promise.resolve(undefined),
+      desktop?.notificationState?.() ?? Promise.resolve(undefined),
     ]);
-    const [clients, device, phoneState] = results;
+    const [clients, device, phoneState, notifications] = results;
+    if (notifications.status === "fulfilled") setPermission(notifications.value?.permission);
     if (phoneState.status === "fulfilled") setPhone(phoneState.value);
     const nowMs = Date.now();
     const localState = device.status === "fulfilled" ? device.value : undefined;
@@ -449,6 +454,20 @@ export function Devices({
         </div>
       </div>
 
+      {desktop?.platform === "android" && desktop.setCliNotifyPreference && (
+        <div className="nb-dev-phone-access">
+          <Bell size={18} aria-hidden="true" />
+          <div>
+            <strong>主会话通知</strong>
+            <small role="status">{!mainAlerts ? "已关闭" : permission === false ? "系统通知已关闭" : "已开启"}</small>
+          </div>
+          <button type="button" role="switch" aria-label="主会话通知" aria-checked={mainAlerts} onClick={async () => {
+            if (mainAlerts) disableNotifications();
+            else await enableNotifications();
+            setMainAlerts(isAndroidCliNotifyEnabled());
+          }}>{mainAlerts ? "关闭" : "开启"}</button>
+        </div>
+      )}
       {desktop?.platform === "android" && desktop.phoneSettings && (
         <div className="nb-dev-phone-access">
           <Smartphone size={18} aria-hidden="true" />

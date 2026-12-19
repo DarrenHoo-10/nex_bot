@@ -499,7 +499,7 @@ extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? sel
 final class CliAgentsModelTests: XCTestCase {
     final class Notes: CliNotifying {
         var sent: [(title: String, body: String, key: String)] = []
-        func notify(title: String, body: String, key: CliSessionKey) { sent.append((title, body, key)) }
+        func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) { sent.append((title, body, key)) }
     }
 
     struct Rig {
@@ -1039,6 +1039,48 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.stop()
     }
 
+    func testMobileNotificationsRequireAnExplicitRoot() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        var unknown = cliSessionJSON("d1:claude:unknown")
+        unknown.removeValue(forKey: "mobileNotify")
+        var worker = cliSessionJSON("d1:claude:worker")
+        worker["mobileNotify"] = false
+        var fork = cliSessionJSON("d1:claude:fork")
+        fork["forkOf"] = "s1"
+        var side = cliSessionJSON("d1:claude:side")
+        side["sideOf"] = "s1"
+        r.socket.push(listMessage([cliSessionJSON(), unknown, worker, fork, side]))
+        await eventually { r.model.sessions.count == 5 }
+        XCTAssertNotNil(r.model.mobileRoot("d1:claude:s1"))
+        for id in ["unknown", "worker", "fork", "side"] {
+            XCTAssertNil(r.model.mobileRoot("d1:claude:" + id))
+        }
+    }
+
+    #if os(iOS)
+    func testNotificationsNeverFallBackToTheRawSessionTitle() async {
+        let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "running")], "requests": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.sessions.count == 1 }
+        r.model.setNotifications(true)
+        r.model.isForeground = { false }
+        let key = "d1:claude:s1"
+        var view = CliAttentionView(key: key, phase: .working, rank: 30, counted: false, since: 1)
+        view.mobileTitle = "安全标题"
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 0, unread: 0)))
+        var waiting = cliSession(state: .waiting)
+        waiting.mobileNotify = true
+        r.model.handle(.message(.list(devices: [], sessions: [waiting])))
+        let request = cliRequest(expires: CliAgentsModel.currentMs() + 60_000)
+        r.model.handle(.message(.requests(key: key, requests: [request])))
+        view.phase = .asked
+        view.mobileTitle = nil
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 0, unread: 0)))
+        XCTAssertEqual(r.notes.sent.map { $0.title }, ["安全标题", "Agent 会话", "Agent 会话"])
+    }
+    #endif
+
     func testNotificationsOnlyWhenAwayAndNew() async {
         // the first look (the snapshot) is silent, even for a session that is already waiting
         let r = await rig { _ in .json(["devices": [["id": "d1", "name": "办公室", "online": true]],
@@ -1051,14 +1093,28 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertTrue(r.notes.sent.isEmpty, "a session that was already waiting is not new")
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON(state: "waiting")], "removes": []])
         await eventually { r.notes.sent.count == 1 }
-        XCTAssertEqual(r.notes.sent[0].title, "修复登录"); XCTAssertEqual(r.notes.sent[0].body, "等你处理"); XCTAssertEqual(r.notes.sent[0].key, "d1:claude:s1")
+        #if os(iOS)
+        XCTAssertEqual(r.notes.sent[0].title, "Agent 会话")
+        XCTAssertEqual(r.notes.sent[0].body, "需要你确认一下")
+        #else
+        XCTAssertEqual(r.notes.sent[0].title, "修复登录")
+        XCTAssertEqual(r.notes.sent[0].body, "等你处理")
+        #endif
+        XCTAssertEqual(r.notes.sent[0].key, "d1:claude:s1")
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON(state: "waiting")], "removes": []])
         try? await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(r.notes.sent.count, 1, "still waiting is not new")
-        let request: [String: Any] = ["id": "r1", "key": "d1:claude:s1", "kind": "permission", "tool": "Bash", "summary": "rm -rf build", "createdAt": 1, "expiresAt": CliAgentsModel.currentMs() + 60_000]
+        let request: [String: Any] = ["id": "r1", "key": "d1:claude:s1", "kind": "permission", "tool": "Bash", "summary": "rm -rf build",
+                                      "mobileTitle": "安全标题", "mobilePreview": "需要清理构建目录", "createdAt": 1, "expiresAt": CliAgentsModel.currentMs() + 60_000]
         r.socket.push(["type": "requests", "key": "d1:claude:s1", "requests": [request]])
         await eventually { r.notes.sent.count == 2 }
+        #if os(iOS)
+        XCTAssertEqual(r.notes.sent[1].title, "安全标题")
+        XCTAssertEqual(r.notes.sent[1].body, "需要清理构建目录")
+        #else
+        XCTAssertEqual(r.notes.sent[1].title, "修复登录")
         XCTAssertEqual(r.notes.sent[1].body, "Bash rm -rf build")
+        #endif
         r.model.isForeground = { true }
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON("d1:claude:w", state: "idle")], "removes": []])
         await eventually { r.model.sessions.contains { $0.key == "d1:claude:w" && $0.state == .idle } }

@@ -99,6 +99,7 @@ function sessionFingerprint(view: CliSessionView): KnownSessionFingerprint {
       view.repoRoot ?? "",
       view.forkOf ?? "",
       view.sideOf ?? "",
+      view.mobileNotify,
       view.liveIn ?? "",
       view.terminal ?? "",
       view.sendVia ?? "",
@@ -131,6 +132,7 @@ function attentionEntryFingerprint(entry: CliAttentionSnapshot["sessions"][numbe
     entry.since,
     entry.pendingResult === true,
     entry.error ?? "",
+    entry.mobileTitle, entry.mobilePreview,
     entry.dispatch?.id ?? "",
   ]);
 }

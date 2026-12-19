@@ -71,7 +71,7 @@ public final class WorkspaceStore {
     @ObservationIgnored private var memoryEpochs: [String: Int] = [:]
     @ObservationIgnored public var onSessionEnded: (@MainActor (SessionEnd) -> Void)?
     /// Local OS notification hook for new approvals and unread replies on non-active bots.
-    @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: String) -> Void)?
+    @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind) -> Void)?
     @ObservationIgnored private var streamOpenedAt: Date?
 
     @ObservationIgnored private var topicWindows: [String: [AgentMessage]] = [:]
@@ -988,18 +988,43 @@ public final class WorkspaceStore {
         }
     }
 
-    private func emitNotifications(previous: WorkspaceState, next: WorkspaceState, notify: @MainActor (String, String, String, String) -> Void) {
+    private func emitNotifications(previous: WorkspaceState, next: WorkspaceState, notify: @MainActor (String, String, String, BotNotificationKind) -> Void) {
         let oldApprovals = Set(previous.approvals.map(\.id))
         for approval in next.approvals where !approval.isExternalGroup && !oldApprovals.contains(approval.id) {
-            let botName = next.bots.first(where: { $0.id == approval.botID })?.name ?? "助手"
-            notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, "approval")
+            let bot = next.bots.first(where: { $0.id == approval.botID })
+            #if os(iOS)
+            let action: String
+            if approval.isPlanProposal {
+                action = "方案已整理好，可以开始吗？"
+            } else if approval.toolName == "memory.forget" {
+                action = "需要清理相关记忆，允许吗？"
+            } else if approval.toolName == "connector.call" {
+                action = "需要调用连接器，允许吗？"
+            } else if approval.toolName == "agent.update" {
+                action = "需要修改助手资料，允许吗？"
+            } else if approval.toolName == "user.avatar" {
+                action = "需要修改账号头像，允许吗？"
+            } else if approval.title.isEmpty || approval.title == approval.toolName {
+                action = "有一项操作待你批准"
+            } else {
+                action = "需要\(approval.title)，允许吗？"
+            }
+            notify(bot?.notificationTitle ?? "助手", action, approval.botID, .approval)
+            #else
+            let botName = bot?.name ?? "助手"
+            notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, .approval)
+            #endif
         }
-        let oldUnread = Dictionary(previous.bots.map { ($0.id, $0.unreadCount) }, uniquingKeysWith: { _, latest in latest })
+        let oldBots = Dictionary(previous.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for bot in next.bots {
-            let prev = oldUnread[bot.id] ?? bot.unreadCount
-            guard bot.unreadCount > prev else { continue }
+            guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
+            #if os(iOS)
+            guard let reply = bot.mobileReply(after: prior) else { continue }
+            notify(bot.notificationTitle, reply.body, bot.id, reply.kind)
+            #else
             let preview = bot.lastMessage.map(AttachmentLink.preview).flatMap { $0.isEmpty ? nil : $0 } ?? "收到新消息"
-            notify(bot.name, preview, bot.id, "reply")
+            notify(bot.name, preview, bot.id, .reply)
+            #endif
         }
     }
 

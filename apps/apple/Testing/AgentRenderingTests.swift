@@ -69,6 +69,24 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
 
 final class AgentRenderingTests: XCTestCase {
     #if os(iOS)
+    func testLiveActivityEndTimerTracksNewWorkAndReplacementReports() {
+        var state = NexActivityAttributes.ContentState()
+        let empty = state.ending
+        XCTAssertEqual(empty?.delay, .seconds(60))
+        state.unread = 1
+        state.items = [.init(key: "agent", phase: "done", title: "助手", preview: "已更新", since: 1)]
+        let unread = state.ending
+        XCTAssertNotEqual(unread, empty)
+        XCTAssertEqual(unread?.delay, .seconds(180))
+        state.items = [.init(key: "agent", phase: "done", title: "助手", preview: "已更新", since: 2)]
+        XCTAssertNotEqual(state.ending, unread, "a new report at the same count needs its own grace period")
+        state.working = 1
+        XCTAssertNil(state.ending)
+        state.working = 0
+        state.waiting = 1
+        XCTAssertNil(state.ending)
+    }
+
     @MainActor func testAgentSwitcherKeepsOldDetailCoveredUntilPeerSelection() {
         var picker = AgentTeamSwitchState()
         XCTAssertFalse(picker.coversDetail)

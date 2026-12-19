@@ -95,6 +95,7 @@ targets:
     platform: iOS
     sources:
       - NexBotiOS
+      - Activity
       - path: Shared
         excludes:
           - Fonts
@@ -114,12 +115,18 @@ targets:
       - package: NexClientKit
       - package: NexMarkdown
       - package: SwiftTerm
+      - target: NexActivityWidget
+        embed: true
     info:
       path: NexBotiOS/Info.plist
       properties:
         CFBundleDisplayName: NexBot
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: NexAgentActivity
+            CFBundleURLSchemes: [nexbot-activity]
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         UIApplicationSceneManifest:
@@ -150,6 +157,35 @@ targets:
           NEXBOT_APNS_ENVIRONMENT: development
         Release:
           NEXBOT_APNS_ENVIRONMENT: production
+  NexActivityWidget:
+    type: app-extension
+    platform: iOS
+    configFiles:
+      Debug: Config/iOS.xcconfig
+      Release: Config/iOS.xcconfig
+    sources:
+      - Activity
+      - NexActivityWidget
+      - path: ../../public/companions/plush/blue.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/blue-eyes.webp
+        buildPhase: resources
+    info:
+      path: NexActivityWidget/Info.plist
+      properties:
+        CFBundleDisplayName: NexBot
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(NEXBOT_IOS_BUNDLE_ID).activity"
+        PROVISIONING_PROFILE_SPECIFIER: "$(NEXBOT_ACTIVITY_PROFILE)"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
 schemes:
   NexBotMac:
     build: { targets: { NexBotMac: all } }

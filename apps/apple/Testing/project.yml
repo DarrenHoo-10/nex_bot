@@ -159,6 +159,7 @@ targets:
     templates: [tests]
     platform: iOS
     sources:
+      - path: ../Activity/NexActivityAttributes.swift
       - path: ComputerPreviewRenderingTests.swift
     dependencies:
       - target: RenderiOS

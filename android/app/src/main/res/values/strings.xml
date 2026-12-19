@@ -40,7 +40,11 @@
     <string name="settings_session">当前会话有效期至 %1$s</string>
 
     <string name="notification_channel">NexBot 提醒</string>
-    <string name="notification_channel_description">新回复与待审批的操作</string>
-    <string name="notification_reply">%1$s 回复了你</string>
-    <string name="notification_approval">%1$s 需要你的批准</string>
+    <string name="notification_channel_description">Bot 与主会话的回复、审批与异常提醒</string>
+    <string name="notification_reply">%1$s</string>
+    <string name="notification_reply_body">发来新消息</string>
+    <string name="notification_approval">%1$s</string>
+    <string name="notification_approval_body">有一项操作待你批准</string>
+    <string name="notification_cli_default_title">Agent 会话</string>
+    <string name="notification_cli_waiting">需要你确认一下</string>
 </resources>
