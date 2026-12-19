@@ -30,7 +30,6 @@ struct ContactsView: View {
     private var isWide: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone }
     // The library supplies its own shelf navigation / outline, including on iPad.
     private var isSplit: Bool { isWide && !nav.path.contains(.library) }
-    private var totalBotUnread: Int { workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) } }
 
     var body: some View {
         Group {
@@ -63,7 +62,7 @@ struct ContactsView: View {
                 // Use separate stacks so switching tabs does not lay out a long
                 // chat again. Drop hidden Agent views to release PTYs and observers.
                 TabView(selection: Binding(get: { nav.rootTab }, set: { tab in
-                    if tab != nav.rootTab { searchOpen = false; query = ""; nav.selectTab(tab) }
+                    if tab != nav.rootTab { closePhoneSearch(); nav.openDirectory(tab) }
                 })) {
                     phoneStack(.bot).tag(Navigation.RootTab.bot)
                     ForEach([Navigation.RootTab.agent, .me], id: \.self) { tab in
@@ -79,6 +78,9 @@ struct ContactsView: View {
                 }
                 .tabViewStyle(.automatic)
             }
+        }
+        .onChange(of: nav.currentBotID) { _, id in
+            if !isWide, id != nil, searchOpen || searching { closePhoneSearch() }
         }
         .onChange(of: nav.missingConversation) { _, missing in
             if missing { nav.selectTab(nav.rootTab) }
@@ -161,8 +163,8 @@ struct ContactsView: View {
             HStack(spacing: 8) {
                 RootSidebarModeSwitch(
                     active: nav.rootTab,
-                    botUnread: totalBotUnread,
-                    agentWaiting: agentWaitingCount
+                    botUnread: nav.botUnreadCount,
+                    agentWaiting: nav.agentWaitingCount
                 ) { mode in
                     if mode == .agent && nav.rootTab == .agent {
                         agentComposing = nil; agentTimeline = false; agentBoard = false
@@ -306,7 +308,7 @@ struct ContactsView: View {
             }
             .background(Theme.canvas.ignoresSafeArea())
             // Both sides of an interactive pop must agree about the system bar.
-            // Workspace switching already lives in phoneHeader.
+            // The floating switch belongs to the directory, never a pushed destination.
             .toolbar(.hidden, for: .navigationBar, .tabBar)
             .navigationDestination(for: Navigation.Route.self) { route in
                 nav.destination(for: route, model: model, workspace: workspace, agents: agents)
@@ -315,26 +317,7 @@ struct ContactsView: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if tab != .me && !nav.showMenu && !searchOpen {
-                    PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
-                        if $0 != tab { nav.selectTab($0) }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, 10)
-                    .frame(maxWidth: .infinity)
-                    .background(
-                        LinearGradient(
-                            colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .ignoresSafeArea(edges: .bottom)
-                        .allowsHitTesting(false)
-                    )
-                }
-            }
+            .modifier(PhoneDirectoryNavigation(tab: tab, nav: nav, botSearchOpen: searchOpen || searching))
         }
         .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(.hidden, for: .tabBar)
@@ -407,7 +390,7 @@ struct ContactsView: View {
                     agentBoard = false
                     agents.select(key)
                 }
-                .navigationTitle("任务")
+                .navigationTitle("动态")
                 .navigationBarTitleDisplayMode(.inline)
             } else if let key = agents.selectedKey, agents.selected != nil {
                 AgentSessionDetail(
@@ -604,10 +587,10 @@ struct ContactsView: View {
         .accessibilityLabel("新建")
     }
 
-    private var agentWaitingCount: Int {
-        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
-        let summary = workspace.state?.cliAgents
-        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+    private func closePhoneSearch() {
+        searchFocused = false
+        searchOpen = false
+        query = ""
     }
 
     private var phoneBotToolbar: some View {
@@ -633,11 +616,7 @@ struct ContactsView: View {
                     .background(Theme.secondary, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
 
-                    Button("取消") {
-                        searchOpen = false
-                        query = ""
-                        searchFocused = false
-                    }
+                    Button("取消", action: closePhoneSearch)
                     .font(.subheadline.weight(.medium)).foregroundStyle(Theme.muted)
                     .frame(minHeight: 38).contentShape(Rectangle())
                     .buttonStyle(.plain)

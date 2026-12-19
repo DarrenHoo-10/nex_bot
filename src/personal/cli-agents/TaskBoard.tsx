@@ -1,8 +1,8 @@
 import { publicTaskFailure } from "../../../shared/public-errors";
-// Task overview ("任务") pane: summarizes Bot dispatches and collaboration runs.
-import { FeltTaskMark } from "./FeltTaskMark";
+// Activity overview ("动态") pane: waiting items, Bot dispatches and collaboration runs.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  Activity,
   ArrowLeft,
   Ban,
   Check,
@@ -33,14 +33,15 @@ import { buildTeamReportBrief } from "./team";
 import { acceptDispatch, answerRequest, cancelDispatch, CliApiError, cliErrorText, fetchBoard } from "./api";
 import {
   BOARD_DISPATCH_STATUS_LABEL,
-  BOARD_RUN_STATUS_LABEL,
   BOARD_TASK_STATUS_LABEL,
   dispatchByTeamRun,
   formatRelativeTime,
   formatWaitingDependencies,
+  groupBoardRuns,
   isBoardRunOpen,
   isDispatchOpen,
   readWaitingSnoozes,
+  runActivity,
   snoozeWaitingItem,
   splitBoard,
   visibleWaitingItems,
@@ -408,9 +409,15 @@ function DispatchRow({
   const [accepting, setAccepting] = useState(false);
   const statusLabel = BOARD_DISPATCH_STATUS_LABEL[dispatch.status];
   const hasCriteria = dispatch.doneWhen.length > 0;
+  const hasLinkedRuns = Boolean(linkedRuns?.length);
+  const hasExpandable = hasCriteria || hasLinkedRuns;
+  const expandLabel = hasCriteria && hasLinkedRuns
+    ? (expanded ? "收起详情" : "展开详情")
+    : hasLinkedRuns
+      ? (expanded ? "收起关联协作" : "展开关联协作")
+      : "完成标准";
   const accepted = dispatch.status === "accepted";
   const question = dispatch.status === "needs_user" ? dispatch.question || decision?.text : undefined;
-  const focus = linkedRuns?.find(run => run.tasks.some(isObstacle)) ?? linkedRuns?.[0];
   const criteria = expanded && hasCriteria ? (
     <ul className="tb-criteria" aria-label="完成标准">
       {dispatch.doneWhen.map((criterion, index) => (
@@ -423,6 +430,7 @@ function DispatchRow({
       ))}
     </ul>
   ) : null;
+  const showDecisions = dispatch.status === "needs_user" && Boolean(onCancel) && (!narrow || expanded);
   return (
     <div className={decision ? "tb-dispatch-item tb-waiting-item" : "tb-dispatch-item"}
       data-kind={decision?.kind} data-status={dispatch.status} data-expanded={expanded ? "1" : undefined}>
@@ -441,18 +449,26 @@ function DispatchRow({
             title={statusLabel}
           />
           <span className="tb-dispatch-body">
-            {narrow ? (
+            {narrow || decision ? (
               <span className="tb-waiting-head">
-                <span className="tb-dispatch-title">{dispatch.title}</span>
-                <span className="tb-run-status" data-status={dispatch.status}>{statusLabel}</span>
+                <span className="tb-dispatch-title" title={dispatch.title}>{dispatch.title}</span>
+                <span
+                  className={decision ? "tb-run-status tb-waiting-tag" : "tb-run-status"}
+                  data-kind={decision?.kind}
+                  data-status={dispatch.status}
+                >
+                  {statusLabel}
+                </span>
               </span>
             ) : <span className="tb-dispatch-title" title={dispatch.title}>{dispatch.title}</span>}
             <span className="tb-dispatch-meta">
               <span className="tb-meta-bot">{dispatch.botName}</span>
-              <span className="tb-meta-sep" aria-hidden="true">·</span>
-              <span className="tb-meta-session" data-offline={offline ? "1" : undefined} title={offline ? `${sessionName}（离线）` : sessionName}>
-                {sessionName}
-              </span>
+              {(offline || sessionName !== dispatch.title) && <>
+                <span className="tb-meta-sep" aria-hidden="true">·</span>
+                <span className="tb-meta-session" data-offline={offline ? "1" : undefined} title={offline ? `${sessionName}（离线）` : sessionName}>
+                  {sessionName === dispatch.title ? "离线" : sessionName}
+                </span>
+              </>}
               {dispatch.reworkCount > 0 ? (
                 <>
                   <span className="tb-meta-sep" aria-hidden="true">·</span>
@@ -469,10 +485,10 @@ function DispatchRow({
             {(!narrow || expanded) && dispatch.checks.map((check, index) => (
               <span className="tb-task-sub tb-task-wait" data-ok={check.ok} key={index}>{dispatchCheckLine(check)}</span>
             ))}
-            {question && (!narrow || question !== dispatch.title) ? (
+            {question && question !== dispatch.title ? (
               <span className="tb-dispatch-question" title={question}>{question}</span>
             ) : null}
-            {focus && <RunProgress run={focus} fallback={focus.title} />}
+            {!expanded && hasLinkedRuns ? <DispatchLinkedPreview runs={linkedRuns!} dispatchTitle={dispatch.title} /> : null}
           </span>
           {narrow && <ChevronRight className="tb-chevron" size={16} aria-hidden="true" />}
         </button>
@@ -489,13 +505,13 @@ function DispatchRow({
               <X size={14} aria-hidden="true" />
             </button>
           ) : null}
-          {hasCriteria ? (
+          {hasExpandable ? (
             <button
               type="button"
               className="tb-expand-btn"
               aria-expanded={expanded}
-              aria-label="完成标准"
-              title="完成标准"
+              aria-label={expandLabel}
+              title={expandLabel}
               onClick={() => onToggleExpand(dispatch.id)}
             >
               <ChevronRight size={14} aria-hidden="true" />
@@ -504,14 +520,43 @@ function DispatchRow({
         </div>}
       </div>
       {narrow && criteria}
-      {expanded && linkedRuns?.map(run => (
-        <div key={run.id} className="tb-linked-run">
-          <strong>{run.title} · {BOARD_RUN_STATUS_LABEL[run.status]}</strong>
-          <RunSteps run={run} narrow={narrow} onSelect={onSelect} onPeek={onPeek} onPin={onPin} />
-          {!isBoardRunOpen(run.status) && run.summary && <p className="tb-run-summary">{run.summary}</p>}
-        </div>
-      ))}
-      {dispatch.status === "needs_user" && onCancel && (!narrow || expanded) ? (
+      {expanded && linkedRuns?.map(run => {
+        const activity = runActivity(run);
+        const sameTitle = run.title.trim() === dispatch.title.trim();
+        const runBrief = !isBoardRunOpen(run.status) && run.summary
+          ? buildTeamReportBrief({ body: run.summary }).brief
+          : "";
+        const cleanRunBrief = runBrief && runBrief.trim() !== run.title.trim() && runBrief.trim() !== dispatch.title.trim()
+          ? runBrief
+          : "";
+        return (
+          <div key={run.id} className="tb-linked-run" data-status={run.status}>
+            <div className="tb-linked-run-head">
+              <span
+                className="tb-run-status"
+                data-status={run.status}
+                data-success={activity.allSucceeded || undefined}
+                data-obstacles={activity.hasObstacles ? "1" : undefined}
+              >
+                {activity.label}
+              </span>
+              {sameTitle ? (
+                <strong className="tb-linked-run-title">关联协作</strong>
+              ) : (
+                <strong className="tb-linked-run-title" title={run.title}>{run.title}</strong>
+              )}
+              {activity.resultLine ? (
+                <span className="tb-run-result" data-obstacles={activity.hasObstacles ? "1" : undefined}>
+                  {activity.resultLine}
+                </span>
+              ) : null}
+            </div>
+            {cleanRunBrief ? <p className="tb-run-summary" data-expanded="1" title={cleanRunBrief}>{cleanRunBrief}</p> : null}
+            <RunSteps run={run} narrow={narrow} onSelect={onSelect} onPeek={onPeek} onPin={onPin} />
+          </div>
+        );
+      })}
+      {showDecisions ? (
         <div className="tb-decisions">
           <div className="tb-seg">
             <button type="button" disabled={accepting} onClick={async () => {
@@ -519,8 +564,13 @@ function DispatchRow({
               try { await onAccept(dispatch.id); }
               finally { setAccepting(false); }
             }}>算完成</button>
-            <button type="button" data-tone="danger" disabled={accepting} onClick={() => onCancel(dispatch)}>取消这一单</button>
+            <button type="button" data-tone="danger" disabled={accepting} onClick={() => onCancel!(dispatch)}>取消这一单</button>
           </div>
+          {!narrow && decision && <>
+            <button type="button" className="tb-waiting-btn" onClick={() => onSelect(dispatch.sessionKey)}>去回复</button>
+            <button type="button" className="tb-waiting-btn" data-tone="muted"
+              disabled={accepting} onClick={() => onSnooze(decision)}>稍后</button>
+          </>}
         </div>
       ) : null}
       {!narrow && criteria}
@@ -571,6 +621,9 @@ function RunTaskRow({
           <span aria-hidden="true">{BOARD_TASK_STATUS_LABEL[task.status]}</span>
           {assigneeTitle && <span className="tb-task-worker">{assigneeTitle}</span>}
         </span>}
+        {!task.sessionKey && (task.status === "failed" || task.status === "blocked") && (
+          <span className="tb-task-sub tb-task-wait">未关联会话</span>
+        )}
         {waitingText ? (
           <span className="tb-task-sub tb-task-wait">{waitingText}</span>
         ) : errorNote ? (
@@ -610,7 +663,7 @@ function RunSteps({ run, narrow, onSelect, onPeek, onPin }: Pick<TaskBoardProps,
   run: CliBoardRun;
   narrow: boolean;
 }) {
-  const held = narrow && run.heldCount ? run.heldCount : 0;
+  const held = run.heldCount ?? 0;
   if (!run.tasks.length && !held) return null;
   return (
     <div className="tb-task-list">
@@ -631,29 +684,49 @@ function RunSteps({ run, narrow, onSelect, onPeek, onPin }: Pick<TaskBoardProps,
   );
 }
 
-function isObstacle(task: CliBoardTask) {
-  return task.status === "blocked" || task.status === "failed";
+function DispatchLinkedPreview({ runs, dispatchTitle }: { runs: readonly CliBoardRun[]; dispatchTitle: string }) {
+  const run = runs.find(entry => entry.tasks.some(task => task.status === "failed" || task.status === "blocked")) ?? runs[0];
+  if (!run) return null;
+  const activity = runActivity(run);
+  return (
+    <span className="tb-linked-preview">
+      <RunActivitySummary run={run} activity={activity} dispatchTitle={dispatchTitle} linkedCount={runs.length} />
+    </span>
+  );
 }
 
-function RunProgress({ run, fallback }: { run: CliBoardRun; fallback: string }) {
+function RunActivitySummary({ run, activity, dispatchTitle, linkedCount }: {
+  run: CliBoardRun;
+  activity: ReturnType<typeof runActivity>;
+  dispatchTitle?: string;
+  linkedCount?: number;
+}) {
+  const live = isBoardRunOpen(run.status);
   const total = run.tasks.length;
-  const completed = run.tasks.filter(task => task.status === "succeeded").length;
-  const obstacle = run.tasks.find(isObstacle);
-  const current = obstacle ?? (isBoardRunOpen(run.status)
+  const step = live
     ? run.tasks.find(task => task.status === "running")
       ?? run.tasks.find(task => task.status === "ready" || task.status === "waiting")
-    : undefined);
+    : undefined;
+  const obstacles = activity.hasObstacles ? "1" : undefined;
+  if (!linkedCount && !total) return null;
   return (
     <>
       <span className="tb-run-progress">
-        {total > 0 && <span className="tb-run-count">子任务已完成 {completed}/{total}</span>}
-        <span className="tb-run-step" data-obstacle={obstacle ? "1" : undefined}>
-          {current ? `${BOARD_TASK_STATUS_LABEL[current.status]} · ${current.title}` : fallback}
-        </span>
+        {linkedCount && (
+          <span className="tb-linked-badge" data-success={activity.allSucceeded || undefined} data-obstacles={obstacles}>
+            {linkedCount > 1 ? `协作（${linkedCount}）` : "协作"} · {activity.label}
+          </span>
+        )}
+        {activity.resultLine && <span className="tb-run-result" data-obstacles={obstacles}>{activity.resultLine}</span>}
+        {step && step.title.trim() !== run.title.trim() && step.title.trim() !== dispatchTitle?.trim() && (
+          <span className="tb-run-step">{BOARD_TASK_STATUS_LABEL[step.status]} · {step.title}</span>
+        )}
       </span>
-      {total > 0 && <span className="tb-progress-track" aria-hidden="true">
-        <span style={{ width: `${100 * completed / total}%` }} />
-      </span>}
+      {live && total > 0 && (
+        <span className="tb-progress-track" aria-hidden="true">
+          <span style={{ width: `${100 * activity.succeeded / total}%` }} />
+        </span>
+      )}
     </>
   );
 }
@@ -663,6 +736,7 @@ function RunCard({
   narrow,
   leadTitle,
   leadOffline,
+  relativeTime,
   sourceDispatch,
   onSelect,
   onPeek,
@@ -672,53 +746,75 @@ function RunCard({
   narrow: boolean;
   leadTitle: string;
   leadOffline: boolean;
+  relativeTime: string;
   sourceDispatch?: CliBoardDispatch;
   onSelect(key: CliSessionKey): void;
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
 }) {
   const [open, setOpen] = useState(false);
-  const expanded = !narrow || open;
-  const brief = !isBoardRunOpen(run.status) && run.summary ? buildTeamReportBrief({ body: run.summary }).brief : "";
-  const heading = (
-    <>
-      <strong className="tb-run-title" title={run.title}>{run.title}</strong>
-      <span className="tb-run-status" data-status={run.status}>
-        {BOARD_RUN_STATUS_LABEL[run.status]}
-      </span>
-    </>
-  );
+  const activity = runActivity(run);
+  const isOpen = isBoardRunOpen(run.status);
+  const brief = !isOpen && run.summary ? buildTeamReportBrief({ body: run.summary }).brief : "";
+  const cleanBrief = brief && brief.trim() !== run.title.trim() && brief.trim() !== run.shortTitle ? brief : "";
+  const leadLabel = leadTitle.trim() === run.title.trim() || leadTitle.trim() === run.shortTitle
+    ? "打开主控会话"
+    : narrow
+      ? `主控 · ${leadTitle}`
+      : leadTitle;
   return (
-    <article className="tb-run-card" data-status={run.status} data-expanded={narrow && open ? "1" : undefined}>
-      {narrow && (
+    <article className="tb-run-card" data-status={run.status} data-expanded={open ? "1" : undefined}>
+      <div className="tb-run-trigger-row">
         <button type="button" className="tb-row-main" aria-expanded={open} onClick={() => setOpen(value => !value)}>
           <span className="tb-dispatch-body">
-            <span className="tb-waiting-head">{heading}</span>
-            <RunProgress run={run} fallback={brief || leadTitle} />
+            <span className="tb-run-meta-head">
+              <span
+                className="tb-run-status"
+                data-status={run.status}
+                data-success={activity.allSucceeded || undefined}
+                data-obstacles={activity.hasObstacles ? "1" : undefined}
+              >
+                {activity.label}
+              </span>
+              {relativeTime ? <span className="tb-meta-time">{relativeTime}</span> : null}
+            </span>
+            <strong className="tb-run-title" title={run.title}>{open ? run.title : run.shortTitle || run.title}</strong>
+            <RunActivitySummary run={run} activity={activity} />
+            {!open && cleanBrief ? (
+              <span className="tb-run-summary" title={cleanBrief}>{cleanBrief}</span>
+            ) : null}
           </span>
           <ChevronRight className="tb-chevron" size={16} aria-hidden="true" />
         </button>
-      )}
-      {expanded && <header className="tb-run-head">
-        {!narrow && heading}
-        <button
-          type="button"
-          className="tb-run-lead"
-          data-offline={leadOffline ? "1" : undefined}
-          title={leadOffline ? `${leadTitle}（离线）` : leadTitle}
-          onClick={() => onSelect(run.leadKey)}
-        >
-          {narrow ? `主控 · ${leadTitle}` : leadTitle}
-        </button>
-        {narrow && <SessionActionButtons sessionKey={run.leadKey} onPeek={onPeek} onPin={onPin} />}
-      </header>}
-      {expanded && sourceDispatch ? (
-        <div className="tb-run-origin" title={`来自 ${sourceDispatch.botName} 派活「${sourceDispatch.title}」`}>
-          来自 {sourceDispatch.botName} 派活「{sourceDispatch.title}」
+        {!narrow ? (
+          <div className="tb-row-actions">
+            <SessionActionButtons sessionKey={run.leadKey} onPeek={onPeek} onPin={onPin} />
+          </div>
+        ) : null}
+      </div>
+      {open ? (
+        <div className="tb-run-details">
+          <header className="tb-run-head">
+            <button
+              type="button"
+              className="tb-run-lead"
+              data-offline={leadOffline ? "1" : undefined}
+              title={leadOffline ? `${leadTitle}（离线）` : leadTitle}
+              onClick={() => onSelect(run.leadKey)}
+            >
+              {leadLabel}
+            </button>
+            {narrow && <SessionActionButtons sessionKey={run.leadKey} onPeek={onPeek} onPin={onPin} />}
+          </header>
+          {sourceDispatch ? (
+            <div className="tb-run-origin" title={`来自 ${sourceDispatch.botName} 派活「${sourceDispatch.title}」`}>
+              来自 {sourceDispatch.botName} 派活{sourceDispatch.title !== run.title && `「${sourceDispatch.title}」`}
+            </div>
+          ) : null}
+          {cleanBrief ? <p className="tb-run-summary" data-expanded="1" title={cleanBrief}>{cleanBrief}</p> : null}
+          <RunSteps run={run} narrow={narrow} onSelect={onSelect} onPeek={onPeek} onPin={onPin} />
         </div>
       ) : null}
-      {expanded && <RunSteps run={run} narrow={narrow} onSelect={onSelect} onPeek={onPeek} onPin={onPin} />}
-      {expanded && brief ? <p className="tb-run-summary" title={brief}>{brief}</p> : null}
     </article>
   );
 }
@@ -786,7 +882,7 @@ export function TaskBoard({
       setError("");
     } catch (cause) {
       if (controller.signal.aborted) return;
-      setError(cliErrorText(cause, "任务列表读取失败"));
+      setError(cliErrorText(cause, "动态列表读取失败"));
     } finally {
       if (inFlight.current === controller) inFlight.current = null;
     }
@@ -993,14 +1089,14 @@ export function TaskBoard({
   const current = tab === "active" ? split.active : split.ended;
   const visibleWaiting = visibleWaitingItems(board?.waiting, snoozes, Date.now());
   const showWaiting = tab === "active" && visibleWaiting.length > 0;
-  const later = narrow && tab === "active" ? (board?.waiting ?? []).filter(item => !visibleWaiting.includes(item)) : [];
+  const later = tab === "active" ? (board?.waiting ?? []).filter(item => !visibleWaiting.includes(item)) : [];
   const hasContent = showWaiting || later.length > 0 || current.dispatches.length > 0 || current.runs.length > 0;
   const now = board && board.at > 0 ? board.at : Date.now();
 
   // Only a live decision for this exact dispatch and session can take its actions
   // into the waiting section. Restore snoozed decisions from the same list.
   const decisions = new Map<string, CliBoardDispatch>();
-  const dispatches = narrow && tab === "active" ? current.dispatches.filter(dispatch => {
+  const dispatches = tab === "active" ? current.dispatches.filter(dispatch => {
     if (dispatch.status !== "needs_user") return true;
     const item = board?.waiting?.find(entry => entry.kind === "decide" && entry.dispatchId === dispatch.id
       && entry.sessionKey === dispatch.sessionKey);
@@ -1009,15 +1105,7 @@ export function TaskBoard({
     return false;
   }) : current.dispatches;
 
-  // Older snapshots guessed teamRunId from overlapping time ranges. Only fold
-  // runs with an explicit owner, matching session and the same status tab.
-  const linked = new Map<string, CliBoardRun[]>();
-  const runs = narrow ? current.runs.filter(run => {
-    const id = run.dispatchId;
-    if (!id || !current.dispatches.some(d => d.id === id && d.sessionKey === run.leadKey)) return true;
-    linked.set(id, [...(linked.get(id) ?? []), run]);
-    return false;
-  }) : current.runs;
+  const { runs, linked } = groupBoardRuns(current);
 
   function restore(id: string) {
     const next = { ...snoozes };
@@ -1058,7 +1146,7 @@ export function TaskBoard({
   }
 
   return (
-    <section className="task-board" hidden={suspended} aria-label="任务" aria-busy={!board && !error}>
+    <section className="task-board" hidden={suspended} aria-label="动态" aria-busy={!board && !error}>
       <header className="tb-head">
         {onBack ? (
           <button type="button" className="tb-icon tb-back" aria-label="返回会话目录" onClick={onBack}>
@@ -1066,29 +1154,42 @@ export function TaskBoard({
           </button>
         ) : null}
         <div className="tb-title">
-          {narrow && <FeltTaskMark />}
-          <h2>任务</h2>
+          {narrow && <Activity size={18} className="tb-title-icon" aria-hidden="true" />}
+          <h2>动态</h2>
         </div>
         <div className="tb-tools">
-          <div className="tb-seg" role="tablist" aria-label="任务状态">
+          <div
+            className="tb-seg"
+            role="tablist"
+            aria-label="动态状态"
+            onKeyDown={(event) => {
+              if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+                event.preventDefault();
+                event.currentTarget.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')?.focus();
+                setTab(tab === "active" ? "ended" : "active");
+              }
+            }}
+          >
             <button
               type="button"
               role="tab"
+              tabIndex={tab === "active" ? 0 : -1}
               aria-selected={tab === "active"}
               onClick={() => setTab("active")}
             >
-              进行中
+              当前
             </button>
             <button
               type="button"
               role="tab"
+              tabIndex={tab === "ended" ? 0 : -1}
               aria-selected={tab === "ended"}
               onClick={() => setTab("ended")}
             >
               已结束
             </button>
           </div>
-          {narrow && <button type="button" className="tb-icon" aria-label="刷新任务" disabled={refreshing || !board}
+          {narrow && <button type="button" className="tb-icon" aria-label="刷新动态" disabled={refreshing || !board}
             onClick={async () => {
               setRefreshing(true);
               try { await load(); }
@@ -1130,7 +1231,7 @@ export function TaskBoard({
           </div>
         ) : !hasContent ? (
           <div className="tb-state" role="status">
-            {tab === "active" ? "没有进行中的任务" : "24 小时内没有结束的任务"}
+            {tab === "active" ? "当前没有动态" : "近 24 小时没有结束的任务"}
           </div>
         ) : (
           <div className="tb-body">
@@ -1170,6 +1271,7 @@ export function TaskBoard({
                 <h3 className="tb-section-head">
                   <span>派活</span>
                   <small>{dispatches.length}</small>
+                  {tab === "ended" && <small className="tb-time-range">近 24 小时</small>}
                 </h3>
                 <div className="tb-dispatch-list">
                   {dispatches.map(dispatch => renderDispatch(dispatch))}
@@ -1182,6 +1284,7 @@ export function TaskBoard({
                 <h3 className="tb-section-head">
                   <span>协作</span>
                   <small>{runs.length}</small>
+                  {tab === "ended" && <small className="tb-time-range">近 24 小时</small>}
                 </h3>
                 <div className="tb-run-list">
                   {runs.map((run) => {
@@ -1193,6 +1296,12 @@ export function TaskBoard({
                         narrow={narrow}
                         leadTitle={resolveTitle(run.leadKey)}
                         leadOffline={lead ? !lead.online : false}
+                        relativeTime={formatRelativeTime(
+                          isBoardRunOpen(run.status)
+                            ? (run.updatedAt || run.createdAt)
+                            : (run.finishedAt || run.updatedAt || run.createdAt),
+                          now,
+                        )}
                         sourceDispatch={dispatchByRun.get(run.id)}
                         onSelect={onSelect}
                         onPeek={onPeek}

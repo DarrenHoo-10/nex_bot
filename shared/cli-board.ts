@@ -1,4 +1,4 @@
-// Task overview ("任务") of the Agent area: Bot dispatches and collaboration runs in one list.
+// Activity overview ("动态") of the Agent area: Bot dispatches and collaboration runs in one list.
 // `GET /api/cli-agents/board` answers a `CliBoard`; owner-only like the other cli-agents routes.
 // Pure TypeScript with no Node or DOM APIs so Core and the Web UI share it.
 import type { CliRequestKind, CliSessionKey } from "./cli-agents.ts";
@@ -79,6 +79,8 @@ export interface CliBoardRun extends CliDispatchLink {
   id: string;
   leadKey: CliSessionKey;
   title: string;
+  /** Same display hint as the lead session, computed from the historical title. */
+  shortTitle?: string;
   status: CliTeamRunStatus;
   summary?: string;
   /** team mail held back (status 'held'), counted like `CliTeamRunView.heldCount` */

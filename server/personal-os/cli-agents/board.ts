@@ -1,5 +1,5 @@
 import { publicModelFailure } from "../model-errors.ts";
-// Read-only task overview ("任务总览") for the Agent area: aggregates waiting-on-user items
+// Read-only activity board ("动态") for the Agent area: aggregates waiting-on-user items
 // (pending requests, dispatch decisions, unseen errors), Bot dispatches (`bot_cli_dispatches`)
 // and multi-agent collaboration runs (`cli_team_*`) into one snapshot.
 import {
@@ -31,6 +31,7 @@ import { parseDispatchChecks } from "../../../shared/cli-dispatch.ts";
 import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import type { CoreStore, Row } from "../store.ts";
 import { teamDispatchLink, UNCLAIMED_TEAM_RUN } from "./team-links.ts";
+import { promptTitle } from "./prompt-title.ts";
 import type { CliAttention } from "./attention.ts";
 import { CORE_REQUEST_PREFIX, type CliAgentHub } from "./hub.ts";
 
@@ -46,19 +47,11 @@ const ENGINE_LABEL: Record<CliEngine, string> = {
   agy: "Antigravity",
 };
 
-interface WorkerInfo {
-  id: string;
-  name: string;
-  sessionKey: CliSessionKey | null;
-  role?: string;
-}
-
 interface TaskMeta {
   id: string;
   row: Row;
   title: string;
   status: CliBoardTaskStatus;
-  worker?: WorkerInfo;
   rawAfter: string[];
 }
 
@@ -281,60 +274,57 @@ function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
   });
 }
 
-function readRunTasks(store: CoreStore, runId: string, link: CliDispatchLink): CliBoardTask[] {
-  const workerRows = store.all(
-    "SELECT id, name, session_key, role FROM cli_team_workers WHERE run_id=? ORDER BY created_at ASC, rowid ASC",
-    runId,
+/** Tasks define the denominator. Keep failed starts and blocked tasks even without a worker
+ * session, and never borrow a worker from another run. Fetch the whole board in one pass. */
+function readTaskRows(store: CoreStore, runs: Row[]): Map<string, Row[]> {
+  const grouped = new Map<string, Row[]>();
+  if (!runs.length) return grouped;
+  const rows = store.all(
+    `SELECT t.run_id, t.id, t.role, t.title, t.after_json, t.status, t.rounds, t.result, t.updated_at,
+            w.name AS worker_name, w.role AS worker_role, w.session_key
+     FROM cli_team_tasks t
+     LEFT JOIN cli_team_workers w ON w.id=t.worker_id AND w.run_id=t.run_id
+     WHERE t.run_id IN (${runs.map(() => "?").join(",")})
+     ORDER BY t.run_id, t.created_at, t.rowid`,
+    ...runs.map(run => String(run.id)),
   );
-  const workerById = new Map<string, WorkerInfo>();
-  for (const row of workerRows) {
-    const workerId = String(row.id);
-    const role = typeof row.role === "string" && row.role.trim() ? row.role.trim() : undefined;
-    workerById.set(workerId, {
-      id: workerId,
-      name: String(row.name),
-      sessionKey: typeof row.session_key === "string" && row.session_key ? row.session_key as CliSessionKey : null,
-      ...(role ? { role } : {}),
-    });
+  for (const row of rows) {
+    const key = String(row.run_id);
+    const tasks = grouped.get(key);
+    if (tasks) tasks.push(row);
+    else grouped.set(key, [row]);
   }
+  return grouped;
+}
 
-  const taskRows = store.all(
-    `SELECT id, worker_id, role, title, after_json, status, rounds, result, created_at, updated_at
-     FROM cli_team_tasks
-     WHERE run_id=?
-     ORDER BY created_at ASC, rowid ASC`,
-    runId,
-  );
-
+function readRunTasks(store: CoreStore, runId: string, link: CliDispatchLink, taskRows: Row[]): CliBoardTask[] {
   const metas: TaskMeta[] = [];
   const taskById = new Map<string, TaskMeta>();
   // `team.ts` writes worker names into `after_json`; map worker names to their latest task in the run.
   const taskByWorkerName = new Map<string, TaskMeta>();
   for (const row of taskRows) {
     const taskId = String(row.id);
-    const worker = typeof row.worker_id === "string" ? workerById.get(row.worker_id) : undefined;
     const rawAfter = parseStringArray(row.after_json).map((item) => item.trim()).filter(Boolean);
     const meta: TaskMeta = {
       id: taskId,
       row,
       title: String(row.title),
       status: String(row.status) as CliBoardTaskStatus,
-      ...(worker ? { worker } : {}),
       rawAfter,
     };
     metas.push(meta);
     taskById.set(taskId, meta);
-    if (worker) taskByWorkerName.set(worker.name, meta);
+    if (typeof row.worker_name === "string") taskByWorkerName.set(row.worker_name, meta);
   }
 
   const resolveDep = (dep: string): TaskMeta | undefined => taskById.get(dep) ?? taskByWorkerName.get(dep);
 
   return metas.map((meta) => {
-    const { row, worker, status } = meta;
+    const { row, status } = meta;
     const role = typeof row.role === "string" && row.role.trim()
       ? row.role.trim()
-      : worker?.role;
-    const sessionKey = worker?.sessionKey ?? null;
+      : typeof row.worker_role === "string" ? row.worker_role.trim() : undefined;
+    const sessionKey = typeof row.session_key === "string" && row.session_key ? row.session_key as CliSessionKey : null;
 
     const after: string[] = [];
     const seenAfter = new Set<string>();
@@ -361,7 +351,7 @@ function readRunTasks(store: CoreStore, runId: string, link: CliDispatchLink): C
       title: meta.title,
       ...(role ? { role } : {}),
       status,
-      ...(worker ? { workerName: worker.name } : {}),
+      ...(typeof row.worker_name === "string" ? { workerName: row.worker_name } : {}),
       sessionKey,
       after,
       ...(note ? { note } : {}),
@@ -387,20 +377,23 @@ function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
     BOARD_MAX_RUNS,
   );
 
+  const tasksByRun = readTaskRows(store, rows);
   return rows.map((row) => {
     const runId = String(row.id);
     const link = teamDispatchLink(store, runId);
     const heldCount = Number(row.held_count ?? 0);
     const summary = decryptText(store, row.summary);
+    const shortTitle = promptTitle(String(row.title));
     return {
       id: runId,
       ...link,
       leadKey: String(row.lead_key) as CliSessionKey,
       title: String(row.title),
+      ...(shortTitle ? { shortTitle } : {}),
       status: String(row.status) as CliTeamRunStatus,
       ...(summary ? { summary } : {}),
       ...(heldCount > 0 ? { heldCount } : {}),
-      tasks: readRunTasks(store, runId, link),
+      tasks: readRunTasks(store, runId, link, tasksByRun.get(runId) ?? []),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       ...(row.finished_at !== null && row.finished_at !== undefined ? { finishedAt: Number(row.finished_at) } : {}),
@@ -502,7 +495,7 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
     if (!wb && deletedWorkbench.has(session.key)) continue;
     const wbTitle = wb?.title ? summarizeUserMessage(wb.title).trim() : "";
     const workerTitle = workerTitles.get(session.key) ?? "";
-    const ownTitle = summarizeUserMessage(session.title).trim();
+    const ownTitle = session.shortTitle || summarizeUserMessage(session.title).trim();
     const title = wbTitle || workerTitle || ownTitle || `${ENGINE_LABEL[session.engine]} 会话`;
     eligible.set(session.key, { session, title });
   }

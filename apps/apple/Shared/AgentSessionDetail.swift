@@ -2240,7 +2240,7 @@ struct AgentSessionDetail: View {
                     }
                 }
             }
-            .foregroundStyle(Theme.ink).frame(maxWidth: 208, minHeight: 40).contentShape(Rectangle())
+            .foregroundStyle(Theme.ink).frame(maxWidth: 208, minHeight: 44).contentShape(Rectangle())
         }
         .chatPress(.button)
         .accessibilityHint("切换同一项目的会话")
@@ -2256,9 +2256,11 @@ struct AgentSessionDetail: View {
                 if !workspace.bots.isEmpty {
                     actionRow("交给助手", "arrow.triangle.branch") { forking = true }
                 }
-                if let phoneNavigation, phoneNavigation.regularWidth {
+                if let phoneNavigation, phoneNavigation.regularWidth || phoneNavigation.rootTab == .agent {
                     Divider().padding(.vertical, 4)
-                    actionRow("返回 Bot", "bubble.left.and.bubble.right") { phoneNavigation.selectTab(.bot) }
+                    let count = phoneNavigation.botUnreadCount
+                    let title = count > 0 ? "切换到 Bot · \(count) 条未读" : "切换到 Bot"
+                    actionRow(title, "bubble.left.and.bubble.right") { phoneNavigation.selectTab(.bot) }
                 }
             }
             .padding(24).foregroundStyle(Theme.ink)

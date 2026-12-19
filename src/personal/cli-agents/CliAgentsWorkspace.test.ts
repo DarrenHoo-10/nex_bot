@@ -453,7 +453,7 @@ describe("Agent attention snapshots", () => {
       await act(async () => socket.open());
       await push();
 
-      const sideRow = container.querySelector('.cli-device .cli-row-main[title="右侧固定会话"]')?.closest(".cli-row") ?? null;
+      const sideRow = container.querySelector('.cli-side .cli-row-main[title="右侧固定会话"]')?.closest(".cli-row") ?? null;
       expect(sideRow).toBeTruthy();
       await click(sideRow!.querySelector(".na-more"));
       const menu = document.querySelector('.na-menu[aria-label="会话操作"]')!;
@@ -705,7 +705,7 @@ describe("session list", () => {
       expect(container.querySelector(".task-board")?.hasAttribute("hidden")).toBe(true);
       await resize(false);
       expect(fixture.fetchBoard).toHaveBeenCalledTimes(1);
-      await click(button("返回任务"));
+      await click(button("返回动态"));
       expect(container.querySelector(".tb-scroll")).toBe(scroll);
       expect(button("已结束")?.getAttribute("aria-selected")).toBe("true");
       expect(container.querySelector(".tb-run-card")?.getAttribute("data-expanded")).toBe("1");
@@ -1249,7 +1249,7 @@ describe("session pane", () => {
     });
     const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models"] } });
     await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
-    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "claude");
+    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "claude", undefined);
     await click(container.querySelector('button[aria-label="模型设置"]'));
     const rows = [...document.querySelectorAll(".na-model-menu [role=option] .model-menu-name")].map((entry) => entry.textContent);
     expect(rows).toEqual(["默认", "Opus", "Claude Opus 5.5 · routing group"]);
@@ -1314,7 +1314,7 @@ describe("session pane", () => {
       model: undefined,
     });
     await mount({ devices: [capable], sessions: [zcodeSession] }, "dev1:zcode:s1");
-    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "zcode");
+    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "zcode", undefined);
     const trigger = container.querySelector('button[aria-label="模型设置"]')!;
     expect(trigger.textContent).toContain("GLM-5.3-Flash");
     expect(trigger.textContent).toContain("最高");
@@ -1988,7 +1988,7 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-composer-note]")?.textContent).toBe("已发送，未确认");
   });
 
-  it.each(["idle", "running"] as const)("shows local images during a slow upload and keeps one copy through dispatch (%s)", async state => {
+  it.each(["idle", "running"] as const)("keeps uploads in the direct transcript or the queue without flashing in both (%s)", async state => {
     const row = session({ state, nativeId: `images-${state}` });
     const images = ["one.png", "two.png"].map(name => new File([name], name, { type: "image/png" }));
     const paths = images.map((_, i) => `/api/cli-agents/images/12345678-0000-4000-8000-00000000000${i}`);
@@ -2019,14 +2019,23 @@ describe("session pane", () => {
         expect(transcript().textContent).not.toMatch(/正在上传|\/api\/cli-agents\/images\//);
         expect(transcript().querySelector(".message-image-loading")).toBeNull();
       };
-      expectImages();
+      const expectUploading = () => {
+        expect(queueRows()).toHaveLength(0);
+        if (state === "idle") return expectImages();
+        // A running session queues after upload. It must never flash an unsent transcript bubble.
+        expect(button("发送", composer)?.getAttribute("aria-busy")).toBe("true");
+        expect(transcript().textContent).not.toContain("看这两张图");
+        expect(transcript().querySelector(".message-media img")).toBeNull();
+      };
+      expectUploading();
       await act(async () => finish[1]());
-      expectImages();
+      expectUploading();
       expect(fixture.sendMessage).not.toHaveBeenCalled();
       await act(async () => finish[0]());
       if (state === "running") {
         expect(queueRows()).toHaveLength(1);
         expect(queueRows()[0].textContent).toContain("看这两张图");
+        expect(transcript().textContent).not.toContain("看这两张图");
       } else {
         expectImages();
       }
@@ -2067,7 +2076,12 @@ describe("session pane", () => {
       expect(composer.querySelector(".na-queue-message")).toBeNull();
       return queueRows()[0];
     };
-    expect(expectSingleRow().querySelector("button")).toBeNull();
+    const expectPendingRow = () => {
+      const pending = expectSingleRow();
+      expect(button("引导", pending)?.disabled).toBe(true);
+      expect(pending.querySelector("button:enabled")).toBeNull();
+    };
+    expectPendingRow();
     if (order === "stream first") {
       const clientMessageId = fixture.sendMessage.mock.calls[0][2].clientMessageId;
       expect(clientMessageId).toEqual(expect.any(String));
@@ -2076,7 +2090,7 @@ describe("session pane", () => {
       expect(button("更多操作", expectSingleRow())).not.toBeNull();
     }
     await act(async () => acknowledge());
-    if (order === "receipt first") expect(expectSingleRow().querySelector("button")).toBeNull();
+    if (order === "receipt first") expectPendingRow();
     else expect(button("更多操作", expectSingleRow())).not.toBeNull();
     await act(async () => resolveQueue(snapshot));
     const item = expectSingleRow();

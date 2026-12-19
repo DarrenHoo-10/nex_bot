@@ -10,35 +10,42 @@ import UIKit
 struct AssistantSwitcher: View {
     let workspace: WorkspaceStore
     let selectedID: String
+    #if os(iOS)
+    var compact = false
+    #endif
     let choose: (String) -> Void
     #if os(iOS)
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("切换助手").font(Theme.font(18, weight: .semibold))
-                .padding(.horizontal, 12).padding(.top, 20)
+            if !compact {
+                Text("切换助手").font(Theme.font(18, weight: .semibold))
+                    .padding(.horizontal, 12).padding(.top, 20)
+            }
             PhoneSwitcherList(items: workspace.bots, selected: selectedID, prompt: "搜索助手",
                               matches: { bot, term in bot.name.localizedStandardContains(term) }) { bot in
                 let selected = bot.id == selectedID
                 Button { choose(bot.id) } label: {
-                    HStack(spacing: 12) {
-                        workspace.avatar(of: bot, size: 34, animated: false)
-                        Text(bot.name).lineLimit(1).font(Theme.font(16, weight: .medium))
-                        Spacer()
+                    HStack(spacing: compact ? 8 : 12) {
+                        workspace.avatar(of: bot, size: compact ? 28 : 34, animated: false)
+                        Text(bot.name).lineLimit(1).font(Theme.font(compact ? 15 : 16, weight: .medium))
+                        Spacer(minLength: 0)
                         if selected {
                             Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold))
                         } else if bot.unreadCount > 0 {
                             Text("\(bot.unreadCount)").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
                         }
                     }
-                    .padding(.horizontal, 12).frame(minHeight: 56)
-                    .background(selected ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, compact ? 9 : 12).frame(minHeight: compact ? 44 : 56)
+                    .background(selected ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: compact ? 11 : 16))
                     .contentShape(Rectangle())
                 }
                 .chatPress(.row)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .foregroundStyle(Theme.ink).padding(.horizontal, 14).background(Theme.canvas)
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, compact ? 6 : 14).padding(.vertical, compact ? 6 : 0)
+        .background(Theme.canvas)
     }
     #else
     @State private var centered: Int?

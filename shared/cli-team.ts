@@ -209,8 +209,8 @@ export const DEFAULT_TEAM_DEVICE_CONFIG: CliTeamDeviceConfig = {
 export const TEAM_RUN_STATUS_LABEL: Record<CliTeamRunStatus, string> = {
   active: "进行中",
   paused: "已暂停",
-  finished: "已完成",
-  cancelled: "已结束",
+  finished: "已结束",
+  cancelled: "已取消",
 };
 
 export const TEAM_WORKER_STATUS_LABEL: Record<CliTeamWorkerStatus, string> = {

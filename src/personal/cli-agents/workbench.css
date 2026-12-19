@@ -52,7 +52,7 @@
 .na-stage .cli-app .cli-device>header strong{font-size:13px;font-weight:640}
 .na-stage .cli-app .cli-device>header small{font-size:11px;display:flex;align-items:center;gap:4px}
 .na-online::before{content:"";width:5px;height:5px;border-radius:50%;background:#259560}
-.na-project{margin-left:9px}.na-folder{min-height:31px;padding:0 6px 0 2px;font-size:12px}
+.na-project{margin-left:8px}.na-folder{min-height:31px;padding:0 6px 0 2px;font-size:12px;gap:5px}
 .na-folder strong{flex:1;min-width:0;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-folder small,.na-folder svg{color:var(--na-muted)}
 /* the list header's icons: the clock turns green while sessions are listed by time */
@@ -148,10 +148,12 @@
   .na-project-manager .na-pm-done{padding:0 15px}
 }
 .na-snippet{margin:-2px 6px 3px 40px;font-size:11.5px;line-height:16px;color:var(--na-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.na-nav-sticky{display:contents}
 .na-flat{padding:0 2px}
 .na-stage .cli-app .na-flat[data-flat-only="1"] .cli-row{padding-left:6px}
 .na-stage .cli-app .na-flat[data-flat-only="1"] .na-snippet{margin-left:29px}
 .na-branch{margin-left:8px;border-left:1px solid var(--na-line);padding-left:4px}
+.na-node>.na-branch{margin-left:8px;padding-left:3px}
 .na-stage .cli-app .cli-row{border-radius:6px;min-height:32px;gap:1px;margin:1px 0}
 .na-stage .cli-app .cli-row:hover{background:var(--na-hover)}
 .na-stage .cli-app .cli-row.is-selected{background:var(--na-soft);box-shadow:inset 2px 0 var(--na-accent)}
@@ -407,6 +409,7 @@
 /* Status filters share the search area; there is only one copy of each row. */
 .na-attention-filters{display:flex;gap:4px;flex-wrap:wrap;margin:0 2px 8px}
 .na-stage .cli-app .na-attention-filters button{display:flex;gap:4px;align-items:center;border:0;border-radius:6px;background:var(--na-inset);color:var(--na-muted);padding:3px 6px;font-size:12px}
+.na-stage .cli-app .na-attention-filters button small{color:inherit;font-variant-numeric:tabular-nums;opacity:.85}
 .na-stage .cli-app .na-attention-filters button[aria-pressed="true"]{background:var(--na-selected);color:var(--na-ink)}
 .na-stage .cli-app .na-new-session{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:36px;margin:2px 0 6px;padding:0 12px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-paper);color:var(--na-ink);font-size:13px;font-weight:600;box-shadow:0 1px 2px #17271b0d;cursor:pointer}
 .na-stage .cli-app .na-new-session svg{color:var(--na-accent)}
@@ -439,13 +442,14 @@
 @keyframes na-breathe{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.18);opacity:.68}}
 
 
-/* projects are headings; sessions sit flush under them, tree lines only for forks */
+/* The project guide starts under its disclosure, leaving fork guides inside the session group. */
 .na-stage .cli-app .cli-device[data-single]>.na-project{margin-left:0}
 .na-folder{min-height:30px;margin-top:6px}
 .na-folder strong{color:var(--na-ink);font-size:12.5px;font-weight:650}
 .na-folder small{font-size:11px}
 .na-folder .na-twist{opacity:.45}.na-folder:hover .na-twist{opacity:1}
-.na-project>.na-branch{margin-left:6px;padding-left:0;border-left:0}
+.na-folder>svg{flex:none}
+.na-project>.na-branch{margin-left:10px;padding-left:4px;border-left:1px solid var(--na-line)}
 
 .na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--success,#16a34a)}.na-dot[data-tone="waiting"]{background:#d68a12}
 .na-dot[data-tone="done"]{flex:none;background:#2f6fdb}
@@ -504,7 +508,6 @@
 .na-stage .cli-app .cli-list .na-folder strong{flex:0 1 auto}
 .na-stage .cli-app .cli-list .na-folder .na-folder-new{margin-inline-start:auto}
 .na-stage .cli-app .cli-list .na-folder:not(:has(.na-folder-new)) .na-project-more{margin-inline-start:auto}
-.na-stage .cli-app .cli-list .na-folder-dev{font-size:11px;color:var(--na-muted);opacity:.78;white-space:nowrap;flex:none}
 .na-stage .cli-app .cli-list .na-folder-count{font-size:10.5px;font-variant-numeric:tabular-nums;color:var(--na-muted);background:color-mix(in srgb,var(--na-ink) 6%,transparent);padding:1px 6px;border-radius:999px;flex:none}
 .na-stage .cli-app .cli-list .na-manage-projects-link{display:flex;align-items:center;justify-content:center;gap:4px;width:100%;min-height:30px;margin-top:4px;border:0;border-radius:8px;background:transparent;color:var(--na-muted);font-size:11.5px;cursor:pointer}
 .na-stage .cli-app .cli-list .na-manage-projects-link:hover{background:var(--na-hover);color:var(--na-ink)}

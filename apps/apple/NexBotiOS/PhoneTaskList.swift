@@ -52,7 +52,7 @@ struct PhoneTaskList: View {
                     deferredSection(rows.later)
                 } else if rows.waiting.isEmpty && rows.dispatches.isEmpty && rows.runs.isEmpty {
                     ContentUnavailableView {
-                        Label(tab == .open ? "暂无进行中的任务" : "近 24 小时没有结束的任务",
+                        Label(tab == .open ? "当前没有动态" : "近 24 小时没有结束的任务",
                               systemImage: tab == .open ? "checkmark.circle" : "clock")
                     } description: {
                         Text(tab == .open ? "需要你审批、回答的问题和协作进度会出现在这里。" : "这里保留最近一天的派活结果和协作记录。")
@@ -127,11 +127,16 @@ struct PhoneTaskList: View {
         let symbol = item.kind == .error ? "exclamationmark.triangle" : item.isPermissionRequest ? "lock.shield" : "bubble.left"
         let title = [dispatch?.title, item.sessionTitle].compactMap { $0 }.first { !$0.isEmpty } ?? "会话"
         let prompt = item.question ?? dispatch?.question ?? item.text
-        return PhoneTaskDisclosure {
+        return PhoneTaskDisclosure { expanded in
             taskLabel(item.kindLabel, symbol, tone, time: item.since)
-            Text(prompt.isEmpty ? item.text : prompt).font(.body.weight(.medium)).foregroundStyle(Theme.ink)
-            Text(title).font(.subheadline).foregroundStyle(Theme.muted)
-            if let run = highlightedRun(in: runs) { RunProgress(run: run) }
+            Text(prompt.isEmpty ? item.text : prompt)
+                .font(.body.weight(.medium)).foregroundStyle(Theme.ink)
+                .lineLimit(expanded ? nil : 3)
+            if title != prompt {
+                Text(title).font(.subheadline).foregroundStyle(Theme.muted)
+                    .lineLimit(expanded ? nil : 1)
+            }
+            if !expanded, let run = highlightedRun(in: runs) { RunProgress(run: run, showStatusFallback: true) }
         } details: {
             // Display the entire current request before presenting any permission controls.
             if item.isPermissionRequest, let detail {
@@ -152,7 +157,7 @@ struct PhoneTaskList: View {
                 }
                 dispatchDetails(dispatch)
             }
-            ForEach(runs) { linkedRun($0) }
+            ForEach(runs) { linkedRun($0, parentTitle: title) }
             if let text = errors[item.id] {
                 Text(text).font(.footnote).foregroundStyle(Theme.danger)
             }
@@ -184,30 +189,33 @@ struct PhoneTaskList: View {
     }
 
     private func highlightedRun(in runs: [CliBoardRun]) -> CliBoardRun? {
-        runs.first { run in run.tasks.contains { $0.status == .failed || $0.status == .blocked } } ?? runs.first
+        runs.first(where: \.hasObstacles) ?? runs.first
     }
 
     private func dispatchRow(_ dispatch: CliBoardDispatch, runs: [CliBoardRun]) -> some View {
         let key = dispatch.sessionKey
         let tone = dispatch.status == .needsUser ? Theme.nexAgentWarn : dispatch.status == .accepted ? Theme.success : Theme.muted
         let title = dispatch.title.isEmpty ? dispatch.botName : dispatch.title
-        return PhoneTaskDisclosure {
+        return PhoneTaskDisclosure { expanded in
             taskLabel(dispatch.status.label, "paperplane", tone, time: dispatch.updatedAt)
-            Text(title).font(.body.weight(.medium)).foregroundStyle(Theme.ink)
-            if let question = dispatch.question, dispatch.status == .needsUser {
+            Text(title)
+                .font(.body.weight(.medium)).foregroundStyle(Theme.ink)
+                .lineLimit(expanded ? nil : 2)
+            if let question = dispatch.question, question != title, dispatch.status == .needsUser {
                 Text(question).font(.subheadline).foregroundStyle(Theme.ink)
+                    .lineLimit(expanded ? nil : 2)
             }
             if let failure = dispatch.checks.first(where: { $0.ok == false }) {
                 Text(failure.label).font(.footnote).foregroundStyle(Theme.danger).lineLimit(2)
             }
-            if let run = highlightedRun(in: runs) {
-                RunProgress(run: run)
+            if !expanded, let run = highlightedRun(in: runs) {
+                RunProgress(run: run, showStatusFallback: true)
             } else if !dispatch.botName.isEmpty && title != dispatch.botName {
-                Text(dispatch.botName).font(.subheadline).foregroundStyle(Theme.muted)
+                Text(dispatch.botName).font(.subheadline).foregroundStyle(Theme.muted).lineLimit(1)
             }
         } details: {
             dispatchDetails(dispatch)
-            ForEach(runs) { linkedRun($0) }
+            ForEach(runs) { linkedRun($0, parentTitle: title) }
             dispatchActions(dispatch)
             sessionActions(key)
         }
@@ -247,12 +255,27 @@ struct PhoneTaskList: View {
         }
     }
 
+    private func runTone(_ run: CliBoardRun) -> Color {
+        if run.status == .paused || run.hasObstacles { return Theme.nexAgentWarn }
+        if run.allSucceeded { return Theme.success }
+        return Theme.muted
+    }
+
     private func runRow(_ run: CliBoardRun) -> some View {
-        PhoneTaskDisclosure {
-            taskLabel(run.status.label, "person.2", run.status == .paused ? Theme.nexAgentWarn : Theme.muted,
+        PhoneTaskDisclosure { expanded in
+            taskLabel(run.activityLabel, "person.2", runTone(run),
                       time: run.finishedAt ?? run.updatedAt)
-            Text(run.title).font(.body.weight(.medium)).foregroundStyle(Theme.ink)
+            Text(expanded ? run.title : (run.shortTitle ?? run.title))
+                .font(.body.weight(.medium))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(expanded ? nil : 2)
             RunProgress(run: run)
+            if !expanded, let brief = run.activityBrief {
+                Text(brief)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+            }
         } details: {
             steps(run)
             sessionActions(run.leadKey)
@@ -260,8 +283,21 @@ struct PhoneTaskList: View {
         .contextMenu { sessionMenu(run.leadKey) }
     }
 
-    @ViewBuilder private func linkedRun(_ run: CliBoardRun) -> some View {
-        Label(run.title + " · " + run.status.label, systemImage: "person.2").font(.subheadline.weight(.semibold))
+    @ViewBuilder private func linkedRun(_ run: CliBoardRun, parentTitle: String? = nil) -> some View {
+        let sameTitle = parentTitle.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines) == run.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        } ?? false
+        let heading = sameTitle ? "协作 · \(run.activityLabel)" : "\(run.title) · \(run.activityLabel)"
+        VStack(alignment: .leading, spacing: 4) {
+            Label(heading, systemImage: "person.2")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(run.hasObstacles ? Theme.nexAgentWarn : Theme.ink)
+            if let result = run.resultLine {
+                Text(result)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(run.hasObstacles ? Theme.nexAgentWarn : Theme.muted)
+            }
+        }
         steps(run)
     }
 
@@ -283,7 +319,7 @@ struct PhoneTaskList: View {
                 stepLabel(task, run: run)
             }
         }
-        if !run.isLive, let summary = run.summary, !summary.isEmpty {
+        if !run.isLive, let summary = run.summary, !summary.isEmpty, summary != run.title {
             Text(summary).font(.subheadline).foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         }
@@ -292,7 +328,8 @@ struct PhoneTaskList: View {
     private func stepLabel(_ task: CliBoardTask, run: CliBoardRun) -> some View {
         let failed = task.status == .failed || task.status == .blocked
         let tone = failed ? Theme.danger : task.status == .succeeded ? Theme.success : Theme.muted
-        let meta = [task.status.label, task.role, task.workerName].compactMap { $0 }.joined(separator: " · ")
+        let missingSession = failed && task.sessionKey == nil ? "未关联会话" : nil
+        let meta = [task.status.label, task.role, task.workerName, missingSession].compactMap { $0 }.joined(separator: " · ")
         return HStack(alignment: .top, spacing: 9) {
             Image(systemName: task.status.symbol)
                 .foregroundStyle(tone).frame(width: 18).accessibilityHidden(true)
@@ -373,7 +410,7 @@ struct PhoneTaskList: View {
 }
 
 private struct PhoneTaskDisclosure<Summary: View, Details: View>: View {
-    @ViewBuilder var summary: () -> Summary
+    @ViewBuilder var summary: (Bool) -> Summary
     @ViewBuilder var details: () -> Details
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
@@ -384,8 +421,7 @@ private struct PhoneTaskDisclosure<Summary: View, Details: View>: View {
                 withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { expanded.toggle() }
             } label: {
                 HStack(alignment: .top, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 6) { summary() }
-                        .lineLimit(expanded ? nil : 3)
+                    VStack(alignment: .leading, spacing: 6) { summary(expanded) }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .multilineTextAlignment(.leading)
                     Image(systemName: "chevron.down")
@@ -415,31 +451,33 @@ private struct PhoneTaskDisclosure<Summary: View, Details: View>: View {
 
 private struct RunProgress: View {
     let run: CliBoardRun
+    var showStatusFallback = false
 
     var body: some View {
-        if !run.tasks.isEmpty {
-            let complete = run.succeededCount
-            let total = run.tasks.count
-            let focus = run.focusTask
-            let failed = focus?.status == .failed || focus?.status == .blocked
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    if let focus {
-                        Text("\(focus.status.label) · \(focus.title)").lineLimit(2)
-                            .foregroundStyle(failed ? Theme.danger : Theme.muted)
-                    } else {
-                        Text(complete == total ? "全部完成" : "已结束").foregroundStyle(Theme.muted)
-                    }
-                    Spacer(minLength: 0)
-                    Text("子任务 \(complete)/\(total)").monospacedDigit().foregroundStyle(Theme.ink)
-                        .fixedSize().accessibilityLabel("已完成 \(complete) 项，共 \(total) 项")
+        let result = run.resultLine ?? ""
+        let showBar = run.isLive && !run.tasks.isEmpty
+        if !result.isEmpty || showBar {
+            VStack(alignment: .leading, spacing: 6) {
+                if !result.isEmpty {
+                    Text(result)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(run.hasObstacles ? Theme.nexAgentWarn : Theme.muted)
+                        .lineLimit(2)
                 }
-                .font(.footnote)
-                ProgressView(value: Double(complete), total: Double(total))
-                    .tint(complete == total ? Theme.success : Theme.ink)
-                    .accessibilityHidden(true)
+                if showBar {
+                    let complete = run.succeededCount
+                    let total = run.tasks.count
+                    ProgressView(value: Double(complete), total: Double(total))
+                        .tint(run.hasObstacles ? Theme.nexAgentWarn : (complete == total ? Theme.success : Theme.ink))
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.top, 2)
+        } else if showStatusFallback {
+            Text("协作 · \(run.activityLabel)")
+                .font(.footnote)
+                .foregroundStyle(run.hasObstacles || run.status == .paused ? Theme.nexAgentWarn : Theme.muted)
+                .lineLimit(1)
         }
     }
 }

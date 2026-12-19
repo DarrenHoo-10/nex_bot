@@ -872,7 +872,8 @@
       transparent 100%
     );
   }
-  .nex-app-shell:has(.is-searching, .phone-inline-search) .workspace-bottom-dock {
+  .nex-app-shell[data-mode="bot"]:has(.contact-sidebar .phone-inline-search) .workspace-bottom-dock,
+  .nex-app-shell[data-mode="agent"]:has(.cli-list .phone-inline-search) .workspace-bottom-dock {
     display: none;
   }
   .workspace-bottom-dock .workspace-top-switch {

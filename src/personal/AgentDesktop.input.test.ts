@@ -263,6 +263,98 @@ function mockPhoneWidth() {
   return originalMatchMedia;
 }
 
+it("restores the phone directory and its dock after opening a Bot or a search hit", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fallback = fixture.api.getMockImplementation()!;
+  const hit = { id: "m1", botId: "agent", botName: "Fixture", createdAt: 123, snippet: "导航" };
+  fixture.api.mockImplementation(async (route: string, ...args: unknown[]) => {
+    if (route.startsWith("agents/search?")) return { sync, results: [hit], nextBefore: null };
+    return fallback(route, ...args);
+  });
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-search" })); });
+    const tabs = container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    for (const withQuery of [false, true]) {
+      await press(".contact-sidebar .phone-dir-search-btn");
+      const input = container.querySelector<HTMLInputElement>(".contact-sidebar .phone-inline-search input")!;
+      if (withQuery) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "导航");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+        await press('.conversation-search-results [role="option"]');
+      } else {
+        await press('.contact-item[data-agent="agent"]');
+      }
+      expect(tabs.hidden).toBe(true);
+      await press('button[aria-label="返回助手列表"]');
+      expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+      expect(container.querySelector(".phone-inline-search")).toBeNull();
+      expect(tabs.hidden).toBe(false);
+      expect(tabs.querySelector('.workspace-bottom-dock [data-tab="agent"]')).toBeTruthy();
+    }
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("keeps the phone assistant picker non-modal and closes it before Android leaves the chat", async () => {
+  HTMLElement.prototype.showPopover ??= function () {};
+  HTMLElement.prototype.hidePopover ??= function () {};
+  const originalMatchMedia = mockPhoneWidth();
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const trigger = ".assistant-switch-trigger";
+  const menu = () => container.querySelector<HTMLElement>("main > header [popover]");
+  const title = () => container.querySelector(`${trigger} strong`)?.textContent;
+  try {
+    fixture.desktop = { platform: "android", minimize: vi.fn() };
+    state = { ...state, bots: [...state.bots, ...Array.from({ length: 6 }, (_, i) => ({ id: `bot${i}`, name: `助手${i}` }))] };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-assistants" })); });
+    await press('.contact-item[data-agent="agent"]');
+    await press(trigger);
+    expect(container.querySelector("dialog[open]")).toBeNull();
+    expect(container.querySelector(trigger)?.getAttribute("aria-expanded")).toBe("true");
+    expect(menu()?.querySelector('[aria-current="true"]')?.textContent).toBe("Fixture");
+    expect(menu()?.textContent).not.toContain("切换到 Agent");
+    const input = menu()!.querySelector("input")!;
+    await act(async () => {
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(menu()!.querySelector('[role="menuitemradio"]'));
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })); });
+    expect(menu()).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "助手5");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(menu()?.textContent).toContain("助手5");
+    expect(menu()?.textContent).not.toContain("助手4");
+    expect(title()).toBe("Fixture");
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeNull();
+    await press(trigger);
+    expect(menu()?.textContent).toContain("助手4");
+    const other = [...menu()!.querySelectorAll("button")].find(row => row.textContent === "助手5")!;
+    await act(async () => { other.click(); });
+    expect(title()).toBe("助手5");
+    expect(menu()).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
+    await press(trigger);
+    await press(trigger);
+    expect(menu()).toBeNull();
+    await press(trigger);
+    await press('button[aria-label="返回助手列表"]');
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
 it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
   const originalMatchMedia = mockPhoneWidth();
   try {
@@ -273,10 +365,12 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
       return {};
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
-    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    const profile = container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!;
+    expect(profile.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(profile.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { profile.click(); });
+    expect(container.querySelector('.me-sheet[role="dialog"]')).toBeTruthy();
+    expect(profile.getAttribute("aria-expanded")).toBe("true");
     const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
     expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
@@ -296,8 +390,10 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
 
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    expect(container.querySelector(".me-sheet")).toBeNull();
+    expect(profile.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(false);
   } finally {
     window.matchMedia = originalMatchMedia;
   }
@@ -1484,7 +1580,7 @@ it("keeps one mobile tab bar in sync with the directory on header and Android ba
     await press(".cli-side .na-tasks-entry");
     await press(".tb-run-card .tb-row-main");
     await press(".tb-run-lead");
-    expect(container.querySelector('.cli-pane [aria-label="返回任务"]')).not.toBeNull();
+    expect(container.querySelector('.cli-pane [aria-label="返回动态"]')).not.toBeNull();
     await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
     expect(container.querySelector(".task-board:not([hidden]) .tb-run-card")?.getAttribute("data-expanded")).toBe("1");
     expect(directory.hasAttribute("inert")).toBe(true);
@@ -1501,6 +1597,34 @@ it("keeps one mobile tab bar in sync with the directory on header and Android ba
   } finally {
     window.matchMedia = originalMatchMedia;
     fetchSpy.mockRestore();
+  }
+});
+
+it("opens the Agent directory from the dock after leaving a session directly for a Bot", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fetchSpy = mockAgentDirectory();
+  fixture.desktop = { platform: "android", minimize: vi.fn() };
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    await import("./cli-agents/CliAgentsWorkspace");
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-handoff" })); });
+    const tabs = container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    const agent = '.workspace-bottom-dock [data-tab="agent"]';
+    await press(agent);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    await press('.cli-side button[title="修复登录"]');
+    expect(tabs.hidden).toBe(true);
+    expect(container.querySelector('.cli-app[data-mobile="pane"]')).toBeTruthy();
+    await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+    await press('button[aria-label="返回助手列表"]');
+    expect(tabs.hidden).toBe(false);
+    await press(agent);
+    expect(container.querySelector('.cli-app[data-mobile="list"]')).toBeTruthy();
+    expect(container.querySelector(".cli-side")?.hasAttribute("inert")).toBe(false);
+    expect(tabs.hidden).toBe(false);
+  } finally {
+    fetchSpy.mockRestore();
+    window.matchMedia = originalMatchMedia;
   }
 });
 
@@ -1640,7 +1764,7 @@ describe("Web todo surfaces", () => {
     HTMLElement.prototype.showPopover ??= function () {};
     HTMLElement.prototype.hidePopover ??= function () {};
     await showTodos([]);
-    const entry = container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!;
+    const entry = container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!;
     expect(entry.querySelector(".contact-unread")?.textContent).toBe("3");
     await click(entry);
     const form = container.querySelector<HTMLFormElement>(".todo-quick")!;
@@ -1697,7 +1821,7 @@ describe("Web todo surfaces", () => {
   it.each(["workspace", "daily panel"])("reports a partially successful bulk move once in the %s", async surface => {
     const daily = surface === "daily panel";
     await showTodos([todo("第一项", { date: "2026-12-02" }), todo("第二项", { date: "2026-12-03" })], [], daily);
-    if (!daily) await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+    if (!daily) await click(container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!);
     const view = container.querySelector(daily ? ".daily-todo-panel" : ".todo-app")!;
     fixture.api.mockResolvedValueOnce({}).mockRejectedValueOnce(Object.assign(new Error("保存失败"), { status: 503 }));
     await click(button(view, "全部改到今天"));
@@ -1801,7 +1925,7 @@ describe("Web todo surfaces", () => {
       fixture.desktop = { platform: "android", minimize: vi.fn() };
       const item = todo("手机端待办详情");
       await showTodos([item]);
-      await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+      await click(container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!);
       expect(container.querySelector(".todo-app")).not.toBeNull();
 
       // Open detail drawer on mobile, then trigger back gesture: closes detail first without leaving todos.
@@ -1816,7 +1940,7 @@ describe("Web todo surfaces", () => {
       expect(container.querySelector(".contact-sidebar.is-open")).not.toBeNull();
 
       // Re-entering todos and tapping the top-left button opens the contact sidebar cleanly.
-      await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+      await click(container.querySelector<HTMLButtonElement>(".contact-sidebar button[aria-label^='待办']")!);
       expect(container.querySelector(".todo-app")).not.toBeNull();
       await click(container.querySelector<HTMLButtonElement>(".todo-mobile-nav")!);
       expect(container.querySelector(".todo-app .contact-sidebar.is-open")).not.toBeNull();

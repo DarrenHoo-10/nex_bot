@@ -181,6 +181,7 @@ public enum CliSessions {
     }
 
     public static func title(_ s: CliSession) -> String {
+        if let shortTitle = s.shortTitle { return shortTitle }
         let t = CliTranscript.summarizeUserMessage(s.title).trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? "\(s.engine.label) 会话" : t
     }

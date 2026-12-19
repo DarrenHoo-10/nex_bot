@@ -151,6 +151,12 @@ struct FinanceTopicsView: View {
     #if os(iOS)
     @State private var previewFile: TopicPreviewFile?
     @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
+    @Environment(Navigation.self) private var phoneNavigation: Navigation?
+
+    private var standaloneNavigation: Navigation? {
+        guard !embeddedInChat, onClose == nil, let phoneNavigation, !phoneNavigation.regularWidth else { return nil }
+        return phoneNavigation
+    }
     #endif
 
     private var bot: Bot? { workspace.bot(botID) }
@@ -170,7 +176,7 @@ struct FinanceTopicsView: View {
         VStack(spacing: 0) {
             if embeddedInChat {
                 embeddedContextBar
-            } else {
+            } else if showsTopicHeader {
                 topHeader
                 Divider().overlay(Theme.border)
             }
@@ -362,7 +368,7 @@ struct FinanceTopicsView: View {
         .fullScreenCover(item: $videoPreview) { preview in
             ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
-        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
+        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, nav: standaloneNavigation, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail, openModel: showsTopicHeader ? nil : { modelOpen = true }))
         #endif
     }
 
@@ -399,6 +405,14 @@ struct FinanceTopicsView: View {
         .frame(maxWidth: Theme.readingWidth, alignment: .leading)
         .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
         .frame(maxWidth: .infinity)
+    }
+
+    private var showsTopicHeader: Bool {
+        #if os(iOS)
+        return standaloneNavigation == nil || selected != nil
+        #else
+        return true
+        #endif
     }
 
     private var topHeader: some View {
@@ -988,19 +1002,37 @@ private struct TopicImageThumbnail: View {
 #if os(iOS)
 private struct StandaloneTopicToolbar: ViewModifier {
     let enabled: Bool
+    let nav: Navigation?
     let workspace: WorkspaceStore
     let botID: String
     let onOpenDetail: (() -> Void)?
+    let openModel: (() -> Void)?
+    @State private var switchingAssistant = false
 
     @ViewBuilder func body(content: Content) -> some View {
         if enabled {
             content
+                .modifier(PhoneAssistantMenu(workspace: workspace, botID: botID, nav: nav, isPresented: $switchingAssistant))
                 .toolbar(.visible, for: .navigationBar)
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if let nav {
+                        ToolbarItem(placement: .principal) {
+                            AssistantTitleButton(workspace: workspace, botID: botID, nav: nav, isPhone: true, switchingAssistant: $switchingAssistant)
+                        }
+                    }
                     ToolbarItemGroup(placement: .topBarTrailing) {
+                        if let openModel { Button("模型") { switchingAssistant = false; openModel() } }
                         if let onOpenDetail {
-                            let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                            RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)
+                            if nav != nil {
+                                BotDetailButton(workspace: workspace, botID: botID) {
+                                    switchingAssistant = false
+                                    onOpenDetail()
+                                }
+                            } else {
+                                let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                                RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)
+                            }
                         }
                     }
                 }

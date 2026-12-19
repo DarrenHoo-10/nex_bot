@@ -69,6 +69,18 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
 
 final class AgentRenderingTests: XCTestCase {
     #if os(iOS)
+    @MainActor func testPhoneTabDragFollowsSegmentPositions() {
+        let right = CGSize(width: 48, height: 4)
+        let left = CGSize(width: -48, height: 4)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(right, layoutDirection: .leftToRight), .agent)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(left, layoutDirection: .leftToRight), .bot)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(right, layoutDirection: .rightToLeft), .bot)
+        XCTAssertEqual(PhoneWorkspaceSwitch.dragTarget(left, layoutDirection: .rightToLeft), .agent)
+        XCTAssertNil(PhoneWorkspaceSwitch.dragTarget(.zero, layoutDirection: .leftToRight))
+        XCTAssertNil(PhoneWorkspaceSwitch.dragTarget(CGSize(width: 20, height: 1), layoutDirection: .leftToRight))
+        XCTAssertNil(PhoneWorkspaceSwitch.dragTarget(CGSize(width: 45, height: 40), layoutDirection: .leftToRight))
+    }
+
     @MainActor func testAgentSwitcherKeepsOldDetailCoveredUntilPeerSelection() {
         var picker = AgentTeamSwitchState()
         XCTAssertFalse(picker.coversDetail)
@@ -207,7 +219,7 @@ final class AgentRenderingTests: XCTestCase {
 
     @MainActor func testFolderBrowser() async throws {
         let model = try await model()
-        let view = AgentDirectoryBrowser(model: model, deviceId: .constant("win"), start: AgentDirChoice(path: "D:/ProgrammingProjects/nex_bot", create: false)) { _ in }
+        let view = AgentDirectoryBrowser(model: model, deviceId: "win", start: AgentDirChoice(path: "D:/ProgrammingProjects/nex_bot", create: false)) { _, _ in }
             .background(Theme.card)
         try await snapshot(view, name: "agent-folder-browser", size: CGSize(width: 440, height: 460), wait: 700)
     }
@@ -339,7 +351,155 @@ final class AgentRenderingTests: XCTestCase {
         try await snapshot(ring, name: "agent-context-rings", size: CGSize(width: 420, height: 260), wait: 300)
     }
 
-    @MainActor private func snapshot<V: View>(_ view: V, name: String, size: CGSize, wait: Int) async throws {
+    #if os(iOS)
+    private final class PhoneDarkNavFixtureProtocol: URLProtocol, @unchecked Sendable {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            let url = request.url!
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            var status = 200
+            let payload: Any
+            switch url.path {
+            case "/api/state":
+                payload = [
+                    "sync": ["coreId": "nav", "bootId": "fixture"],
+                    "bots": [["id": "fixture-bot", "name": "调度"], ["id": "other", "name": "门店经营数据和每周销售报表助手", "unread_count": 3]],
+                    "cliAgents": ["needsYou": 2, "waiting": 2, "running": 0]
+                ] as [String: Any]
+            case "/api/cli-agents":
+                let cap: [String: Any] = ["version": 1, "engines": ["claude", "codex", "agy"], "terminal": ["name": "herdr-core", "version": "0.1.21", "ready": true], "features": ["launchOptions", "models", "dirs", "attach", "gitBranch"]]
+                let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                func session(_ device: String, _ id: String, _ title: String, _ state: String, _ cwd: String, _ minsAgo: Int, engine: String = "claude", online: Bool = true) -> [String: Any] {
+                    ["key": "\(device):\(engine):\(id)", "deviceId": device, "hidden": false, "online": online, "engine": engine, "nativeId": id, "configDir": "",
+                     "cwd": cwd, "title": title, "state": state, "lastActivityAt": nowMs - minsAgo * 60_000, "repoRoot": cwd]
+                }
+                payload = [
+                    "devices": [
+                        ["id": "mac-mini", "name": "工作室 Mac", "online": true, "cliAgents": cap],
+                        ["id": "win-box", "name": "办公室 PC", "online": false, "cliAgents": cap]
+                    ],
+                    "sessions": [
+                        session("mac-mini", "s1", "统一 Bot 与 Agent 导航", "running", "/Users/demo/work/nex_bot", 5, engine: "claude"),
+                        session("mac-mini", "s2", "修复深色目录选择器对比度", "idle", "/Users/demo/work/nex_bot", 35, engine: "codex"),
+                        session("mac-mini", "s3", "邮箱服务检查", "stopped", "/Users/demo/work/nex_mail", 90, engine: "agy"),
+                        session("win-box", "s4", "离线电脑的历史排查", "stopped", "D:/work/nex_bot", 120, engine: "claude", online: false)
+                    ],
+                    "requests": []
+                ]
+            case "/api/cli-agents/dirs":
+                let path = query.first { $0.name == "path" }?.value ?? ""
+                if path == "/Users/fail" {
+                    status = 500
+                    payload = ["error": "目录读取超时，请检查电脑连接"]
+                } else if path == "/Users/new-project" {
+                    payload = ["path": path, "parent": "/Users", "exists": false, "entries": []]
+                } else if path.isEmpty {
+                    payload = ["path": "", "exists": true, "entries": [["name": "/", "path": "/"], ["name": "Users", "path": "/Users"]]]
+                } else {
+                    payload = ["path": path, "parent": "/", "exists": true, "git": false,
+                               "entries": [["name": "demo", "path": "/Users/demo"], ["name": "Shared", "path": "/Users/Shared"]]]
+                }
+            case "/api/cli-agents/items":
+                payload = ["items": [
+                    ["id": "u1", "ts": 1_800_000_000_000, "kind": "user", "text": "检查 iOS 深色导航栏与项目标题层级"],
+                    ["id": "a1", "ts": 1_800_000_001_000, "kind": "assistant", "text": "在列表底部切换 Bot 和 Agent。点会话标题可以查看同一项目中的其他会话。"]
+                ], "more": false]
+            default:
+                payload = ["requests": [], "items": [], "more": false]
+            }
+            let data = try! JSONSerialization.data(withJSONObject: payload)
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        override func stopLoading() {}
+    }
+
+    @MainActor func testPhoneDarkDirectoryBrowserStates() async throws {
+        let session = CoreClient.makeSession(protocolClasses: [PhoneDarkNavFixtureProtocol.self])
+        let client = CoreClient(origin: try CoreOrigin("https://nav-fixture.example.test"), token: "synthetic", session: session)
+        let model = CliAgentsModel(client: { client }, defaults: UserDefaults(suiteName: "nav-dir-\(UUID().uuidString)")!)
+        await model.refresh()
+
+        XCTAssertEqual(model.devices.count, 2)
+        for (state, path) in [("loaded", "/Users"), ("error", "/Users/fail"), ("missing", "/Users/new-project")] {
+            let view = AgentDirectoryBrowser(model: model, deviceId: "mac-mini", start: AgentDirChoice(path: path, create: false)) { _, _ in }
+            try await snapshot(view, name: "ios-dark-directory-\(state)", size: CGSize(width: 390, height: 540), wait: 700, dark: true)
+        }
+    }
+
+    @MainActor func testPhoneDarkNavigationAndGrouping() async throws {
+        let session = CoreClient.makeSession(protocolClasses: [PhoneDarkNavFixtureProtocol.self])
+        let client = CoreClient(origin: try CoreOrigin("https://nav-fixture.example.test"), token: "synthetic", session: session)
+        let defaults = UserDefaults(suiteName: "nav-group-\(UUID().uuidString)")!
+        defaults.set(false, forKey: "nexagent.mobileTimeSort")
+        let model = CliAgentsModel(client: { client }, defaults: defaults)
+        let workspace = WorkspaceStore(client: client)
+        let nav = Navigation(workspace: workspace, agents: model)
+        nav.rootTab = .agent
+        await model.refresh()
+        XCTAssertEqual(model.sessions.count, 4)
+        model.select("mac-mini:claude:s1")
+
+        let groupedList = AgentSessionList(model: model, selected: model.selectedKey, onSelect: { _ in }, onCreate: {}, onNew: { _, _ in })
+            .modifier(PhoneDirectoryNavigation(tab: .agent, nav: nav, botSearchOpen: false))
+            .background(Theme.nexAgentCanvas)
+            .environment(nav)
+            .defaultAppStorage(defaults)
+        try await snapshot(groupedList, name: "ios-dark-agent-grouped-hierarchy", size: CGSize(width: 390, height: 844), wait: 800, dark: true)
+
+        let detail = NavigationStack(path: .constant([1])) {
+            Color.clear
+                .navigationDestination(for: Int.self) { _ in
+                    AgentSessionDetail(model: model, workspace: workspace, key: "mac-mini:claude:s1", openAssistant: { _ in }, onKeyChange: { _ in })
+                }
+        }
+        .environment(nav)
+        try await snapshot(detail, name: "ios-dark-agent-detail-title", size: CGSize(width: 390, height: 844), wait: 900, dark: true)
+
+        let previousStack = nav.stackID
+        nav.selectTab(.agent)
+        XCTAssertNotEqual(nav.stackID, previousStack)
+        XCTAssertNil(model.pendingNavigationKey)
+        nav.selectTab(.bot)
+        await workspace.refresh()
+        XCTAssertEqual(workspace.bot("fixture-bot")?.name, "调度")
+        XCTAssertEqual(nav.botUnreadCount, 3)
+        nav.openChat("fixture-bot")
+        XCTAssertEqual(nav.currentBotID, "fixture-bot")
+        let chat = NavigationStack(path: nav.phonePath(.bot)) {
+            Theme.canvas
+                .modifier(PhoneDirectoryNavigation(tab: .bot, nav: nav, botSearchOpen: false))
+                .navigationDestination(for: Navigation.Route.self) { route in
+                    if case .chat(let id) = route {
+                        Theme.canvas
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                BotChatToolbar(workspace: workspace, botID: id, nav: nav, isPhone: true, switchingAssistant: .constant(false))
+                            }
+                    }
+                }
+        }
+        .environment(nav)
+        .environment(ContactPreferences(defaults: defaults))
+        try await snapshot(chat, name: "ios-dark-bot-chat-toolbar", size: CGSize(width: 390, height: 844), wait: 700, dark: true)
+        nav.openChat("other")
+        XCTAssertEqual(nav.path, [.chat("other")])
+        try await snapshot(chat, name: "ios-dark-bot-long-title", size: CGSize(width: 320, height: 640), wait: 700, dark: true)
+        nav.selectTab(.agent)
+        nav.openDirectory(.bot)
+        XCTAssertTrue(nav.path.isEmpty)
+        nav.openDirectory(.agent)
+        XCTAssertNil(model.pendingNavigationKey)
+        nav.selectTab(.bot, target: "fixture-bot")
+        XCTAssertEqual(nav.path, [.chat("fixture-bot")])
+        nav.phonePath(.bot).wrappedValue = []
+        XCTAssertTrue(nav.path.isEmpty)
+    }
+    #endif
+
+    @MainActor private func snapshot<V: View>(_ view: V, name: String, size: CGSize, wait: Int, dark: Bool = false) async throws {
         #if os(macOS)
         let host = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -355,7 +515,9 @@ final class AgentRenderingTests: XCTestCase {
         image.addRepresentation(bitmap)
         #else
         let host = UIHostingController(rootView: view)
-        let window = UIWindow(frame: CGRect(origin: .zero, size: CGSize(width: min(size.width, 390), height: 844)))
+        let phoneSize = size.width <= 390 ? size : CGSize(width: 390, height: 844)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: phoneSize))
+        window.overrideUserInterfaceStyle = dark ? .dark : .unspecified
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer { window.isHidden = true }

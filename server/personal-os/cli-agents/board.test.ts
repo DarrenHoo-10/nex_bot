@@ -19,6 +19,7 @@ import { ClientIdentity } from "../clients.ts";
 import { createPersonalApp } from "../index.ts";
 import { CoreStore, hash } from "../store.ts";
 import { readBoard, type BoardWaitingSources } from "./board.ts";
+import { promptTitle } from "./prompt-title.ts";
 import type { CliAgentHub } from "./hub.ts";
 import { CliAgentRoutes } from "./routes.ts";
 
@@ -169,9 +170,42 @@ function insertTask(
 }
 
 describe("readBoard", () => {
+  it("shortens historical prompts without replacing the saved title", () => {
+    const store = createStore();
+    const title = "我需要你认真检查下现在 web 页面 ios 的 app 一些交互问题 作为一个专业的设计师 帮我修复一下";
+    insertRun(store, { id: "r1", leadKey: "dev-1:codex:a", title, status: "finished", createdAt: NOW - 1000, updatedAt: NOW });
+    expect(readBoard(store, NOW).runs[0]).toMatchObject({ title, shortTitle: "检查 Web 与 iOS 交互问题" });
+    expect(promptTitle("请帮我排查登录后消息重复推送的问题，然后带上发生时间和设备信息")).toBe("排查登录后消息重复推送的问题");
+    expect(promptTitle("Could you please fix the sidebar search, then check the keyboard shortcuts?")).toBe("Fix the sidebar search");
+    expect(promptTitle("优化 Web 与 iOS 导航交互")).toBeUndefined();
+    expect(promptTitle("release/2026-12-mobile-navigation-and-sessions")).toBeUndefined();
+  });
+
   it("returns an empty board on a fresh store", () => {
     const store = createStore();
     expect(readBoard(store, NOW)).toEqual({ dispatches: [], runs: [], at: NOW });
+  });
+
+  it("retains failed starts without sessions and keeps worker links scoped to each run", () => {
+    const store = createStore();
+    for (const id of ["a", "b"]) {
+      insertRun(store, {
+        id, leadKey: `dev-1:codex:${id}`, title: id, status: "finished", createdAt: NOW - 20, updatedAt: NOW,
+      });
+      insertWorker(store, { id: `w-${id}`, runId: id, name: "agy-1", sessionKey: `dev-1:agy:${id}` });
+      insertTask(store, {
+        id: `t-${id}`, runId: id, workerId: `w-${id}`, title: "检查", status: "succeeded", createdAt: NOW - 10,
+      });
+    }
+    insertTask(store, {
+      id: "failed", runId: "a", title: "重试", after: ["agy-1"], status: "failed", createdAt: NOW,
+    });
+    const { runs } = readBoard(store, NOW);
+    expect(runs.find(run => run.id === "a")?.tasks).toMatchObject([
+      { id: "t-a", workerName: "agy-1", sessionKey: "dev-1:agy:a" },
+      { id: "failed", sessionKey: null, after: ["t-a"], status: "failed" },
+    ]);
+    expect(runs.find(run => run.id === "b")?.tasks).toMatchObject([{ id: "t-b", sessionKey: "dev-1:agy:b" }]);
   });
 
   it("orders dispatches by status group and updatedAt desc, enforces 24h cutoff, and limits question to needs_user", () => {

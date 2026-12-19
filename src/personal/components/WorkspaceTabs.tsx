@@ -4,10 +4,11 @@ import { ChevronLeft, Plus } from "lucide-react";
 
 export type WorkspaceTab = "bot" | "agent" | "me";
 
-/** Phone main navigation (iOS-style top bar: avatar | Bot/Agent | +). Desktop uses ModeSwitch in the sidebar. */
+/** Phone directories keep the avatar and create button at the top, workspace switching at the bottom. */
 export interface WorkspaceTabsProps {
   active: WorkspaceTab;
   hidden?: boolean;
+  meSheetOpen?: boolean;
   showAgent: boolean;
   botUnread?: number;
   agentWaiting: number;
@@ -76,6 +77,7 @@ export function PlushTabMark({ variant, size }: { variant: WorkspaceTab; size: n
 export function WorkspaceTabs({
   active,
   hidden,
+  meSheetOpen = false,
   showAgent,
   botUnread = 0,
   agentWaiting,
@@ -102,6 +104,8 @@ export function WorkspaceTabs({
         data-tab="me"
         aria-label={active === "me" ? "返回工作区" : "我的"}
         aria-current={active === "me" ? "page" : undefined}
+        aria-haspopup={active === "me" ? undefined : "dialog"}
+        aria-expanded={active === "me" ? undefined : meSheetOpen}
         onClick={() => onSelect(active === "me" ? lastWorkspace.current : "me")}
       >
         {active === "me" ? (

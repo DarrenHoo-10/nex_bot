@@ -327,6 +327,7 @@ export function useTranscriptScroll({
         suppressAutoPinUntilRef.current = now + 120;
       }
       if (atBottom && (movedDown || (distance <= 1 && !movedUp && now > suppressAutoPinUntilRef.current))) {
+        if (movedDown) userIntentUpUntilRef.current = 0;
         setFollowing(true);
       }
     }
@@ -411,12 +412,18 @@ export function useTranscriptScroll({
 
     lastClientHeightRef.current = null;
     lastScrollHeightRef.current = null;
+    // Scroll events can record the new height before the resize callback runs.
+    // Deduplicate resize deliveries against the previous delivery only.
+    let observedClientHeight: number | null = null;
+    let observedScrollHeight: number | null = null;
     const observer = new ResizeObserver(() => {
       const clientHeight = scroller.clientHeight;
       const scrollHeight = scroller.scrollHeight;
-      const prevClientHeight = lastClientHeightRef.current;
-      const prevScrollHeight = lastScrollHeightRef.current;
+      const prevClientHeight = observedClientHeight;
+      const prevScrollHeight = observedScrollHeight;
       if (clientHeight === prevClientHeight && scrollHeight === prevScrollHeight) return;
+      observedClientHeight = clientHeight;
+      observedScrollHeight = scrollHeight;
       lastClientHeightRef.current = clientHeight;
       lastScrollHeightRef.current = scrollHeight;
       if (clientHeight === 0 && scrollHeight === 0) return;
