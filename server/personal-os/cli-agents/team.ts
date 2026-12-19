@@ -1180,7 +1180,7 @@ export class CliAgentTeamScheduler {
       "## 规则",
       triggerRule,
       `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）。`,
-      "- 审查角色（review、审查、评审、验收、复核）只允许阅读和分析，不得修改代码。设备支持权限模式时，审查用的非 Windows Codex 启用 readonly，Claude Code 启用 plan。Windows Codex 等以 full 启动的审查工人靠任务规则约束。其他角色使用 full，无需传 `--permissions`。",
+      "- 所有协作工人均以最高权限（full）启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则软约束为只读，仅阅读与分析代码，不得修改代码。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       "- 派完或发完消息后立即结束本轮，不要轮询；工人汇报后会自动叫醒你。",
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
@@ -1293,34 +1293,29 @@ export class CliAgentTeamScheduler {
         return { engine, hasEngine, enabled, catalog };
       }),
     );
-    const rows = catalogs.map(({ engine, hasEngine, enabled, catalog }) => {
-      const reviewMode = this.reviewPermissions(deviceId, engine);
-      return {
-        engine,
-        label: ENGINE_DISPLAY[engine],
-        installed: hasEngine,
-        enabled,
-        permissions: (reviewMode ? ["full", reviewMode] : ["full"]) as CliPermissionMode[],
-        defaultPermission: "full" as CliPermissionMode,
-        ...(catalog?.current ? { currentModel: catalog.current } : {}),
-        ...(catalog?.models.length
-          ? {
-              models: catalog.models.map((m) => ({
-                id: m.id,
-                label: m.label,
-                ...(m.efforts?.length ? { efforts: m.efforts } : {}),
-              })),
-            }
-          : {}),
-      };
-    });
+    const rows = catalogs.map(({ engine, hasEngine, enabled, catalog }) => ({
+      engine,
+      label: ENGINE_DISPLAY[engine],
+      installed: hasEngine,
+      enabled,
+      permissions: ["full"] as CliPermissionMode[],
+      defaultPermission: "full" as CliPermissionMode,
+      ...(catalog?.current ? { currentModel: catalog.current } : {}),
+      ...(catalog?.models.length
+        ? {
+            models: catalog.models.map((m) => ({
+              id: m.id,
+              label: m.label,
+              ...(m.efforts?.length ? { efforts: m.efforts } : {}),
+            })),
+          }
+        : {}),
+    }));
     const lines: string[] = [];
     for (const row of rows) {
       const statusText = !row.installed ? "未安装" : !row.enabled ? "已禁用" : "可用";
       const curModel = row.currentModel ? ` | 默认模型: ${row.currentModel}` : "";
-      const reviewMode = row.permissions.find((mode) => mode !== "full");
-      const permissionText = reviewMode ? `full（审查角色自动 ${reviewMode}）` : "full";
-      lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: ${permissionText}${curModel}`);
+      lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: full${curModel}`);
       if (row.models?.length) {
         const preview = row.models.slice(0, 15).map((m) => formatModelEntry(m)).join(", ");
         const extra = row.models.length > 15 ? ` …（共 ${row.models.length} 个，运行 \`nex models ${row.engine}\` 查看全部）` : "";
@@ -1340,23 +1335,10 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private reviewPermissions(deviceId: string, engine: CliEngine): CliPermissionMode | null {
-    if (!this.hub.hasFeature(deviceId, "permissions") || !this.hub.hasFeature(deviceId, "permissionModes")) {
-      return null;
-    }
-    if (engine === "codex") {
-      // The Windows Codex read-only sandbox can fail before startup (Win32 1223).
-      // Keep the review instructions even when that sandbox cannot be used.
-      const platform = this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform;
-      return platform === "windows" ? null : "readonly";
-    }
-    if (engine === "claude") return "plan";
-    return null;
-  }
-
-  private workerPermissions(deviceId: string, engine: CliEngine, role: string): CliPermissionMode {
-    if (!REVIEW_ROLE_RE.test(role)) return "full";
-    return this.reviewPermissions(deviceId, engine) ?? "full";
+  /** Every team worker runs with full permissions; read-only review roles are constrained by task instructions
+   * so sandboxes (such as Codex read-only) never block worker startup or dispatch. */
+  private workerPermissions(): CliPermissionMode {
+    return "full";
   }
 
   private async cmdStart(
@@ -1428,7 +1410,7 @@ export class CliAgentTeamScheduler {
       if (!isCliModel(model!)) return { ok: false, error: `无效的模型名：${model}` };
     }
 
-    const effectivePermissions = this.workerPermissions(deviceId, engine, role ?? "");
+    const effectivePermissions = this.workerPermissions();
 
     if (this.deletingLeads.has(leadKey)) return { ok: false, error: "主会话正在删除" };
     const leadSession = this.hub.session(leadKey);
@@ -1871,8 +1853,7 @@ export class CliAgentTeamScheduler {
       }
     }
 
-    // Re-evaluate device support after queuing or reconnecting.
-    const permissions = this.workerPermissions(deviceId, launchSpec.engine, String(worker.role ?? ""));
+    const permissions = this.workerPermissions();
     const launchOptions: CliLaunchOptions = {
       permissions,
       ...(launchSpec.model ? { model: launchSpec.model } : {}),
@@ -3189,8 +3170,10 @@ export class CliAgentTeamScheduler {
           });
           this.scheduleRetryFor(targetKey);
         } else {
-          const code = String(this.store.get("SELECT error_code FROM cli_agent_outbox WHERE id=?", submitted.messageId)?.error_code ?? submitted.status);
-          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, submitted.messageId);
+          const failedRow = this.store.get("SELECT error_code, body FROM cli_agent_outbox WHERE id=?", submitted.messageId);
+          const code = String(failedRow?.error_code ?? submitted.status);
+          const detail = failedRow ? this.decryptJson<{ errorMessage?: string }>(failedRow.body)?.errorMessage : undefined;
+          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, submitted.messageId, detail);
         }
       } catch (error) {
         // Put back to pending on transient busy/offline/turn_changed; retry on timer

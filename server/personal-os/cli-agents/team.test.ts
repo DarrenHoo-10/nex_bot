@@ -825,27 +825,28 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   });
 
   it.each([
-    { agent: "codex", role: "Code Reviewer", modes: true, expected: "full", platform: "windows" },
-    { agent: "codex", role: "Code Reviewer", modes: true, expected: "readonly", platform: "macos" },
-    { agent: "codex", role: "复核", modes: false, expected: "full", platform: "windows" },
-    { agent: "claude", role: "审查", modes: true, expected: "plan", platform: "windows" },
-    { agent: "claude", role: "审查", modes: false, expected: "full", platform: "windows" },
-    { agent: "claude", role: "实现", modes: true, expected: "full", platform: "windows" },
-    { agent: "agy", role: "评审", modes: true, expected: "full", platform: "windows" },
-  ])("launches $agent $role with $expected on $platform (permissionModes: $modes) and shows the same mode", async ({ agent, role, modes, expected, platform }) => {
+    { agent: "codex", role: "Code Reviewer", modes: true, platform: "windows", isReview: true },
+    { agent: "codex", role: "Code Reviewer", modes: true, platform: "macos", isReview: true },
+    { agent: "codex", role: "复核", modes: false, platform: "windows", isReview: true },
+    { agent: "claude", role: "审查", modes: true, platform: "windows", isReview: true },
+    { agent: "claude", role: "审查", modes: false, platform: "windows", isReview: true },
+    { agent: "claude", role: "实现", modes: true, platform: "windows", isReview: false },
+    { agent: "agy", role: "评审", modes: true, platform: "windows", isReview: true },
+  ])("launches $agent $role with full on $platform (permissionModes: $modes) and enforces read-only review via prompt rules", async ({ agent, role, modes, platform, isReview }) => {
     const { f, dev, leadRef, leadKey } = await launchFixture(CLI_FEATURES.filter((feature) => modes || feature !== "permissionModes"), platform);
 
     const start = await dev.teamCall(leadRef, "start", { agent, role, title: "检查", body: "检查结果" });
     expect(start.ok).toBe(true);
-    expect(start.data?.permissions).toBe(expected);
-    expect(dev.started[0]?.permissions).toBe(expected);
+    expect(start.data?.permissions).toBe("full");
+    expect(dev.started[0]?.permissions).toBe("full");
     const teams = await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`);
-    expect(teams.data.runs[0].workers[0].permissions).toBe(expected);
-    if (expected === "readonly") {
-      const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
-      expect(task.ok).toBe(true);
-      expect(task.text).toContain("nex_report");
-      expect(task.text).not.toContain("--file <汇报文件>");
+    expect(teams.data.runs[0].workers[0].permissions).toBe("full");
+    const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
+    expect(task.ok).toBe(true);
+    if (isReview) {
+      expect(task.text).toContain("只读审查角色");
+    } else {
+      expect(task.text).not.toContain("只读审查角色");
     }
   });
 
@@ -1914,11 +1915,12 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     }], { full: true });
     await until(() => f.app.cliHub.session(leadKey), "lead registered");
 
-    // 1. Agents listing reflects Claude review auto-plan alongside Codex auto-readonly.
+    // 1. Agents listing always reports full permissions (review read-only is enforced via task rules).
     const agents = await dev.teamCall(leadRef, "agents");
     expect(agents.ok).toBe(true);
-    expect(agents.text).toContain("full（审查角色自动 plan）");
-    expect(agents.text).toContain("full（审查角色自动 readonly）");
+    expect(agents.text).toContain("权限: full");
+    expect(agents.text).not.toContain("自动 plan");
+    expect(agents.text).not.toContain("自动 readonly");
 
     // 2. Structured initial task delivery carries `[来自协作 Team，不是用户本人]` inside the envelope body.
     const started = await dev.teamCall(leadRef, "start", { agent: "agy", title: "首轮实现", body: "请实现核心模块" });

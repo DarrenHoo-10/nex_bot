@@ -46,8 +46,11 @@ export async function enqueueCodexText(target: CodexQueueTarget, execute: Run = 
 
 /** Older runtimes can store a queue entry without watching for external writers. */
 export function canConsumeCodexQueue(version: string | undefined): boolean {
-  const stable = /^(\d+)\.(\d+)\.\d+$/.exec(version ?? "");
-  return !!stable && (Number(stable[1]) > 0 || Number(stable[2]) >= 172);
+  const parsed = /^(\d+)\.(\d+)\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(version ?? "");
+  if (!parsed) return false;
+  const major = Number(parsed[1]), minor = Number(parsed[2]);
+  const isPrerelease = (version ?? "").includes("-");
+  return major > 0 || minor > 172 || (minor === 172 && !isPrerelease);
 }
 
 type QueueFallback = "target" | "probe" | "version" | "unsupported";
