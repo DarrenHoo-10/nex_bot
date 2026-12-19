@@ -11,7 +11,7 @@ import { terminalLabels } from "./terminal-i18n";
 import { useSessionView, type SessionView } from "./session-view";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_OUTDATED_TEXT, isHiddenQueueCommand, type ClaudeSessionSettings, canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
 import { isLaunchKey } from "./launch-key";
 import { CliApiError, cliErrorText, compactSession, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry, type SendRetry } from "./api";
 import { useReview } from "./WorkbenchReview";
@@ -480,6 +480,14 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
    * Unknown (a session from before this was kept): the saved choice, which it was started with. */
   const applied = useRef<string>(JSON.stringify(getApplied(session.key) ?? launch));
   const markApplied = (key: string, value: LaunchChoice) => { applied.current = JSON.stringify(value); saveApplied(key, value); };
+  const [pendingSettings, setPendingSettings] = useState<{ id: string; key: string; choice: LaunchChoice }>();
+  useEffect(() => {
+    if (!pendingSettings || session.key !== pendingSettings.key) return;
+    const status = queue?.entries.find(entry => entry.id === pendingSettings.id)?.status;
+    if (status !== "sent" && status !== "confirmed") return;
+    markApplied(session.key, pendingSettings.choice);
+    setPendingSettings(undefined);
+  }, [pendingSettings, queue, session.key]);
   // The permission mode picked in the + menu. A stopped session and an idle Antigravity session take it with the next
   // message; a CLI running in a terminal has no way in, so it takes it the next time it starts.
   const [permission, setPermission] = useState<PermissionChoice | null>(() => getPermission(session.key));
@@ -631,9 +639,9 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
       applied.current = JSON.stringify(launch);
       if (pendingMode) tookPermission(key, pendingMode);
     }
-    // a Claude in a NexBot terminal takes the change at once, typed as its own commands.
+    let claudeSettings = retry?.options.claudeSettings;
     // When a handoff is still pending, update via /continue instead so config commands never consume the first handoff message.
-    if(!retry && !direct && delivery!=="steer" && !review && session.engine==="claude" && session.liveIn==="nexbot" && !!session.terminal && session.state!=="stopped" && applied.current!==JSON.stringify(launch)){
+    if (!retry && !direct && delivery !== "steer" && !review && managedClaude && session.state !== "stopped" && !isHiddenQueueCommand(text) && applied.current !== JSON.stringify(launch)) {
       if (hasPendingHandoff) {
         const next: CliLaunchOptions = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
         if (Object.keys(next).length) {
@@ -645,10 +653,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         }
       } else {
         const before = JSON.parse(applied.current) as LaunchChoice;
-        for (const command of [launch.model && launch.model!==before.model ? "/model "+launch.model : "", launch.effort && launch.effort!==before.effort ? "/effort "+launch.effort : ""].filter(Boolean)) {
-          await sendMessage(key, command, { delivery: delivery ?? "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+        const change: ClaudeSessionSettings = {};
+        if (launch.model !== before.model) change.model = launch.model || "default";
+        if (launch.effort && (change.model || launch.effort !== before.effort)) change.effort = launch.effort;
+        if (change.model || change.effort) {
+          if (!features?.includes("claudeSettings")) throw new CliApiError(CLI_OUTDATED_TEXT);
+          claudeSettings = change;
         }
-        markApplied(key, launch);
       }
     }
     let result: unknown;
@@ -659,10 +670,26 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         delivery: delivery ?? "send",
         clientMessageId: echoId,
         requestId: crypto.randomUUID(),
+        ...(claudeSettings ? { claudeSettings } : {}),
         ...(delivery === "steer" ? waitingSteer : {}),
       }));
       // Keep the local queue bubble until the outbox stream takes over.
       const outcome = result as Awaited<ReturnType<typeof sendMessage>>;
+      if (claudeSettings) {
+        const prior = JSON.parse(applied.current) as LaunchChoice;
+        const choice = {
+          model: claudeSettings.model === "default" ? "" : claudeSettings.model ?? prior.model,
+          effort: claudeSettings.effort ?? (claudeSettings.model ? "" : prior.effort),
+        };
+        if (outcome.status === "sent" || outcome.status === "confirmed") {
+          markApplied(key, choice);
+          setPendingSettings(undefined);
+        } else {
+          // A queued or partially failed switch makes the previous selection uncertain too.
+          markApplied(key, { model: claudeSettings.model ? "" : prior.model, effort: "" });
+          if (outcome.messageId) setPendingSettings({ id: outcome.messageId, key, choice });
+        }
+      }
       if (outcome.queued) {
         const messageId = (result as { messageId?: string }).messageId;
         if (optimisticQueueId) {

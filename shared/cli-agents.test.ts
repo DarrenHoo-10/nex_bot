@@ -577,6 +577,16 @@ describe("parseCliOpArgs", () => {
     expect(parseCliOpArgs("delete", { ref })).toEqual({ ref });
   });
 
+  it("limits pre-send settings to validated Claude model and effort selections", () => {
+    const send = { ref: `claude:${UUID}`, text: "继续", claudeSettings: { model: "auto/claude-opus-5-5[1m]", effort: "max" } };
+    expect(parseCliOpArgs("send", send)).toEqual(send);
+    expect(parseCliOpArgs("send", { ...send, ref: `codex:${UUID}` })).toBeNull();
+    expect(parseCliOpArgs("send", { ...send, regenerateFrom: "old" })).toBeNull();
+    for (const claudeSettings of [{}, { model: "opus\n/clear" }, { effort: "ultra" }, { effort: "high", permissions: "full" }]) {
+      expect(parseCliOpArgs("send", { ...send, claudeSettings })).toBeNull();
+    }
+  });
+
   it("rejects invalid args", () => {
     const ref = `claude:${UUID}`;
     expect(parseCliOpArgs("archive", { ref })).toBeNull();

@@ -413,6 +413,25 @@ describe("queue delivery", () => {
     expect(device.ops("send")[1].args.text).toBe("C");
   });
 
+  it("keeps a Claude change with its queued message, including after edits, and never steers it", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "settings-queue");
+    const key = await sessionOn(f, device, "settings", "running");
+    const claudeSettings = { model: "sonnet", effort: "high" };
+    const request = { key, text: "before", claudeSettings, delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() };
+    const { data } = await f.call("cli-agents/send", request);
+    expect(data.status).toBe("pending");
+    expect((await f.call("cli-agents/send", { ...request, claudeSettings: { effort: "low" } })).status).toBe(409);
+    const edit = f.app.cliWorkbench.editEntry({ entryId: data.messageId, expectedVersion: data.version }, "after");
+    await expect(f.app.cliWorkbench.steerEntry({ entryId: edit.id, expectedVersion: edit.version })).rejects.toMatchObject({ code: "busy" });
+    expect(device.ops("send")).toHaveLength(0);
+    device.sessions([runningWire("settings", { state: "idle" })]);
+    device.turn("settings", 1);
+    const op = await until(() => device.ops("send")[0]);
+    expect(op.args).toMatchObject({ ref: "claude:settings", text: "after", claudeSettings });
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
   it("does not deadlock the queued message behind a queued /effort or /model switch even when the device reports started=true", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "effort-queue");

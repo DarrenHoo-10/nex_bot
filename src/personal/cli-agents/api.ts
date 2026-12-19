@@ -49,6 +49,7 @@ import {
   type CliHarnessUpgradeResult,
   type CliItem,
   type CliLaunchOptions,
+  type ClaudeSessionSettings,
   type CliModelCatalog,
   type CliNamedWorktree,
   type CliDirListing,
@@ -704,6 +705,7 @@ export interface WorkbenchSendResult { messageId: string; operationId?: string; 
 export type SendOutcome = SendResult & Partial<WorkbenchSendResult>;
 
 export interface SendOptions {
+  claudeSettings?: ClaudeSessionSettings;
   delivery?: "send" | "queue" | "steer";
   clientMessageId?: string;
   requestId?: string;

@@ -151,9 +151,13 @@ export class FakeHc extends EventEmitter implements HcLike {
   onSend: ((terminal: FakeTerminal, params: HcSendParams) => void) | null = null;
 
   async enterGuarded(address: string, deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
+    return this.keysGuarded(address, ["enter"], deadline, allow, signal);
+  }
+
+  async keysGuarded(address: string, keys: string[], deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
     const [terminal, screen] = await Promise.all([this.get(address), this.read(address)]);
     if (this.closed || this.drafts.has(address) || !screen.complete || !allow(terminal, screen.text) || signal?.aborted || Date.now() >= deadline) return;
-    await this.keys(address, ["enter"]);
+    await this.keys(address, keys);
   }
 
   async keys(address: string, keys: string[]): Promise<{ turn: number }> {

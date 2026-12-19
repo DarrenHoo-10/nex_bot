@@ -1118,8 +1118,10 @@ describe("session pane", () => {
     expect(JSON.parse(localStorage.getItem("nexagent.launch.dev1:claude:s9")!)).toEqual({ model: "opus", effort: "medium" });
   });
 
-  it("switches a Claude running in a NexBot terminal with /model and /effort before the message", async () => {
-    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+  it("binds the Claude settings and message to one send and records only acknowledged settings", async () => {
+    fixture.sendMessage.mockResolvedValue({ status: "sent" });
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["claudeSettings"] } });
+    await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
     await pickModel("Sonnet");
     const input = container.querySelector("textarea")!;
     await act(async () => {
@@ -1128,7 +1130,9 @@ describe("session pane", () => {
     });
     await click(container.querySelector('button[aria-label="发送"]'));
     await flush();
-    expect(fixture.sendMessage.mock.calls.map((call) => call[1])).toEqual(["/model sonnet", "/effort high", "下一步"]);
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:s1", "下一步", expect.objectContaining({ claudeSettings: { model: "sonnet", effort: "high" } }));
+    expect(JSON.parse(localStorage.getItem("nexagent.applied.dev1:claude:s1")!)).toEqual({ model: "sonnet", effort: "high" });
   });
 
   it("shows new weekly quota in the composer and open context panel after ten minutes without request cards", async () => {
@@ -1247,7 +1251,7 @@ describe("session pane", () => {
         { id: "auto/claude-opus-5-5[1m]", label: "Claude Opus 5.5 · routing group", description: "via gateway", efforts: ["low", "medium", "high"] },
       ],
     });
-    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models"] } });
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "claudeSettings"] } });
     await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
     expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "claude");
     await click(container.querySelector('button[aria-label="模型设置"]'));
@@ -1264,7 +1268,8 @@ describe("session pane", () => {
     });
     await click(container.querySelector('button[aria-label="发送"]'));
     await flush();
-    expect(fixture.sendMessage.mock.calls.map((call) => call[1])).toEqual(["/model auto/claude-opus-5-5[1m]", "/effort high", "继续"]);
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:s1", "继续", expect.objectContaining({ claudeSettings: { model: "auto/claude-opus-5-5[1m]", effort: "high" } }));
   });
 
   it("groups ZCode models by plan and API provider with a top switcher and disambiguates duplicate names", async () => {

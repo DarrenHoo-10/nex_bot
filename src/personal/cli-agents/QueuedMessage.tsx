@@ -202,8 +202,8 @@ function QueueTrayRow({
   const withdrawable = mutable || (entry.version > 0 && conflictVersion !== entry.version && entry.status === "uncertain");
   const stale = !busy && draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
-  const statusDetail = engine === "codex" && entry.status === "failed" && entry.errorCode === "read_only"
-    ? userErrorText(entry.errorMessage, "Codex 未就绪，请检查终端")
+  const statusDetail = entry.status === "failed" && entry.errorCode === "read_only" && (engine === "codex" || entry.errorMessage)
+    ? userErrorText(entry.errorMessage, engine === "codex" ? "Codex 未就绪，请检查终端" : statusLabel)
     : undefined;
   const terminal = entry.status === "sent" || entry.status === "confirmed" || entry.status === "withdrawn";
   const optimistic = entry.version === 0 && entry.status === "pending";

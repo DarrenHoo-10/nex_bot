@@ -56,6 +56,7 @@ private struct CliSendBody: Encodable {
     var questionId: String? = nil
     var interruptWaiting: Bool? = nil
     var revisesMessageId: String? = nil
+    var claudeSettings: CliClaudeSettings? = nil
 }
 private struct CliImageResult: Decodable, Sendable { let path: String }
 private struct CliHideBody: Encodable { let key: String; let hidden: Bool }
@@ -505,13 +506,14 @@ extension CoreClient {
         }
     }
 
-    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil, claudeSettings: CliClaudeSettings? = nil) async throws -> CliSendResult {
         let body = CliSendBody(
             key: key,
             text: text,
             delivery: "queue",
             clientMessageId: clientMessageId?.isEmpty == false ? clientMessageId : UUID().uuidString,
-            requestId: requestId?.isEmpty == false ? requestId : UUID().uuidString
+            requestId: requestId?.isEmpty == false ? requestId : UUID().uuidString,
+            claudeSettings: claudeSettings
         )
         return try await postCliMessage("/send", body: body)
     }
@@ -562,7 +564,7 @@ extension CoreClient {
         try await post(Self.cliBase + "/queue/resume", body: CliKeyBody(key: key))
     }
 
-    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil, claudeSettings: CliClaudeSettings? = nil) async throws -> CliSendResult {
         if let revisesMessageId, !revisesMessageId.isEmpty {
             // Never fall back to /send: an older Core would append a second prompt.
             let id = requestId ?? UUID().uuidString
@@ -577,13 +579,14 @@ extension CoreClient {
         }
         let hasClientId = clientMessageId?.isEmpty == false
         let hasRequestId = requestId?.isEmpty == false
-        if hasClientId || hasRequestId {
+        if hasClientId || hasRequestId || claudeSettings != nil {
             let body = CliSendBody(
                 key: key,
                 text: text,
                 delivery: "send",
                 clientMessageId: hasClientId ? clientMessageId : UUID().uuidString,
-                requestId: hasRequestId ? requestId : UUID().uuidString
+                requestId: hasRequestId ? requestId : UUID().uuidString,
+                claudeSettings: claudeSettings
             )
             return try await postCliMessage("/send", body: body)
         }

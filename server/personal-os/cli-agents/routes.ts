@@ -24,6 +24,7 @@ import {
   isCliEffort,
   isCliEngine,
   isCliModel,
+  parseClaudeSettings,
   parseCliAccountUpsertInput,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
@@ -1436,6 +1437,9 @@ export class CliAgentRoutes {
     const workbench = this.extras.workbench;
     const delivery = data.delivery;
     const contract = typeof data.clientMessageId === "string" || typeof data.requestId === "string" || delivery !== undefined;
+    const claudeSettings = data.claudeSettings === undefined ? undefined : parseClaudeSettings(data.claudeSettings);
+    if (claudeSettings === null || (claudeSettings && (!contract || !workbench || regenerate || delivery === "steer" ||
+        data.revisesMessageId !== undefined || parseCliKey(key)?.engine !== "claude"))) return cliErrorResult("invalid");
     if (contract && workbench) {
       if (!isCliDelivery(delivery)) return cliErrorResult("invalid");
       const clientMessageId = data.clientMessageId;
@@ -1452,6 +1456,7 @@ export class CliAgentRoutes {
         clientMessageId,
         requestId,
         ...waitingSteer,
+        claudeSettings,
         regenerate,
         ...(typeof revisesMessageId === "string" ? { revisesMessageId } : {}),
         ...(Array.isArray(attachments) ? { attachments: attachments as string[] } : {}),

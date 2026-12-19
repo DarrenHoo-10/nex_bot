@@ -9,11 +9,14 @@
 // or interrupt at a time, through the hub.
 import { createHash } from "node:crypto";
 import {
+  CLAUDE_SETTING_HINT,
   CLI_COMPACT_BUSY_HINTS,
   CLI_LIMITS,
   MAX_SEND_TEXT,
   cliQuestionToSteer,
   isHiddenQueueCommand,
+  parseClaudeSettings,
+  type ClaudeSessionSettings,
   parseCliOpArgs,
   type CliDelivery,
   type CliDeliveryAction,
@@ -45,7 +48,7 @@ const CLAUDE_COMPACT_HINTS = new Set([
 ]);
 
 function isAllowedReadOnlyHint(message: unknown): message is string {
-  return typeof message === "string" && (isCodexInputHint(message) || CLAUDE_COMPACT_HINTS.has(message));
+  return typeof message === "string" && (isCodexInputHint(message) || message === CLAUDE_SETTING_HINT || CLAUDE_COMPACT_HINTS.has(message));
 }
 
 function isCompactBusyHint(message: unknown): message is string {
@@ -58,6 +61,7 @@ export interface WaitingSteer {
 }
 
 export interface WorkbenchSubmitInput extends WaitingSteer {
+  claudeSettings?: ClaudeSessionSettings;
   text: string;
   delivery: CliDeliveryAction;
   /** the composer's id for this message; unique per logical session */
@@ -200,8 +204,8 @@ const isManagedProtocol = (session: CliSessionView): boolean =>
 const isOutsideChannel = (session: CliSessionView): boolean =>
   OUTSIDE_VIA.has(session.sendVia ?? "") || (session.sendVia === "host" && session.liveIn !== "background");
 
-const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "revisesMessageId" | "regenerate" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
-  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
+const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "claudeSettings" | "revisesMessageId" | "regenerate" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
+  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, claudeSettings: input.claudeSettings, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
 
@@ -290,7 +294,7 @@ export class CliAgentWorkbench {
       const row = this.find(message.key);
       if (!row) return;
       const id = String(row.id);
-      if (parseCliKey(message.key)?.engine === "codex") {
+      if (parseCliKey(message.key)?.engine === "codex" || this.hasQueuedSettings(id)) {
         // A skip/discuss answer can synchronously start its own follow-up after this notification.
         setImmediate(() => { if (!this.closed && this.headEntry(id)) this.pump(id); });
       } else if (this.compactEntry(id)?.status === "pending") this.pump(id);
@@ -1985,8 +1989,9 @@ export class CliAgentWorkbench {
       workbenchId, input.clientMessageId,
     );
     if (duplicate) {
+      const body = this.entryBody(duplicate);
+      if (JSON.stringify(body.claudeSettings) !== JSON.stringify(input.claudeSettings)) throw new CliOpError("conflict");
       if (input.regenerate) {
-        const body = this.entryBody(duplicate);
         if (!body.regenerate || body.text !== input.text || duplicate.revises_message_id !== input.revisesMessageId) throw new CliOpError("conflict");
       }
       return this.submitResult(duplicate, null);
@@ -2001,6 +2006,13 @@ export class CliAgentWorkbench {
     this.clearStaleStoppedPause(workbenchId);
     const queueState = this.queueState(workbenchId);
     const outside = isOutsideChannel(session);
+    if (input.claudeSettings) {
+      if (pendingHandoff || session.engine !== "claude" || session.liveIn !== "nexbot" || !session.terminal || outside ||
+          !isHumanSendActor(actor) || input.delivery === "steer" || input.revisesMessageId || input.regenerate) throw new CliOpError("invalid");
+      this.hub.requireFeature(session.deviceId, "claudeSettings");
+    }
+    const waitForSettings = input.claudeSettings && (session.state === "running" || session.state === "waiting" ||
+      queueState.paused || pendingCount > 0 || this.hub.busy(activeKey) || this.pendingRequests(activeKey).length > 0);
     const compact = outside ? undefined : this.compactEntry(workbenchId);
     const afterCompact = compact?.status === "failed" ? undefined : compact;
     if (input.delivery === "steer" && afterCompact?.status === "claimed") throw new CliOpError("busy");
@@ -2027,7 +2039,7 @@ export class CliAgentWorkbench {
     } else if (input.delivery === "send" && !outside && !afterCompact) {
       if (this.replacingTurn.has(activeKey)) throw new CliOpError("busy");
       if (session.state === "stopped" && !pendingHandoff) throw new CliOpError("stopped");
-      if (session.state === "running" || session.state === "waiting") throw new CliOpError("busy", "当前轮次还在运行");
+      if (!waitForSettings && (session.state === "running" || session.state === "waiting")) throw new CliOpError("busy", "当前轮次还在运行");
     }
     // Never accept recovery authority from the request body, or grant it to
     // automation, revisions, terminal commands or an account handoff.
@@ -2041,7 +2053,7 @@ export class CliAgentWorkbench {
       this.images?.publish(input.text, session.deviceId);
       return this.insertEntry(workbenchId, activeKey, input, { status: input.regenerate ? "claimed" : "pending", actor, fingerprintKey: key, recoverTerminal });
     });
-    if (input.delivery === "queue" || endedGuide || (input.delivery === "send" && afterCompact)) {
+    if (input.delivery === "queue" || waitForSettings || endedGuide || (input.delivery === "send" && afterCompact)) {
       this.pushQueue(workbenchId);
       this.pump(workbenchId);
       return this.submitResult(this.entryRow(entryId), null);
@@ -2160,6 +2172,9 @@ export class CliAgentWorkbench {
       compact = isCompact(entry);
       const body = this.entryBody(entry);
       const message = typeof body.text === "string" ? body.text : "";
+      const claudeSettings = body.claudeSettings === undefined ? undefined : parseClaudeSettings(body.claudeSettings);
+      if (claudeSettings === null || (claudeSettings && (op !== "send" || key !== entry.session_key || !ref.startsWith("claude:") ||
+          this.hasPendingHandoff(key)))) throw new CliOpError("invalid");
       if (compact) {
         const session = this.hub.session(key);
         if (!session || !this.hub.canCompact(session)) throw new CliOpError("not_in_terminal");
@@ -2232,7 +2247,7 @@ export class CliAgentWorkbench {
         ? body.recoverTerminal : undefined;
       const { result, opId } = regenerate
         ? await this.hub.opTracked(actor, deviceId, targetKey, "send", { ref: targetRef, text, regenerateFrom: revisesMessageId }, recordOpId)
-        : await this.hub.opTracked(actor, deviceId, targetKey, interruptWaiting ? "send" : op, { ref: targetRef, text, ...(recoverTerminal ? { recoverTerminal } : {}) }, recordOpId);
+        : await this.hub.opTracked(actor, deviceId, targetKey, interruptWaiting ? "send" : op, { ref: targetRef, text, ...(claudeSettings ? { claudeSettings } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }, recordOpId);
       const { started, turn } = result as { started?: boolean; turn?: number };
       if (outcome) {
         outcome.started = started === true;
@@ -2270,7 +2285,7 @@ export class CliAgentWorkbench {
       if (error instanceof TrackedOpError) {
         const { code, message } = error.error;
         const allowed = (code === "read_only" && ((ref.startsWith("codex:") && isCodexInputHint(message)) ||
-          (compact && isAllowedReadOnlyHint(message)))) || (compact && code === "busy" && isCompactBusyHint(message));
+          (ref.startsWith("claude:") && message === CLAUDE_SETTING_HINT) || (compact && isAllowedReadOnlyHint(message)))) || (compact && code === "busy" && isCompactBusyHint(message));
         return new DispatchFailure(error.opId, code, allowed ? message : undefined);
       }
       if (error instanceof CliOpError) return new DispatchFailure(null, error.code);
@@ -2309,6 +2324,7 @@ export class CliAgentWorkbench {
         client_message_id: input.clientMessageId, request_id: input.requestId,
         body: this.store.encrypt(JSON.stringify({
           text: input.text,
+          claudeSettings: input.claudeSettings,
           ...(extra.actor ? { actor: extra.actor } : {}),
           ...(extra.recoverTerminal ? { recoverTerminal: extra.recoverTerminal } : {}),
           ...(input.regenerate ? { regenerate: true } : {}),
@@ -2396,7 +2412,7 @@ export class CliAgentWorkbench {
     this.store.transaction(() => {
       const changes = Number(this.store.run(
         "UPDATE cli_agent_outbox SET body=?,status='pending',error_code=NULL,op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status IN ('pending','failed') AND version=?",
-        this.store.encrypt(JSON.stringify({ text })), now(), input.entryId, input.expectedVersion,
+        this.store.encrypt(JSON.stringify({ text, claudeSettings: this.entryBody(row).claudeSettings })), now(), input.entryId, input.expectedVersion,
       ).changes);
       if (!changes) throw this.staleEntry(input.entryId);
       const deviceId = parseCliKey(String(row.session_key))?.deviceId;
@@ -2460,6 +2476,7 @@ export class CliAgentWorkbench {
       this.pump(workbenchId);
       return this.entryView(this.entryRow(input.entryId));
     }
+    if (this.entryBody(row).claudeSettings) throw new CliOpError("busy", "切换设置需等待当前轮次结束");
     this.requireSteering(session, waitingSteer, this.entryText(row));
     const claimed = Number(this.store.run(
       "UPDATE cli_agent_outbox SET status='claimed',delivery='steer',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
@@ -2632,6 +2649,11 @@ export class CliAgentWorkbench {
     return typeof actor === "string" && actor ? actor : "workbench";
   }
 
+  private hasQueuedSettings(workbenchId: string): boolean {
+    const head = this.headEntry(workbenchId);
+    return !!head && !!this.entryBody(head).claudeSettings;
+  }
+
   private entryText(row: Row): string {
     const { text } = this.entryBody(row);
     return typeof text === "string" ? text : "";
@@ -2734,7 +2756,7 @@ export class CliAgentWorkbench {
     }
     if (session.state === "running" || session.state === "waiting" || this.replacingTurn.has(key)) return;
     if (this.hub.busy(key)) {
-      if (session.engine === "codex" && !this.waitingForInput.has(workbenchId)) {
+      if ((session.engine === "codex" || this.entryBody(head).claudeSettings) && !this.waitingForInput.has(workbenchId)) {
         const registered = this.hub.afterInput(key, () => setImmediate(() => {
           this.waitingForInput.delete(workbenchId);
           if (!this.closed) this.pump(workbenchId);
@@ -2747,7 +2769,8 @@ export class CliAgentWorkbench {
     if (this.hub.automationPaused() && /^team:.*:worker$/.test(this.entryActor(head))) return;
     // A Codex approval can be on screen while its terminal still reports idle. An automatic
     // follow-up must not answer a dialog or implicitly dismiss an outstanding question.
-    if ((session.engine === "codex" || isCompact(head) || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
+    if (this.pendingRequests(key).length && (session.engine === "codex" || isCompact(head) ||
+        String(head.request_id).startsWith("team-mail:") || this.entryBody(head).claudeSettings)) return;
     // Preserve `queue` and `send` (expected by workbench tests and client queue bubbles);
     // only convert a non-compact `steer` returned to the queue into `queue` so `claimed + steer`
     // strictly denotes an in-flight steer/answer operation.

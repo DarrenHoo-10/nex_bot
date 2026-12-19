@@ -569,32 +569,17 @@ describe("ScreenPrompts", () => {
     expect(emitted.filter((m) => m.type === "cli.request")).toHaveLength(1);
   });
 
-  it("auto-confirms Claude's effort confirmation during expectSettingConfirm without emitting an approval card", async () => {
-    const effortScreen = [
+  it("leaves manual cache confirmations to the user as choices", async () => {
+    const r = rig();
+    r.state.screen = [
       " Change effort level?",
       " Your next response will be slower and use more tokens",
-      " ❯ 1. Yes",
-      "   2. No",
+      " ❯ Yes",
+      "   No",
       " Enter to confirm · Esc to cancel",
     ].join("\n");
-    const r = rig();
-    r.state.screen = effortScreen;
-    r.state.waiting = false;
-    r.prompts.expectSettingConfirm(REF);
     await r.prompts.scan();
-    expect(r.pressed).toEqual(["enter"]);
-    expect(r.requests()).toHaveLength(0);
-
-    // Same stale frame within cooldown does not press again or emit a card.
-    await r.prompts.scan();
-    expect(r.pressed).toEqual(["enter"]);
-    expect(r.requests()).toHaveLength(0);
-
-    // Without expectSettingConfirm (e.g. manual terminal switch), it surfaces as a choice question, not permission.
-    r.state.now += 5000;
-    r.state.waiting = true;
-    await r.prompts.scan();
-    expect(r.requests()).toHaveLength(1);
+    expect(r.pressed).toEqual([]);
     expect(r.requests()[0]).toMatchObject({ kind: "question", tool: TERMINAL_PROMPT_TOOL, summary: "Change effort level?" });
   });
 });

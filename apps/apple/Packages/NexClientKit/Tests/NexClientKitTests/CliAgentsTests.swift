@@ -753,11 +753,12 @@ final class CliAgentsTests: XCTestCase {
             XCTAssertEqual(CliErrorText.text(for: err), "会话正在电脑其他窗口打开，关闭后可继续")
         }
 
-        let wb = try await client.cliSend(key: "d1:claude:s1", text: "工作台发送", clientMessageId: "c1", requestId: "r1")
+        let wb = try await client.cliSend(key: "d1:claude:s1", text: "工作台发送", clientMessageId: "c1", requestId: "r1", claudeSettings: CliClaudeSettings(model: "opus", effort: "high"))
         XCTAssertFalse(wb.dispatched)
         XCTAssertFalse(wb.enqueued)
         XCTAssertEqual(wb.messageId, "m-fail")
         let thirdBody = try XCTUnwrap(core.recorded("/api/cli-agents/send").last?.json)
+        XCTAssertEqual(thirdBody["claudeSettings"] as? [String: String], ["model": "opus", "effort": "high"])
         XCTAssertEqual(thirdBody["delivery"] as? String, "send")
         XCTAssertEqual(thirdBody["clientMessageId"] as? String, "c1")
         XCTAssertEqual(thirdBody["requestId"] as? String, "r1")
