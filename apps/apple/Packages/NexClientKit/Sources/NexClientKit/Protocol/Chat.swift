@@ -192,6 +192,7 @@ public struct AttachmentLink: Sendable, Hashable, Identifiable {
     /// links are in order. Only a contiguous block at the end of the content counts, so a link the user typed
     /// in the middle of a sentence stays text.
     public static func parse(_ content: String) -> (links: [AttachmentLink], body: String) {
+        guard content.contains(prefix) else { return ([], content) }
         var lines = content.components(separatedBy: "\n")
         var found: [AttachmentLink] = []
         while let last = lines.last {

@@ -1331,8 +1331,8 @@ private struct AgentSelectableTextRepresentable: NSViewRepresentable {
         private var lastHighlights: [AgentInlineHighlight] = []
         private var lastIsDark: Bool?
         private var cachedDisplay = NSAttributedString()
-        private var cachedDisplayVersion: Int = 0
-        private var lastSizeCache: (version: Int, widthBucket: Int, hug: Bool, size: CGSize)?
+        // SwiftUI alternates between ideal and constrained proposals during a layout pass.
+        private var sizes: [(width: CGFloat?, hug: Bool, size: CGSize)] = []
         private var lastPublishedPins: [AgentPinLayout] = []
         private var scrollObserver: NSObjectProtocol?
         private var registered = false
@@ -1366,6 +1366,7 @@ private struct AgentSelectableTextRepresentable: NSViewRepresentable {
         }
 
         private func buildDisplayAttributed() -> NSAttributedString {
+            guard !parent.highlights.isEmpty else { return parent.attributed }
             let mutable = NSMutableAttributedString(attributedString: parent.attributed)
             let len = mutable.length
             for h in parent.highlights {
@@ -1391,8 +1392,7 @@ private struct AgentSelectableTextRepresentable: NSViewRepresentable {
             let preservedSelection = view.selectedRange()
             let display = buildDisplayAttributed()
             cachedDisplay = display
-            cachedDisplayVersion &+= 1
-            lastSizeCache = nil
+            sizes.removeAll(keepingCapacity: true)
 
             view.textStorage?.setAttributedString(display)
             if preservedSelection.length > 0, NSMaxRange(preservedSelection) <= display.length {
@@ -1402,16 +1402,14 @@ private struct AgentSelectableTextRepresentable: NSViewRepresentable {
         }
 
         func fittingSize(proposal: ProposedViewSize) -> CGSize {
-            let widthBucket = proposal.width.flatMap { $0.isFinite ? Int(($0 * 2).rounded()) : nil } ?? -1
-            if let cache = lastSizeCache,
-               cache.version == cachedDisplayVersion,
-               cache.widthBucket == widthBucket,
-               cache.hug == parent.hug {
+            let width = proposal.width.flatMap { $0.isFinite && $0 > 1 ? $0 : nil }
+            if let cache = sizes.last(where: { $0.width == width && $0.hug == parent.hug }) {
                 return cache.size
             }
             let source = cachedDisplay.length > 0 ? cachedDisplay : parent.attributed
-            let measured = AgentTextMeasurer.measure(source, proposedWidth: proposal.width, hug: parent.hug)
-            lastSizeCache = (cachedDisplayVersion, widthBucket, parent.hug, measured)
+            let measured = AgentTextMeasurer.measure(source, proposedWidth: width, hug: parent.hug)
+            if sizes.count == 4 { sizes.removeFirst() }
+            sizes.append((width, parent.hug, measured))
             return measured
         }
 
@@ -1706,8 +1704,7 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
         private var lastHighlights: [AgentInlineHighlight] = []
         private var lastIsDark: Bool?
         private var cachedDisplay = NSAttributedString()
-        private var cachedDisplayVersion: Int = 0
-        private var lastSizeCache: (version: Int, widthBucket: Int, hug: Bool, size: CGSize)?
+        private var sizes: [(width: CGFloat?, hug: Bool, size: CGSize)] = []
         private var lastPublishedPins: [AgentPinLayout] = []
         private var selectionDebounceTask: Task<Void, Never>?
         private var scrollObservation: NSKeyValueObservation?
@@ -1747,6 +1744,7 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
         }
 
         private func buildDisplayAttributed() -> NSAttributedString {
+            guard !parent.highlights.isEmpty else { return parent.attributed }
             let mutable = NSMutableAttributedString(attributedString: parent.attributed)
             let len = mutable.length
             for h in parent.highlights {
@@ -1772,8 +1770,7 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
             let preservedSelection = view.selectedRange
             let display = buildDisplayAttributed()
             cachedDisplay = display
-            cachedDisplayVersion &+= 1
-            lastSizeCache = nil
+            sizes.removeAll(keepingCapacity: true)
 
             view.textStorage.setAttributedString(display)
             if preservedSelection.length > 0, NSMaxRange(preservedSelection) <= display.length {
@@ -1783,16 +1780,14 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
         }
 
         func fittingSize(proposal: ProposedViewSize) -> CGSize {
-            let widthBucket = proposal.width.flatMap { $0.isFinite ? Int(($0 * 2).rounded()) : nil } ?? -1
-            if let cache = lastSizeCache,
-               cache.version == cachedDisplayVersion,
-               cache.widthBucket == widthBucket,
-               cache.hug == parent.hug {
+            let width = proposal.width.flatMap { $0.isFinite && $0 > 1 ? $0 : nil }
+            if let cache = sizes.last(where: { $0.width == width && $0.hug == parent.hug }) {
                 return cache.size
             }
             let source = cachedDisplay.length > 0 ? cachedDisplay : parent.attributed
-            let measured = AgentTextMeasurer.measure(source, proposedWidth: proposal.width, hug: parent.hug)
-            lastSizeCache = (cachedDisplayVersion, widthBucket, parent.hug, measured)
+            let measured = AgentTextMeasurer.measure(source, proposedWidth: width, hug: parent.hug)
+            if sizes.count == 4 { sizes.removeFirst() }
+            sizes.append((width, parent.hug, measured))
             return measured
         }
 

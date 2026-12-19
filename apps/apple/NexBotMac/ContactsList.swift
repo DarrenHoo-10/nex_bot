@@ -83,11 +83,12 @@ struct ContactsList: View {
                         .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
                 } else {
                     let g = groups
+                    let firstID = Bot.firstCreatedID(in: workspace.bots)
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupTarget = $0 }
-                            section("置顶", g.pinned, showHeader: true)
-                            section("我的 Agent", g.rest, showHeader: false)
+                            section("置顶", g.pinned, firstID: firstID, showHeader: true)
+                            section("我的 Agent", g.rest, firstID: firstID, showHeader: false)
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
                                 VStack(spacing: 8) {
                                     Text("你的 Agent 会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
@@ -386,7 +387,7 @@ struct ContactsList: View {
 
     // MARK: Contacts
 
-    @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool) -> some View {
+    @ViewBuilder private func section(_ title: String, _ bots: [Bot], firstID: String?, showHeader: Bool) -> some View {
         if !bots.isEmpty {
             if !collapsed && showHeader {
                 Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
@@ -394,6 +395,7 @@ struct ContactsList: View {
             }
             ForEach(bots) { bot in
                 let selected = ui.page == .conversation && workspace.selectedBotID == bot.id
+                let appearance = AgentAppearance.of(bot, firstID: firstID)
                 Button {
                     ui.closeTopic(botID: bot.id)
                     ui.page = .conversation
@@ -402,9 +404,9 @@ struct ContactsList: View {
                     workspace.select(bot.id)
                 } label: {
                     if collapsed {
-                        DockRow(bot: bot, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id), selected: selected)
+                        DockRow(bot: bot, appearance: appearance, state: workspace.companionState(bot.id), selected: selected)
                     } else {
-                        ContactRow(bot: bot, workspace: workspace, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id),
+                        ContactRow(bot: bot, workspace: workspace, appearance: appearance, state: workspace.companionState(bot.id),
                                    phrase: workspace.state?.workingPhrase(botID: bot.id) ?? "",
                                    selected: selected)
                     }
@@ -816,10 +818,22 @@ struct ContactRow: View {
         .padding(.vertical, 1)
     }
 
+    // Hovering and selecting a row should not parse attachments and Markdown again.
+    private static let previews = BoundedValueCache<UTF8StringKey, String>(
+        countLimit: 128, maxEntryCost: 16_384, maxTotalCost: 256_000
+    )
+
     /// Port of the web contact preview: last message, else the instructions, else 开始一段对话.
     static func preview(_ bot: Bot) -> String {
         if let text = bot.lastMessage, !text.isEmpty {
-            let preview = AttachmentLink.preview(text)
+            let key = UTF8StringKey(text)
+            let preview: String
+            if let hit = previews.get(key) {
+                preview = hit
+            } else {
+                preview = AttachmentLink.preview(text)
+                previews.set(preview, for: key, cost: text.utf8.count)
+            }
             if !preview.isEmpty { return preview }
         }
         if !bot.instructions.isEmpty { return bot.instructions.replacingOccurrences(of: "\n", with: " ") }
