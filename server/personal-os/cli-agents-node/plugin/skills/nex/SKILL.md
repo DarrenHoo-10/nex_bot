@@ -1,7 +1,11 @@
 ---
 name: nex
-description: NexAgent CLI（nex）：多 Agent 协作、密钥凭据（nex secret）与读取用户 NexBot 待办（nex todo）。当用户提及协作模式、凭据或要求查看 NexBot 待办时使用。
+description: NexAgent CLI（nex）：查看设备、在本机或跨设备另开独立会话（nex devices / nex open）、多 Agent 协作、密钥凭据（nex secret）与读取用户 NexBot 待办（nex todo）。
 ---
+
+When the user explicitly requests a separate NexAgent session, use `nex open <claude|codex|agy|zcode> [--text "first message" | --file <UTF-8 file>] [--model <id>] [--effort <level>]`. By default this opens in the current project. Use `nex open --list` for local harnesses.
+
+For another computer, run `nex devices` first. Select an online device by ID or unique name, e.g. `nex open codex --device "Mac Air" --cwd "~/Projects/app" --text "Review the changes"`. Quote the target directory so `~` expands on the target. Do not guess a remote path or silently switch devices. `--file` reads a local file and sends its contents. Return the target and session key; do not expect a report or retry an uncertain launch. Use `nex start` instead for collaboration.
 
 # NexAgent Multi-Agent Collaboration (`nex`)
 

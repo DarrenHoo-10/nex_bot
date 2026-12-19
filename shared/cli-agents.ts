@@ -288,6 +288,17 @@ export interface CliSessionWire {
   accountId?: string;
 }
 
+export type CliOpenCommand = "devices" | "open";
+export function isCliOpenCommand(value: unknown): value is CliOpenCommand {
+  return value === "devices" || value === "open";
+}
+
+/** ZCode's shared app-server cannot inject a different environment for each managed session. */
+export function isNativeOpenSource(row: CliSessionWire): boolean {
+  return row.state !== "stopped" && !row.archived && !row.terminal && row.liveIn !== "nexbot" &&
+    (row.liveIn !== "background" || row.engine === "zcode") && isAbsoluteCwd(row.cwd);
+}
+
 /** What Core sends to browsers. */
 export interface CliSessionView extends CliSessionWire {
   key: CliSessionKey;
@@ -1653,6 +1664,8 @@ export type DeviceCliMessage =
   | { type: "cli.term.closed"; sid: number; reason: string; exitCode?: number }
   | { type: "cli.term.error"; sid: number; code: CliErrorCode }
   | { type: "cli.team.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  /** A native harness can list targets and open sessions, never impersonate an existing session. */
+  | { type: "cli.team.call"; callId: string; ref: null; command: CliOpenCommand; args: Record<string, unknown> }
   | { type: "cli.secret.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.memory.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
@@ -1668,7 +1681,7 @@ export type CoreCliMessage =
   | { type: "cli.term.credit"; sid: number; bytes: number }
   | { type: "cli.term.close"; sid: number }
   | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[] }
-  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
+  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; uncertain?: boolean }
   | { type: "cli.team.config"; config: CliTeamDeviceConfig }
   | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
   | { type: "cli.todo.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
@@ -3013,14 +3026,14 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         });
       case "cli.term.error":
         return { type: "cli.term.error", sid: sid(o.sid), code: oneOf(o.code, CLI_ERROR_CODES) };
-      case "cli.team.call":
-        return {
-          type: "cli.team.call",
-          callId: str(o.callId, CLI_LIMITS.opId, 1),
-          ref: ref(o.ref),
-          command: str(o.command, 64, 1),
-          args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+      case "cli.team.call": {
+        const callId = str(o.callId, CLI_LIMITS.opId, 1);
+        const args = plainJson(rec(o.args), 0) as Record<string, unknown>;
+        if (o.ref === null && isCliOpenCommand(o.command) && isAbsoluteCwd(args.sourceCwd)) {
+          return { type: "cli.team.call", callId, ref: null, command: o.command, args };
+        }
+        return { type: "cli.team.call", callId, ref: ref(o.ref), command: str(o.command, 64, 1), args };
+      }
       case "cli.secret.call":
         return {
           type: "cli.secret.call",
@@ -3111,6 +3124,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           type: "cli.team.result" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
           ok,
+          uncertain: optBool(o, "uncertain"),
           text,
           data,
           error,

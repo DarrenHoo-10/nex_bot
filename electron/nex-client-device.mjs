@@ -113,7 +113,7 @@ export class ClientDevice {
     const keyFile = path.join(this.folder, "key.bin");
     const key = existsSync(keyFile) ? Buffer.from(this.read(keyFile), "base64") : randomBytes(32);
     if (!existsSync(keyFile)) this.write(keyFile, key.toString("base64"));
-    this.runtime = this.createNode(this.folder, key, this.changed, session.origin, { autoConnect: false, cliAgents: true });
+    this.runtime = this.createNode(this.folder, key, this.changed, session.origin, { autoConnect: false, cliAgents: { nativeOpen: true } });
     const computerReady = this.runtime.node.computer.available();
     const computerAllowed = this.consent.allowed && computerReady && this.record.computerEnabled !== false;
     this.record = { ...this.record, sessionId: session.sessionId, root: this.consent.allowed ? os.homedir() : "", exec: this.consent.allowed, computer: computerAllowed };
