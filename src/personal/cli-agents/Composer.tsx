@@ -214,6 +214,12 @@ export interface ComposerStarter {
 /** Biggest attachment the computer accepts. */
 export const ATTACH_MAX = 8 * 1024 * 1024;
 
+export interface ComposerSuggestion {
+  text: string;
+  turnId?: string;
+  nonce?: number;
+}
+
 export interface ComposerProps {
   /** Supplied by connected session panes (main and pinned). */
   draftStream?: CliStream;
@@ -261,7 +267,7 @@ export interface ComposerProps {
   onManageAccounts?(): void;
   modelMenuSignal?: number;
   /** Auto-suggested next-step prompt shown as ghost text when the draft is empty. */
-  suggestion?: string;
+  suggestion?: ComposerSuggestion;
   /** Called when the user adopts or dismisses the current suggestion. */
   onDismissSuggestion?(): void;
 }
@@ -631,8 +637,10 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (syncedKeyRef.current !== originKey) return;
     onInspectPasteRef.current?.(card, () => expandPasteCard(card, originKey), () => removePasteCard(card, originKey));
   }, [expandPasteCard, removePasteCard]);
-  const normalizedSuggestion = suggestion?.trim() ?? "";
-  const suggestionToken = normalizedSuggestion ? `${key}\0${normalizedSuggestion}` : "";
+  const normalizedSuggestion = suggestion?.text.trim() ?? "";
+  const suggestionToken = normalizedSuggestion
+    ? `${key}\0${suggestion?.turnId ?? ""}\0${suggestion?.nonce ?? ""}\0${normalizedSuggestion}`
+    : "";
   const showSuggestion = Boolean(
     normalizedSuggestion &&
     dismissedSuggestionToken !== suggestionToken &&

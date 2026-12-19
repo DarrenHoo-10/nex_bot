@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Brain, ChevronLeft, ChevronRight, Cpu, Image, Server, Sparkles } from "lucide-react";
 import { userErrorText } from "../lib/http-errors";
 import { api, modelName, str, type Connection, type State } from "./api";
@@ -66,37 +66,53 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
   const [nextStepLoaded, setNextStepLoaded] = useState(false);
   const [savingNextStep, setSavingNextStep] = useState(false);
   const [nextStepError, setNextStepError] = useState("");
+  const nextStepReqSeq = useRef(0);
+  const nextStepFetchAbort = useRef<AbortController | null>(null);
+  const nextStepSavingRef = useRef(false);
 
   useEffect(() => {
-    if (!active || route !== "root") return;
+    if (!active || route !== "root" || nextStepSavingRef.current) return;
     const controller = new AbortController();
+    nextStepFetchAbort.current?.abort();
+    nextStepFetchAbort.current = controller;
+    const seq = ++nextStepReqSeq.current;
     void fetchNextStepSettings(controller.signal)
       .then((res) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || nextStepReqSeq.current !== seq || nextStepSavingRef.current) return;
         setNextStepEnabled(res.enabled);
         setNextStepLoaded(true);
         setNextStepError("");
       })
       .catch((failure) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || nextStepReqSeq.current !== seq || nextStepSavingRef.current) return;
         setNextStepError(userErrorText(failure, "读取失败"));
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (nextStepFetchAbort.current === controller) nextStepFetchAbort.current = null;
+    };
   }, [active, route]);
 
   const toggleNextStep = async (enabled: boolean) => {
-    if (savingNextStep) return;
+    if (savingNextStep || nextStepSavingRef.current) return;
     const prev = nextStepEnabled;
+    nextStepFetchAbort.current?.abort();
+    const seq = ++nextStepReqSeq.current;
+    nextStepSavingRef.current = true;
     setNextStepEnabled(enabled);
     setSavingNextStep(true);
     setNextStepError("");
     try {
       const saved = await saveNextStepSettings(enabled);
+      if (nextStepReqSeq.current !== seq) return;
       setNextStepEnabled(saved.enabled);
+      setNextStepLoaded(true);
     } catch (failure) {
+      if (nextStepReqSeq.current !== seq) return;
       setNextStepEnabled(prev);
       setNextStepError(userErrorText(failure, "保存失败"));
     } finally {
+      nextStepSavingRef.current = false;
       setSavingNextStep(false);
     }
   };

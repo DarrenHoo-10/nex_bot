@@ -29,6 +29,7 @@ struct ModelSettingsSections<Providers: View>: View {
     @State private var nextStepEnabled = false
     @State private var savingNextStep = false
     @State private var nextStepError = ""
+    @State private var nextStepRequestSeq = 0
 
     private var connections: [ModelConnection] { workspace.state?.connections ?? [] }
     private var usable: [ModelConnection] { connections.filter(\.usable) }
@@ -146,16 +147,19 @@ struct ModelSettingsSections<Providers: View>: View {
             nextStepEnabled = cached.enabled
             nextStepLoaded = true
         }
+        guard !savingNextStep else { return }
+        nextStepRequestSeq &+= 1
+        let seq = nextStepRequestSeq
         nextStepError = ""
         do {
             let settings = try await workspace.cliNextStepSettings()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, nextStepRequestSeq == seq, !savingNextStep else { return }
             nextStepEnabled = settings.enabled
             nextStepLoaded = true
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, nextStepRequestSeq == seq, !savingNextStep else { return }
             nextStepError = (error as? CoreError)?.message ?? error.localizedDescription
         }
     }
@@ -163,6 +167,8 @@ struct ModelSettingsSections<Providers: View>: View {
     private func toggleNextStep(_ next: Bool) {
         guard !savingNextStep, nextStepLoaded else { return }
         let previous = nextStepEnabled
+        nextStepRequestSeq &+= 1
+        let seq = nextStepRequestSeq
         nextStepEnabled = next
         savingNextStep = true
         nextStepError = ""
@@ -170,8 +176,11 @@ struct ModelSettingsSections<Providers: View>: View {
             defer { savingNextStep = false }
             do {
                 let saved = try await workspace.saveCliNextStepSettings(enabled: next)
+                guard nextStepRequestSeq == seq else { return }
                 nextStepEnabled = saved.enabled
+                nextStepLoaded = true
             } catch {
+                guard nextStepRequestSeq == seq else { return }
                 nextStepEnabled = previous
                 nextStepError = (error as? CoreError)?.message ?? error.localizedDescription
             }

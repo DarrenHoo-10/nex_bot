@@ -179,34 +179,21 @@ private struct DictationHoldFieldModifier: ViewModifier {
                                     armTask?.cancel()
                                     armTask = nil
                                     pressOrigin = nil
-                                    let tapAction: () -> Void = {
-                                        if activeSuggestion != nil, let onAcceptSuggestion {
-                                            onAcceptSuggestion()
-                                        } else {
-                                            onTapToType()
-                                        }
-                                    }
                                     if holding {
                                         holding = false
                                         controller.endHold(
                                             translation: value.translation,
                                             location: value.location,
-                                            onShortTap: tapAction
+                                            onShortTap: onTapToType
                                         )
                                     } else if !cancelledByMove {
-                                        tapAction()
+                                        onTapToType()
                                     }
                                     cancelledByMove = false
                                 }
                         )
-                        .accessibilityLabel(currentSuggestion.map { "填入下一步建议：\($0)" } ?? "按住转文字，轻点输入文字")
-                        .accessibilityAction {
-                            if activeSuggestion != nil, let onAcceptSuggestion {
-                                onAcceptSuggestion()
-                            } else {
-                                onTapToType()
-                            }
-                        }
+                        .accessibilityLabel("按住转文字，轻点输入文字")
+                        .accessibilityAction { onTapToType() }
                         if currentSuggestion != nil, showBar {
                             Button {
                                 if let onAcceptSuggestion { onAcceptSuggestion() } else { onTapToType() }

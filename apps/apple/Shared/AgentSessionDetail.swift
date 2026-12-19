@@ -6409,12 +6409,17 @@ private struct AgentComposer: View {
         }
     }
 
+    private var currentSuggestion: CliSuggestion? {
+        model.suggestions[session.key]
+    }
+
     private var rawSuggestion: String {
-        model.suggestions[session.key]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        currentSuggestion?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     private var suggestionToken: String {
-        rawSuggestion.isEmpty ? "" : "\(session.key)\u{0}\(rawSuggestion)"
+        guard !rawSuggestion.isEmpty, let current = currentSuggestion else { return "" }
+        return "\(session.key)\u{0}\(current.turnId ?? "")\u{0}\(current.nonce)\u{0}\(rawSuggestion)"
     }
 
     private var activeSuggestion: String? {
@@ -7195,7 +7200,7 @@ private struct AgentComposer: View {
                             return .handled
                         }
                         .agentMacSuggestionKeys(
-                            active: activeSuggestion != nil && composerFocused && draft.isEmpty && !showingSkills && !composerInput.composing,
+                            active: activeSuggestion != nil && composerFocused && composerVisible && draft.isEmpty && !showingSkills && !composerInput.composing,
                             onTab: {
                                 guard !showingSkills && !composerInput.composing else { return false }
                                 return acceptSuggestion()
@@ -7930,12 +7935,103 @@ private struct AgentComposer: View {
 @MainActor
 private final class AgentSuggestionKeyMonitorBox {
     var active = false
-    weak var window: NSWindow?
-    var onTab: @MainActor () -> Bool = { false }
-    var onEscape: @MainActor () -> Bool = { false }
+    weak var hostView: NSView?
+    private weak var observedWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var onTab: (@MainActor () -> Bool)?
+    private var onEscape: (@MainActor () -> Bool)?
     private var token: Any?
 
-    func install() {
+    func update(
+        hostView: NSView?,
+        active: Bool,
+        onTab: @escaping @MainActor () -> Bool,
+        onEscape: @escaping @MainActor () -> Bool
+    ) {
+        self.hostView = hostView
+        self.active = active
+        if active {
+            self.onTab = onTab
+            self.onEscape = onEscape
+        } else {
+            self.onTab = nil
+            self.onEscape = nil
+        }
+        bindWindowObservers(to: hostView?.window)
+        syncMonitor()
+    }
+
+    func handleWindowChange(for view: NSView) {
+        self.hostView = view
+        let detached = observedWindow != nil && view.window == nil
+        bindWindowObservers(to: view.window)
+        if detached {
+            uninstall(clearCallbacks: true)
+        } else {
+            syncMonitor()
+        }
+    }
+
+    func teardown() {
+        active = false
+        hostView = nil
+        removeWindowObservers()
+        uninstall(clearCallbacks: true)
+    }
+
+    private func bindWindowObservers(to window: NSWindow?) {
+        guard observedWindow !== window else { return }
+        removeWindowObservers()
+        observedWindow = window
+        guard let window else { return }
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.willBeginSheetNotification,
+            NSWindow.didEndSheetNotification,
+            NSWindow.willCloseNotification,
+        ]
+        windowObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == NSWindow.willCloseNotification {
+                        self.removeWindowObservers()
+                        self.uninstall(clearCallbacks: true)
+                    } else if name == NSWindow.didResignKeyNotification || name == NSWindow.willBeginSheetNotification {
+                        self.uninstall(clearCallbacks: true)
+                    } else {
+                        self.syncMonitor()
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeWindowObservers() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers.removeAll()
+        observedWindow = nil
+    }
+
+    private func syncMonitor() {
+        guard active,
+              onTab != nil,
+              onEscape != nil,
+              let hostView,
+              let window = hostView.window,
+              window.isKeyWindow,
+              window.attachedSheet == nil,
+              !hostView.isHiddenOrHasHiddenAncestor else {
+            uninstall(clearCallbacks: !active || observedWindow != nil)
+            return
+        }
+        install()
+    }
+
+    private func install() {
         guard token == nil else { return }
         token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let code = event.keyCode
@@ -7943,28 +8039,41 @@ private final class AgentSuggestionKeyMonitorBox {
             let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
             guard flags.isEmpty else { return event }
             let handled = MainActor.assumeIsolated { () -> Bool in
-                guard let self, self.active else { return false }
-                guard let window = event.window,
-                      window === NSApp.keyWindow,
-                      window.attachedSheet == nil else { return false }
-                if let hostWindow = self.window, hostWindow !== window { return false }
-                if let textView = window.firstResponder as? NSTextView, textView.hasMarkedText() {
+                guard let self, self.active,
+                      let hostView = self.hostView,
+                      let hostWindow = hostView.window,
+                      let eventWindow = event.window,
+                      hostWindow === eventWindow,
+                      hostWindow.isKeyWindow,
+                      hostWindow.attachedSheet == nil,
+                      !hostView.isHiddenOrHasHiddenAncestor else { return false }
+                guard let textView = hostWindow.firstResponder as? NSTextView,
+                      textView.window === hostWindow,
+                      textView.string.isEmpty,
+                      !textView.hasMarkedText() else { return false }
+                if let client = hostWindow.firstResponder as? any NSTextInputClient, client.hasMarkedText() {
                     return false
                 }
-                if let client = window.firstResponder as? any NSTextInputClient, client.hasMarkedText() {
-                    return false
-                }
-                if code == 48 { return self.onTab() }
-                if code == 53 { return self.onEscape() }
+                let hostRect = hostView.convert(hostView.bounds, to: nil)
+                let visibleRect = textView.visibleRect.isEmpty ? textView.bounds : textView.visibleRect
+                let responderRect = textView.convert(visibleRect, to: nil)
+                let center = CGPoint(x: responderRect.midX, y: responderRect.midY)
+                guard !hostRect.isEmpty, hostRect.insetBy(dx: -4, dy: -4).contains(center) else { return false }
+                if code == 48 { return self.onTab?() ?? false }
+                if code == 53 { return self.onEscape?() ?? false }
                 return false
             }
             return handled ? nil : event
         }
     }
 
-    func uninstall() {
+    private func uninstall(clearCallbacks: Bool) {
         if let token { NSEvent.removeMonitor(token) }
         token = nil
+        if clearCallbacks {
+            onTab = nil
+            onEscape = nil
+        }
     }
 }
 
@@ -7977,25 +8086,25 @@ private struct AgentSuggestionKeyWindowReader: NSViewRepresentable {
     func makeNSView(context: Context) -> Reader {
         let view = Reader()
         view.box = box
-        box.active = active
-        box.onTab = onTab
-        box.onEscape = onEscape
+        box.update(hostView: view, active: active, onTab: onTab, onEscape: onEscape)
         return view
     }
 
     func updateNSView(_ nsView: Reader, context: Context) {
         nsView.box = box
-        box.window = nsView.window
-        box.active = active
-        box.onTab = onTab
-        box.onEscape = onEscape
+        box.update(hostView: nsView, active: active, onTab: onTab, onEscape: onEscape)
+    }
+
+    static func dismantleNSView(_ nsView: Reader, coordinator: ()) {
+        nsView.box?.teardown()
+        nsView.box = nil
     }
 
     final class Reader: NSView {
         weak var box: AgentSuggestionKeyMonitorBox?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            box?.window = window
+            box?.handleWindowChange(for: self)
         }
     }
 }
@@ -8012,17 +8121,8 @@ private struct AgentMacSuggestionKeyModifier: ViewModifier {
                 AgentSuggestionKeyWindowReader(box: box, active: active, onTab: onTab, onEscape: onEscape)
                     .allowsHitTesting(false)
             )
-            .onAppear {
-                box.active = active
-                box.onTab = onTab
-                box.onEscape = onEscape
-                box.install()
-            }
-            .onChange(of: active) { _, next in
-                box.active = next
-            }
             .onDisappear {
-                box.uninstall()
+                box.teardown()
             }
     }
 }

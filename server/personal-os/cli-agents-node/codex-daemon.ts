@@ -607,11 +607,26 @@ export class CodexDaemons {
           request: (id, method, params) => this.onRequest(home, rpc as Rpc, id, method, params),
           closed: () => this.onClosed(home, rpc),
         });
-        await rpc.request(
-          "initialize",
-          { clientInfo: { name: "nexbot", title: "NexBot", version: "1" }, capabilities: null },
-          this.options.rpcTimeoutMs,
-        );
+        const clientInfo = { name: "nexbot", title: "NexBot", version: "1" };
+        const initWith = async (conn: Rpc, capabilities: { experimentalApi: true } | null) => {
+          await conn.request("initialize", { clientInfo, capabilities }, this.options.rpcTimeoutMs);
+        };
+        try {
+          await initWith(rpc, { experimentalApi: true });
+        } catch (error) {
+          const timedOut = error instanceof DaemonError && error.message === "会话没有响应";
+          if (timedOut || this.closed) throw error;
+          // Older Codex daemons may reject `experimentalApi` in `initialize`; fall back once to `capabilities: null`.
+          if (!rpc.open) {
+            const fallbackPeer = await this.options.connect(home);
+            rpc = new Rpc(fallbackPeer, {
+              notification: (method, params) => this.onNotification(home, method, params),
+              request: (id, method, params) => this.onRequest(home, rpc as Rpc, id, method, params),
+              closed: () => this.onClosed(home, rpc),
+            });
+          }
+          await initWith(rpc, null);
+        }
         rpc.notify("initialized");
         if (this.closed) {
           rpc.close();

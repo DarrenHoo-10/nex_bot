@@ -902,11 +902,13 @@ public struct CliSuggestion: Sendable, Equatable {
     public let text: String
     public let turnId: String?
     public let source: CliSuggestionSource?
+    public let nonce: Int
 
-    public init(text: String, turnId: String? = nil, source: CliSuggestionSource? = nil) {
+    public init(text: String, turnId: String? = nil, source: CliSuggestionSource? = nil, nonce: Int = 0) {
         self.text = text
         self.turnId = turnId
         self.source = source
+        self.nonce = nonce
     }
 }
 

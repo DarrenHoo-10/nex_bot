@@ -569,16 +569,18 @@ export async function planLaunch(
   const platform = options.platform ?? process.platform;
   const sourceEnv = options.env ?? process.env;
   // Disable Claude Code's built-in prompt suggestion cache unless explicitly configured,
-  // since NexAgent generates suggestions centrally in Core and cannot read Claude's TUI cache.
-  const claudePromptSuggestionOff =
-    input.engine === "claude" && envValue(sourceEnv, "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", platform) === undefined;
+  // and always forward an explicit value so reused herdr-core daemons see it too.
+  const claudePromptSuggestion =
+    input.engine === "claude"
+      ? (envValue(sourceEnv, "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", platform) ?? "false")
+      : undefined;
   return {
     hooked: hooks !== undefined,
     argv,
     cwd,
     env: {
       ...launchEnv(input.engine, options),
-      ...(claudePromptSuggestionOff ? { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" } : {}),
+      ...(claudePromptSuggestion !== undefined ? { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: claudePromptSuggestion } : {}),
       ...(hooks ? { NEXBOT_HOOK_NODE: hooks.node, NEXBOT_HOOK_PIPE: hooks.pipe, NEXBOT_HOOK_TOKEN: hooks.token } : {}),
     },
     name: terminalName(input.engine, input.key ?? input.nativeId ?? ""),

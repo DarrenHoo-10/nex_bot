@@ -216,7 +216,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   paneVisibleRef.current = paneVisible;
   const pendingStreamTelemetryRef = useRef<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
   const [streamTelemetry, setStreamTelemetry] = useState<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
-  const [streamSuggestion, setStreamSuggestion] = useState<{ key: CliSessionKey; text: string } | null>(null);
+  const suggestionNonceRef = useRef(0);
+  const [streamSuggestion, setStreamSuggestion] = useState<{ key: CliSessionKey; text: string; turnId?: string; nonce: number } | null>(null);
   useEffect(() => {
     pendingStreamTelemetryRef.current = null;
     setStreamTelemetry(prev => (prev === null ? prev : null));
@@ -229,7 +230,17 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       if (event.type !== "message") return;
       if (event.message.type === "suggestion" && event.message.key === session.key) {
         const nextText = event.message.text;
-        setStreamSuggestion(nextText ? { key: session.key, text: nextText } : null);
+        if (!nextText) {
+          setStreamSuggestion(null);
+        } else {
+          suggestionNonceRef.current += 1;
+          setStreamSuggestion({
+            key: session.key,
+            text: nextText,
+            ...(event.message.turnId ? { turnId: event.message.turnId } : {}),
+            nonce: suggestionNonceRef.current,
+          });
+        }
         return;
       }
       if (event.message.type !== "telemetry" || event.message.key !== session.key) return;
@@ -729,19 +740,34 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   const dismissSuggestion = useCallback(() => {
     setStreamSuggestion(null);
   }, []);
-  const composerSuggestion =
-    streamSuggestion?.key === session.key &&
-    !inTerminal &&
-    shown.online &&
-    shown.state !== "running" &&
-    !projectedRunning &&
-    !awaitingActive &&
-    !compactBlocksMessages &&
-    !startFailure &&
-    pendingRequests.length === 0 &&
-    !activeModalCard
-      ? streamSuggestion.text
-      : "";
+  const composerSuggestion = useMemo(
+    () =>
+      streamSuggestion?.key === session.key &&
+      !inTerminal &&
+      shown.online &&
+      shown.state !== "running" &&
+      !projectedRunning &&
+      !awaitingActive &&
+      !compactBlocksMessages &&
+      !startFailure &&
+      pendingRequests.length === 0 &&
+      !activeModalCard
+        ? { text: streamSuggestion.text, turnId: streamSuggestion.turnId, nonce: streamSuggestion.nonce }
+        : undefined,
+    [
+      streamSuggestion,
+      session.key,
+      inTerminal,
+      shown.online,
+      shown.state,
+      projectedRunning,
+      awaitingActive,
+      compactBlocksMessages,
+      startFailure,
+      pendingRequests.length,
+      activeModalCard,
+    ],
+  );
 
   const canSteer = shown.online && !compactBlocksMessages && !effectiveQueue?.paused && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) ||

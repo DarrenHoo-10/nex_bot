@@ -696,15 +696,28 @@ extension WorkspaceStore {
     }
 
     public func cliNextStepSettings() async throws -> CliNextStepSettings {
+        let writeGen = cliNextStepWriteGeneration
+        let hadInFlightSave = cliNextStepInFlightSaves > 0
         let settings = try await act(refresh: false) { try await client.cliNextStepSettings() }
-        cliNextStepState = settings
-        return settings
+        if !hadInFlightSave && cliNextStepInFlightSaves == 0 && cliNextStepWriteGeneration == writeGen {
+            cliNextStepState = settings
+            return settings
+        }
+        return cliNextStepState ?? settings
     }
 
     public func saveCliNextStepSettings(enabled: Bool) async throws -> CliNextStepSettings {
+        cliNextStepWriteGeneration &+= 1
+        let writeGen = cliNextStepWriteGeneration
+        cliNextStepInFlightSaves += 1
+        defer { cliNextStepInFlightSaves = max(0, cliNextStepInFlightSaves - 1) }
         let settings = try await act(refresh: false) { try await client.saveCliNextStepSettings(enabled: enabled) }
-        cliNextStepState = settings
-        return settings
+        if cliNextStepWriteGeneration == writeGen {
+            cliNextStepState = settings
+            cliNextStepWriteGeneration &+= 1
+            return settings
+        }
+        return cliNextStepState ?? settings
     }
 
     /// Saves which models a provider offers (`nil` = every model). `version` is the one the edit started from.

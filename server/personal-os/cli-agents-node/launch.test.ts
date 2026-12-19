@@ -410,12 +410,12 @@ describe("planLaunch", () => {
     expect(plan.name).toBe("nexbot-claude-3f2b8c1e");
   });
 
-  it("preserves explicit CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION from the user environment", async () => {
+  it("forwards explicit CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION from the user environment", async () => {
     const plan = await planLaunch(
       { engine: "claude", mode: "new", nativeId: UUID, cwd: root, executable: "/opt/claude" },
       { platform: "linux", env: { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true" }, homedir: "/home/u" },
     );
-    expect(plan.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION).toBeUndefined();
+    expect(plan.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION).toBe("true");
   });
 
   it("uses a placeholder label and the session key for a new Codex session", async () => {

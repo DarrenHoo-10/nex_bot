@@ -12,6 +12,7 @@ import {
   type CliSuggestionSource,
   type ServerMessage,
 } from "../../../shared/cli-agents.ts";
+import { redactSecretsInText } from "../../../shared/redact.ts";
 import { assistantCompletion, BudgetSpent, jsonObject } from "../assistant-model.ts";
 import { now as storeNow, type CoreStore } from "../store.ts";
 import { clipTokens } from "../token-estimate.ts";
@@ -24,10 +25,11 @@ const CODEX_DAEMON_WAIT_MS = 1500;
 const WATCH_DELAY_MS = 400;
 const TRANSCRIPT_DELAY_MS = 600;
 const COOLDOWN_MS = 18_000;
-const NATIVE_SUPPRESS_WINDOW_MS = 8000;
+const PENDING_NATIVE_TTL_MS = 30_000;
 const MAX_CONCURRENCY = 2;
 const MAX_QUEUE = 16;
-const MAX_CACHED = 200;
+const MAX_SESSIONS = 200;
+const MAX_STALE_TURNS = 12;
 
 const SYSTEM_INSTRUCTION = [
   "You predict the single most likely next user prompt for a coding-agent conversation.",
@@ -68,6 +70,12 @@ function escapeXml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+function sanitizeForPrompt(raw: string, maxTokens: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return clipTokens(redactSecretsInText(trimmed), maxTokens);
+}
+
 /** Parses strict JSON `{ "suggestion": "..." }` into a normalized single-line string (empty means none), or null if malformed. */
 export function parseNextStepSuggestion(raw: string): string | null {
   try {
@@ -90,6 +98,32 @@ interface BuiltContext {
   turnId?: string;
 }
 
+interface PendingNativeSuggestion {
+  text: string;
+  turnId: string;
+  generation: number;
+  at: number;
+}
+
+interface SessionState {
+  generation: number;
+  prevState?: CliSessionState;
+  latestTurnId?: string;
+  staleTurnIds: Set<string>;
+  /** Turn ID for which Codex daemon already delivered a completed native prediction (`text` or `null`). */
+  nativeCompletedTurnId?: string;
+  /** Native prediction received before its turn settled or matched latest; resolved once confirmed. */
+  pendingNative?: PendingNativeSuggestion;
+  cache?: CachedCliSuggestion;
+  /** Fingerprint that finished with a confirmed final outcome (suggestion or confirmed empty). */
+  completedFingerprint?: string;
+  lastCallAt: number;
+  timer?: NodeJS.Timeout;
+  inFlight?: AbortController;
+  /** Transcript updated while a Core request was already in flight. */
+  pendingReschedule: boolean;
+}
+
 export class CliNextStepService {
   private readonly complete: Complete;
   private readonly clock: () => number;
@@ -99,15 +133,7 @@ export class CliNextStepService {
   private readonly transcriptDelayMs: number;
   private readonly cooldownMs: number;
 
-  private readonly cache = new Map<CliSessionKey, CachedCliSuggestion>();
-  private readonly attempted = new Map<CliSessionKey, string>();
-  private readonly lastCallAt = new Map<CliSessionKey, number>();
-  private readonly prevStates = new Map<CliSessionKey, CliSessionState>();
-  private readonly nativeHandled = new Map<CliSessionKey, { at: number; turnId?: string }>();
-  private readonly staleTurnIds = new Map<CliSessionKey, Set<string>>();
-  private readonly generations = new Map<CliSessionKey, number>();
-  private readonly timers = new Map<CliSessionKey, NodeJS.Timeout>();
-  private readonly inFlight = new Map<CliSessionKey, AbortController>();
+  private readonly sessions = new Map<CliSessionKey, SessionState>();
   private readonly queue: QueuedJob[] = [];
   private readonly cleanups: Array<() => void> = [];
   private active = 0;
@@ -126,18 +152,33 @@ export class CliNextStepService {
     this.transcriptDelayMs = options.transcriptDelayMs ?? TRANSCRIPT_DELAY_MS;
     this.cooldownMs = options.cooldownMs ?? COOLDOWN_MS;
 
+    try {
+      this.store.run("UPDATE cli_next_step_usage SET status='unknown',finished_at=? WHERE status='running'", this.clock());
+    } catch {
+      // Ignore in tests or if the database is closing.
+    }
+
     this.hub.suggestionProvider = (key) => this.cachedForSubscribe(key);
     this.cleanups.push(
       () => { if (this.hub.suggestionProvider) this.hub.suggestionProvider = null; },
-      this.hub.onDeviceSuggestion((key, text, turnId) => this.onNativeSuggestion(key, text, turnId)),
-      this.hub.onTurnEnd((event) => this.onTurnEnd(event)),
-      this.hub.onWatchChange((key, watched) => this.onWatchChange(key, watched)),
-      this.hub.onTranscriptChange((key) => { if (isCliKey(key)) this.onTranscriptChange(key); }),
-      this.hub.onSend((_actor, key) => this.invalidate(key, true)),
-      this.hub.onList((delta) => this.onListDelta(delta)),
-      this.hub.onRequests((message) => this.onRequestMessage(message)),
-      this.hub.onDeviceOffline((deviceId) => this.onDeviceOffline(deviceId)),
+      this.hub.onDeviceSuggestion((key, text, turnId) => { this.safeInvoke(() => this.onNativeSuggestion(key, text, turnId)); }),
+      this.hub.onTurnEnd((event) => { this.safeInvoke(() => this.onTurnEnd(event)); }),
+      this.hub.onWatchChange((key, watched) => { this.safeInvoke(() => this.onWatchChange(key, watched)); }),
+      this.hub.onTranscriptChange((key) => { if (isCliKey(key)) this.safeInvoke(() => this.onTranscriptChange(key)); }),
+      this.hub.onSend((_actor, key) => { this.safeInvoke(() => this.invalidate(key, true)); }),
+      this.hub.onList((delta) => { this.safeInvoke(() => this.onListDelta(delta)); }),
+      this.hub.onRequests((message) => { this.safeInvoke(() => this.onRequestMessage(message)); }),
+      this.hub.onDeviceOffline((deviceId) => { this.safeInvoke(() => this.onDeviceOffline(deviceId)); }),
     );
+  }
+
+  private safeInvoke(fn: () => void): void {
+    if (this.closed) return;
+    try {
+      fn();
+    } catch {
+      // Never allow background suggestion bookkeeping to crash Core event dispatch.
+    }
   }
 
   settings(): CliNextStepSettings {
@@ -164,137 +205,293 @@ export class CliNextStepService {
   }
 
   private isEnabled(): boolean {
-    return !this.closed && this.settings().enabled;
-  }
-
-  private generationOf(key: CliSessionKey): number {
-    return this.generations.get(key) ?? 0;
-  }
-
-  private bumpGeneration(key: CliSessionKey): number {
-    const next = this.generationOf(key) + 1;
-    this.generations.set(key, next);
-    return next;
-  }
-
-  private rememberCache(key: CliSessionKey, entry: CachedCliSuggestion): void {
-    this.cache.delete(key);
-    this.cache.set(key, entry);
-    if (this.cache.size > MAX_CACHED) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) this.cache.delete(oldest);
+    if (this.closed) return false;
+    try {
+      return this.settings().enabled;
+    } catch {
+      return false;
     }
   }
 
-  private rememberAttempt(key: CliSessionKey, fingerprint: string): void {
-    this.attempted.delete(key);
-    this.attempted.set(key, fingerprint);
-    if (this.attempted.size > MAX_CACHED * 2) {
-      const oldest = this.attempted.keys().next().value;
-      if (oldest !== undefined) this.attempted.delete(oldest);
+  private touchSession(key: CliSessionKey, state: SessionState): SessionState {
+    this.sessions.delete(key);
+    this.sessions.set(key, state);
+    return state;
+  }
+
+  private getSession(key: CliSessionKey): SessionState | undefined {
+    const state = this.sessions.get(key);
+    return state ? this.touchSession(key, state) : undefined;
+  }
+
+  private ensureSession(key: CliSessionKey): SessionState {
+    const existing = this.sessions.get(key);
+    if (existing) return this.touchSession(key, existing);
+    const created: SessionState = {
+      generation: 0,
+      staleTurnIds: new Set(),
+      lastCallAt: 0,
+      pendingReschedule: false,
+    };
+    this.sessions.set(key, created);
+    this.pruneSessions();
+    return created;
+  }
+
+  private pruneSessions(): void {
+    if (this.sessions.size <= MAX_SESSIONS) return;
+    for (const [candidateKey, candidate] of this.sessions) {
+      if (this.sessions.size <= MAX_SESSIONS) break;
+      if (candidate.inFlight || candidate.timer || this.hub.isWatched(candidateKey)) continue;
+      this.sessions.delete(candidateKey);
     }
   }
 
-  private cachedForSubscribe(key: CliSessionKey): { text: string; turnId?: string; source?: CliSuggestionSource } | null {
-    if (!this.isEnabled()) return null;
-    const entry = this.cache.get(key);
-    if (!entry || !entry.text) return null;
-    const session = this.hub.session(key);
-    if (!session || !session.online || session.archived || session.hidden) return null;
-    if (session.state === "running" && entry.source !== "native") return null;
-    if (this.hub.requests(key).length > 0) return null;
-    return { text: entry.text, ...(entry.turnId ? { turnId: entry.turnId } : {}), source: entry.source };
+  private markTurnStale(state: SessionState, turnId: string | undefined): void {
+    if (!turnId) return;
+    state.staleTurnIds.add(turnId);
+    while (state.staleTurnIds.size > MAX_STALE_TURNS) {
+      const oldest = state.staleTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      state.staleTurnIds.delete(oldest);
+    }
   }
 
-  private cancelPending(key: CliSessionKey): void {
-    const timer = this.timers.get(key);
-    if (timer) {
-      clearTimeout(timer);
-      this.timers.delete(key);
+  private cancelPending(key: CliSessionKey, state?: SessionState): void {
+    const entry = state ?? this.sessions.get(key);
+    if (entry?.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
     }
-    const controller = this.inFlight.get(key);
-    if (controller) {
-      this.inFlight.delete(key);
+    if (entry?.inFlight) {
+      const controller = entry.inFlight;
+      entry.inFlight = undefined;
       controller.abort();
     }
+    if (entry) entry.pendingReschedule = false;
     for (let i = this.queue.length - 1; i >= 0; i--) {
       if (this.queue[i]!.key === key) this.queue.splice(i, 1);
     }
   }
 
-  private markTurnStale(key: CliSessionKey, turnId: string | undefined): void {
-    if (!turnId) return;
-    let set = this.staleTurnIds.get(key);
-    if (!set) {
-      set = new Set();
-      this.staleTurnIds.set(key, set);
-    }
-    set.add(turnId);
-    if (set.size > 8) {
-      const oldest = set.values().next().value;
-      if (oldest !== undefined) set.delete(oldest);
+  private cachedForSubscribe(key: CliSessionKey): { text: string; turnId?: string; source?: CliSuggestionSource } | null {
+    try {
+      if (!this.isEnabled()) return null;
+      const state = this.getSession(key);
+      const entry = state?.cache;
+      if (!state || !entry || !entry.text) return null;
+      if (!this.isIdleEligible(key)) return null;
+      if (entry.turnId && state.staleTurnIds.has(entry.turnId)) {
+        state.cache = undefined;
+        return null;
+      }
+      const currentFp = this.safeTurnFingerprint(key);
+      if (currentFp && entry.fingerprint !== currentFp) {
+        state.cache = undefined;
+        return null;
+      }
+      const knownLatest = this.latestTurnIdOf(key, state);
+      if (entry.turnId && knownLatest && entry.turnId !== knownLatest) {
+        state.cache = undefined;
+        return null;
+      }
+      return { text: entry.text, ...(entry.turnId ? { turnId: entry.turnId } : {}), source: entry.source };
+    } catch {
+      return null;
     }
   }
 
   /** Cancels in-flight work, clears cache for `key`, and optionally notifies subscribers to clear UI. */
   invalidate(key: CliSessionKey, broadcast = true): void {
-    this.bumpGeneration(key);
-    this.cancelPending(key);
-    this.markTurnStale(key, this.cache.get(key)?.turnId);
-    this.markTurnStale(key, this.nativeHandled.get(key)?.turnId);
-    this.nativeHandled.delete(key);
-    const had = this.cache.delete(key);
-    if (broadcast && !this.closed && (had || this.hub.isWatched(key))) {
+    const existing = this.sessions.get(key);
+    if (!existing && !this.isEnabled()) return;
+    const state = existing ? this.touchSession(key, existing) : this.ensureSession(key);
+    state.generation++;
+    this.cancelPending(key, state);
+
+    const dbLatestTurn = this.latestTurnIdOf(key, state);
+    this.markTurnStale(state, dbLatestTurn);
+    this.markTurnStale(state, state.latestTurnId);
+    this.markTurnStale(state, state.cache?.turnId);
+    this.markTurnStale(state, state.nativeCompletedTurnId);
+    this.markTurnStale(state, state.pendingNative?.turnId);
+
+    state.nativeCompletedTurnId = undefined;
+    state.pendingNative = undefined;
+    const hadText = Boolean(state.cache?.text);
+    state.cache = undefined;
+    if (broadcast && !this.closed && (hadText || this.hub.isWatched(key))) {
       this.hub.publishSuggestion(key, "");
     }
   }
 
   private cancelAllAndClear(): void {
-    const keys = new Set<CliSessionKey>([
-      ...this.cache.keys(),
-      ...this.timers.keys(),
-      ...this.inFlight.keys(),
-      ...this.hub.watchedKeys(),
-    ]);
-    for (const timer of this.timers.values()) clearTimeout(timer);
-    this.timers.clear();
-    for (const controller of this.inFlight.values()) controller.abort();
-    this.inFlight.clear();
+    const keys = new Set<CliSessionKey>([...this.sessions.keys(), ...this.hub.watchedKeys()]);
+    for (const state of this.sessions.values()) {
+      if (state.timer) clearTimeout(state.timer);
+      if (state.inFlight) state.inFlight.abort();
+    }
+    this.sessions.clear();
     this.queue.length = 0;
-    this.cache.clear();
-    this.attempted.clear();
-    this.nativeHandled.clear();
-    this.staleTurnIds.clear();
     for (const key of keys) {
-      this.bumpGeneration(key);
       if (!this.closed) this.hub.publishSuggestion(key, "");
     }
   }
 
+  private safeRecentItems(key: CliSessionKey, limit: number): CliItem[] {
+    try {
+      return this.hub.recentItems(key, limit);
+    } catch {
+      return [];
+    }
+  }
+
+  private latestTurnIdOf(key: CliSessionKey, state?: SessionState): string | undefined {
+    try {
+      const row = this.store.get(
+        "SELECT turn_id FROM cli_agent_turns WHERE session_key=? ORDER BY coalesce(ended_at, started_at) DESC, turn_id DESC LIMIT 1",
+        key,
+      );
+      if (row?.turn_id) return String(row.turn_id);
+    } catch {
+      // Ignore corrupt/closing DB.
+    }
+    const items = this.safeRecentItems(key, 4);
+    for (const item of items) {
+      if (item.turnId) return item.turnId;
+    }
+    return state?.latestTurnId;
+  }
+
+  private isKnownOlderTurn(key: CliSessionKey, turnId: string, latestTurnId: string): boolean {
+    if (turnId === latestTurnId) return false;
+    try {
+      const existing = this.store.get(
+        "SELECT 1 AS found FROM cli_agent_turns WHERE session_key=? AND turn_id=? LIMIT 1",
+        key,
+        turnId,
+      );
+      if (existing) return true;
+    } catch {
+      // Ignore DB read errors.
+    }
+    const items = this.safeRecentItems(key, 24);
+    let sawLatest = false;
+    for (const item of items) {
+      if (!item.turnId) continue;
+      if (item.turnId === latestTurnId) {
+        sawLatest = true;
+      } else if (sawLatest && item.turnId === turnId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isIdleEligible(key: CliSessionKey): boolean {
+    if (!this.isEnabled()) return false;
+    const session = this.hub.session(key);
+    if (!session || !session.online || session.archived || session.hidden) return false;
+    if (session.state === "running" || session.state === "waiting") return false;
+    if (this.hub.busy(key)) return false;
+    if (this.hub.requests(key).length > 0) return false;
+    return true;
+  }
+
+  private applyNativeSuggestion(key: CliSessionKey, state: SessionState, text: string, turnId?: string): void {
+    const at = this.clock();
+    const knownLatest = this.latestTurnIdOf(key, state);
+    const resolvedTurnId = turnId ?? knownLatest;
+    if (resolvedTurnId) {
+      state.latestTurnId = resolvedTurnId;
+      state.nativeCompletedTurnId = resolvedTurnId;
+    }
+    state.pendingNative = undefined;
+    state.generation++;
+    this.cancelPending(key, state);
+
+    const fingerprint = this.safeTurnFingerprint(key);
+    if (fingerprint) state.completedFingerprint = fingerprint;
+
+    const hadPrevious = Boolean(state.cache?.text);
+    if (!text) {
+      state.cache = undefined;
+      if (hadPrevious || this.hub.isWatched(key)) {
+        this.hub.publishSuggestion(key, "", resolvedTurnId ? { turnId: resolvedTurnId, source: "native" } : { source: "native" });
+      }
+      return;
+    }
+
+    state.cache = {
+      text,
+      ...(resolvedTurnId ? { turnId: resolvedTurnId } : {}),
+      fingerprint: fingerprint ?? (resolvedTurnId ? `native:${resolvedTurnId}` : `native:${at}`),
+      source: "native",
+      at,
+    };
+    this.hub.publishSuggestion(key, text, { ...(resolvedTurnId ? { turnId: resolvedTurnId } : {}), source: "native" });
+  }
+
+  private tryAdoptPendingNative(key: CliSessionKey, state: SessionState): boolean {
+    const pending = state.pendingNative;
+    if (!pending) return false;
+    if (pending.generation !== state.generation || state.staleTurnIds.has(pending.turnId)) {
+      state.pendingNative = undefined;
+      return false;
+    }
+    if (this.clock() - pending.at > PENDING_NATIVE_TTL_MS) {
+      state.pendingNative = undefined;
+      return false;
+    }
+    const knownLatest = this.latestTurnIdOf(key, state);
+    if (knownLatest && pending.turnId !== knownLatest) {
+      if (this.isKnownOlderTurn(key, pending.turnId, knownLatest)) {
+        state.pendingNative = undefined;
+      }
+      return false;
+    }
+    if (!this.isIdleEligible(key)) return false;
+    if (!knownLatest) return false;
+    state.pendingNative = undefined;
+    this.applyNativeSuggestion(key, state, pending.text, pending.turnId);
+    return true;
+  }
+
   private onNativeSuggestion(key: CliSessionKey, rawText: string, turnId?: string): void {
     if (!this.isEnabled()) return;
-    if (turnId && this.staleTurnIds.get(key)?.has(turnId)) return;
     const session = this.hub.session(key);
     if (!session || !session.online || session.archived || session.hidden) return;
     if (this.hub.requests(key).length > 0) return;
 
+    const state = this.ensureSession(key);
+    if (turnId && state.staleTurnIds.has(turnId)) return;
+
     const text = normalizeCliSuggestion(rawText);
-    this.bumpGeneration(key);
-    this.cancelPending(key);
-
-    const at = this.clock();
-    this.nativeHandled.set(key, { at, ...(turnId ? { turnId } : {}) });
-    const fingerprint = this.turnFingerprint(key) ?? (turnId ? `native:${turnId}` : `native:${at}`);
-    this.rememberAttempt(key, fingerprint);
-
-    if (!text) {
-      this.cache.delete(key);
-      this.hub.publishSuggestion(key, "", turnId ? { turnId, source: "native" } : { source: "native" });
+    const knownLatest = this.latestTurnIdOf(key, state);
+    if (turnId && knownLatest && turnId !== knownLatest && this.isKnownOlderTurn(key, turnId, knownLatest)) {
+      this.markTurnStale(state, turnId);
       return;
     }
 
-    this.rememberCache(key, { text, ...(turnId ? { turnId } : {}), fingerprint, source: "native", at });
-    this.hub.publishSuggestion(key, text, { ...(turnId ? { turnId } : {}), source: "native" });
+    const idle = this.isIdleEligible(key);
+    if (!idle || (turnId && knownLatest !== turnId)) {
+      if (!turnId) return;
+      state.pendingNative = {
+        text,
+        turnId,
+        generation: state.generation,
+        at: this.clock(),
+      };
+      return;
+    }
+
+    this.applyNativeSuggestion(key, state, text, turnId);
+  }
+
+  private isNativeHandledForCurrentTurn(key: CliSessionKey, state: SessionState): boolean {
+    if (!state.nativeCompletedTurnId) return false;
+    const knownLatest = this.latestTurnIdOf(key, state);
+    return Boolean(knownLatest && state.nativeCompletedTurnId === knownLatest);
   }
 
   private onTurnEnd(event: CliTurnEvent): void {
@@ -302,55 +499,86 @@ export class CliNextStepService {
     if (event.reason !== "end" && event.reason !== "error") return;
     if (!this.hub.isWatched(event.key)) return;
 
-    // Skip Core fallback if Codex daemon already pushed a fresh native prediction for this turn.
-    const native = this.nativeHandled.get(event.key);
-    if (native && this.clock() - native.at <= NATIVE_SUPPRESS_WINDOW_MS) return;
-
     const session = this.hub.session(event.key);
     if (!session || !session.online || session.archived || session.hidden) return;
+    const state = this.ensureSession(event.key);
+    const latest = this.latestTurnIdOf(event.key, state);
+    if (latest) state.latestTurnId = latest;
+
+    if (this.tryAdoptPendingNative(event.key, state)) return;
+    if (this.isNativeHandledForCurrentTurn(event.key, state)) return;
+
     const delayMs = session.engine === "codex" && session.sendVia === "daemon"
       ? Math.max(this.turnDelayMs, this.codexDaemonWaitMs)
       : this.turnDelayMs;
-    this.scheduleTimer(event.key, delayMs, true);
+    this.scheduleTimer(event.key, state, delayMs, true);
   }
 
   private onWatchChange(key: CliSessionKey, watched: boolean): void {
     if (!watched) {
-      this.cancelPending(key);
+      const state = this.sessions.get(key);
+      if (state) this.cancelPending(key, state);
       return;
     }
     if (!this.isEnabled()) return;
+    const state = this.ensureSession(key);
+    if (this.tryAdoptPendingNative(key, state)) return;
     this.maybeSchedule(key, this.watchDelayMs);
   }
 
   private onTranscriptChange(key: CliSessionKey): void {
     if (!this.isEnabled() || !this.hub.isWatched(key)) return;
+    const state = this.ensureSession(key);
+    const latest = this.latestTurnIdOf(key, state);
+    if (latest) {
+      if (state.latestTurnId && state.latestTurnId !== latest) {
+        this.markTurnStale(state, state.latestTurnId);
+      }
+      state.latestTurnId = latest;
+      if (state.cache?.turnId && state.cache.turnId !== latest) {
+        const hadText = Boolean(state.cache.text);
+        state.cache = undefined;
+        if (hadText) this.hub.publishSuggestion(key, "");
+      }
+    }
+    if (this.tryAdoptPendingNative(key, state)) return;
+    if (state.inFlight) {
+      state.pendingReschedule = true;
+      return;
+    }
     // Keep any longer turn-end settlement timer intact instead of shortening it.
-    if (this.timers.has(key) || this.inFlight.has(key)) return;
+    if (state.timer) return;
     this.maybeSchedule(key, this.transcriptDelayMs);
   }
 
   private onListDelta(delta: ListDelta): void {
+    if (!this.isEnabled()) return;
     for (const key of delta.removes) {
       this.invalidate(key, true);
-      this.prevStates.delete(key);
-      this.attempted.delete(key);
-      this.lastCallAt.delete(key);
-      this.staleTurnIds.delete(key);
-      this.generations.delete(key);
+      this.sessions.delete(key);
     }
     for (const view of delta.upserts) {
-      const prev = this.prevStates.get(view.key);
-      this.prevStates.set(view.key, view.state);
+      const existing = this.sessions.get(view.key);
+      const prev = existing?.prevState;
       if (view.archived || view.hidden || !view.online) {
-        this.invalidate(view.key, true);
+        if (existing || this.hub.isWatched(view.key)) this.invalidate(view.key, true);
+        if (existing) existing.prevState = view.state;
         continue;
       }
-      if (view.state === "running" && prev !== "running") {
-        this.invalidate(view.key, true);
+      if (view.state === "running") {
+        if (prev !== "running" && (existing || this.hub.isWatched(view.key))) {
+          this.invalidate(view.key, true);
+        }
+        const tracked = this.sessions.get(view.key);
+        if (tracked) tracked.prevState = view.state;
+        else if (this.hub.isWatched(view.key)) this.ensureSession(view.key).prevState = view.state;
         continue;
       }
-      if (prev === "running" && view.state === "idle" && this.isEnabled() && this.hub.isWatched(view.key)) {
+      if (!existing && !this.hub.isWatched(view.key)) continue;
+      const state = this.ensureSession(view.key);
+      state.prevState = view.state;
+      if (this.tryAdoptPendingNative(view.key, state)) continue;
+      if (prev === "running" && view.state === "idle" && this.hub.isWatched(view.key)) {
         const delayMs = view.engine === "codex" && view.sendVia === "daemon"
           ? this.codexDaemonWaitMs
           : this.turnDelayMs;
@@ -360,74 +588,77 @@ export class CliNextStepService {
   }
 
   private onRequestMessage(message: ServerMessage): void {
+    if (!this.isEnabled()) return;
     if (message.type === "requests" && message.requests.length > 0) {
       this.invalidate(message.key, true);
     }
   }
 
   private onDeviceOffline(deviceId: string): void {
+    if (!this.isEnabled() && this.sessions.size === 0) return;
     const prefix = `${deviceId}:`;
-    const keys = new Set<CliSessionKey>([
-      ...this.cache.keys(),
-      ...this.timers.keys(),
-      ...this.inFlight.keys(),
-      ...this.hub.watchedKeys(),
-    ]);
+    const keys = new Set<CliSessionKey>([...this.sessions.keys(), ...this.hub.watchedKeys()]);
     for (const key of keys) {
       if (key.startsWith(prefix)) this.invalidate(key, true);
     }
   }
 
   private isEligibleForCore(key: CliSessionKey): boolean {
-    if (!this.isEnabled() || !this.hub.isWatched(key)) return false;
-    const session = this.hub.session(key);
-    if (!session || !session.online || session.archived || session.hidden) return false;
-    if (session.state === "running" || session.state === "waiting") return false;
-    if (this.hub.busy(key)) return false;
-    if (this.hub.requests(key).length > 0) return false;
-    return true;
+    return this.isIdleEligible(key) && this.hub.isWatched(key);
   }
 
   private maybeSchedule(key: CliSessionKey, delayMs: number): void {
     if (!this.isEligibleForCore(key)) return;
-    const fingerprint = this.turnFingerprint(key);
+    const state = this.ensureSession(key);
+    if (this.tryAdoptPendingNative(key, state)) return;
+    if (this.isNativeHandledForCurrentTurn(key, state)) return;
+    const fingerprint = this.safeTurnFingerprint(key);
     if (!fingerprint) return;
-    if (this.cache.get(key)?.fingerprint === fingerprint) return;
-    if (this.attempted.get(key) === fingerprint) return;
-    this.scheduleTimer(key, delayMs, false);
+    if (state.cache?.fingerprint === fingerprint) return;
+    if (state.completedFingerprint === fingerprint) return;
+    this.scheduleTimer(key, state, delayMs, false);
   }
 
-  private scheduleTimer(key: CliSessionKey, baseDelayMs: number, forceReplace: boolean): void {
-    if (!forceReplace && this.timers.has(key)) return;
-    const existing = this.timers.get(key);
-    if (existing) clearTimeout(existing);
+  private scheduleTimer(key: CliSessionKey, state: SessionState, baseDelayMs: number, forceReplace: boolean): void {
+    if (!forceReplace && state.timer) return;
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
 
-    const last = this.lastCallAt.get(key) ?? 0;
-    const cooldownRemain = Math.max(0, last + this.cooldownMs - this.clock());
+    const cooldownRemain = Math.max(0, state.lastCallAt + this.cooldownMs - this.clock());
     const waitMs = Math.max(baseDelayMs, cooldownRemain);
-    const generation = this.generationOf(key);
+    const generation = state.generation;
 
     const timer = setTimeout(() => {
-      if (this.timers.get(key) === timer) this.timers.delete(key);
-      if (this.closed || this.generationOf(key) !== generation) return;
-      if (!this.isEligibleForCore(key)) return;
+      try {
+        const current = this.sessions.get(key);
+        if (current?.timer === timer) current.timer = undefined;
+        if (this.closed || !current || current.generation !== generation) return;
+        if (this.tryAdoptPendingNative(key, current)) return;
+        if (!this.isEligibleForCore(key)) return;
+        if (this.isNativeHandledForCurrentTurn(key, current)) return;
 
-      const native = this.nativeHandled.get(key);
-      if (native && this.clock() - native.at <= NATIVE_SUPPRESS_WINDOW_MS) return;
+        const fingerprint = this.safeTurnFingerprint(key);
+        if (!fingerprint) return;
+        if (current.cache?.fingerprint === fingerprint) return;
+        if (current.completedFingerprint === fingerprint) return;
 
-      const fingerprint = this.turnFingerprint(key);
-      if (!fingerprint) return;
-      if (this.cache.get(key)?.fingerprint === fingerprint) return;
-      if (this.attempted.get(key) === fingerprint) return;
-
-      this.enqueueJob({ key, fingerprint, generation });
+        this.enqueueJob({ key, fingerprint, generation });
+      } catch {
+        // Never allow timer callbacks to crash Core.
+      }
     }, waitMs);
     timer.unref?.();
-    this.timers.set(key, timer);
+    state.timer = timer;
   }
 
   private enqueueJob(job: QueuedJob): void {
-    if (this.inFlight.has(job.key)) return;
+    const state = this.sessions.get(job.key);
+    if (state?.inFlight) {
+      state.pendingReschedule = true;
+      return;
+    }
     const existingIndex = this.queue.findIndex((entry) => entry.key === job.key);
     if (existingIndex >= 0) {
       this.queue[existingIndex] = job;
@@ -441,29 +672,45 @@ export class CliNextStepService {
   private drainQueue(): void {
     while (!this.closed && this.active < MAX_CONCURRENCY && this.queue.length > 0) {
       const job = this.queue.shift()!;
-      if (this.generationOf(job.key) !== job.generation) continue;
-      if (!this.isEligibleForCore(job.key)) continue;
-      const currentFp = this.turnFingerprint(job.key);
-      if (!currentFp || currentFp !== job.fingerprint) continue;
-      if (this.cache.get(job.key)?.fingerprint === currentFp || this.attempted.get(job.key) === currentFp) continue;
+      try {
+        const state = this.sessions.get(job.key);
+        if (!state || state.generation !== job.generation || state.inFlight) continue;
+        if (!this.isEligibleForCore(job.key)) continue;
+        if (this.isNativeHandledForCurrentTurn(job.key, state)) continue;
+        const currentFp = this.safeTurnFingerprint(job.key);
+        if (!currentFp || currentFp !== job.fingerprint) continue;
+        if (state.cache?.fingerprint === currentFp || state.completedFingerprint === currentFp) continue;
 
-      this.active++;
-      void this.runJob(job).finally(() => {
-        this.active--;
-        this.drainQueue();
-      });
+        this.active++;
+        void this.runJobSafe(job);
+      } catch {
+        // Skip corrupt session state safely and continue draining.
+      }
     }
   }
 
-  private resolveWorkspaceDefaultModel(): { connectionId: string; model: string; botId: string } | null {
-    const conn = this.store.defaultConnection();
-    if (!conn || !conn.enabled || conn.status !== "active") return null;
-    const bot = this.store.get("SELECT id FROM bots ORDER BY (status='active') DESC, created_at, id LIMIT 1");
-    if (!bot) return null;
+  private async runJobSafe(job: QueuedJob): Promise<void> {
     try {
-      // Strictly use the workspace default provider + default model (never bind memory model).
+      await this.runJob(job);
+    } catch {
+      // Never leak unhandled rejections from background suggestion jobs.
+    } finally {
+      this.active = Math.max(0, this.active - 1);
+      try {
+        this.drainQueue();
+      } catch {
+        // Ignore follow-up drain errors.
+      }
+    }
+  }
+
+  private resolveWorkspaceDefaultModel(): { connectionId: string; model: string } | null {
+    try {
+      const conn = this.store.defaultConnection();
+      if (!conn || !conn.enabled || conn.status !== "active") return null;
+      // Strictly use the workspace default provider + default model (decoupled from bots and memory model).
       const cfg = this.store.modelConfig();
-      return { connectionId: cfg.connectionId, model: cfg.model, botId: String(bot.id) };
+      return { connectionId: cfg.connectionId, model: cfg.model };
     } catch {
       return null;
     }
@@ -471,20 +718,23 @@ export class CliNextStepService {
 
   private async runJob(job: QueuedJob): Promise<void> {
     const { key, fingerprint, generation } = job;
+    const state = this.getSession(key);
+    if (!state || state.generation !== generation) return;
     const target = this.resolveWorkspaceDefaultModel();
     if (!target) return;
     const context = this.buildContext(key);
     if (!context) return;
 
-    this.rememberAttempt(key, fingerprint);
-    this.lastCallAt.set(key, this.clock());
-
+    state.lastCallAt = this.clock();
+    state.pendingReschedule = false;
     const controller = new AbortController();
-    this.inFlight.set(key, controller);
-    let raw: string;
+    state.inFlight = controller;
+
+    let raw: string | null = null;
+    let budgetSpent = false;
+    let shouldReschedule = false;
     try {
       raw = await this.complete(this.store, {
-        botId: target.botId,
         connectionId: target.connectionId,
         model: target.model,
         purpose: "cli-next-step",
@@ -496,153 +746,191 @@ export class CliNextStepService {
         signal: controller.signal,
       });
     } catch (error) {
-      if (error instanceof BudgetSpent) return;
-      return;
+      if (error instanceof BudgetSpent) budgetSpent = true;
     } finally {
-      if (this.inFlight.get(key) === controller) this.inFlight.delete(key);
+      const current = this.sessions.get(key);
+      if (current?.inFlight === controller) {
+        current.inFlight = undefined;
+        if (current.pendingReschedule) {
+          current.pendingReschedule = false;
+          shouldReschedule = !budgetSpent && !this.closed && !controller.signal.aborted;
+        }
+      }
     }
 
     if (this.closed || controller.signal.aborted) return;
-    if (this.generationOf(key) !== generation) return;
+    const current = this.getSession(key);
+    if (!current || current.generation !== generation) return;
     if (!this.isEligibleForCore(key)) return;
-    if (this.turnFingerprint(key) !== fingerprint) return;
+
+    const latestFp = this.safeTurnFingerprint(key);
+    if (raw === null) {
+      if (shouldReschedule && latestFp && latestFp !== fingerprint) {
+        this.maybeSchedule(key, this.transcriptDelayMs);
+      }
+      return;
+    }
+    if (!latestFp || latestFp !== fingerprint) {
+      if (latestFp) this.maybeSchedule(key, this.transcriptDelayMs);
+      return;
+    }
 
     const suggestion = parseNextStepSuggestion(raw);
     if (suggestion === null) return;
 
-    const at = this.clock();
     const turnId = context.turnId && context.turnId.length <= CLI_LIMITS.itemId ? context.turnId : undefined;
-    if (turnId && this.staleTurnIds.get(key)?.has(turnId)) return;
-    this.rememberCache(key, {
-      text: suggestion,
-      ...(turnId ? { turnId } : {}),
-      fingerprint,
-      source: "core",
-      at,
-    });
-    if (suggestion) {
+    if (turnId && current.staleTurnIds.has(turnId)) return;
+
+    const at = this.clock();
+    current.completedFingerprint = fingerprint;
+    if (turnId) current.latestTurnId = turnId;
+    const hadPrevious = Boolean(current.cache?.text);
+
+    if (!suggestion) {
+      current.cache = {
+        text: "",
+        ...(turnId ? { turnId } : {}),
+        fingerprint,
+        source: "core",
+        at,
+      };
+      if (hadPrevious) {
+        this.hub.publishSuggestion(key, "", { ...(turnId ? { turnId } : {}), source: "core" });
+      }
+    } else {
+      current.cache = {
+        text: suggestion,
+        ...(turnId ? { turnId } : {}),
+        fingerprint,
+        source: "core",
+        at,
+      };
       this.hub.publishSuggestion(key, suggestion, { ...(turnId ? { turnId } : {}), source: "core" });
     }
   }
 
-  private turnFingerprint(key: CliSessionKey): string | null {
-    const turnRow = this.store.get(
-      "SELECT turn_id, ended_at, outcome, updated_at FROM cli_agent_turns WHERE session_key=? ORDER BY coalesce(ended_at, started_at) DESC, turn_id DESC LIMIT 1",
-      key,
-    );
-    const latestItems = this.hub.recentItems(key, 1);
-    const latestItem = latestItems[0];
-    const lastTurn = this.hub.lastTurn(key);
-    if (!turnRow && !latestItem) return null;
-    return [
-      turnRow ? `${String(turnRow.turn_id)}:${String(turnRow.ended_at ?? "")}:${String(turnRow.outcome)}:${String(turnRow.updated_at)}` : "",
-      latestItem ? `${latestItem.id}:${latestItem.ts}:${latestItem.kind}:${latestItem.turnId ?? ""}` : "",
-      lastTurn ? `${lastTurn.turn}:${lastTurn.endedAt}:${lastTurn.reason}` : "",
-    ].join("|");
+  private safeTurnFingerprint(key: CliSessionKey): string | null {
+    try {
+      const turnRow = this.store.get(
+        "SELECT turn_id, ended_at, outcome, updated_at FROM cli_agent_turns WHERE session_key=? ORDER BY coalesce(ended_at, started_at) DESC, turn_id DESC LIMIT 1",
+        key,
+      );
+      const latestItem = this.safeRecentItems(key, 1)[0];
+      const lastTurn = this.hub.lastTurn(key);
+      if (!turnRow && !latestItem) return null;
+      return [
+        turnRow ? `${String(turnRow.turn_id)}:${String(turnRow.ended_at ?? "")}:${String(turnRow.outcome)}:${String(turnRow.updated_at)}` : "",
+        latestItem ? `${latestItem.id}:${latestItem.ts}:${latestItem.kind}:${latestItem.turnId ?? ""}` : "",
+        lastTurn ? `${lastTurn.turn}:${lastTurn.endedAt}:${lastTurn.reason}` : "",
+      ].join("|");
+    } catch {
+      return null;
+    }
   }
 
   private buildContext(key: CliSessionKey): BuiltContext | null {
-    const session = this.hub.session(key);
-    if (!session) return null;
+    try {
+      const session = this.hub.session(key);
+      if (!session) return null;
 
-    const turnRows = this.store.all(
-      "SELECT turn_id, started_at, ended_at, outcome, digest_json FROM cli_agent_turns WHERE session_key=? ORDER BY coalesce(ended_at, started_at) DESC, turn_id DESC LIMIT 3",
-      key,
-    );
-    const recentDesc = this.hub.recentItems(key, 24);
-    const latestTurnId = turnRows[0]?.turn_id
-      ? String(turnRows[0].turn_id)
-      : recentDesc.find((item) => item.turnId)?.turnId;
+      const turnRows = this.store.all(
+        "SELECT turn_id, started_at, ended_at, outcome, digest_json FROM cli_agent_turns WHERE session_key=? ORDER BY coalesce(ended_at, started_at) DESC, turn_id DESC LIMIT 3",
+        key,
+      );
+      const recentDesc = this.safeRecentItems(key, 24);
+      const latestTurnId = turnRows[0]?.turn_id
+        ? String(turnRows[0].turn_id)
+        : recentDesc.find((item) => item.turnId)?.turnId;
 
-    const turnBlocks: string[] = [];
-    for (const row of [...turnRows].reverse()) {
-      try {
-        const digest = JSON.parse(this.store.decrypt(String(row.digest_json))) as TurnDigest;
-        const tools = digest.tools.map(([name, count]) => `${name}×${count}`).join(", ");
-        const plan = [...digest.plan.done, digest.plan.doing].filter(Boolean).join("; ");
-        const parts = [
-          `outcome=${digest.outcome}`,
-          digest.prompt.trim() ? `user: ${clipTokens(digest.prompt.trim(), 120)}` : "",
-          digest.reply.trim() ? `assistant: ${clipTokens(digest.reply.trim(), 180)}` : "",
-          plan ? `plan: ${clipTokens(plan, 80)}` : "",
-          tools ? `tools: ${clipTokens(tools, 40)}` : "",
-        ].filter(Boolean);
-        if (parts.length > 1) {
-          turnBlocks.push(`<turn>${escapeXml(parts.join("\n"))}</turn>`);
+      const turnBlocks: string[] = [];
+      for (const row of [...turnRows].reverse()) {
+        try {
+          const digest = JSON.parse(this.store.decrypt(String(row.digest_json))) as TurnDigest;
+          const tools = digest.tools.map(([name, count]) => `${redactSecretsInText(name)}×${count}`).join(", ");
+          const plan = [...digest.plan.done, digest.plan.doing].filter(Boolean).join("; ");
+          const prompt = sanitizeForPrompt(digest.prompt, 120);
+          const reply = sanitizeForPrompt(digest.reply, 180);
+          const cleanPlan = sanitizeForPrompt(plan, 80);
+          const cleanTools = sanitizeForPrompt(tools, 40);
+          const parts = [
+            `outcome=${digest.outcome}`,
+            prompt ? `user: ${prompt}` : "",
+            reply ? `assistant: ${reply}` : "",
+            cleanPlan ? `plan: ${cleanPlan}` : "",
+            cleanTools ? `tools: ${cleanTools}` : "",
+          ].filter(Boolean);
+          if (parts.length > 1) {
+            turnBlocks.push(`<turn>${escapeXml(parts.join("\n"))}</turn>`);
+          }
+        } catch {
+          // Ignore corrupt/undecryptable turn digest row.
         }
-      } catch {
-        // Ignore corrupt/undecryptable turn digest row.
       }
-    }
 
-    const messageBlocks: string[] = [];
-    let toolSummaries = 0;
-    const chronological = [...recentDesc].reverse();
-    const tailToolsStart = Math.max(0, chronological.length - 10);
-    for (let i = 0; i < chronological.length; i++) {
-      const item: CliItem = chronological[i]!;
-      if (item.kind === "user") {
-        if (isCliCommandRecord(item.text) || isInterruptRecord(item.text)) continue;
-        const clean = summarizeUserMessage(item.text).trim();
-        if (!clean) continue;
-        messageBlocks.push(`<user>${escapeXml(clipTokens(clean, 140))}</user>`);
-      } else if (item.kind === "assistant") {
-        const clean = item.text.trim();
-        if (!clean) continue;
-        messageBlocks.push(`<assistant>${escapeXml(clipTokens(clean, 220))}</assistant>`);
-      } else if (item.kind === "notice") {
-        const clean = item.text.trim();
-        if (!clean) continue;
-        messageBlocks.push(`<notice level="${item.level}">${escapeXml(clipTokens(clean, 80))}</notice>`);
-      } else if (item.kind === "tool" && i >= tailToolsStart && toolSummaries < 6) {
-        toolSummaries++;
-        const summary = [
-          `${item.name} (${item.status})`,
-          item.input.trim() ? clipTokens(item.input.trim(), 28) : "",
-          item.status === "error" && item.output?.trim() ? `error: ${clipTokens(item.output.trim(), 40)}` : "",
-        ].filter(Boolean).join(" | ");
-        messageBlocks.push(`<tool>${escapeXml(summary)}</tool>`);
+      const messageBlocks: string[] = [];
+      let toolSummaries = 0;
+      const chronological = [...recentDesc].reverse();
+      const tailToolsStart = Math.max(0, chronological.length - 10);
+      for (let i = 0; i < chronological.length; i++) {
+        const item: CliItem = chronological[i]!;
+        if (item.kind === "user") {
+          if (isCliCommandRecord(item.text) || isInterruptRecord(item.text)) continue;
+          const clean = sanitizeForPrompt(summarizeUserMessage(item.text), 140);
+          if (!clean) continue;
+          messageBlocks.push(`<user>${escapeXml(clean)}</user>`);
+        } else if (item.kind === "assistant") {
+          const clean = sanitizeForPrompt(item.text, 220);
+          if (!clean) continue;
+          messageBlocks.push(`<assistant>${escapeXml(clean)}</assistant>`);
+        } else if (item.kind === "notice") {
+          const clean = sanitizeForPrompt(item.text, 80);
+          if (!clean) continue;
+          messageBlocks.push(`<notice level="${item.level}">${escapeXml(clean)}</notice>`);
+        } else if (item.kind === "tool" && i >= tailToolsStart && toolSummaries < 6) {
+          toolSummaries++;
+          // Keep only tool name and status — never forward raw CLI arguments or tool error bodies.
+          const toolName = sanitizeForPrompt(item.name || "tool", 16) || "tool";
+          messageBlocks.push(`<tool>${escapeXml(`${toolName} (${item.status})`)}</tool>`);
+        }
       }
+
+      const trimmedMessages = messageBlocks.slice(-12);
+      if (!turnBlocks.length && !trimmedMessages.length) return null;
+
+      const title = sanitizeForPrompt(session.title, 60);
+      const gitBranch = session.gitBranch ? sanitizeForPrompt(session.gitBranch, 30) : "";
+      const metaLines = [
+        `engine: ${session.engine}`,
+        title ? `title: ${title}` : "",
+        gitBranch ? `git_branch: ${gitBranch}` : "",
+      ].filter(Boolean);
+
+      const sections = [
+        "<session_context>",
+        `<session_meta>${escapeXml(metaLines.join("\n"))}</session_meta>`,
+        ...(turnBlocks.length ? ["<recent_turns>", ...turnBlocks, "</recent_turns>"] : []),
+        ...(trimmedMessages.length ? ["<recent_messages>", ...trimmedMessages, "</recent_messages>"] : []),
+        "</session_context>",
+      ];
+
+      return {
+        content: sections.join("\n"),
+        ...(latestTurnId ? { turnId: latestTurnId } : {}),
+      };
+    } catch {
+      return null;
     }
-
-    const trimmedMessages = messageBlocks.slice(-12);
-    if (!turnBlocks.length && !trimmedMessages.length) return null;
-
-    const metaLines = [
-      `engine: ${session.engine}`,
-      session.title.trim() ? `title: ${clipTokens(session.title.trim(), 60)}` : "",
-      session.gitBranch?.trim() ? `git_branch: ${clipTokens(session.gitBranch.trim(), 30)}` : "",
-    ].filter(Boolean);
-
-    const sections = [
-      "<session_context>",
-      `<session_meta>${escapeXml(metaLines.join("\n"))}</session_meta>`,
-      ...(turnBlocks.length ? ["<recent_turns>", ...turnBlocks, "</recent_turns>"] : []),
-      ...(trimmedMessages.length ? ["<recent_messages>", ...trimmedMessages, "</recent_messages>"] : []),
-      "</session_context>",
-    ];
-
-    return {
-      content: sections.join("\n"),
-      ...(latestTurnId ? { turnId: latestTurnId } : {}),
-    };
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const timer of this.timers.values()) clearTimeout(timer);
-    this.timers.clear();
-    for (const controller of this.inFlight.values()) controller.abort();
-    this.inFlight.clear();
+    for (const state of this.sessions.values()) {
+      if (state.timer) clearTimeout(state.timer);
+      if (state.inFlight) state.inFlight.abort();
+    }
+    this.sessions.clear();
     this.queue.length = 0;
-    this.cache.clear();
-    this.attempted.clear();
-    this.nativeHandled.clear();
-    this.staleTurnIds.clear();
-    this.prevStates.clear();
-    this.lastCallAt.clear();
-    this.generations.clear();
     for (const cleanup of this.cleanups.splice(0)) {
       try { cleanup(); } catch { /* ignore */ }
     }
