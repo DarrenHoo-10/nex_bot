@@ -58,8 +58,6 @@ export interface SessionPaneProps extends DispatchActions {
   onDismissRequests?(ids: readonly string[]): void;
   /** hand the session to an assistant; absent when there is no assistant to take it */
   onFork?(): void;
-  /** fork an externally opened session into a managed nex_bot terminal */
-  onForkTakeover?(launch?: CliLaunchOptions): Promise<CliSessionKey>;
   onBranchReply?(itemId: string, turnId?: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   /** Only the main session owns a terminal, never a side chat or a floating window. */
@@ -131,7 +129,7 @@ function isTailTurnRunning(items: readonly CliItem[]): boolean {
   return items[first]?.turnInfo?.state === "running";
 }
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -539,28 +537,6 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     [visibleEchoes, guidedSet, uploadPreview],
   );
 
-  async function takeover(prepare: (nextKey: CliSessionKey) => Promise<string | null>) {
-    if (!onForkTakeover) return;
-    const options = { ...(launch.model ? { model: launch.model } : {}), ...(launch.effort ? { effort: launch.effort } : {}) };
-    const pendingMode = !review && permission?.pending ? permission.mode : undefined;
-    const launchOptions: CliLaunchOptions = { ...(!review && features?.includes("launchOptions") ? options : {}), ...(pendingMode ? { permissions: pendingMode } : {}) };
-    const nextKey = await onForkTakeover(Object.keys(launchOptions).length ? launchOptions : undefined);
-    if (pendingMode) tookPermission(nextKey, pendingMode);
-    transferGoal(session.key, nextKey);
-    try {
-      const value = await prepare(nextKey);
-      if (value) {
-        await sendMessage(nextKey, value, {
-          delivery: "send",
-          clientMessageId: crypto.randomUUID(),
-          requestId: crypto.randomUUID(),
-        });
-      }
-    } finally {
-      onKeyChange(nextKey);
-    }
-  }
-
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
     dismissLapsed();
     const known = new Set(itemsRef.current.map((item) => item.id));
@@ -889,7 +865,6 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           features={features} launch={launch} onLaunch={chooseLaunch}
           permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
           onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
-          onTakeover={onForkTakeover ? takeover : undefined}
           onInterrupt={() => review ? interruptSession(session.key) : stop()}
           steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
           telemetry={telemetry}

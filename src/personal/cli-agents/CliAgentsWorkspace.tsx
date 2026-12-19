@@ -955,7 +955,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 const leadTitle = selectedLead ? (listMeta.get(selectedLead.key)?.title || sessionTitle(selectedLead)) : selectedWorker?.run.title;
                 const selectedTeamRuns = teams.index.runsByLead.get(paneSession.key);
                 const selectedDevice = devices.find((d) => d.id === paneSession.deviceId);
-                const canForkTakeover = canForkCliSession(paneSession, selectedDevice);
+                const canBranchReply = canForkCliSession(paneSession, selectedDevice);
                 return (
                 <SessionPane
                   key={logicalPaneKey(paneSession.key)}
@@ -1002,12 +1002,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
                   onDismissRequests={(ids) => requests.dismiss(launching?.target ?? paneSession.key, ids)}
                   onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
-                  onForkTakeover={canForkTakeover ? async (launch) => {
-                    const res = await runWorkbenchAction("fork", paneSession, launch ? { launch } : undefined);
-                    if (!res.key) throw new Error("分支会话启动失败");
-                    return res.key;
-                  } : undefined}
-                  onBranchReply={canForkTakeover ? (itemId, turnId) => forkCliSession(paneSession, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
+                  onBranchReply={canBranchReply ? (itemId, turnId) => forkCliSession(paneSession, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
                   features={selectedDevice?.cliAgents?.features}
                   echo={launcher.echo(paneSession.key)}
                   onEchoSettled={launcher.clearEcho}

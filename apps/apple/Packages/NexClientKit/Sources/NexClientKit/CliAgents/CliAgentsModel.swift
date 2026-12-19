@@ -1527,7 +1527,7 @@ public final class CliAgentsModel {
         }
     }
 
-    private func refreshQueue(_ key: CliSessionKey) {
+    public func refreshQueue(_ key: CliSessionKey) {
         guard let generation = openGeneration[key] else { return }
         let previous = queues[key]
         Task {

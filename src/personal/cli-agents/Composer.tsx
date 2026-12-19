@@ -3,7 +3,7 @@ import { Select } from "../ui";
 import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight, GitBranch } from "lucide-react";
+import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, reportDraft, uploadAttachment, type SendResult } from "./api";
@@ -125,8 +125,6 @@ type FloatFailure = { message: string; text: string; extra: ComposerExtras; skil
 const floatFailures = new Map<string, FloatFailure>();
 const floatPending = new Set<string>();
 const floatListeners = new Map<string, Set<(reload?: boolean) => void>>();
-const lockedPasteIds = new Map<string, ReadonlySet<string>>();
-const isPasteCardLocked = (id: string, cardId: string): boolean => lockedPasteIds.get(id)?.has(cardId) ?? false;
 
 function mediaLimitError(saved: Pick<ComposerExtras, "files" | "restored">): string | null {
   const picked = saved.files.filter((entry) => isPickedMedia(entry.file)).length;
@@ -138,12 +136,6 @@ function notifyListeners(id: string, reload = false) {
   const listeners = floatListeners.get(id);
   if (!listeners) return;
   for (const listener of listeners) listener(reload);
-}
-
-function hasStoredDraft(id: string): boolean {
-  if (drafts.has(id) || readNotes(id).length > 0) return true;
-  const saved = getExtras(id);
-  return saved.files.length > 0 || saved.restored.length > 0 || saved.pastes.length > 0;
 }
 
 function mergeById<T extends { id: string }>(older: readonly T[], newer: readonly T[]): T[] {
@@ -158,7 +150,7 @@ function mergeById<T extends { id: string }>(older: readonly T[], newer: readonl
   return out;
 }
 
-export function discardComposerDraft(id:string){ drafts.delete(id);floatFailures.delete(id);floatPending.delete(id);lockedPasteIds.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
+export function discardComposerDraft(id:string){ drafts.delete(id);floatFailures.delete(id);floatPending.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
 
 /** What was typed while a session was being started follows it to the session it became. */
 export function transferComposerDraft(from:string,to:string, keepSettings = false){
@@ -237,8 +229,6 @@ export interface ComposerProps {
   compactOutstanding?: boolean;
   /** True while a prior send is awaiting reply, tail turn is projected running, or the outbox already holds entries. */
   queueBusy?: boolean;
-  /** fork an externally opened session into a managed terminal, optionally delivering the current draft */
-  onTakeover?(prepare: (nextKey: CliSessionKey) => Promise<string | null>): Promise<void>;
   onUploadPreview?(preview: AttachmentPreview | null): void;
   onInterrupt(): Promise<unknown>;
   steerQuestionId?: string;
@@ -262,7 +252,7 @@ export interface ComposerProps {
   modelMenuSignal?: number;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -367,9 +357,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   useDraftPresence(draftStream, session.key, !!currentDraft?.text, currentDraft?.editedAt ?? 0);
   const floating = !!onFloatSent;
   const [sending,setSending]=useState(() => floatPending.has(key));
-  const [, setLockedPastes] = useState<ReadonlySet<string> | undefined>(() => lockedPasteIds.get(key));
   const [failedDraft, setFailedDraft] = useState<FloatFailure>();
-  const [takingOver, setTakingOver] = useState(false);
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -465,7 +453,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     skillRef.current = "";
     setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
     setFailedDraft(undefined);
-    setTakingOver(false);
     setError("");
     setNote("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -504,7 +491,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   useEffect(() => {
     const sync = (reload = false) => {
       setSending(floatPending.has(key));
-      setLockedPastes(lockedPasteIds.get(key));
       if (reload && mounted.current && keyRef.current === key && syncedKeyRef.current === key) {
         setText(drafts.get(key)?.text ?? draftOptionRef.current?.message ?? "");
         setExtra(getExtras(key));
@@ -595,7 +581,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (!mounted.current || pasteBlockedRef.current || draftRef.current?.disabled) return;
     const activeKey = keyRef.current;
     if (syncedKeyRef.current !== activeKey || (expectedKey !== undefined && expectedKey !== activeKey)) return;
-    if (isPasteCardLocked(activeKey, card.id)) return;
     const currentExtras = getExtras(activeKey);
     if (!currentExtras.pastes.some((entry) => entry.id === card.id)) return;
     const el = draftRef.current;
@@ -613,7 +598,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (!mounted.current || pasteBlockedRef.current || draftRef.current?.disabled) return;
     const activeKey = keyRef.current;
     if (syncedKeyRef.current !== activeKey || (expectedKey !== undefined && expectedKey !== activeKey)) return;
-    if (isPasteCardLocked(activeKey, card.id)) return;
     const currentExtras = getExtras(activeKey);
     if (!currentExtras.pastes.some((entry) => entry.id === card.id)) return;
     changeExtra({ ...currentExtras, pastes: currentExtras.pastes.filter((entry) => entry.id !== card.id) });
@@ -629,118 +613,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
   const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || Boolean(queueBusy));
-  const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
-  const takeover = async () => {
-    if (!onTakeover || syncedKeyRef.current !== key || submitting.current || floatPending.has(key) || failedDraft || floatFailures.has(key) || busy || sending || takingOver || draft?.busy) return;
-    if (compactCommand) { setError("当前会话不支持压缩上下文"); return; }
-    const hasDraft = hasBody || hasAttachments;
-    const body = hasDraft ? buildBody() : "";
-    if (hasDraft) {
-      const mediaError = mediaLimitError(extra);
-      if (mediaError) { setError(mediaError); return; }
-      if (utf8ByteLength(body) > MAX_SEND_TEXT) { setError("内容太长"); return; }
-      if (extra.goal !== null && !goal) { setError("请填写会话目标"); return; }
-    }
-    const sendKey = key;
-    const kept = { text, files: extra.files, restored: extra.restored, pastes: extra.pastes, goal: extra.goal, skill, notes };
-    const pasteIds = new Set(kept.pastes.map((entry) => entry.id));
-    if (pasteIds.size) lockedPasteIds.set(sendKey, pasteIds);
-    floatPending.add(sendKey);
-    setSending(true);
-    setTakingOver(true);
-    setError("");
-    setNote("");
-    notifyListeners(sendKey);
-    const progress: { forkedKey: CliSessionKey | null; consumed: boolean } = { forkedKey: null, consumed: false };
-    const consumeSnapshot = () => {
-      if (progress.consumed || !hasDraft) return;
-      if ((drafts.get(sendKey)?.text ?? "") === kept.text) drafts.delete(sendKey);
-      const currentExtras = getExtras(sendKey);
-      const fileIds = new Set(kept.files.map((entry) => entry.id));
-      const restoredIds = new Set(kept.restored.map((entry) => entry.id));
-      saveExtras(sendKey, {
-        ...currentExtras,
-        files: currentExtras.files.filter((entry) => !fileIds.has(entry.id)),
-        restored: currentExtras.restored.filter((entry) => !restoredIds.has(entry.id)),
-        pastes: currentExtras.pastes.filter((entry) => !pasteIds.has(entry.id)),
-      });
-      const onSendKey = mounted.current && keyRef.current === sendKey && syncedKeyRef.current === sendKey;
-      if (kept.notes.length) {
-        const noteIds = new Set(kept.notes.map((entry) => entry.id));
-        const remainingNotes = liveNotesFor(sendKey).filter((entry) => !noteIds.has(entry.id));
-        storeNotes(sendKey, remainingNotes);
-        if (onSendKey) {
-          notesRef.current = remainingNotes;
-          onNotesRef.current?.(remainingNotes);
-        }
-      }
-      progress.consumed = true;
-      if (onSendKey) {
-        if (skillRef.current === kept.skill) {
-          skillRef.current = "";
-          setSkill("");
-        }
-        setPanel(null);
-      }
-      notifyListeners(sendKey, true);
-    };
-    const moveRemainingDraft = (target: CliSessionKey) => {
-      if (target === sendKey || !hasStoredDraft(sendKey) || hasStoredDraft(target) || floatFailures.has(target)) return;
-      const movedNotes = readNotes(sendKey);
-      transferComposerDraft(sendKey, target, true);
-      if (movedNotes.length && mounted.current && keyRef.current === sendKey && syncedKeyRef.current === sendKey) {
-        notesRef.current = [];
-        onNotesRef.current?.([]);
-      }
-      notifyListeners(sendKey, true);
-      notifyListeners(target, true);
-    };
-    try {
-      await onTakeover(async (nextKey) => {
-        progress.forkedKey = nextKey;
-        if (!hasDraft) return null;
-        const upload = features?.includes("attach") ? (file: File) => uploadAttachment(nextKey, file) : false;
-        const uploadedRefs = upload ? await attachmentReferences(kept.files, nextKey, upload) : [];
-        const references = [...kept.restored.map((entry) => entry.reference), ...uploadedRefs];
-        const value = [body, ...references].filter(Boolean).join("\n\n");
-        if (utf8ByteLength(value) > MAX_SEND_TEXT) throw Error("消息和附件内容超过可发送长度");
-        consumeSnapshot();
-        return value;
-      });
-      if (progress.forkedKey) moveRemainingDraft(progress.forkedKey);
-    } catch (cause) {
-      const message = cliErrorText(cause);
-      if (progress.forkedKey) {
-        if (hasDraft) {
-          const targetFailureKey = !floatFailures.has(progress.forkedKey)
-            ? progress.forkedKey
-            : progress.consumed && !floatFailures.has(sendKey)
-              ? sendKey
-              : null;
-          if (targetFailureKey) {
-            if (!progress.consumed) consumeSnapshot();
-            moveRemainingDraft(progress.forkedKey);
-            floatFailures.set(targetFailureKey, {
-              message,
-              text: kept.text,
-              skill: kept.skill,
-              notes: kept.notes,
-              extra: { files: kept.files, restored: kept.restored, pastes: kept.pastes, goal: kept.goal },
-            });
-            notifyListeners(targetFailureKey);
-          }
-        } else {
-          moveRemainingDraft(progress.forkedKey);
-        }
-      }
-      if (mounted.current && keyRef.current === sendKey) setError(message);
-    } finally {
-      if (lockedPasteIds.get(sendKey) === pasteIds) lockedPasteIds.delete(sendKey);
-      floatPending.delete(sendKey);
-      notifyListeners(sendKey);
-      if (mounted.current && keyRef.current === sendKey) setTakingOver(false);
-    }
-  };
   useEffect(() => {
     if (autoFocus) draftRef.current?.focus({ preventScroll: true });
   }, [autoFocus, draftRef]);
@@ -915,7 +787,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         key={key}
         cards={extra.pastes}
         disabled={fieldReadOnly}
-        lockedIds={lockedPasteIds.get(key)}
         onInspect={onInspectPaste ? handleInspectPaste : undefined}
         onExpand={expandPasteCard}
         onRemove={removePasteCard}
@@ -936,15 +807,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       {draftGalleryIndex >= 0 ? <ImageLightbox items={draftImageItems} initialIndex={draftGalleryIndex} onClose={() => setDraftGalleryKey(null)}/> : null}
       {extra.goal!==null && <div className="na-goal-field"><Target size={15}/><label>目标<input autoFocus ref={goalField} aria-label="会话目标" placeholder="想持续完成什么？" value={extra.goal} disabled={busy} onChange={e=>changeExtra({...extra,goal:e.target.value})}/></label><button type="button" disabled={busy} aria-label="退出目标模式" onClick={()=>changeExtra({...extra,goal:null})}><X size={13}/></button></div>}
       {draft?.quote && <details className="na-selected-fragment"><summary><MessageSquareText size={14}/>1 个已选文本片段</summary><blockquote>{draft.quote}</blockquote></details>}
-      {canTakeover && mode.kind === "blocked" ? (
-        <div className="na-takeover-bar" role="status">
-          <GitBranch size={13} aria-hidden="true" />
-          <span className="na-takeover-text">{mode.hint}</span>
-          <button type="button" className="na-takeover-action" disabled={busy || sending || takingOver || Boolean(failedDraft)} onClick={() => void takeover()}>
-            {takingOver ? "接管中…" : "分叉接管"}
-          </button>
-        </div>
-      ) : null}
       {(skill || notes.length > 0) && (
         <div className="na-composer-chips">
           {skill ? <button className="na-skill-chip" type="button" onClick={()=>{skillRef.current="";setSkill("")}}>{skill} ×</button> : null}
