@@ -86,6 +86,7 @@ struct Composer: View {
                 PastedTextCardStrip(
                     cards: pastedCards,
                     surface: .chat,
+                    style: .compact,
                     selectedID: agentUI.pastedTextPreview?.botID == botID ? agentUI.pastedTextPreview?.cardID : nil,
                     disabled: conversation.isSending,
                     onPreview: { card in agentUI.previewPastedText(card.id, botID: botID) },
