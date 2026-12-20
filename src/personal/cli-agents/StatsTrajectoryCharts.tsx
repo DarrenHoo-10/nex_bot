@@ -7,6 +7,7 @@ import type {
   CliStatsSummary,
   CliStatsSyncInfo,
   CliStatsTrendPoint,
+  CollectorErrorCode,
 } from "../../../shared/cli-stats";
 import { type tokenStack, trendSegments, trendTicks } from "./stats-series";
 import { HarnessMark } from "./tokendance/HarnessMark";
@@ -604,6 +605,14 @@ function relativeTimeLabel(iso?: string | null): string {
   return `${Math.floor(hrs / 24)} 天前`;
 }
 
+const COLLECTOR_ERROR_LABELS: Record<CollectorErrorCode, string> = {
+  lock_held: "采集锁被旧版 TokenDance 占用",
+  register_conflict: "设备注册冲突（账号不匹配）",
+  register_unauthorized: "采集凭据已过期，正在重试",
+  bootstrap_failed: "统计通道引导失败",
+  crashed: "采集进程异常退出",
+};
+
 export function DeviceSyncCard({
   sync,
   devices,
@@ -611,7 +620,11 @@ export function DeviceSyncCard({
   sync?: CliStatsSyncInfo;
   devices: readonly CliStatsDeviceOption[];
 }) {
-  const status = sync?.status ?? (sync?.lastCommittedAt ? "healthy" : "unknown");
+  const hasActiveDeviceError = devices.some(
+    (d) => d.online !== false && Boolean(d.collectorError && COLLECTOR_ERROR_LABELS[d.collectorError]),
+  );
+  const baseStatus = sync?.status ?? (sync?.lastCommittedAt ? "healthy" : "unknown");
+  const status = hasActiveDeviceError ? "warning" : baseStatus;
   const onlineCount = devices.filter((d) => d.online === true).length;
 
   return (
@@ -656,13 +669,24 @@ export function DeviceSyncCard({
             const meta = [dev.osType, dev.architecture, dev.collectorVersion ? `v${dev.collectorVersion}` : null, ownerLabel]
               .filter(Boolean)
               .join(" · ");
-            const healthy = dev.online !== false && dev.installationStatus !== "disabled" && dev.installationStatus !== "revoked";
+            const errorLabel = dev.collectorError ? COLLECTOR_ERROR_LABELS[dev.collectorError] : null;
+            const healthy =
+              dev.online !== false &&
+              dev.installationStatus !== "disabled" &&
+              dev.installationStatus !== "revoked" &&
+              !errorLabel;
             return (
               <div key={dev.installationId} className="na-sync-device">
                 <Monitor size={15} className="na-sync-dev-icon" />
                 <div className="na-sync-dev-info">
                   <strong>{dev.deviceName?.trim() || `${dev.osType} (${dev.installationId.slice(0, 6)})`}</strong>
-                  <span>{meta || "采集设备"}</span>
+                  {errorLabel ? (
+                    <span className="na-sync-dev-error" title={meta ? `${errorLabel} · ${meta}` : errorLabel}>
+                      {errorLabel}
+                    </span>
+                  ) : (
+                    <span>{meta || "采集设备"}</span>
+                  )}
                 </div>
                 <span className="na-sync-dev-time">{relativeTimeLabel(dev.lastSeenAt)}</span>
                 <i className={`na-sync-dot${healthy ? " is-ok" : " is-warn"}`} />

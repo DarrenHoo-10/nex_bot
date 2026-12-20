@@ -5,9 +5,10 @@ import type { Duplex } from "node:stream";
 import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { leaseResources, resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { parseCliAgentsCapability, type CliAgentsCapability, type CoreCliMessage } from "../../shared/cli-agents.ts";
-import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
+import { isCollectorErrorCode, type CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
 import { inferClientPlatform, parseDeviceTelemetry, type DeviceTelemetry, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
+import { resolveOwnerNexIdentity } from "./cli-agents/tokendance-client.ts";
 import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
 import { isDeviceRead } from "./computer.ts";
@@ -855,6 +856,7 @@ export class DeviceGateway {
           const tokendanceInstallationId = /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
           const rawOwner = event.collectorOwner;
           const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
+          const collectorError = isCollectorErrorCode(event.collectorError) ? event.collectorError : undefined;
           const grant = this.store.get("SELECT scope_json FROM device_local_grants WHERE device_id=? AND local_grant_id='shared'", deviceId);
           if (grant && typeof grant.scope_json === "string") {
             try {
@@ -864,6 +866,8 @@ export class DeviceGateway {
               else delete nextIdentity.tokendanceInstallationId;
               if (collectorOwner) nextIdentity.collectorOwner = collectorOwner;
               else delete nextIdentity.collectorOwner;
+              if (collectorError) nextIdentity.collectorError = collectorError;
+              else delete nextIdentity.collectorError;
               scope.identity = nextIdentity;
               this.store.run(
                 "UPDATE device_local_grants SET scope_json=?,reported_at=? WHERE device_id=? AND local_grant_id='shared'",
@@ -924,7 +928,8 @@ export class DeviceGateway {
           const tokendanceInstallationId = !phone && /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
           const rawOwner = phone ? undefined : supplied.collectorOwner;
           const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
-          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}) };
+          const collectorError = !phone && isCollectorErrorCode(supplied.collectorError) ? supplied.collectorError : undefined;
+          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}), ...(collectorError ? { collectorError } : {}) };
           const cliAgents = phone || event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
           // The pairing fixes the device class. An Android hello can never opt in
           // to filesystem, shell, CLI agents, collectors or vault material.
@@ -962,6 +967,10 @@ export class DeviceGateway {
           this.connectionSupported.set(ws, new Set(identity.supported.map(String)));
           this.syncStates.delete(ws);
           this.reconciledUnknownCalls.delete(deviceId);
+          let nexUserId: string | undefined;
+          if (!phone) {
+            try { nexUserId = resolveOwnerNexIdentity(this.store)?.nexUserId; } catch { /* ignore on minimal store */ }
+          }
           // Negotiate syncProtocol=2 only for CLI-capable nodes; old clients, Android, and non-CLI nodes keep legacy v1 handshake (S1.18).
           const wantsSyncV2 = !phone && cliAgents !== null && Boolean(this.cli) && Number(event.syncProtocol) >= 2;
           if (wantsSyncV2) {
@@ -985,6 +994,7 @@ export class DeviceGateway {
               coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id,
               deviceId,
               ownerId: this.store.owner,
+              ...(nexUserId ? { nexUserId } : {}),
               syncProtocol: 2,
               syncRoundId,
             }));
@@ -999,7 +1009,7 @@ export class DeviceGateway {
               },
             });
           } else {
-            ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner, ...(phone ? { serverTime: now() } : {}) }));
+            ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner, ...(nexUserId ? { nexUserId } : {}), ...(phone ? { serverTime: now() } : {}) }));
             const unresolved = this.store.all(`SELECT d.id,t.argument_hash,k.status task_status${phone ? ", CASE WHEN t.tool_name='device.info' THEN 'info' ELSE json_extract(t.arguments_json,'$.operation') END operation" : ""}
               FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'`, deviceId);
             if (!phone) for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));

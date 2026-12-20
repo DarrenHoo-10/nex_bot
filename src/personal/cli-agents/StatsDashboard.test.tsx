@@ -328,3 +328,38 @@ it("distinguishes missing trends, partial pricing and legacy TPS, then ignores s
     expect(host.textContent).not.toContain("趋势加载失败");
   } finally { await dispose(); }
 });
+
+it("surfaces device collector errors in the sync card and promotes the pill to warning", async () => {
+  vi.mocked(fetchStatsOverview).mockResolvedValueOnce({
+    ...complete,
+    sync: { lastCommittedAt: null, pendingLocalCount: null, status: "unknown" },
+    devices: [
+      {
+        installationId: "ins_win_12345678",
+        deviceId: "dev-win",
+        deviceName: "DESKTOP-JAY-WIN",
+        osType: "windows",
+        online: true,
+        collectorOwner: "nexbot",
+        collectorError: "register_conflict",
+      },
+      {
+        installationId: "ins_mac_12345678",
+        deviceId: "dev-mac",
+        deviceName: "Jay's Mac Mini",
+        osType: "macos",
+        online: true,
+        collectorOwner: "none",
+        collectorError: "lock_held",
+      },
+    ],
+  });
+  const { host, dispose } = await mount();
+  try {
+    expect(host.querySelector(".na-sync-pill")?.textContent).toContain("同步告警");
+    expect(host.querySelector(".na-sync-pill")?.classList.contains("is-warning")).toBe(true);
+    expect(host.textContent).toContain("设备注册冲突（账号不匹配）");
+    expect(host.textContent).toContain("采集锁被旧版 TokenDance 占用");
+    expect(host.querySelectorAll(".na-sync-dot.is-warn")).toHaveLength(2);
+  } finally { await dispose(); }
+});

@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { CollectorSidecarManager, resolveCollectorBinary, type CollectorSidecarOptions } from "./collector-sidecar.ts";
+import {
+  classifyCollectorStderr,
+  CollectorSidecarManager,
+  resolveCollectorBinary,
+  type CollectorSidecarOptions,
+} from "./collector-sidecar.ts";
 
 const tempDirs: string[] = [];
 
@@ -316,5 +321,35 @@ describe("CollectorSidecarManager", () => {
     childB.releaseExit();
     await Promise.all([switchPromise, stopPromise]);
     expect(spawned).toHaveLength(2);
+  });
+
+  it("classifies collector stderr lines and tracks bootstrap failure state", () => {
+    expect(classifyCollectorStderr("HTTP 409 Conflict: device.userMismatch")).toBe("register_conflict");
+    expect(classifyCollectorStderr("v3 sidecar device registration deferred: 409 DEVICE_PUBLIC_KEY_CONFLICT")).toBe("register_conflict");
+    expect(classifyCollectorStderr("device.publicKeyConflict: device public key conflict")).toBe("register_conflict");
+    expect(classifyCollectorStderr("error: installation already registered to another user")).toBe("register_conflict");
+    expect(classifyCollectorStderr("HTTP 401 Unauthorized: invalid_grant")).toBe("register_unauthorized");
+    expect(classifyCollectorStderr("AUTH_INVALID_GRANT: auth.grantSessionExpired")).toBe("register_unauthorized");
+    expect(classifyCollectorStderr("failed to acquire collector.lock: resource busy")).toBe("lock_held");
+    expect(classifyCollectorStderr("tokendance-collector: collector already running")).toBe("lock_held");
+    expect(classifyCollectorStderr("another collector is already running")).toBe("lock_held");
+    expect(classifyCollectorStderr("info: flushed 12 usage events")).toBeUndefined();
+
+    const dir = makeTempDir("nexbot-collector-err-");
+    const fakeBin = path.join(dir, "tokendance-collector");
+    writeFileSync(fakeBin, "");
+    let changes = 0;
+    const manager = new CollectorSidecarManager({
+      binaryPath: fakeBin,
+      collectorDir: dir,
+      onChange: () => { changes += 1; },
+    });
+    expect(manager.error()).toBeUndefined();
+    manager.noteBootstrapFailure();
+    expect(manager.error()).toBe("bootstrap_failed");
+    expect(changes).toBe(1);
+    manager.clearBootstrapFailure();
+    expect(manager.error()).toBeUndefined();
+    expect(changes).toBe(2);
   });
 });

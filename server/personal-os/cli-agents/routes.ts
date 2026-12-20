@@ -1608,12 +1608,26 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: {
           configured: false,
+          period: params.range || "30d",
+          calendar: [],
+          devices: [],
+          availableAgents: [],
+          availableModels: [],
+        },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: {
+          configured: true,
+          error: UNLINKED_NEX_IDENTITY_ERROR,
           period: params.range || "30d",
           calendar: [],
           devices: [],
@@ -1629,12 +1643,27 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: {
           configured: false,
+          period: params.range || "30d",
+          models: [],
+          agents: [],
+          trendMode: params.mode || "by_model",
+          seriesKeys: [],
+          trendPoints: [],
+        },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: {
+          configured: true,
+          error: UNLINKED_NEX_IDENTITY_ERROR,
           period: params.range || "30d",
           models: [],
           agents: [],
@@ -1651,11 +1680,17 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: { configured: false, period: params.range || "30d", items: [] },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, period: params.range || "30d", items: [] },
       };
     }
     return { status: 200, body: await tokendance.getSkills(identity, params, devices) };
@@ -1665,9 +1700,12 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return { status: 200, body: { configured: false, devices: [] } };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return { status: 200, body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, devices: [] } };
     }
     return { status: 200, body: await tokendance.getQuotas(identity, params, devices) };
   }
@@ -1676,13 +1714,18 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return { status: 200, body: { configured: false, period: params.range || "30d", items: [] } };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return { status: 200, body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, period: params.range || "30d", items: [] } };
     }
     return { status: 200, body: await tokendance.getActivity(identity, params, devices) };
   }
 }
+
+const UNLINKED_NEX_IDENTITY_ERROR = "当前工作区尚未关联 NexorAI 账号";
 
 const POST_ROUTES = new Set([
   "/api/cli-agents/file/site",

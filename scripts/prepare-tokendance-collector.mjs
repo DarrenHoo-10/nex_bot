@@ -26,7 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const TOKENDANCE_COLLECTOR_COMMIT = "e0c52325917e3d855e42223babaec8c6d1178ed7";
+export const TOKENDANCE_COLLECTOR_COMMIT = "4aa8fde86b145148db3b07141d934bc2ce7841ad";
 export const TOKENDANCE_DEFAULT_GIT_URL = "https://github.com/DarrenHoo-10/token_dance.git";
 const quotaPatch = fileURLToPath(new URL("../third_party/tokendance-collector/quota-windows.patch", import.meta.url));
 const collectorRevision = `${TOKENDANCE_COLLECTOR_COMMIT}-${createHash("sha256").update(readFileSync(quotaPatch)).digest("hex").slice(0, 16)}`;

@@ -37,6 +37,7 @@ import {
 import { compressImagePreview } from "./image-preview.ts";
 import { skillList } from "./skills.ts";
 import { CLI_OSS_MEDIA_TYPE } from "../../shared/cli-oss.ts";
+import { isCollectorErrorCode } from "../../shared/cli-stats.ts";
 import { CliImages } from "./cli-agents/images.ts";
 import { cliImageId, isVideoMime, videoExtensionForMime } from "../../shared/cli-images.ts";
 import { customAvatarId } from "../../shared/personal-appearance.ts";
@@ -532,12 +533,13 @@ export async function createPersonalApp(options: AppOptions) {
       online: Boolean(device.online),
       tokendanceInstallationId: typeof ident?.tokendanceInstallationId === "string" ? ident.tokendanceInstallationId : undefined,
       collectorOwner: rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined,
+      collectorError: isCollectorErrorCode(ident?.collectorError) ? ident.collectorError : undefined,
     };
   });
   gateway.onCollectorBootstrap = async (_deviceId, deviceName) => {
     if (!tokendance.configured) return null;
     const ownerIdentity = resolveOwnerNexIdentity(store);
-    if (!ownerIdentity) return null;
+    if (!ownerIdentity) throw new Error("workspace_unlinked");
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
   const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId, attention: cliAttention, inputGuard: cliInputGuard, nextStep: cliNextStep, autoApproval });

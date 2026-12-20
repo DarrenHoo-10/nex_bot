@@ -1,7 +1,14 @@
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { quotaHarnessAccounts } from "../../../shared/cli-stats.ts";
+import { CoreStore } from "../store.ts";
+import type { CliAgentHub } from "./hub.ts";
 import { quotaDeviceGroups, type ReportedQuotaDevice } from "./quota-snapshots.ts";
+import { CliAgentRoutes } from "./routes.ts";
 import { TokenDanceClient, tokendanceConfigFromEnv } from "./tokendance-client.ts";
 
 const closers: Array<() => Promise<void> | void> = [];
@@ -243,5 +250,99 @@ describe("TokenDanceClient", () => {
     expect(ids(project([...reports].reverse()))).toEqual(ids(groups));
     expect(ids(project(reports, "another-owner"))).not.toContain(agy.id);
     expect(JSON.stringify(groups)).not.toContain("antigravity-user-v1");
+  });
+
+  it("propagates collectorError onto merged and core-only devices in overview responses", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname.endsWith("/devices")) {
+        return Response.json({
+          devices: [{ installationId: "ins_win_12345678", deviceName: "WinBox", osType: "windows" }],
+        });
+      }
+      if (pathname.endsWith("/summary")) return Response.json({ metrics: { totalTokens: 0 } });
+      return Response.json({});
+    });
+    const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
+    const overview = await client.getOverview({ nexUserId: "nex-1" }, { range: "30d" }, [
+      {
+        id: "dev-win",
+        name: "WinBox",
+        platform: "windows",
+        online: true,
+        tokendanceInstallationId: "ins_win_12345678",
+        collectorOwner: "nexbot",
+        collectorError: "register_conflict",
+      },
+      {
+        id: "dev-mac",
+        name: "Mac Mini",
+        platform: "macos",
+        online: true,
+        collectorOwner: "none",
+        collectorError: "lock_held",
+      },
+    ]);
+    expect(overview.devices).toEqual([
+      expect.objectContaining({
+        installationId: "ins_win_12345678",
+        deviceId: "dev-win",
+        collectorError: "register_conflict",
+      }),
+      expect.objectContaining({
+        installationId: "dev-mac",
+        deviceId: "dev-mac",
+        deviceName: "Mac Mini",
+        collectorError: "lock_held",
+      }),
+    ]);
+  });
+});
+
+describe("CliAgentRoutes stats account diagnostics", () => {
+  it("distinguishes unconfigured TokenDance from an unlinked NexorAI workspace account", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-stats-routes-"));
+    closers.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new CoreStore(dir, randomBytes(32), "synthetic-stats-token");
+    closers.push(() => store.close());
+
+    const unconfiguredRoutes = new CliAgentRoutes({} as CliAgentHub, store, {
+      tokendance: new TokenDanceClient(undefined),
+    });
+    const configuredRoutes = new CliAgentRoutes({} as CliAgentHub, store, {
+      tokendance: new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" }),
+    });
+
+    for (const pathname of [
+      "/api/cli-agents/stats/overview",
+      "/api/cli-agents/stats/models",
+      "/api/cli-agents/stats/skills",
+      "/api/cli-agents/stats/quotas",
+      "/api/cli-agents/stats/activity",
+    ]) {
+      const unconfigured = await unconfiguredRoutes.handle({
+        method: "GET",
+        pathname,
+        search: new URLSearchParams(),
+        sessionId: "owner-session",
+        owner: true,
+      });
+      expect(unconfigured?.status).toBe(200);
+      expect(unconfigured?.body).toMatchObject({ configured: false });
+      expect((unconfigured?.body as { error?: string } | undefined)?.error).toBeUndefined();
+
+      const unlinked = await configuredRoutes.handle({
+        method: "GET",
+        pathname,
+        search: new URLSearchParams(),
+        sessionId: "owner-session",
+        owner: true,
+      });
+      expect(unlinked?.status).toBe(200);
+      expect(unlinked?.body).toMatchObject({
+        configured: true,
+        error: "当前工作区尚未关联 NexorAI 账号",
+      });
+    }
   });
 });

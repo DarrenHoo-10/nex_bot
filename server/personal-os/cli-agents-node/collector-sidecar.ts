@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CollectorBootstrapPayload, CollectorOwnerMode } from "../../../shared/cli-stats.ts";
+import type { CollectorBootstrapPayload, CollectorErrorCode, CollectorOwnerMode } from "../../../shared/cli-stats.ts";
 
 export const COLLECTOR_YIELD_EXIT_CODE = 75;
 
@@ -27,6 +27,34 @@ const BASE_BACKOFF_MS = 10_000;
 const MAX_BACKOFF_MS = 60_000;
 /** Refresh the sidecar's session bearer on reconnect if older than 6 hours. */
 const SESSION_REFRESH_AGE_MS = 6 * 60 * 60 * 1000;
+const STDERR_LINE_BUF_MAX_CHARS = 4096;
+const QUICK_EXIT_MS = 3_000;
+const CLEAN_RUN_CLEAR_MS = 5_000;
+
+/** Map a stderr fragment from `tokendance-collector` to a closed, non-sensitive error code. */
+export function classifyCollectorStderr(text: string): CollectorErrorCode | undefined {
+  if (!text) return undefined;
+  if (
+    /\b409\b|userMismatch|publicKeyConflict|public key conflict|already registered|DEVICE_PUBLIC_KEY_CONFLICT|DEVICE_USER_MISMATCH|DEVICE_REVOKED/i.test(
+      text,
+    )
+  ) {
+    return "register_conflict";
+  }
+  if (
+    /\b401\b|grant[_ ]?token|invalid[_ ]?grant|grantSessionExpired|AUTH_INVALID_GRANT|unauthorized/i.test(text)
+  ) {
+    return "register_unauthorized";
+  }
+  if (
+    /collector\.lock|lock(?:ed| file)?\b.*(?:held|busy|in use|failed|exists|another)|already running|another (?:collector|instance)/i.test(
+      text,
+    )
+  ) {
+    return "lock_held";
+  }
+  return undefined;
+}
 
 interface OwnerRecordFile {
   owner?: string;
@@ -210,6 +238,7 @@ export class CollectorSidecarManager {
   private child?: ChildProcess;
   private runningOwnerKey?: string;
   private timer?: NodeJS.Timeout;
+  private cleanRunTimer?: NodeJS.Timeout;
   private identityTimers: NodeJS.Timeout[] = [];
   private stopping = false;
   private opGeneration = 0;
@@ -217,6 +246,9 @@ export class CollectorSidecarManager {
   private backoffMs = BASE_BACKOFF_MS;
   private readonly apiBaseUrlByOwner = new Map<string, string>();
   private ownerState: CollectorOwnerMode = "none";
+  private errorState?: CollectorErrorCode;
+  private childStderrError?: CollectorErrorCode;
+  private lastErrorAt = 0;
   private activeOwner?: string | CollectorWorkspaceOwner;
   private activeBootstrapNonce?: string;
   private activeBootstrapOwnerKey?: string;
@@ -302,6 +334,44 @@ export class CollectorSidecarManager {
     if (this.disabled) return "none";
     this.refreshOwnerSnapshot();
     return this.ownerState;
+  }
+
+  /** Latest non-sensitive collector error category, cleared once the sidecar recovers. */
+  error(): CollectorErrorCode | undefined {
+    if (this.disabled) return undefined;
+    this.refreshHealthSnapshot();
+    return this.errorState;
+  }
+
+  /** Record a Core bootstrap failure unless the collector is already running cleanly. */
+  noteBootstrapFailure(): void {
+    if (this.disabled || this.stopping) return;
+    if (this.isChildRunning(this.child) && !this.child.killed && !this.errorState) return;
+    this.setError("bootstrap_failed");
+  }
+
+  /** Clear a previously recorded bootstrap failure once Core responds cleanly. */
+  clearBootstrapFailure(): void {
+    if (this.errorState === "bootstrap_failed") this.setError(undefined);
+  }
+
+  private setError(next: CollectorErrorCode | undefined, notify = true) {
+    if (next) this.lastErrorAt = Date.now();
+    if (this.errorState === next) return;
+    this.errorState = next;
+    if (notify) this.options.onChange?.();
+  }
+
+  private refreshHealthSnapshot() {
+    if (!this.errorState || !this.activeOwner) return;
+    if (this.isChildRunning(this.child) && !this.child.killed && !this.childStderrError) {
+      const key = collectorOwnerKey(this.activeOwner);
+      if (!key) return;
+      const session = this.readParsedSession(this.ownerCollectorDir(key));
+      if (session?.registeredInstallationId && session.mtimeMs > this.lastErrorAt) {
+        this.errorState = undefined;
+      }
+    }
   }
 
   private sessionFilePath(dir: string): string {
@@ -486,6 +556,7 @@ export class CollectorSidecarManager {
    */
   needsBootstrap(owner?: string | CollectorWorkspaceOwner): boolean {
     if (this.disabled || !this.binaryPath) return false;
+    if (this.errorState === "register_unauthorized") return true;
     const targetOwner = owner ?? this.activeOwner;
     if (!targetOwner) return true;
     const expectedKey = collectorOwnerKey(targetOwner);
@@ -531,6 +602,7 @@ export class CollectorSidecarManager {
         if (this.stopping) return;
         if (this.activeOwner) this.tryCommitOwnership(collectorOwnerKey(this.activeOwner));
         this.refreshOwnerSnapshot();
+        this.refreshHealthSnapshot();
         this.options.onChange?.();
       }, delayMs);
       t.unref();
@@ -646,6 +718,14 @@ export class CollectorSidecarManager {
       this.activeBootstrapOwnerDir = ownerDir;
       this.apiBaseUrlByOwner.set(ownerKey, payload.apiBaseUrl);
       this.activeOwner = effectiveOwner;
+      this.childStderrError = undefined;
+      if (
+        this.errorState === "bootstrap_failed" ||
+        this.errorState === "register_unauthorized" ||
+        this.errorState === "register_conflict"
+      ) {
+        this.setError(undefined);
+      }
       await this.ensureRunningLocked(effectiveOwner, myGen);
       return true;
     });
@@ -685,6 +765,7 @@ export class CollectorSidecarManager {
 
     this.activeOwner = expectedOwner;
     clearTimeout(this.timer);
+    clearTimeout(this.cleanRunTimer);
     const bootstrapPath = this.bootstrapFilePath(ownerDir);
     const args = ["--owner=nexbot", `--bootstrap-file=${bootstrapPath}`, `--data-root=${ownerDir}`];
     // Strictly resolve apiBaseUrl for THIS owner (never leak another owner's cached apiBaseUrl, R3.01).
@@ -700,10 +781,15 @@ export class CollectorSidecarManager {
     delete childEnv.TOKENSHOW_API_BASE_URL;
     if (ownerMetrics) childEnv.NEXBOT_STREAM_METRICS_DIR = ownerMetrics;
 
+    const startedAt = Date.now();
+    let stderrLineBuf = "";
+    let childStderrErr: CollectorErrorCode | undefined;
+    this.childStderrError = undefined;
+
     const spawner = this.options.spawnProcess ?? spawn;
     const child = spawner(this.binaryPath, args, {
       windowsHide: true,
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe"],
       env: childEnv,
     });
     this.child = child;
@@ -712,13 +798,52 @@ export class CollectorSidecarManager {
     this.options.onChange?.();
     this.scheduleIdentityRefresh();
 
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (this.stopping) return;
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderrLineBuf = (stderrLineBuf + text).slice(-STDERR_LINE_BUF_MAX_CHARS);
+      const lines = stderrLineBuf.split(/\r?\n/);
+      stderrLineBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        const classified = classifyCollectorStderr(line);
+        if (classified) {
+          childStderrErr = classified;
+          if (this.child === child) {
+            this.childStderrError = classified;
+            this.setError(classified);
+          }
+        }
+      }
+      const trailing = classifyCollectorStderr(stderrLineBuf);
+      if (trailing) {
+        childStderrErr = trailing;
+        if (this.child === child) {
+          this.childStderrError = trailing;
+          this.setError(trailing);
+        }
+      }
+    });
+
+    this.cleanRunTimer = setTimeout(() => {
+      if (this.stopping || this.child !== child || !this.isChildRunning(child) || child.killed) return;
+      if (!childStderrErr) {
+        this.backoffMs = BASE_BACKOFF_MS;
+        if (this.errorState === "lock_held" || this.errorState === "crashed") {
+          this.setError(undefined);
+        }
+      }
+    }, CLEAN_RUN_CLEAR_MS);
+    this.cleanRunTimer.unref();
+
     child.once("error", () => {
       // Only release handle when spawn itself failed (no PID) or exit is confirmed (R3.01).
       if (this.child === child && (child.pid === undefined || !this.isChildRunning(child))) {
         this.child = undefined;
         this.runningOwnerKey = undefined;
+        clearTimeout(this.cleanRunTimer);
       }
       if (this.stopping) return;
+      this.setError("crashed", false);
       this.refreshOwnerSnapshot();
       this.options.onChange?.();
       this.scheduleCheck(this.nextBackoff());
@@ -728,14 +853,24 @@ export class CollectorSidecarManager {
       if (this.child === child) {
         this.child = undefined;
         this.runningOwnerKey = undefined;
+        clearTimeout(this.cleanRunTimer);
       }
       if (this.stopping) return;
       if (code === COLLECTOR_YIELD_EXIT_CODE) {
         this.backoffMs = BASE_BACKOFF_MS;
         this.ownerState = "tokendance";
+        this.setError(undefined, false);
         this.options.onChange?.();
         this.scheduleCheck(RECHECK_YIELD_MS);
         return;
+      }
+      const runtimeMs = Date.now() - startedAt;
+      const stderrErr = childStderrErr ?? classifyCollectorStderr(stderrLineBuf);
+      if (stderrErr) {
+        this.setError(stderrErr, false);
+      } else if (code !== 0) {
+        const lockOwner = readOwnerRecord(this.baseCollectorDir, this.options.onFsAccess)?.owner;
+        this.setError(runtimeMs < QUICK_EXIT_MS && lockOwner === "tokendance" ? "lock_held" : "crashed", false);
       }
       this.refreshOwnerSnapshot();
       this.options.onChange?.();
@@ -762,8 +897,10 @@ export class CollectorSidecarManager {
     this.stopping = true;
     this.opGeneration += 1;
     clearTimeout(this.timer);
+    clearTimeout(this.cleanRunTimer);
     for (const t of this.identityTimers) clearTimeout(t);
     this.identityTimers = [];
+    this.childStderrError = undefined;
     // Serialize behind any in-flight lifecycle operation so stop() always observes & stops every spawned child (R3.01).
     await this.enqueueLifecycle(async () => {
       const stopped = await this.stopChildAndWait();

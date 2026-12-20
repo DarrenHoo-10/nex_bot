@@ -650,6 +650,9 @@ export class DeviceNode {
     lastSyncedAt: null,
   };
   private collectorBootstrappedFor?: string;
+  private collectorBootstrapOwner?: CollectorWorkspaceOwner;
+  private collectorBootstrapTimer?: NodeJS.Timeout;
+  private collectorBootstrapAttempt = 0;
   private lastReportedCollectorIdentity = "";
   private lastReportedComputerPreview?: boolean | null;
   private journalClosed = false;
@@ -1136,7 +1139,7 @@ export class DeviceNode {
     if (!ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping || !this.config) return;
     const cli = this.bridge;
     const ident = this.identity();
-    this.lastReportedCollectorIdentity = `${ident.tokendanceInstallationId ?? ""}|${ident.collectorOwner}`;
+    this.lastReportedCollectorIdentity = `${ident.tokendanceInstallationId ?? ""}|${ident.collectorOwner}|${ident.collectorError ?? ""}`;
     const computer = this.config.computer === true && this.computer.available();
     const computerPreview = computer ? this.computer.supportsPreview() : undefined;
     this.lastReportedComputerPreview = computerPreview ?? null;
@@ -1176,11 +1179,37 @@ export class DeviceNode {
     if (!currentSupports) this.stopPreview();
     this.sendHello(this.socket);
   }
+  private clearCollectorBootstrapTimer() {
+    clearTimeout(this.collectorBootstrapTimer);
+    this.collectorBootstrapTimer = undefined;
+  }
+  private scheduleCollectorBootstrapCheck(ws: WebSocket, collectorOwner: CollectorWorkspaceOwner, delayMs: number) {
+    this.clearCollectorBootstrapTimer();
+    if (this.stopping || this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+    this.collectorBootstrapTimer = setTimeout(() => {
+      this.collectorBootstrapTimer = undefined;
+      if (this.stopping || this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.collectorBootstrapOwner !== collectorOwner) return;
+      if (this.collector.needsBootstrap(collectorOwner)) {
+        ws.send(JSON.stringify({ type: "collector.bootstrap" }));
+        return;
+      }
+      this.collectorBootstrapAttempt = 0;
+      void this.collector.ensureRunning(collectorOwner);
+      this.scheduleCollectorBootstrapCheck(ws, collectorOwner, 60 * 60_000);
+    }, delayMs);
+    this.collectorBootstrapTimer.unref();
+  }
+  private collectorBootstrapBackoffMs(attempt: number, initialMs: number): number {
+    const schedule = [initialMs, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+    return schedule[Math.min(Math.max(0, attempt), schedule.length - 1)]!;
+  }
   private syncCollectorIdentity() {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.binding || this.stopping) return;
     const instId = this.collector.installationId();
     const owner = this.collector.owner();
-    const current = `${instId ?? ""}|${owner}`;
+    const collectorError = this.collector.error();
+    const current = `${instId ?? ""}|${owner}|${collectorError ?? ""}`;
     if (current === this.lastReportedCollectorIdentity) return;
     this.lastReportedCollectorIdentity = current;
     // Decoupled from `hello` so collector identity updates never reset active sync rounds (R07).
@@ -1188,6 +1217,7 @@ export class DeviceNode {
       type: "collector.identity",
       ...(instId ? { tokendanceInstallationId: instId } : {}),
       collectorOwner: owner,
+      ...(collectorError ? { collectorError } : {}),
     }));
   }
   private syncPowerWorkload() {
@@ -1495,6 +1525,7 @@ export class DeviceNode {
   }
   identity() {
     const instId = this.collector.installationId();
+    const collectorError = this.collector.error();
     return {
       hostname: os.hostname(),
       platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
@@ -1504,6 +1535,7 @@ export class DeviceNode {
       supported: ["device.info", "device.list", "device.read", "device.exec", "secret-material", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])],
       ...(instId ? { tokendanceInstallationId: instId } : {}),
       collectorOwner: this.collector.owner(),
+      ...(collectorError ? { collectorError } : {}),
     };
   }
   /** Agent mode runs while this build supports it and the device setting is on (default on). */
@@ -1724,6 +1756,7 @@ export class DeviceNode {
     const cliAgents = this.agent ? (data.cliAgents === undefined ? this.config?.cliAgents !== false : data.cliAgents === true) : false;
     this.stopTelemetry();
     this.stopPreview();
+    this.clearCollectorBootstrapTimer();
     if (!computer || this.config?.token !== token) this.computer.clearPreviewTarget();
     this.clearProbeState();
     this.boundGeneration = 0;
@@ -1748,6 +1781,7 @@ export class DeviceNode {
     this.clearProbeState();
     this.stopTelemetry();
     this.stopPreview();
+    this.clearCollectorBootstrapTimer();
     if (this.socket) {
       const prev = this.socket;
       this.socket = undefined;
@@ -1779,7 +1813,7 @@ export class DeviceNode {
     const endpoint = new URL(this.config.origin); endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:"; endpoint.pathname = "/dcp/v1/connect";
     // Core may send one Agent attachment (base64 of CLI_ATTACH_MAX_BYTES) in a single message
     const ws = new WebSocket(endpoint, { headers: { Authorization: `Bearer ${this.config.token}` }, maxPayload: CLI_LINK_FRAME_MAX, handshakeTimeout: 10_000 });
-    this.socket = ws; this.collectorBootstrappedFor = undefined; this.lastReportedCollectorIdentity = ""; this.lastReportedComputerPreview = undefined; this.status = "连接中"; this.syncBridge(); this.syncPowerWorkload(); this.changed();
+    this.socket = ws; this.collectorBootstrappedFor = undefined; this.collectorBootstrapOwner = undefined; this.collectorBootstrapAttempt = 0; this.lastReportedCollectorIdentity = ""; this.lastReportedComputerPreview = undefined; this.status = "连接中"; this.syncBridge(); this.syncPowerWorkload(); this.changed();
     const hello = () => {
       this.sendHello(ws);
       if (this.config?.computer && !this.computer.supportsPreview() && this.socket === ws && !this.stopping) {
@@ -1824,6 +1858,7 @@ export class DeviceNode {
       this.clearProbeState();
       this.stopTelemetry();
       this.stopPreview();
+      this.clearCollectorBootstrapTimer();
       this.bridge?.unlink();
       this.activeSyncRoundId = null;
       this.connectionState = "disconnected";
@@ -1943,10 +1978,19 @@ export class DeviceNode {
           this.onScopeBound({ origin: this.config.origin, workspaceCoreId: coreId, deviceId, scopeKey });
         } catch { /* ignore listener errors */ }
       }
-      if (this.collectorBootstrappedFor !== bindingId) {
-        this.collectorBootstrappedFor = bindingId;
-        if (this.collector.needsBootstrap(collectorOwner)) ws.send(JSON.stringify({ type: "collector.bootstrap" }));
-        else void this.collector.ensureRunning(collectorOwner);
+      const rawNexUserId = typeof event.nexUserId === "string" ? event.nexUserId.trim() : "";
+      const collectorKey = rawNexUserId ? `${bindingId}:${rawNexUserId}` : bindingId;
+      if (this.collectorBootstrappedFor !== collectorKey) {
+        this.collectorBootstrappedFor = collectorKey;
+        this.collectorBootstrapOwner = collectorOwner;
+        this.collectorBootstrapAttempt = 0;
+        this.clearCollectorBootstrapTimer();
+        if (this.collector.needsBootstrap(collectorOwner)) {
+          ws.send(JSON.stringify({ type: "collector.bootstrap" }));
+        } else {
+          void this.collector.ensureRunning(collectorOwner);
+          if (this.collector.available()) this.scheduleCollectorBootstrapCheck(ws, collectorOwner, 60 * 60_000);
+        }
       }
       for (const row of this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND result_acknowledged_at IS NULL").all(bindingId)) this.deliver(ws, row);
       return;
@@ -1984,12 +2028,17 @@ export class DeviceNode {
     }
     if (event.type === "collector.bootstrap.result") {
       if (this.boundGeneration !== gen) return;
-      const collectorOwner: CollectorWorkspaceOwner | undefined = this.binding && this.config
-        ? { origin: this.config.origin, workspaceCoreId: this.binding.coreId, deviceId: this.binding.deviceId }
-        : undefined;
+      const collectorOwner: CollectorWorkspaceOwner | undefined =
+        this.collectorBootstrapOwner ??
+        (this.binding && this.config
+          ? { origin: this.config.origin, workspaceCoreId: this.binding.coreId, deviceId: this.binding.deviceId }
+          : undefined);
       if (event.ok === true && event.payload && typeof event.payload === "object") {
         const p = event.payload as Partial<CollectorBootstrapPayload>;
         if (typeof p.apiBaseUrl === "string" && typeof p.sessionBearer === "string" && p.apiBaseUrl && p.sessionBearer) {
+          this.collector.clearBootstrapFailure();
+          const attempt = this.collectorBootstrapAttempt;
+          this.collectorBootstrapAttempt += 1;
           void this.collector.applyBootstrap({
             apiBaseUrl: p.apiBaseUrl,
             sessionBearer: p.sessionBearer,
@@ -1997,9 +2046,22 @@ export class DeviceNode {
             bindingStatusVersion: typeof p.bindingStatusVersion === "number" ? p.bindingStatusVersion : 1,
             expiresAt: typeof p.expiresAt === "string" ? p.expiresAt : "",
           }, collectorOwner);
+          if (collectorOwner) {
+            this.scheduleCollectorBootstrapCheck(ws, collectorOwner, this.collectorBootstrapBackoffMs(attempt, 5 * 60_000));
+          }
         }
-      } else if (collectorOwner && this.collector.hasProvenSession(collectorOwner)) {
-        void this.collector.ensureRunning(collectorOwner);
+      } else {
+        if (event.error !== "not_configured") {
+          this.collector.noteBootstrapFailure();
+          if (collectorOwner) {
+            const delay = this.collectorBootstrapBackoffMs(this.collectorBootstrapAttempt, 60_000);
+            this.collectorBootstrapAttempt += 1;
+            this.scheduleCollectorBootstrapCheck(ws, collectorOwner, delay);
+          }
+        }
+        if (collectorOwner && this.collector.hasProvenSession(collectorOwner)) {
+          void this.collector.ensureRunning(collectorOwner);
+        }
       }
       return;
     }
@@ -2418,6 +2480,7 @@ export class DeviceNode {
     this.clearProbeState();
     const approvalsClosedGone = this.bridge?.closePendingApprovalsGone() ?? 0;
     const approvalsPersistUnverified = Boolean(this.bridge?.hasUnpersistedGoneRequests?.());
+    this.clearCollectorBootstrapTimer();
     const ws = this.socket;
     this.socket = undefined;
     this.boundGeneration = 0;
@@ -2527,6 +2590,7 @@ export class DeviceNode {
     this.stopPreview();
     this.clearProbeState();
     this.stopping = true; clearTimeout(this.timer); this.timer = undefined;
+    this.clearCollectorBootstrapTimer();
     const ws = this.socket;
     this.socket = undefined;
     this.boundGeneration = 0;
