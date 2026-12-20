@@ -3203,6 +3203,12 @@ export class CliAgentHub {
          WHERE w.deleted_at IS NULL AND w.session_key IS NOT NULL AND s.session_key != w.session_key
        )
        AND key NOT IN (
+         SELECT w.session_key FROM cli_agent_workbench w
+         WHERE w.deleted_at IS NULL AND w.session_key IS NOT NULL
+           AND (w.parent_id IS NOT NULL OR w.kind IN ('fork','side','worker'))
+         UNION SELECT session_key FROM cli_team_workers WHERE session_key IS NOT NULL
+       )
+       AND key NOT IN (
          SELECT session_key FROM cli_agent_abandoned_starts WHERE session_key IS NOT NULL
        )
        ORDER BY last_activity_at DESC,key LIMIT ?`,

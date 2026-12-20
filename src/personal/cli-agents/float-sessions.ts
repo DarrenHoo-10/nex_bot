@@ -4,7 +4,7 @@ import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from ".
 import { isLaunchKey } from "./launch-key";
 import { requestBody } from "./notifications";
 import { pendingOf, type RequestStore } from "./requests";
-import { askedSession, listTitle, sessionStatusLabel, sessionTone } from "./session-model";
+import { askedSession, isChildSession, listTitle, sessionStatusLabel, sessionTone } from "./session-model";
 import { conversationTurns } from "./transcript";
 
 export type FloatTone = ReturnType<typeof sessionTone>;
@@ -19,13 +19,25 @@ export interface FloatRow {
   attention?: CliAttentionView | null;
 }
 
+/** Keep a live group's order stable while dropping sessions that left the group. */
+export function reconcileSessionOrder(previous: readonly CliSessionKey[], current: readonly CliSessionKey[]): CliSessionKey[] {
+  const visible = new Set(current);
+  const next = previous.filter(key => visible.has(key));
+  const known = new Set(next);
+  for (const key of current) if (!known.has(key)) {
+    known.add(key);
+    next.push(key);
+  }
+  return next;
+}
+
 export function floatRows(sessions: readonly CliSessionView[], tree: readonly CliWorkbenchSession[], store: RequestStore,
-  now: number, workerName: (key: CliSessionKey) => string | undefined, attention?: AttentionSnapshot): FloatRow[] {
+  now: number, workerName: (key: CliSessionKey) => string | undefined, attention?: AttentionSnapshot, childKeys: ReadonlySet<CliSessionKey> = new Set()): FloatRow[] {
   const metadata = new Map(tree.map(row => [row.sessionKey, row]));
   const rows: FloatRow[] = [];
   for (const session of sessions) {
     const key = session.key, meta = metadata.get(key);
-    if (session.hidden || session.archived || meta?.archived || meta?.kind === "side" || session.sideOf || isLaunchKey(key)) continue;
+    if (session.hidden || session.archived || meta?.archived || isChildSession(session, meta, childKeys) || isLaunchKey(key)) continue;
     const pending = pendingOf(store, key, now);
     const shown = askedSession(session, pending.length);
     const request = session.online ? pending[0]?.view : undefined;
