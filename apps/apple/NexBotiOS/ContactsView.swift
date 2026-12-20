@@ -437,7 +437,7 @@ struct ContactsView: View {
                 ) { next in
                     agents.select(next)
                 }
-                .id(agents.launchedFrom[key] ?? key)
+                .id(agents.logicalSessionIdentity(for: key))
             } else {
                 VStack(spacing: 12) {
                     BrandMark(size: 40, agent: true)
