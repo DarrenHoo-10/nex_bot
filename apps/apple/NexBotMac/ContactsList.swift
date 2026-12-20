@@ -382,7 +382,7 @@ struct ContactsList: View {
             ) {
                 ui.accountMenuOpen.toggle()
             }
-            .popover(isPresented: Bindable(ui).accountMenuOpen, arrowEdge: collapsed ? .trailing : .top) {
+            .popover(isPresented: Bindable(ui).accountMenuOpen, arrowEdge: collapsed ? .trailing : .bottom) {
                 AccountMenu(
                     userName: userName,
                     workspace: workspace,

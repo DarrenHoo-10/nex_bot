@@ -187,7 +187,7 @@ struct Composer: View {
         }
         .buttonStyle(TonePressStyle(.icon)).disabled(controlsDisabled)
         .help("添加文件或指令").accessibilityLabel("添加文件或指令")
-        .popover(isPresented: addMenuOpen, arrowEdge: .top) { menuContent }
+        .popover(isPresented: addMenuOpen, arrowEdge: .bottom) { menuContent }
     }
 
     /// Three-state morphing send button: disabled (grey), ready (ink), stop (square).
