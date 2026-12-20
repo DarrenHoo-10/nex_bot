@@ -52,8 +52,8 @@ struct AgentActivityObserver: View {
                 }
             }
 
-            // 2. Agent main sessions, only when the user opted into main-session notifications.
-            let cliEnabled = agents.notificationsOn
+            // 2. Agent main sessions, controlled by Live Activity unless restricted by a legacy custom scope.
+            let cliEnabled = RemoteNotifications.shared.allowsActivityCli
             let agentSnapshot = cliEnabled ? agents.attention : nil
             if let snapshot = agentSnapshot {
                 for item in snapshot.byKey.values where item.dispatch == nil && agents.mobileRoot(item.key) != nil {

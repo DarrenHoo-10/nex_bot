@@ -302,6 +302,98 @@ function mockPhoneWidth() {
   return originalMatchMedia;
 }
 
+it("restores the phone directory and its dock after opening a Bot or a search hit", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fallback = fixture.api.getMockImplementation()!;
+  const hit = { id: "m1", botId: "agent", botName: "Fixture", createdAt: 123, snippet: "导航" };
+  fixture.api.mockImplementation(async (route: string, ...args: unknown[]) => {
+    if (route.startsWith("agents/search?")) return { sync, results: [hit], nextBefore: null };
+    return fallback(route, ...args);
+  });
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-search" })); });
+    const tabs = container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    for (const withQuery of [false, true]) {
+      await press(".contact-sidebar .phone-dir-search-btn");
+      const input = container.querySelector<HTMLInputElement>(".contact-sidebar .phone-inline-search input")!;
+      if (withQuery) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "导航");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+        await press('.conversation-search-results [role="option"]');
+      } else {
+        await press('.contact-item[data-agent="agent"]');
+      }
+      expect(tabs.hidden).toBe(true);
+      await press('button[aria-label="返回助手列表"]');
+      expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+      expect(container.querySelector(".phone-inline-search")).toBeNull();
+      expect(tabs.hidden).toBe(false);
+      expect(tabs.querySelector('.workspace-bottom-dock [data-tab="agent"]')).toBeTruthy();
+    }
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("keeps the phone assistant picker non-modal and closes it before Android leaves the chat", async () => {
+  HTMLElement.prototype.showPopover ??= function () {};
+  HTMLElement.prototype.hidePopover ??= function () {};
+  const originalMatchMedia = mockPhoneWidth();
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const trigger = ".assistant-switch-trigger";
+  const menu = () => container.querySelector<HTMLElement>("main > header [popover]");
+  const title = () => container.querySelector(`${trigger} strong`)?.textContent;
+  try {
+    fixture.desktop = { platform: "android", minimize: vi.fn() };
+    state = { ...state, bots: [...state.bots, ...Array.from({ length: 6 }, (_, i) => ({ id: `bot${i}`, name: `助手${i}` }))] };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-assistants" })); });
+    await press('.contact-item[data-agent="agent"]');
+    await press(trigger);
+    expect(container.querySelector("dialog[open]")).toBeNull();
+    expect(container.querySelector(trigger)?.getAttribute("aria-expanded")).toBe("true");
+    expect(menu()?.querySelector('[aria-current="true"]')?.textContent).toBe("Fixture");
+    expect(menu()?.textContent).not.toContain("切换到 Agent");
+    const input = menu()!.querySelector("input")!;
+    await act(async () => {
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(menu()!.querySelector('[role="menuitemradio"]'));
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })); });
+    expect(menu()).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "助手5");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(menu()?.textContent).toContain("助手5");
+    expect(menu()?.textContent).not.toContain("助手4");
+    expect(title()).toBe("Fixture");
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeNull();
+    await press(trigger);
+    expect(menu()?.textContent).toContain("助手4");
+    const other = [...menu()!.querySelectorAll("button")].find(row => row.textContent === "助手5")!;
+    await act(async () => { other.click(); });
+    expect(title()).toBe("助手5");
+    expect(menu()).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
+    await press(trigger);
+    await press(trigger);
+    expect(menu()).toBeNull();
+    await press(trigger);
+    await press('button[aria-label="返回助手列表"]');
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
 it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
   const originalMatchMedia = mockPhoneWidth();
   try {

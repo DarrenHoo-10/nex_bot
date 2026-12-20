@@ -1079,6 +1079,30 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.handle(.message(.attention(sessions: [view], needsYou: 0, unread: 0)))
         XCTAssertEqual(r.notes.sent.map { $0.title }, ["安全标题", "Agent 会话", "Agent 会话"])
     }
+
+    func testAttentionCompletionDeduplicatesReplayedSnapshots() async {
+        let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "idle")], "requests": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.sessions.count == 1 }
+        r.model.setNotifications(true, persist: false)
+        r.model.isForeground = { false }
+        let key = "d1:claude:s1"
+        var root = cliSession(state: .idle)
+        root.mobileNotify = true
+        r.model.handle(.message(.list(devices: [], sessions: [root])))
+        // Seed initial snapshot silently.
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0)))
+        var done = CliAttentionView(key: key, phase: .done, rank: 20, counted: false, since: 42)
+        done.mobileTitle = "通知重构"
+        done.mobilePreview = "结论：已完成"
+        r.model.handle(.message(.attention(sessions: [done], needsYou: 0, unread: 1)))
+        // Flicker through idle and replay the exact same (key, done, since=42) must not notify twice.
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0)))
+        r.model.handle(.message(.attention(sessions: [done], needsYou: 0, unread: 1)))
+        XCTAssertEqual(r.notes.sent.count, 1)
+        XCTAssertEqual(r.notes.sent[0].title, "通知重构")
+        XCTAssertEqual(r.notes.sent[0].body, "结论：已完成")
+    }
     #endif
 
     func testNotificationsOnlyWhenAwayAndNew() async {
@@ -1133,6 +1157,9 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertEqual(CliAgentsModel(client: { client }, defaults: defaults).selectedKey, "d1:claude:s1")
         model.setNotifications(true)
         XCTAssertTrue(CliAgentsModel(client: { client }, defaults: defaults).notificationsOn)
+        model.setNotifications(false, persist: false)
+        XCTAssertFalse(model.notificationsOn)
+        XCTAssertTrue(CliAgentsModel(client: { client }, defaults: defaults).notificationsOn, "non-persisted toggle must not overwrite legacy/Mac defaults")
         model.select(nil)
         XCTAssertNil(CliAgentsModel(client: { client }, defaults: defaults).selectedKey)
     }

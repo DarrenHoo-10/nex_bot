@@ -1950,7 +1950,7 @@ describe("PR #33 residual fixes", () => {
     const at = Date.now();
     const objects = () => store.all(`SELECT type,name FROM sqlite_master
       WHERE name LIKE 'cli_agent_%' OR name LIKE 'bot_%' OR name LIKE 'apns_%' ORDER BY type,name`);
-    const columns = () => ["cli_agent_sessions", "cli_agent_workbench", "bot_cli_dispatches", "cli_team_dispatches"].map(table =>
+    const columns = () => ["cli_agent_sessions", "cli_agent_workbench", "bot_cli_dispatches", "cli_team_dispatches", "apns_devices"].map(table =>
       store.all("SELECT name,type,[notnull],dflt_value FROM pragma_table_info(?) ORDER BY name", table));
     const fresh = { objects: objects(), columns: columns() };
     store.insert("bot_cli_dispatches", {
@@ -1970,7 +1970,7 @@ describe("PR #33 residual fixes", () => {
         DROP TABLE apns_devices;
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
         ALTER TABLE bot_cli_dispatches DROP COLUMN git_base;
-        DELETE FROM schema_migrations WHERE version IN (102,104,112,113);
+        DELETE FROM schema_migrations WHERE version IN (102,104,112,113,114);
       `);
     }
     if (source !== "merged") store.run("DELETE FROM schema_migrations WHERE version=105");
@@ -2010,6 +2010,9 @@ describe("PR #33 residual fixes", () => {
     expect(history()).toEqual(before);
     expect(store.all("SELECT version FROM schema_migrations WHERE version BETWEEN 102 AND 105 ORDER BY version"))
       .toEqual([{ version: 102 }, { version: 103 }, { version: 104 }, { version: 105 }]);
+    expect(store.all("SELECT version FROM schema_migrations WHERE version IN (112,113,114) ORDER BY version"))
+      .toEqual([{ version: 112 }, { version: 113 }, { version: 114 }]);
+    expect(store.all("SELECT alerts_enabled,reply_all_bots,muted_bot_ids,activity_cli_enabled FROM apns_devices")).toEqual([]);
     expect({ objects: objects(), columns: columns() }).toEqual(fresh);
     expect(store.get("SELECT prompt_hash,checks_json,team_runs_json FROM bot_cli_dispatches WHERE id='prior'")).toEqual({
       prompt_hash: "saved",
