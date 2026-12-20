@@ -4906,8 +4906,9 @@ export class NexBotDesktopDaemon {
     const local = this.runtime?.node.publicState();
     const ledgerRes = this.locks.tryReadDesiredState();
     const activeCommands = this.runtime?.node.commands.size ?? 0;
-    const activeCliSessions = this.runtime?.node.bridge?.activeSessionCount() ?? 0;
-    const pendingApprovals = this.runtime?.node.bridge?.pendingApprovalCount() ?? 0;
+    const bridge = this.runtime?.node.bridge;
+    const activeCliSessions = bridge ? (typeof bridge.handoffActiveSessionCount === "function" ? bridge.handoffActiveSessionCount() : bridge.activeSessionCount()) : 0;
+    const pendingApprovals = bridge ? (typeof bridge.handoffPendingApprovalCount === "function" ? bridge.handoffPendingApprovalCount() : bridge.pendingApprovalCount()) : 0;
     const unknownCalls = Array.isArray(local?.unknownCalls) ? local.unknownCalls : [];
     return {
       available: true,
@@ -4942,8 +4943,9 @@ export class NexBotDesktopDaemon {
     const local = this.runtime?.node.publicState();
     const ledgerRes = this.locks.tryReadDesiredState();
     const activeCommands = this.runtime?.node.commands.size ?? 0;
-    const activeCliSessions = this.runtime?.node.bridge?.activeSessionCount() ?? 0;
-    const pendingApprovals = this.runtime?.node.bridge?.pendingApprovalCount() ?? 0;
+    const bridge = this.runtime?.node.bridge;
+    const activeCliSessions = bridge ? (typeof bridge.handoffActiveSessionCount === "function" ? bridge.handoffActiveSessionCount() : bridge.activeSessionCount()) : 0;
+    const pendingApprovals = bridge ? (typeof bridge.handoffPendingApprovalCount === "function" ? bridge.handoffPendingApprovalCount() : bridge.pendingApprovalCount()) : 0;
     const sanitizedUnknownCalls = Array.isArray(local?.unknownCalls)
       ? (local.unknownCalls as Array<Record<string, unknown>>).map((row) => ({
           call_id: row.call_id,

@@ -457,6 +457,10 @@ function isActive(row: CliSessionWire | null): boolean {
   return row?.state === "running" || row?.state === "waiting";
 }
 
+function isNexBotManagedSession(row: Pick<CliSessionWire, "liveIn" | "sendVia">): boolean {
+  return row.liveIn === "nexbot" || row.liveIn === "background" || row.sendVia === "acp";
+}
+
 const HC_LABELS = { nexbot: "1" } as const;
 const FIRST_CODEX_INPUT = "nexbot.codex-first-input";
 const TEAM_RUN_LABEL = "nexbot.team-run";
@@ -592,6 +596,8 @@ export class CliAgentBridge {
   private discoveryDegraded = false;
   private readonly lateInflight = new Set<string>();
   private readonly activeSessionRefs = new Set<CliSessionRef>();
+  /** Subset of `activeSessionRefs` that belong to NexBot-managed runtimes (excludes external desktop/terminal apps). */
+  private readonly activeManagedSessionRefs = new Set<CliSessionRef>();
   private seq = 0;
   private discoveryStarted = false;
   private detached = false;
@@ -1604,11 +1610,25 @@ export class CliAgentBridge {
 
   // -- the link to Core ----------------------------------------------------------
 
-  /** Active CLI sessions/operations count on this bridge (drives DC battery keep-awake and update draining safepoint). */
+  /** Active CLI sessions/operations count on this bridge (drives DC battery keep-awake). */
   activeSessionCount(): number {
     let activeLaunches = 0;
     for (const bucket of this.activeLaunchesByScope.values()) activeLaunches += bucket.size;
     return this.activeSessionRefs.size + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + activeLaunches;
+  }
+
+  /** Active NexBot-managed CLI sessions/operations count (drives update draining safepoint; ignores external desktop/terminal apps). */
+  handoffActiveSessionCount(): number {
+    let activeLaunches = 0;
+    for (const bucket of this.activeLaunchesByScope.values()) activeLaunches += bucket.size;
+    let managedSessions = 0;
+    for (const ref of this.activeManagedSessionRefs) {
+      const row = this.discovery.get(ref);
+      if (row && (row.state === "running" || row.state === "waiting") && isNexBotManagedSession(row)) {
+        managedSessions += 1;
+      }
+    }
+    return managedSessions + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + activeLaunches;
   }
 
   /** Whether this scope currently has live or persisted herdr-core managed terminals that rely on fixed relay/hook endpoints (R09). */
@@ -1657,6 +1677,11 @@ export class CliAgentBridge {
   /** Pending approval card count across hooks, screen prompts and Codex questions. */
   pendingApprovalCount(): number {
     return (this.hooks?.pendingCount ?? 0) + this.screens.openCount + this.codexQuestions.openCount;
+  }
+
+  /** Live in-memory approval count that blocks update handoff (excludes stateless file-backed `codexQuestions` from disk rollouts). */
+  handoffPendingApprovalCount(): number {
+    return (this.hooks?.pendingCount ?? 0) + this.screens.openCount;
   }
 
   /** Closes all pending approval cards as `gone` and persists closures until Core confirms delivery (R06 / F01 / S2.35). */
@@ -2609,12 +2634,23 @@ export class CliAgentBridge {
 
   private onDiscovery(diff: SessionsDiff): void {
     const prevActive = this.activeSessionRefs.size;
-    if (diff.full && diff.ok) this.activeSessionRefs.clear();
-    if (diff.ok) for (const ref of diff.removes) this.activeSessionRefs.delete(ref);
+    if (diff.full && diff.ok) {
+      this.activeSessionRefs.clear();
+      this.activeManagedSessionRefs.clear();
+    }
+    if (diff.ok) {
+      for (const ref of diff.removes) {
+        this.activeSessionRefs.delete(ref);
+        this.activeManagedSessionRefs.delete(ref);
+      }
+    }
     for (const row of diff.upserts) {
       const ref = cliRef(row.engine, row.nativeId);
-      if (row.state === "running" || row.state === "waiting") this.activeSessionRefs.add(ref);
+      const active = row.state === "running" || row.state === "waiting";
+      if (active) this.activeSessionRefs.add(ref);
       else this.activeSessionRefs.delete(ref);
+      if (active && isNexBotManagedSession(row)) this.activeManagedSessionRefs.add(ref);
+      else this.activeManagedSessionRefs.delete(ref);
     }
     if (this.activeSessionRefs.size !== prevActive) this.options.onActivityChange?.();
     if (diff.full && !diff.ok) {
