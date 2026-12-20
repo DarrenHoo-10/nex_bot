@@ -30,6 +30,8 @@ final class AgentUI {
     var quotes: [String: QuoteDraft] = [:]
     /// Long plain-text pastes (> 200 chars) held as cards above each agent's composer.
     var pastedTextCards: [String: [PastedTextCard]] = [:]
+    /// Inline message annotations queued in each agent's composer.
+    var notes: [String: [CliNote]] = [:]
     /// The background job whose details are open.
     var job: JobSheetItem?
     /// Keeps the hover actions (引用 / 复制) of every message visible; set by a DEBUG command for screenshots.

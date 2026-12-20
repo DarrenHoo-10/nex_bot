@@ -26,7 +26,7 @@ async function launch() {
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: os.tmpdir(), TMP: os.tmpdir(), APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, NEX_CLIENT_SMOKE_OUTPUT: readyFile }, stdio: ["ignore", "pipe", "pipe"]
   });
   const instance = { child, exited: false, ws: undefined, sequence: 0, replies: new Map(), logs: "" }; instances.push(instance);
-  child.once("close", () => { instance.exited = true; });
+  child.once("exit", () => { instance.exited = true; });
   child.stdout.on("data", (raw) => { instance.logs = (instance.logs + raw).slice(-4000); }); child.stderr.on("data", (raw) => { instance.logs = (instance.logs + raw).slice(-4000); });
   await until(() => { if (instance.exited) throw new Error(instance.logs); return existsSync(readyFile) && existsSync(path.join(profile, "DevToolsActivePort")); }, 120_000);
   const port = readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0];
@@ -56,7 +56,8 @@ try {
   if (await first.evaluate("!!document.querySelector('.workspace-brand')||typeof window.nex.configureNode!=='undefined'")) throw new Error("Shell exposes business/device state without login");
   if (!await first.evaluate("window.nex.deviceState().then(s=>s.available===false&&!s.deviceId,()=>true)")) throw new Error("Unauthenticated renderer can inspect device state");
   await login(first, "wrong"); await until(() => first.evaluate("document.querySelector('#error').textContent.includes('密码')&&document.querySelector('#password').value===''"));
-  if (existsSync(path.join(profile, "connection.bin"))) throw new Error("Failed login was persisted");
+  const savedFiles = () => [path.join(profile, "daemon", "session.bin"), path.join(profile, "connection.bin")].filter(existsSync);
+  if (savedFiles().length > 0) throw new Error("Failed login was persisted");
   cases.push("mandatory-shell-login", "no-unauthenticated-device-access", "wrong-password-cleared");
   await login(first, " synthetic password "); await until(() => first.evaluate("!!document.querySelector('.workspace-brand')"));
   await until(() => first.evaluate("window.nex.deviceState().then(s=>s.connected&&!!s.deviceId)"));
@@ -130,8 +131,8 @@ try {
     if (await first.evaluate("/个人工作空间|系统信息|高级设置|后端连接/.test(document.body.innerText)")) throw new Error("Removed descriptions remain visible");
     cases.push("native-model-discovery-in-settings");
   }
-  const saved = path.join(profile, "connection.bin");
-  if (!existsSync(saved) || readFileSync(saved).includes(Buffer.from(" synthetic password "))) throw new Error("Shell persisted a password");
+  const persisted = savedFiles();
+  if (persisted.length === 0 || persisted.some((file) => readFileSync(file).includes(Buffer.from(" synthetic password ")))) throw new Error("Shell persisted a password");
   await first.evaluate("fetch('/api/bots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'独立后端联系人'})}).then(r=>r.json())");
   const cookie = (await first.command("Network.getAllCookies")).cookies.find((item) => item.name === "nex").value;
   await first.quit(); if (!(await fetch(core.origin + "/health")).ok) throw new Error("Shell exit stopped backend");
@@ -187,7 +188,7 @@ try {
   await new Promise(resolve => setTimeout(resolve, 31_000));
   if (!await second.evaluate("!!document.querySelector('#connection')&&document.querySelector('h1').textContent==='登录 NexBot'")) throw new Error("Idle login changed after refresh interval");
   cases.push("styled-logout-cancel-confirm", "no-intermediate-web-login", "idle-login-stable-after-refresh-interval");
-  if (existsSync(saved) || (await fetch(core.origin + "/api/state", { headers: { Authorization: "Bearer " + cookie } })).status !== 401) throw new Error("Logout retained access");
+  if (savedFiles().length > 0 || (await fetch(core.origin + "/api/state", { headers: { Authorization: "Bearer " + cookie } })).status !== 401) throw new Error("Logout retained access");
   await second.quit(); cases.push("unified-memory-settings-visible", "logout-clears-shell-and-Core-session");
   const third = await launch(); await until(() => third.evaluate("!!document.querySelector('#connection')")); await login(third, " synthetic password "); await until(() => third.evaluate("document.querySelector('.contact-groups')?.textContent.includes('独立后端联系人')"));
   await third.evaluate("fetch('/api/auth/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(response=>{if(!response.ok)throw new Error('Fixture logout failed: '+response.status)})").catch(error => { if (!/Inspected target navigated|Execution context was destroyed/.test(error.message)) throw error; });
@@ -197,14 +198,14 @@ try {
   await third.command("Page.bringToFront");
   await third.evaluate("document.dispatchEvent(new Event('visibilitychange'))").catch(error => { if (!/Inspected target navigated|Execution context was destroyed/.test(error.message)) throw error; });
   await until(() => third.evaluate("!!document.querySelector('#connection')&&document.querySelector('h1').textContent==='登录 NexBot'"));
-  if (third.webLoginFrames || existsSync(saved)) throw new Error("Expired session showed web login or kept saved login");
+  if (third.webLoginFrames || savedFiles().length > 0) throw new Error("Expired session showed web login or kept saved login");
   cases.push("active-session-expiry-uses-canonical-login");
   await login(third, " synthetic password "); await until(() => third.evaluate("!!document.querySelector('.workspace-brand')")); await third.quit();
   const port = Number(new URL(core.origin).port); await core.close();
   for (const session of provider.sessions.values()) session.active = false;
   core = await createPersonalApp({ dir: path.join(root, "core"), key, port, token: "synthetic-bootstrap", uiDir: path.resolve(process.argv.find(arg => arg.startsWith("--ui-dir="))?.slice(9) ?? "dist-personal/server/ui"), identity: { fixtureOrigin: provider.origin } });
   const fourth = await launch(); await until(() => fourth.evaluate("!!document.querySelector('#connection')&&document.querySelector('#error').textContent.length>0"));
-  if (existsSync(saved)) throw new Error("Invalid resumed token retained"); await fourth.quit();
+  if (savedFiles().length > 0) throw new Error("Invalid resumed token retained"); await fourth.quit();
   for (const file of ["personal-os", "core.db", "memory"]) if (existsSync(path.join(profile, file))) throw new Error("Thin shell created backend state: " + file);
   cases.push("relogin-preserves-backend-data", "upstream-revocation-on-restart", "no-local-Agent-or-Core-database");
   if (accountWorkspaces) {

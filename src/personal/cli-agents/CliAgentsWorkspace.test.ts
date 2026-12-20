@@ -2348,6 +2348,38 @@ describe("session pane", () => {
     expect(detail()).toBeNull();
   });
 
+  it("renders leading recalled memory context outside the user bubble as a collapsible pre-reply strip", async () => {
+    const raw = `<nexbot-memory-context>
+## NexBot 自动召回记忆（nex_bot）
+- [decision] 「进行中」状态应使用亮绿色。：「进行中」状态应使用亮绿色。
+- [rule] 提交只做静态检查：严禁在此阶段构建。
+</nexbot-memory-context>
+
+1、设备在线标识应该是亮绿色`;
+    fixture.fetchItems.mockResolvedValue({
+      items: [userItem("u-mem", 1, raw), { kind: "assistant", id: "a-mem", ts: 2, text: "已收到" }],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const bubble = transcript().querySelector("[data-testid=cli-user] .cli-bubble");
+    expect(bubble?.textContent).toBe("1、设备在线标识应该是亮绿色");
+    const strip = transcript().querySelector("[data-testid=cli-recalled-memory]");
+    expect(strip).not.toBeNull();
+    expect(transcript().querySelector("[data-testid=cli-user]")?.contains(strip)).toBe(false);
+    const toggle = strip!.querySelector(".na-memory-recall-toggle");
+    expect(toggle?.textContent).toContain("已召回 2 条记忆 · nex_bot");
+    expect(strip!.querySelector(".na-memory-recall-card")).toBeNull();
+    await click(toggle);
+    const card = strip!.querySelector(".na-memory-recall-card");
+    expect(card?.textContent).toContain("决策");
+    expect(card?.textContent).toContain("「进行中」状态应使用亮绿色。");
+    expect(card?.textContent).toContain("严禁在此阶段构建。");
+    await click(strip!.querySelector(".na-memory-recall-raw-btn"));
+    expect(strip!.querySelector(".na-memory-recall-raw")?.textContent).toContain("<nexbot-memory-context>");
+    await click(toggle);
+    expect(strip!.querySelector(".na-memory-recall-card")).toBeNull();
+  });
+
   it("renders the transcript the Core returned", async () => {
     fixture.fetchItems.mockResolvedValue({ items: [{ kind: "user", id: "u1", ts: 1, text: "你好" }, { kind: "assistant", id: "a1", ts: 2, text: "已经修好" }], more: false });
     await mount({ devices: [device()], sessions: [session({ terminal: undefined, liveIn: "terminal" })] }, "dev1:claude:s1");

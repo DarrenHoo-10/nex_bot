@@ -36,6 +36,7 @@ struct ComposerView: View {
     @Bindable var conversation: ConversationStore
     let botName: String
     @Binding var quote: QuoteDraft?
+    @Binding var notes: [CliNote]
     @Binding var menu: ComposerMenu?
     @FocusState.Binding var composerFocused: Bool
     var hideCompanions: Bool = false
@@ -67,7 +68,7 @@ struct ComposerView: View {
 
     private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
-        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !textCards.isEmpty)
+        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && (!textCards.isEmpty || !notes.isEmpty))
         return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID)
     }
     private var bot: Bot? { workspace.bot(botID) }
@@ -76,7 +77,7 @@ struct ComposerView: View {
     private var mode: ApprovalMode { bot?.approvalMode ?? .full }
     private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
     private var showStop: Bool {
-        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && textCards.isEmpty
+        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && textCards.isEmpty && notes.isEmpty
     }
     private var allCancelling: Bool { !tasks.isEmpty && tasks.allSatisfy { $0.status == "cancelling" } }
     private enum SendState: Equatable { case idle, ready, sending, stop }
@@ -151,6 +152,13 @@ struct ComposerView: View {
                 }
                 if !conversation.attachments.isEmpty {
                     attachmentChips.padding(.horizontal, 4).padding(.top, 2)
+                }
+                if !notes.isEmpty {
+                    HStack(spacing: 6) {
+                        ChatComposerNotesChip(notes: $notes, disabled: conversation.isSending) { composerFocused = true }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10).padding(.top, 4)
                 }
                 DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                     VStack(spacing: 0) {
@@ -855,10 +863,12 @@ struct ComposerView: View {
         menu = nil; actionError = nil
         let submittedDraft = conversation.draft
         let submittedCards = textCards
+        let submittedNotes = notes
         let combined = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
-        let hasText = !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let withNotes = CliNote.formatForSend(submittedNotes, body: combined)
+        let hasText = !withNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let replying = conversation.replyJob != nil
-        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + combined : ""
+        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + withNotes : ""
         let preserveWS = !submittedCards.isEmpty
         if await conversation.send(text: text, preserveWhitespace: preserveWS) {
             if conversation.draft == submittedDraft {
@@ -870,6 +880,11 @@ struct ComposerView: View {
                 if let previewId = previewingPastedCard?.id, sentIds.contains(previewId) {
                     previewingPastedCard = nil
                 }
+            }
+            if !submittedNotes.isEmpty {
+                let sentNoteIds = Set(submittedNotes.map(\.id))
+                notes.removeAll { sentNoteIds.contains($0.id) }
+                for id in sentNoteIds { AgentNoteAnchorCache.shared.remove(id) }
             }
             if !replying { quote = nil }
         }

@@ -26,13 +26,27 @@ struct QuoteDraft: Equatable {
     }
 }
 
+extension CliNote {
+    static func formatForSend(_ notes: [CliNote], body: String) -> String {
+        var parts: [String] = []
+        if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            parts.append(body)
+        }
+        for note in notes {
+            parts.append("引用「\(note.quote)」\n注释：\(note.body)")
+        }
+        return parts.joined(separator: "\n\n")
+    }
+}
+
 /// One coordinate space and one selection menu per transcript. Only message
 /// Markdown carrying an agentAnnotationMessageID opts into native selection.
 struct ChatTextSelection: ViewModifier {
     let scope: String
     let selectingMessages: Bool
-    var canQuote = true
-    let onQuote: (_ messageID: String, _ text: String) -> Void
+    var canAnnotate = true
+    @Binding var notes: [CliNote]
+    var onNotesMutated: (() -> Void)? = nil
     @State private var coordinator = AgentSelectionCoordinator()
 
     func body(content: Content) -> some View {
@@ -42,13 +56,216 @@ struct ChatTextSelection: ViewModifier {
             .overlay {
                 AgentSelectionFloatingOverlay(
                     coordinator: coordinator,
+                    notes: notes,
                     onCopy: { copyAgentText($0) },
-                    onQuote: canQuote ? onQuote : nil
+                    onSaveNote: canAnnotate ? { saved, blockID, context in
+                        if let blockID, let start = saved.start, let end = saved.end, let context {
+                            AgentNoteAnchorCache.shared.record(
+                                AgentNoteAnchorRecord(blockID: blockID, start: start, end: end, context: context),
+                                for: saved.id
+                            )
+                        }
+                        if let idx = notes.firstIndex(where: { $0.id == saved.id }) {
+                            notes[idx] = saved
+                        } else {
+                            notes.append(saved)
+                        }
+                        AgentNoteAnchorCache.shared.prune(keeping: Set(notes.map(\.id)))
+                        onNotesMutated?()
+                    } : nil,
+                    onDeleteNote: canAnnotate ? { noteID in
+                        notes.removeAll { $0.id == noteID }
+                        AgentNoteAnchorCache.shared.remove(noteID)
+                        onNotesMutated?()
+                    } : nil
                 )
             }
+            .onAppear { coordinator.syncNotes(notes) }
+            .onChange(of: notes) { _, next in coordinator.syncNotes(next) }
             .onChange(of: scope) { coordinator.dismissAll() }
             .onChange(of: selectingMessages) { coordinator.dismissAll() }
             .onDisappear { coordinator.dismissAll() }
+    }
+}
+
+struct ChatComposerNotesChip: View {
+    @Binding var notes: [CliNote]
+    var disabled = false
+    var onFocusComposer: (() -> Void)? = nil
+    @State private var showingPopover = false
+    @State private var editingNoteID: String?
+    @State private var editingNoteBody = ""
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Button {
+                editingNoteID = nil
+                showingPopover.toggle()
+            } label: {
+                Label("\(notes.count) 条注释", systemImage: "text.bubble")
+                    .font(Theme.font(12.5, weight: .medium))
+            }
+            .disabled(disabled)
+            .popover(isPresented: $showingPopover, arrowEdge: .bottom) { notesPopover }
+
+            Button {
+                clearNotes()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .frame(width: 26, height: 26)
+            }
+            .disabled(disabled)
+            .accessibilityLabel("清除待发送注释")
+            .help("清除待发送注释")
+        }
+        .chatPress()
+        .padding(.leading, 10).padding(.trailing, 2)
+        .background(Theme.card, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.borderStrong).allowsHitTesting(false))
+        .onChange(of: notes.isEmpty) { _, empty in
+            if empty {
+                showingPopover = false
+                editingNoteID = nil
+            }
+        }
+    }
+
+    private var notesPopover: some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            Button("清除待发送注释") { clearNotes() }
+                .padding(.horizontal, 16).padding(.top, 10)
+            ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
+                if index > 0 {
+                    Divider().overlay(Theme.border)
+                }
+                HStack(alignment: .top, spacing: 10) {
+                    Text("\(index + 1).")
+                        .font(Theme.font(13, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .frame(minWidth: 18, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("所选文本:")
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.muted)
+                        Text(note.quote)
+                            .font(Theme.font(13.5))
+                            .foregroundStyle(Theme.foreground)
+                            .lineLimit(4)
+                        Text("用户评论:")
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.muted)
+                            .padding(.top, 8)
+                        if editingNoteID == note.id {
+                            HStack(spacing: 6) {
+                                TextField("编辑注释", text: $editingNoteBody)
+                                    .textFieldStyle(.plain)
+                                    .font(Theme.font(13))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
+                                    .onSubmit { saveEditedNote(note) }
+                                Button {
+                                    saveEditedNote(note)
+                                } label: {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(Theme.primaryForeground)
+                                        .frame(width: 24, height: 24)
+                                        .background(Theme.primary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(editingNoteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .accessibilityLabel("保存注释")
+                                Button {
+                                    editingNoteID = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Theme.muted)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("取消编辑")
+                            }
+                            .padding(.top, 2)
+                        } else {
+                            Text(note.body)
+                                .font(Theme.font(13.5))
+                                .foregroundStyle(Theme.foreground)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 4) {
+                        Button {
+                            if editingNoteID == note.id {
+                                editingNoteID = nil
+                            } else {
+                                editingNoteID = note.id
+                                editingNoteBody = note.body
+                            }
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .help("编辑")
+                        .accessibilityLabel("编辑注释 \(index + 1)")
+                        Button {
+                            deleteNote(note)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除")
+                        .accessibilityLabel("删除注释 \(index + 1)")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        }
+        return ViewThatFits(in: .vertical) {
+            rows.fixedSize(horizontal: false, vertical: true)
+            ScrollView { rows }
+        }
+        .frame(minWidth: 308, idealWidth: 360, maxWidth: 392)
+        .frame(maxHeight: 360)
+        .background(Theme.card)
+        .presentationCompactAdaptation(.popover)
+    }
+
+    private func saveEditedNote(_ note: CliNote) {
+        let trimmed = editingNoteBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let idx = notes.firstIndex(where: { $0.id == note.id }) {
+            notes[idx].body = trimmed
+        }
+        editingNoteID = nil
+        showingPopover = false
+        onFocusComposer?()
+    }
+
+    private func clearNotes() {
+        for note in notes {
+            AgentNoteAnchorCache.shared.remove(note.id)
+        }
+        notes = []
+        showingPopover = false
+        editingNoteID = nil
+        onFocusComposer?()
+    }
+
+    private func deleteNote(_ note: CliNote) {
+        notes.removeAll { $0.id == note.id }
+        AgentNoteAnchorCache.shared.remove(note.id)
+        if editingNoteID == note.id { editingNoteID = nil }
+        if notes.isEmpty { showingPopover = false }
     }
 }
 

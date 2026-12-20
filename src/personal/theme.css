@@ -3453,13 +3453,22 @@
     gap: 6px;
     margin-bottom: 2px;
   }
+  .rk-workspace .composer {
+    position: relative;
+  }
+  .rk-workspace .composer > .na-composer-chips {
+    order: -2;
+    padding: 2px 4px 0;
+    margin-bottom: 0;
+  }
   .na-stage .cli-app .na-notes-chip,
-  .cli-app .na-notes-chip {
+  .cli-app .na-notes-chip,
+  .rk-workspace .composer .na-notes-chip {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 0;
     height: 30px;
-    padding: 0 11px;
+    padding: 0 3px 0 0;
     border: 1px solid var(--border-strong, var(--na-line));
     border-radius: 999px;
     background: var(--card, var(--na-paper));
@@ -3472,27 +3481,29 @@
     transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }
   .na-stage .cli-app .na-notes-chip[data-open="1"],
-  .cli-app .na-notes-chip[data-open="1"] {
-    padding-right: 6px;
+  .cli-app .na-notes-chip[data-open="1"],
+  .rk-workspace .composer .na-notes-chip[data-open="1"] {
     border-color: var(--border-hover, var(--na-line-strong));
     box-shadow: 0 2px 6px rgba(15, 23, 42, 0.07);
   }
   .na-stage .cli-app .na-notes-chip > svg,
-  .cli-app .na-notes-chip > svg {
+  .cli-app .na-notes-chip > svg,
+  .rk-workspace .composer .na-notes-chip > svg {
     color: var(--muted-foreground, var(--na-muted));
     flex: none;
   }
   .na-stage .cli-app .na-notes-chip:hover,
-  .cli-app .na-notes-chip:hover {
+  .cli-app .na-notes-chip:hover,
+  .rk-workspace .composer .na-notes-chip:hover {
     background: var(--secondary, var(--na-inset));
   }
-  .na-stage .cli-app .na-notes-chip { padding: 0 3px 0 0; gap: 0; }
   .na-notes-chip button { display: inline-flex; align-items: center; justify-content: center; color: inherit; background: transparent; border: 0; cursor: pointer; }
   .na-notes-chip .na-notes-chip-toggle { gap: 6px; padding: 0 6px 0 10px; height: 100%; }
   .na-notes-chip .na-notes-chip-close { width: 24px; height: 24px; padding: 0; border-radius: 50%; }
   .na-notes-chip .na-notes-chip-close:hover { background: var(--secondary); }
 
-  .na-message-box .na-compose-pop[data-panel="notes"] {
+  .na-message-box .na-compose-pop[data-panel="notes"],
+  .rk-workspace .composer .na-compose-pop[data-panel="notes"] {
     left: 12px;
     bottom: calc(100% + 8px);
     width: min(392px, calc(100% - 24px));
@@ -3644,11 +3655,12 @@
     justify-content: flex-end;
     max-width: 100%;
   }
-  .cli-bubble + .na-sent-pills {
+  :is(.cli-bubble, .bubble) + .na-sent-pills {
     margin-top: 4px;
   }
   .na-stage .cli-app .cli-msg.is-user .na-sent-notes-pill,
-  .cli-app .cli-msg.is-user .na-sent-notes-pill {
+  .cli-app .cli-msg.is-user .na-sent-notes-pill,
+  .rk-workspace .message.user .na-sent-notes-pill {
     display: inline-flex;
     align-items: center;
     gap: 7px;
@@ -3672,7 +3684,9 @@
   .na-stage .cli-app .cli-msg.is-user .na-sent-notes-pill:hover,
   .cli-app .cli-msg.is-user .na-sent-notes-pill:hover,
   .na-stage .cli-app .cli-msg.is-user .na-sent-annotations[data-open="1"] .na-sent-notes-pill,
-  .cli-app .cli-msg.is-user .na-sent-annotations[data-open="1"] .na-sent-notes-pill {
+  .cli-app .cli-msg.is-user .na-sent-annotations[data-open="1"] .na-sent-notes-pill,
+  .rk-workspace .message.user .na-sent-notes-pill:hover,
+  .rk-workspace .message.user .na-sent-annotations[data-open="1"] .na-sent-notes-pill {
     background: var(--secondary, var(--na-inset));
     border-color: var(--border-hover, var(--na-line-strong));
     box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
@@ -3700,8 +3714,10 @@
   :root[data-dark="1"] .na-note-editor[data-mode="menu"],
   :root[data-dark="1"] .na-note-editor[data-mode="write"],
   :root[data-dark="1"] .na-message-box .na-compose-pop[data-panel="notes"],
+  :root[data-dark="1"] .rk-workspace .composer .na-compose-pop[data-panel="notes"],
   :root[data-dark="1"] .na-sent-notes-popover,
   [data-dark="1"] .na-message-box .na-compose-pop[data-panel="notes"],
+  [data-dark="1"] .rk-workspace .composer .na-compose-pop[data-panel="notes"],
   [data-dark="1"] .na-sent-notes-popover {
     box-shadow: 0 14px 38px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.25);
   }

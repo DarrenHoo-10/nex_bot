@@ -49,9 +49,11 @@ import {
   parseCliSessionWire,
   parseCoreCliMessage,
   parseDeviceCliMessage,
+  parseLeadingMemoryContext,
   parseSentAnnotations,
   splitCliPastes,
   parseServerMessage,
+  stripLeadingMemoryContext,
   summarizeUserMessage,
   SUMMARY_MAX,
   TURN_PREVIEW_MAX,
@@ -1410,6 +1412,53 @@ describe("parseSentAnnotations", () => {
       annotations: [{ quote: "第一行\n第二行", body: "改成简洁文案" }],
     });
     expect(summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar")).toBe("请按注释修改 · 1 条注释");
+  });
+});
+
+describe("parseLeadingMemoryContext", () => {
+  it("extracts leading recalled memory context, deduplicates identical title/snippet, and cleans summarizeUserMessage", () => {
+    const raw = `<nexbot-memory-context>
+## NexBot 自动召回记忆（nex_bot）
+- [decision] 「进行中」状态应使用亮绿色。：「进行中」状态应使用亮绿色。
+- [rule] 提交只做静态检查：严禁在此阶段构建或打包。
+- [知识库:cli-render] 渲染管线：先剥离记忆再渲染气泡
+</nexbot-memory-context>
+
+1、设备在线标识应该是亮绿色；2、bot输入框支持直接粘贴图片或者其他文件`;
+    const parsed = parseLeadingMemoryContext(raw);
+    expect(parsed.text).toBe("1、设备在线标识应该是亮绿色；2、bot输入框支持直接粘贴图片或者其他文件");
+    expect(parsed.memory).toMatchObject({
+      mode: "recall",
+      heading: "自动召回记忆",
+      project: "nex_bot",
+      items: [
+        { kind: "decision", kindLabel: "决策", title: "「进行中」状态应使用亮绿色。", snippet: "" },
+        { kind: "rule", kindLabel: "规范", title: "提交只做静态检查", snippet: "严禁在此阶段构建或打包。" },
+        { kind: "kb", kindLabel: "知识库", kbSlug: "cli-render", title: "渲染管线", snippet: "先剥离记忆再渲染气泡" },
+      ],
+    });
+    expect(summarizeUserMessage(raw)).toBe("1、设备在线标识应该是亮绿色；2、bot输入框支持直接粘贴图片或者其他文件");
+  });
+
+  it("supports index summary mode, escaped closing tags, pasted_content wrapper, and leaves mid-text mentions untouched", () => {
+    const wrapped = `<pasted_content id="1"><nexbot-memory-context>
+## NexBot 项目记忆摘要（nex_bot）
+- [observation] 含转义标签：内部含 <\\/nexbot-memory-context> 文本
+</nexbot-memory-context>
+
+真正的问题</pasted_content>`;
+    const parsed = parseLeadingMemoryContext(wrapped);
+    expect(parsed.text).toBe("真正的问题");
+    expect(parsed.memory).toMatchObject({
+      mode: "index",
+      heading: "项目记忆摘要",
+      project: "nex_bot",
+      items: [
+        { kind: "observation", kindLabel: "观察", title: "含转义标签", snippet: "内部含 </nexbot-memory-context> 文本" },
+      ],
+    });
+    expect(stripLeadingMemoryContext("这里提到了 <nexbot-memory-context> 标签")).toBe("这里提到了 <nexbot-memory-context> 标签");
+    expect(parseLeadingMemoryContext("这里提到了 <nexbot-memory-context> 标签").memory).toBeNull();
   });
 });
 

@@ -549,6 +549,52 @@ public struct CliSentAnnotation: Sendable, Hashable {
     }
 }
 
+public enum CliRecalledMemoryKind: String, Sendable, Hashable {
+    case decision
+    case rule
+    case lesson
+    case fact
+    case observation
+    case kb
+}
+
+public struct CliRecalledMemoryItem: Sendable, Hashable {
+    public let kind: CliRecalledMemoryKind
+    public let kindLabel: String
+    public let kbSlug: String?
+    public let title: String
+    public let snippet: String
+
+    public init(kind: CliRecalledMemoryKind, kindLabel: String, kbSlug: String? = nil, title: String, snippet: String) {
+        self.kind = kind
+        self.kindLabel = kindLabel
+        self.kbSlug = kbSlug
+        self.title = title
+        self.snippet = snippet
+    }
+}
+
+public struct CliRecalledMemoryContext: Sendable, Hashable {
+    public enum Mode: String, Sendable, Hashable {
+        case recall
+        case index
+    }
+
+    public let mode: Mode
+    public let heading: String
+    public let project: String?
+    public let items: [CliRecalledMemoryItem]
+    public let raw: String
+
+    public init(mode: Mode, heading: String, project: String? = nil, items: [CliRecalledMemoryItem], raw: String) {
+        self.mode = mode
+        self.heading = heading
+        self.project = project
+        self.items = items
+        self.raw = raw
+    }
+}
+
 public enum CliTranscript {
     public static func backgroundTaskTitle(_ item: CliItem) -> String? {
         let name = item.name.lowercased().split(separator: ".").last.map(String.init) ?? ""
@@ -1179,6 +1225,156 @@ public enum CliTranscript {
     private static let replyMarkerRegex = try! NSRegularExpression(pattern: #"(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)"#, options: .caseInsensitive)
     private static let quoteChipMarkerRegex = try! NSRegularExpression(pattern: #"@\[Quote(?::|\])"#, options: .caseInsensitive)
     private static let commandRecordRegex = try! NSRegularExpression(pattern: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#)
+    private static let leadingMemoryContextRegex = try! NSRegularExpression(pattern: #"^\s*<nexbot-memory-context\b[^>]*>([\s\S]*?)(?:</nexbot-memory-context>\s*|$)"#)
+    private static let escapedMemoryCloseRegex = try! NSRegularExpression(pattern: #"<\\/nexbot-memory-context"#, options: .caseInsensitive)
+    private static let memoryHeadingRegex = try! NSRegularExpression(pattern: #"^#{1,3}\s*NexBot\s+(自动召回记忆|项目记忆摘要)(?:[（(]([^）)]+)[）)])?\s*$"#)
+    private static let memoryBulletRegex = try! NSRegularExpression(pattern: #"^-\s*\[([^\]]+)\]\s*(.+)$"#)
+    private static let memoryMarkdownHeadingRegex = try! NSRegularExpression(pattern: #"^#{1,3}\s*"#)
+    private static let memorySpacesRegex = try! NSRegularExpression(pattern: #"\s+"#)
+    private static let memoryTrailingPunctRegex = try! NSRegularExpression(pattern: #"[。！!.?？]+$"#)
+
+    private static let memoryKindLabels: [CliRecalledMemoryKind: String] = [
+        .decision: "决策",
+        .rule: "规范",
+        .lesson: "经验",
+        .fact: "事实",
+        .observation: "观察",
+    ]
+
+    private static func comparableMemoryText(_ text: String) -> String {
+        let collapsed = memorySpacesRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text),
+            withTemplate: " "
+        )
+        return memoryTrailingPunctRegex.stringByReplacingMatches(
+            in: collapsed,
+            range: NSRange(collapsed.startIndex..., in: collapsed),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Extracts an automatically prepended `<nexbot-memory-context>` envelope from a user prompt
+    /// (same rule as `parseLeadingMemoryContext` in `shared/cli-agents.ts`).
+    public static func parseLeadingMemoryContext(_ raw: String) -> (text: String, memory: CliRecalledMemoryContext?) {
+        guard !raw.isEmpty, raw.contains("<nexbot-memory-context") else {
+            return (raw, nil)
+        }
+        let base = unwrapPastedContent(raw)
+        let normalized = base.contains("\r")
+            ? base.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : base
+        guard let match = leadingMemoryContextRegex.firstMatch(
+            in: normalized,
+            range: NSRange(normalized.startIndex..., in: normalized)
+        ),
+        let fullRange = Range(match.range(at: 0), in: normalized),
+        let innerRange = Range(match.range(at: 1), in: normalized) else {
+            return (raw, nil)
+        }
+
+        let rawBlock = String(normalized[fullRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawInner = String(normalized[innerRange])
+        let inner = escapedMemoryCloseRegex.stringByReplacingMatches(
+            in: rawInner,
+            range: NSRange(rawInner.startIndex..., in: rawInner),
+            withTemplate: "</nexbot-memory-context"
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        var rest = String(normalized[fullRange.upperBound...])
+        while rest.first == "\n" { rest.removeFirst() }
+        guard !inner.isEmpty else {
+            return (rest, nil)
+        }
+
+        var mode: CliRecalledMemoryContext.Mode = .recall
+        var heading = "自动召回记忆"
+        var project: String? = nil
+        var items: [CliRecalledMemoryItem] = []
+
+        for rawLine in inner.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lineRange = NSRange(line.startIndex..., in: line)
+            if let headMatch = memoryHeadingRegex.firstMatch(in: line, range: lineRange),
+               let headRange = Range(headMatch.range(at: 1), in: line) {
+                heading = String(line[headRange])
+                mode = heading.contains("摘要") ? .index : .recall
+                if headMatch.range(at: 2).location != NSNotFound,
+                   let projRange = Range(headMatch.range(at: 2), in: line) {
+                    let parsedProject = String(line[projRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    project = parsedProject.isEmpty ? nil : parsedProject
+                }
+                continue
+            }
+            if let bullet = memoryBulletRegex.firstMatch(in: line, range: lineRange),
+               let tagRange = Range(bullet.range(at: 1), in: line),
+               let bodyRange = Range(bullet.range(at: 2), in: line) {
+                let rawTag = String(line[tagRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let body = String(line[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                var kind: CliRecalledMemoryKind = .fact
+                var kindLabel = rawTag
+                var kbSlug: String? = nil
+                if rawTag.hasPrefix("知识库:") {
+                    kind = .kb
+                    kindLabel = "知识库"
+                    let slug = String(rawTag.dropFirst("知识库:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    kbSlug = slug.isEmpty ? nil : slug
+                } else if let parsedKind = CliRecalledMemoryKind(rawValue: rawTag.lowercased()),
+                          let label = memoryKindLabels[parsedKind] {
+                    kind = parsedKind
+                    kindLabel = label
+                }
+
+                var title = body
+                var snippet = ""
+                var matchedExactRepeat = false
+                let charCount = body.count
+                if charCount >= 3 && charCount % 2 == 1 {
+                    let mid = body.index(body.startIndex, offsetBy: charCount / 2)
+                    if body[mid] == "：" {
+                        let left = body[..<mid].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let right = body[body.index(after: mid)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if left == right {
+                            title = left
+                            matchedExactRepeat = true
+                        }
+                    }
+                }
+                if !matchedExactRepeat, let sep = body.firstIndex(of: "："), sep > body.startIndex {
+                    title = body[..<sep].trimmingCharacters(in: .whitespacesAndNewlines)
+                    snippet = body[body.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if !snippet.isEmpty && comparableMemoryText(snippet) == comparableMemoryText(title) {
+                    snippet = ""
+                }
+                items.append(CliRecalledMemoryItem(
+                    kind: kind,
+                    kindLabel: kindLabel,
+                    kbSlug: kbSlug,
+                    title: title,
+                    snippet: snippet
+                ))
+            } else if memoryMarkdownHeadingRegex.firstMatch(in: line, range: lineRange) == nil {
+                items.append(CliRecalledMemoryItem(
+                    kind: .fact,
+                    kindLabel: "记忆",
+                    kbSlug: nil,
+                    title: line,
+                    snippet: ""
+                ))
+            }
+        }
+
+        guard !items.isEmpty else {
+            return (rest, nil)
+        }
+        return (rest, CliRecalledMemoryContext(mode: mode, heading: heading, project: project, items: items, raw: rawBlock))
+    }
+
+    /// Removes any leading `<nexbot-memory-context>` block from a user message.
+    public static func stripLeadingMemoryContext(_ raw: String) -> String {
+        parseLeadingMemoryContext(raw).text
+    }
 
     public static func hasUserQuoteMarkup(_ text: String) -> Bool {
         if text.contains("<!--"),
@@ -1369,10 +1565,10 @@ public enum CliTranscript {
         return (textChunks.joined(separator: "\n\n"), annotations)
     }
 
-    /// Clean preview of a user message for session titles and timelines: unwraps `<pasted_content>` and prefers
-    /// the user's own reply text over quote/reply markup (same rule as the web client).
+    /// Clean preview of a user message for session titles and timelines: unwraps `<pasted_content>`, strips
+    /// `<nexbot-memory-context>`, and prefers the user's own reply text over quote/reply markup (same rule as the web client).
     public static func summarizeUserMessage(_ text: String) -> String {
-        let unwrapped = unwrapPastedContent(text)
+        let unwrapped = stripLeadingMemoryContext(unwrapPastedContent(text))
         let parsedAnn = parseSentAnnotations(unwrapped)
         let source = parsedAnn.annotations.isEmpty ? unwrapped : parsedAnn.text
         if source.isEmpty {

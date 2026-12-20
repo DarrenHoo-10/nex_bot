@@ -4,7 +4,7 @@
 // folds into the reply footer as 「N 步」 and opens again in place.
 import { useState, type ReactNode } from "react";
 import { ListChecks } from "lucide-react";
-import { unwrapPastedContent, type CliPlanRow, type CliTurnInfo, type CliTurnPlan } from "../../../shared/cli-agents";
+import { stripLeadingMemoryContext, unwrapPastedContent, type CliPlanRow, type CliTurnInfo, type CliTurnPlan } from "../../../shared/cli-agents";
 import { formatElapsed, RollText, useElapsed } from "../ui/motion";
 import { PlanCard, StepCounter, TaskRows, type PlanStepState, type PlanStepView, type TaskRowView } from "../ui/plan";
 import type { ConversationTurn } from "./transcript";
@@ -16,7 +16,7 @@ export function hasTurnPlan(plan: CliTurnPlan | undefined): plan is CliTurnPlan 
 /** The task list has no title of its own: use the first line of the turn's request. */
 export function turnPlanTitle(turn: ConversationTurn, fallback: string): string {
   const request = turn.blocks.find(block => block.kind === "user");
-  const text = request?.kind === "user" ? unwrapPastedContent(request.item.text) : "";
+  const text = request?.kind === "user" ? stripLeadingMemoryContext(unwrapPastedContent(request.item.text)) : "";
   const line = text.split("\n").map(part => part.trim()).find(Boolean) ?? "";
   return line || fallback;
 }

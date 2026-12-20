@@ -3730,10 +3730,130 @@ export function parseSentAnnotations(raw: string): { text: string; annotations: 
   return { text: textChunks.join("\n\n"), annotations };
 }
 
+export type CliRecalledMemoryKind = "decision" | "rule" | "lesson" | "fact" | "observation" | "kb";
+
+export interface CliRecalledMemoryItem {
+  kind: CliRecalledMemoryKind;
+  kindLabel: string;
+  kbSlug?: string;
+  title: string;
+  snippet: string;
+}
+
+export interface CliRecalledMemoryContext {
+  mode: "recall" | "index";
+  heading: string;
+  project?: string;
+  items: CliRecalledMemoryItem[];
+  raw: string;
+}
+
+const LEADING_MEMORY_CONTEXT_CAPTURE = /^\s*<nexbot-memory-context\b[^>]*>([\s\S]*?)(?:<\/nexbot-memory-context>\s*|$)/;
+const MEMORY_CONTEXT_HEADING = /^#{1,3}\s*NexBot\s+(自动召回记忆|项目记忆摘要)(?:[（(]([^）)]+)[）)])?\s*$/;
+const MEMORY_CONTEXT_BULLET = /^-\s*\[([^\]]+)\]\s*(.+)$/;
+const MEMORY_KIND_LABELS: Record<Exclude<CliRecalledMemoryKind, "kb">, string> = {
+  decision: "决策",
+  rule: "规范",
+  lesson: "经验",
+  fact: "事实",
+  observation: "观察",
+};
+
+function comparableMemoryText(text: string): string {
+  return text.replace(/\s+/g, " ").replace(/[。！!.?？]+$/, "").trim();
+}
+
+/** Extracts an automatically prepended `<nexbot-memory-context>` envelope from a user prompt so UI
+ * bubbles, copy/edit actions, titles, and timelines show only the user's own words while the recalled
+ * memories can be displayed in their dedicated disclosure row. */
+export function parseLeadingMemoryContext(raw: string): { text: string; memory: CliRecalledMemoryContext | null } {
+  if (!raw || !raw.includes("<nexbot-memory-context")) return { text: raw, memory: null };
+  const base = unwrapPastedContent(raw);
+  const normalized = base.includes("\r") ? base.replace(/\r\n?/g, "\n") : base;
+  const match = LEADING_MEMORY_CONTEXT_CAPTURE.exec(normalized);
+  if (!match) return { text: raw, memory: null };
+
+  const rawBlock = match[0].trim();
+  const inner = match[1].replace(/<\\\/nexbot-memory-context/gi, "</nexbot-memory-context").trim();
+  const text = normalized.slice(match[0].length).replace(/^\n+/, "");
+  if (!inner) return { text, memory: null };
+
+  let mode: "recall" | "index" = "recall";
+  let heading = "自动召回记忆";
+  let project = "";
+  const items: CliRecalledMemoryItem[] = [];
+
+  for (const rawLine of inner.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const headMatch = MEMORY_CONTEXT_HEADING.exec(line);
+    if (headMatch) {
+      heading = headMatch[1];
+      mode = heading.includes("摘要") ? "index" : "recall";
+      project = (headMatch[2] ?? "").trim();
+      continue;
+    }
+    const bullet = MEMORY_CONTEXT_BULLET.exec(line);
+    if (bullet) {
+      const rawTag = bullet[1].trim();
+      const body = bullet[2].trim();
+      let kind: CliRecalledMemoryKind = "fact";
+      let kindLabel = rawTag;
+      let kbSlug: string | undefined;
+      if (rawTag.startsWith("知识库:")) {
+        kind = "kb";
+        kindLabel = "知识库";
+        kbSlug = rawTag.slice("知识库:".length).trim() || undefined;
+      } else {
+        const lower = rawTag.toLowerCase();
+        if (lower in MEMORY_KIND_LABELS) {
+          kind = lower as Exclude<CliRecalledMemoryKind, "kb">;
+          kindLabel = MEMORY_KIND_LABELS[kind];
+        }
+      }
+      let title = body;
+      let snippet = "";
+      const mid = Math.floor(body.length / 2);
+      if (body.length >= 3 && body[mid] === "：" && body.slice(0, mid).trim() === body.slice(mid + 1).trim()) {
+        title = body.slice(0, mid).trim();
+      } else {
+        const sep = body.indexOf("：");
+        if (sep > 0) {
+          title = body.slice(0, sep).trim();
+          snippet = body.slice(sep + 1).trim();
+        }
+      }
+      if (snippet && comparableMemoryText(snippet) === comparableMemoryText(title)) {
+        snippet = "";
+      }
+      items.push({ kind, kindLabel, ...(kbSlug ? { kbSlug } : {}), title, snippet });
+    } else if (!/^#{1,3}\s*/.test(line)) {
+      items.push({ kind: "fact", kindLabel: "记忆", title: line, snippet: "" });
+    }
+  }
+
+  if (!items.length) return { text, memory: null };
+  return {
+    text,
+    memory: {
+      mode,
+      heading,
+      ...(project ? { project } : {}),
+      items,
+      raw: rawBlock,
+    },
+  };
+}
+
+/** Removes any leading `<nexbot-memory-context>` block from a user message. */
+export function stripLeadingMemoryContext(raw: string): string {
+  return parseLeadingMemoryContext(raw).text;
+}
+
 /** Clean preview of a user message for session titles and timelines:
- * unwraps `<pasted_content>` and prefers the user's own reply over reply/quote markup. */
+ * unwraps `<pasted_content>`, strips `<nexbot-memory-context>`, and prefers the user's own reply over reply/quote markup. */
 export function summarizeUserMessage(text: string): string {
-  const unwrapped = unwrapPastedContent(text);
+  const unwrapped = stripLeadingMemoryContext(unwrapPastedContent(text));
   const parsedAnn = parseSentAnnotations(unwrapped);
   const source = parsedAnn.annotations.length ? parsedAnn.text : unwrapped;
   if (!source) return parsedAnn.annotations.length ? `${parsedAnn.annotations.length} 条注释` : "";

@@ -2750,3 +2750,67 @@ it("hides composer companions via right-click menu with undo and syncs with Gene
   await act(async () => { accountNav.click(); });
   expect(container.querySelector(".preferences-section-heading .preferences-status")?.textContent).toBe("2 / 10");
 });
+
+it("annotates selected bot message text, queues a composer notes chip, sends serialized notes, and renders sent notes pill", async () => {
+  const rows: Array<Record<string, unknown>> = [
+    { id: "m-reply", seq: 1, role: "assistant", kind: "message", content: "这是一段包含重点内容的回复", created_at: 1000 },
+  ];
+  const sentInputs: Array<Record<string, unknown>> = [];
+  fixture.api.mockImplementation(async (route: string, body?: unknown) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages: rows, streaming: [], hasMore: false };
+    if (route === "agents/input" && body && typeof body === "object") {
+      const payload = body as Record<string, unknown>;
+      sentInputs.push(payload);
+      rows.push({ id: "m-user", seq: 2, role: "user", kind: "message", content: String(payload.text ?? ""), created_at: 2000 });
+      return {};
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "bot-inline-annotations" })); });
+
+  const paragraph = container.querySelector('[data-message-id="m-reply"] .markdown p')!;
+  expect(paragraph).not.toBeNull();
+  const selection = window.getSelection()!;
+  try {
+    await act(async () => {
+      const range = document.createRange();
+      range.setStart(paragraph.firstChild!, 6);
+      range.setEnd(paragraph.firstChild!, 10);
+      range.getBoundingClientRect = () => new DOMRect(40, 80, 60, 18);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      paragraph.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    const menu = container.querySelector<HTMLElement>(".na-note-editor")!;
+    expect(menu).not.toBeNull();
+    expect(menu.textContent).toContain("添加注释");
+    expect(menu.textContent).not.toContain("引用");
+
+    const addBtn = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("添加注释"))!;
+    await act(async () => { addBtn.click(); });
+    const noteInput = container.querySelector<HTMLInputElement>(".na-note-input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(noteInput, "展开解释一下");
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { container.querySelector<HTMLButtonElement>(".na-save-note")!.click(); });
+
+    expect(container.querySelector(".na-notes-chip")?.textContent).toContain("1 条注释");
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".composer")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(sentInputs).toHaveLength(1);
+    expect(sentInputs[0]?.text).toBe("引用「重点内容」\n注释：展开解释一下");
+    expect(container.querySelector(".na-notes-chip")).toBeNull();
+
+    const sentPill = container.querySelector<HTMLButtonElement>('[data-message-id="m-user"] .na-sent-notes-pill')!;
+    expect(sentPill).not.toBeNull();
+    expect(sentPill.textContent).toContain("1 条注释");
+    await act(async () => { sentPill.click(); });
+    expect(container.querySelector(".na-sent-notes-popover")?.textContent).toContain("重点内容");
+    expect(container.querySelector(".na-sent-notes-popover")?.textContent).toContain("展开解释一下");
+  } finally {
+    selection.removeAllRanges();
+  }
+});

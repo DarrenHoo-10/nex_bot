@@ -1,6 +1,6 @@
 // Pure helpers for the conversation view: merging item pages and pushes by id,
 // and grouping the flat item list into what the view renders.
-import { CLI_COMPACT_TEXT, isCliCommandRecord, isCliCompactNotice, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliTurnInfo } from "../../../shared/cli-agents";
+import { CLI_COMPACT_TEXT, isCliCommandRecord, isCliCompactNotice, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, stripLeadingMemoryContext, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliTurnInfo } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 
 type ToolItem = Extract<CliItem, { kind: "tool" }>;
@@ -633,7 +633,7 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
 /** A message sent from this page that the session's records do not hold yet. */
 export interface PendingSend { id: string; pasteRanges?: CliPasteRange[]; text: string; at: number; known: ReadonlySet<string>; queueId?: string }
 
-export const plainPendingText = (text: string) => privateCliImageLinks(unwrapPastedContent(text)).replace(/\s+/g, " ").trim();
+export const plainPendingText = (text: string) => privateCliImageLinks(stripLeadingMemoryContext(unwrapPastedContent(text))).replace(/\s+/g, " ").trim();
 
 /** Index of the last item in `items` already present in `known`, or -1. */
 export function lastKnownIndex(items: readonly CliItem[], known: ReadonlySet<string>): number {
