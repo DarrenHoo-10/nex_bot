@@ -633,6 +633,305 @@ final class SyncTests: XCTestCase {
         XCTAssertGreaterThan(conv.unreadJumpRevision, revAfterUnread)
     }
 
+    func testStaleCursorChangeAfterSendDoesNotClearHistory() async throws {
+        let core = StubCore()
+        nonisolated(unsafe) var cursor = 10
+        nonisolated(unsafe) var revision = 2
+        core.handle { request in
+            switch request.path {
+            case "/api/agents/input":
+                cursor = 11
+                revision = 3
+                return .json(["accepted": true], status: 202)
+            case "/api/state":
+                var s = syncJSON(cursor: cursor)
+                s["revision"] = revision
+                var state = stateJSON(sync: s)
+                state["historySeq"] = 3
+                return .json(state)
+            case "/api/agents/messages":
+                var s = syncJSON(cursor: cursor)
+                s["revision"] = revision
+                let after = request.query.split(separator: "&").first(where: { $0.hasPrefix("after=") })
+                    .flatMap { Int($0.dropFirst("after=".count)) }
+                let seqs = after == nil ? [1, 2, 3] : [1, 2, 3].filter { $0 > after! }
+                return .json(feedJSON(seqs, sync: s))
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = makeStore(core); store.select("b1")
+        await store.refresh()
+        let conv = store.conversation(for: "b1")
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+
+        let sent = await conv.send(text: "刚刚发出的消息")
+        XCTAssertTrue(sent)
+        XCTAssertEqual(store.sync?.cursor, 11)
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+        XCTAssertTrue(conv.optimisticMessages[0].accepted)
+
+        // A delayed SSE change from before the send (smaller cursor in the same boot) must not blank the transcript.
+        let stale = SyncIdentity(cursor: 10, privacyEpoch: 0, coreId: coreID, bootId: "boot-1", revision: 2)
+        store.handleChange(ChangeEvent(sync: stale, reset: false))
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(store.sync?.cursor, 11)
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+        XCTAssertTrue(conv.optimisticMessages[0].accepted)
+    }
+
+    func testEmptySnapshotOverExistingHistoryPreservesVisibleHistoryAndAcceptedOptimistic() async throws {
+        let core = StubCore()
+        nonisolated(unsafe) var returnEmptyFeed = false
+        nonisolated(unsafe) var epoch = 0
+        nonisolated(unsafe) var cursor = 1
+        core.handle { request in
+            var s = syncJSON(cursor: cursor, epoch: epoch)
+            s["revision"] = cursor
+            if epoch == 1 {
+                s["callRetention"] = ["since": 0, "tasks": ["old-task"]] as [String: Any]
+            }
+            switch request.path {
+            case "/api/agents/input":
+                cursor += 1
+                return .json(["accepted": true], status: 202)
+            case "/api/state":
+                var state = stateJSON(sync: s)
+                state["historySeq"] = 3
+                return .json(state)
+            case "/api/agents/messages":
+                if returnEmptyFeed { return .json(feedJSON([], sync: s)) }
+                var rows = [1, 2, 3].map { message($0) }
+                rows[0]["task_id"] = "old-task"
+                rows[0]["stream_progress"] = "expired"
+                return .json(["sync": s, "messages": rows, "hasMore": false, "streaming": []])
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = makeStore(core); store.select("b1")
+        await store.refresh()
+        let conv = store.conversation(for: "b1")
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+
+        // Trigger a retention refresh that trims local history from seq 1 while Core returns an empty snapshot.
+        returnEmptyFeed = true
+        epoch = 1
+        cursor = 2
+        let retentionEvent = try JSONDecoder().decode(
+            ChangeEvent.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "cursor": 2,
+                "privacyEpoch": 1,
+                "coreId": coreID,
+                "bootId": "boot-1",
+                "revision": 2,
+                "callRetention": ["since": 0, "tasks": ["old-task"]],
+            ] as [String: Any])
+        )
+        store.handleChange(retentionEvent)
+        XCTAssertEqual(conv.refreshFrom, 1)
+
+        let sent = await conv.send(text: "不要清空历史")
+        XCTAssertTrue(sent)
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3], "unexpected empty snapshot must keep visible history")
+        XCTAssertEqual(conv.refreshFrom, 1, "keep refreshFrom armed so the next refresh retries")
+        XCTAssertEqual(conv.loadedSync?.cursor, 1, "do not advance loadedSync baseline on unexpected empty snapshot")
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+        XCTAssertTrue(conv.optimisticMessages[0].accepted)
+    }
+
+    func testHydratedPreviewClearedByAuthoritativeEmptyHistory() async throws {
+        let core = StubCore()
+        core.handle { request in
+            var s = syncJSON(cursor: 5)
+            s["revision"] = 2
+            if request.path == "/api/state" {
+                var state = stateJSON(sync: s)
+                state["historySeq"] = 0
+                return .json(state)
+            }
+            return .json(feedJSON([], sync: s))
+        }
+        let store = makeStore(core)
+        store.diskCacheScope = LocalContentCache.digest("preview-scope")
+        store.select("b1")
+        let conv = store.conversation(for: "b1")
+        let preview = [
+            AgentMessage(row: ["id": .string("m1"), "seq": .number(1), "role": .string("assistant"), "content": .string("旧缓存")]),
+            AgentMessage(row: ["id": .string("m2"), "seq": .number(2), "role": .string("user"), "content": .string("旧消息")]),
+        ]
+        conv.hydratePreview(preview, hasOlder: false)
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2])
+        XCTAssertNil(conv.loadedSync)
+
+        await store.refresh()
+        XCTAssertTrue(conv.isLoaded)
+        XCTAssertTrue(conv.messages.isEmpty, "authoritative empty history must clear stale hydrated preview")
+        XCTAssertEqual(conv.loadedSync?.cursor, 5)
+    }
+
+    func testCrossBootAndCrossEpochStaleSyncEventsDoNotClearContent() async throws {
+        let core = StubCore()
+        nonisolated(unsafe) var cursor = 10
+        nonisolated(unsafe) var revision = 3
+        core.handle { request in
+            var s = syncJSON(cursor: cursor, epoch: 1, boot: "boot-2")
+            s["revision"] = revision
+            switch request.path {
+            case "/api/agents/input":
+                cursor = 11
+                revision = 4
+                return .json(["accepted": true], status: 202)
+            case "/api/state":
+                var state = stateJSON(sync: s)
+                state["historySeq"] = 3
+                return .json(state)
+            case "/api/agents/messages":
+                let after = request.query.split(separator: "&").first(where: { $0.hasPrefix("after=") })
+                    .flatMap { Int($0.dropFirst("after=".count)) }
+                let seqs = after == nil ? [1, 2, 3] : [1, 2, 3].filter { $0 > after! }
+                return .json(feedJSON(seqs, sync: s))
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = makeStore(core); store.select("b1")
+        await store.refresh()
+        let conv = store.conversation(for: "b1")
+        let sent = await conv.send(text: "跨启动保护")
+        XCTAssertTrue(sent)
+        XCTAssertEqual(store.sync?.cursor, 11)
+        XCTAssertEqual(store.sync?.privacyEpoch, 1)
+        XCTAssertEqual(store.sync?.bootId, "boot-2")
+
+        // Delayed SSE event from a previous boot with an older cursor must be discarded.
+        let staleCrossBootCursor = SyncIdentity(cursor: 10, privacyEpoch: 1, coreId: coreID, bootId: "boot-1", revision: 99)
+        store.handleChange(ChangeEvent(sync: staleCrossBootCursor, reset: false))
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(store.sync?.bootId, "boot-2")
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+
+        // Delayed SSE event from an older privacyEpoch (even with a larger cursor or different bootId) must be discarded.
+        let staleOldEpoch = SyncIdentity(cursor: 50, privacyEpoch: 0, coreId: coreID, bootId: "boot-1", revision: 99)
+        store.handleChange(ChangeEvent(sync: staleOldEpoch, reset: false))
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(store.sync?.privacyEpoch, 1)
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+
+        // A genuine fresh restart with a new bootId and reset revision=0 at the same epoch/cursor is NOT older.
+        let restarted = SyncIdentity(cursor: 11, privacyEpoch: 1, coreId: coreID, bootId: "boot-3", revision: 0)
+        XCTAssertFalse(restarted.isOlder(than: try XCTUnwrap(store.sync)))
+    }
+
+    func testPerformReloadFeedMismatchRejectsStalePageWithoutClearingContent() async throws {
+        let core = StubCore()
+        nonisolated(unsafe) var phase = 0
+        core.handle { request in
+            switch request.path {
+            case "/api/state":
+                var s = syncJSON(cursor: phase == 0 ? 10 : 11, epoch: 1, boot: "boot-2")
+                s["revision"] = phase == 0 ? 3 : 4
+                var state = stateJSON(sync: s)
+                state["historySeq"] = phase == 0 ? 3 : 4
+                return .json(state)
+            case "/api/agents/messages":
+                if phase == 0 {
+                    var s = syncJSON(cursor: 10, epoch: 1, boot: "boot-2")
+                    s["revision"] = 3
+                    return .json(feedJSON([1, 2, 3], sync: s))
+                }
+                if phase == 1 {
+                    // Delayed page from an older privacyEpoch and older bootId.
+                    var staleEpoch = syncJSON(cursor: 9, epoch: 0, boot: "boot-1")
+                    staleEpoch["revision"] = 2
+                    return .json(feedJSON([1], sync: staleEpoch))
+                }
+                // Delayed page from an older bootId with the same epoch and an older cursor.
+                var staleBoot = syncJSON(cursor: 10, epoch: 1, boot: "boot-1")
+                staleBoot["revision"] = 99
+                return .json(feedJSON([1, 2], sync: staleBoot))
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = makeStore(core); store.select("b1")
+        await store.refresh()
+        let conv = store.conversation(for: "b1")
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3])
+
+        phase = 1
+        await store.refresh()
+        XCTAssertEqual(core.recorded("/api/agents/messages").count, 2)
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(store.sync?.privacyEpoch, 1)
+        XCTAssertEqual(store.sync?.bootId, "boot-2")
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3], "stale feed page from older epoch must not clear content")
+
+        phase = 2
+        await store.refresh()
+        XCTAssertEqual(core.recorded("/api/agents/messages").count, 3)
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(store.sync?.bootId, "boot-2")
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 2, 3], "stale feed page from older boot/cursor must not clear content")
+    }
+
+    func testGenuineNewConversationAllowsEmptyHistory() async throws {
+        let core = StubCore()
+        core.handle { request in
+            var s = syncJSON(cursor: 1)
+            s["revision"] = 1
+            if request.path == "/api/state" {
+                var state = stateJSON(sync: s)
+                state["historySeq"] = 0
+                return .json(state)
+            }
+            return .json(feedJSON([], sync: s))
+        }
+        let store = makeStore(core); store.select("b1")
+        let conv = store.conversation(for: "b1")
+        await store.refresh()
+        XCTAssertTrue(conv.isLoaded)
+        XCTAssertTrue(conv.messages.isEmpty)
+        XCTAssertNotNil(conv.loadedSync)
+    }
+
+    func testSameCoreEpochInvalidationPreservesAcceptedOptimisticMessage() async throws {
+        let core = StubCore()
+        core.handle { request in
+            switch request.path {
+            case "/api/agents/input":
+                return .json(["accepted": true], status: 202)
+            case "/api/state":
+                return .json(stateJSON(sync: syncJSON(cursor: 1)))
+            case "/api/agents/messages":
+                return .json(feedJSON([1, 2], sync: syncJSON(cursor: 1)))
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = makeStore(core); store.select("b1")
+        await store.refresh()
+        let conv = store.conversation(for: "b1")
+        let sent = await conv.send(text: "已接受消息")
+        XCTAssertTrue(sent)
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+        XCTAssertTrue(conv.optimisticMessages[0].accepted)
+
+        let event = try JSONDecoder().decode(
+            ChangeEvent.self,
+            from: JSONSerialization.data(withJSONObject: syncJSON(cursor: 2, epoch: 1))
+        )
+        store.handleChange(event)
+        XCTAssertTrue(conv.messages.isEmpty)
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+        XCTAssertTrue(conv.optimisticMessages[0].accepted)
+    }
+
     func waitUntil(_ condition: @escaping @MainActor () -> Bool) async throws {
         for _ in 0..<200 { if condition() { return }; try await Task.sleep(for: .milliseconds(10)) }
         XCTFail("timeout")

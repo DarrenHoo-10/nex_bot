@@ -6065,6 +6065,14 @@ private struct AgentBlockView: View, Equatable {
         case .user(let item):
             if item.pasteRanges == nil, let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
+            } else if item.id.hasPrefix("guide:") {
+                AgentGuideMessageCard(
+                    item: item,
+                    status: guideStatus,
+                    loadImage: loadImage,
+                    loadOriginalImage: loadOriginalImage,
+                    loadVideo: loadVideo
+                )
             } else {
                 let sent = !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:")
                 let text = item.userMessageText
@@ -6122,6 +6130,95 @@ private struct AgentBlockView: View, Equatable {
             } else {
                 Text(text).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, alignment: .center)
             }
+        }
+    }
+}
+
+/// Compact, lightweight mid-turn guidance echo card (`guide:<id>`) matching the NexAgent surface language.
+private struct AgentGuideMessageCard: View {
+    let item: CliItem
+    let status: String?
+    let loadImage: (String) async throws -> Data
+    var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
+    var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
+
+    private var isFailed: Bool { status == "发送失败" }
+    private var isUncertain: Bool { status == "待确认" }
+
+    private var accentColor: Color {
+        if isFailed { return Theme.danger }
+        if isUncertain { return Theme.nexAgentWarn }
+        return Theme.nexAgentAccent
+    }
+
+    private var statusColor: Color {
+        if isFailed { return Theme.danger }
+        if isUncertain { return Theme.nexAgentWarn }
+        return Theme.nexAgentMuted
+    }
+
+    private var borderColor: Color {
+        if isFailed { return Theme.danger.opacity(0.32) }
+        if isUncertain { return Theme.nexAgentWarn.opacity(0.36) }
+        return Theme.nexAgentBorderStrong
+    }
+
+    private var symbol: String {
+        if isFailed { return "exclamationmark.triangle.fill" }
+        if isUncertain { return "exclamationmark.circle" }
+        return "arrow.turn.down.right"
+    }
+
+    var body: some View {
+        let text = item.userMessageText
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: 0) {
+            Spacer(minLength: 40)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("引导")
+                            .font(Theme.font(11, weight: .semibold))
+                    }
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accentColor.opacity(0.12), in: Capsule())
+
+                    if let status, !status.isEmpty {
+                        Text(status)
+                            .font(Theme.font(11, weight: .medium))
+                            .foregroundStyle(statusColor)
+                            .lineLimit(1)
+                    }
+                }
+
+                if !text.isEmpty {
+                    AgentImageMessage(
+                        text: text,
+                        pasteRanges: item.pasteRanges,
+                        linkSentFiles: false,
+                        messageID: item.id,
+                        embedded: true,
+                        load: loadImage,
+                        loadOriginal: loadOriginalImage,
+                        loadVideo: loadVideo
+                    )
+                    .environment(\.agentAnnotationMessageID, item.id)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Theme.nexAgentSurface, in: shape)
+            .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+            .contextMenu {
+                Button("复制", systemImage: "doc.on.doc") { copyAgentText(text) }
+            }
+            #if os(macOS)
+            .frame(maxWidth: 460, alignment: .trailing)
+            #endif
         }
     }
 }

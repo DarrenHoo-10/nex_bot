@@ -663,6 +663,7 @@ struct AgentImageMessage: View {
     var streaming = false
     var linkSentFiles = false
     var messageID: String? = nil
+    var embedded = false
     var localImages: [CliImageUpload] = []
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
@@ -824,24 +825,30 @@ struct AgentImageMessage: View {
             } else {
                 let parsedAnn = CliTranscript.parseSentAnnotations(caption)
                 let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
-                VStack(alignment: .trailing, spacing: 6) {
+                let trailingLayout = !embedded
+                VStack(alignment: trailingLayout ? .trailing : .leading, spacing: 6) {
                     if !bodyText.isEmpty {
-                        AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
-                            .equatable()
-                            .padding(.horizontal, 15).padding(.vertical, 10)
-                            .background(Theme.nexAgentUserBubble, in: userBubble)
-                            .overlay(userBubble.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                        if embedded {
+                            AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles, fontSize: 13.5, lineSpacing: 3)
+                                .equatable()
+                        } else {
+                            AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
+                                .equatable()
+                                .padding(.horizontal, 15).padding(.vertical, 10)
+                                .background(Theme.nexAgentUserBubble, in: userBubble)
+                                .overlay(userBubble.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                        }
                     }
                     if !videos.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
+                        OutlineFlow(spacing: 6, trailing: trailingLayout) {
                             ForEach(videos, id: \.path) { item in
                                 mediaTile(name: item.name, path: item.path, allImages: images)
                             }
                         }
                     }
-                    photoQueueStrip(for: images, trailing: true)
+                    photoQueueStrip(for: images, trailing: trailingLayout)
                     if !split.pastes.isEmpty || !parsedAnn.annotations.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
+                        OutlineFlow(spacing: 6, trailing: trailingLayout) {
                             if !split.pastes.isEmpty {
                                 AgentSentDetailsPill(symbol: "doc.text", label: "\(split.pastes.count) 段粘贴文本", count: split.pastes.count) { index in
                                     AgentSentPasteRow(text: split.pastes[index])
@@ -984,6 +991,8 @@ private struct AgentReplyCaption: View, Equatable {
 private struct AgentUserCaptionView: View, Equatable {
     let caption: String
     let linkSentFiles: Bool
+    var fontSize: CGFloat = 15
+    var lineSpacing: CGFloat? = nil
     #if os(macOS)
     @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
     @Environment(\.agentAnnotationMessageID) private var annotationMessageID
@@ -991,22 +1000,28 @@ private struct AgentUserCaptionView: View, Equatable {
     #endif
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        UTF8StringKey.equals(lhs.caption, rhs.caption) && lhs.linkSentFiles == rhs.linkSentFiles
+        UTF8StringKey.equals(lhs.caption, rhs.caption)
+            && lhs.linkSentFiles == rhs.linkSentFiles
+            && lhs.fontSize == rhs.fontSize
+            && lhs.lineSpacing == rhs.lineSpacing
     }
 
     var body: some View {
         let parts = CliTranscript.parseUserMessageParts(caption)
+        let resolvedLineSpacing = lineSpacing ?? (AgentSessionLayout.isPhone ? 6 : 4)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
             #if os(macOS)
             if let coordinator = selectionCoordinator, let messageID = annotationMessageID {
                 let attributed = AgentAttributedBuilder.sentFileAttributed(
                     caption,
-                    fontSize: 15,
-                    lineSpacing: 4,
+                    fontSize: fontSize,
+                    lineSpacing: resolvedLineSpacing,
                     ink: Theme.nexAgentInk,
                     linkSentFiles: linkSentFiles
                 )
-                let signature = (linkSentFiles ? 1 : 0) | ((colorScheme == .dark ? 1 : 0) << 1)
+                let signature = (linkSentFiles ? 1 : 0)
+                    | ((colorScheme == .dark ? 1 : 0) << 1)
+                    | (Int((fontSize * 10).rounded()) << 2)
                 AgentSelectableText(
                     messageID: messageID,
                     blockID: "user:plain",
@@ -1017,15 +1032,15 @@ private struct AgentUserCaptionView: View, Equatable {
                 )
             } else {
                 Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
-                    .font(Theme.font(15))
-                    .lineSpacing(4)
+                    .font(Theme.font(fontSize))
+                    .lineSpacing(resolvedLineSpacing)
                     .foregroundStyle(Theme.nexAgentInk)
                     .textSelection(.enabled)
             }
             #else
             Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
-                .font(Theme.font(15))
-                .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
+                .font(Theme.font(fontSize))
+                .lineSpacing(resolvedLineSpacing)
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
             #endif
@@ -1037,7 +1052,7 @@ private struct AgentUserCaptionView: View, Equatable {
                         AgentUserQuoteCard(text: text)
                             .padding(.top, Self.quoteTopPadding(at: index, in: parts))
                     case .text(let segments):
-                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles)
+                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles, fontSize: fontSize, lineSpacing: resolvedLineSpacing)
                     }
                 }
             }
@@ -1105,10 +1120,12 @@ private struct AgentUserQuoteCard: View {
 private struct AgentUserInlineText: View {
     let segments: [CliUserInlineSegment]
     let linkSentFiles: Bool
+    var fontSize: CGFloat = 15
+    var lineSpacing: CGFloat? = nil
 
     var body: some View {
         Text(attributed())
-            .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
+            .lineSpacing(lineSpacing ?? (AgentSessionLayout.isPhone ? 6 : 4))
             .foregroundStyle(Theme.nexAgentInk)
             .textSelection(.enabled)
     }
@@ -1119,7 +1136,7 @@ private struct AgentUserInlineText: View {
             switch segment {
             case .text(let text):
                 var run = ChatLinks.sentFileText(text, enabled: linkSentFiles)
-                run.font = Theme.font(15)
+                run.font = Theme.font(fontSize)
                 result.append(run)
             case .quoteChip:
                 let needsLeadSpace: Bool
@@ -1130,7 +1147,7 @@ private struct AgentUserInlineText: View {
                 }
                 if needsLeadSpace {
                     var lead = AttributedString(" ")
-                    lead.font = Theme.font(15)
+                    lead.font = Theme.font(fontSize)
                     result.append(lead)
                 }
                 var chip = AttributedString(" ❝ 引用 ")
@@ -1146,7 +1163,7 @@ private struct AgentUserInlineText: View {
                 }
                 if needsTrailSpace {
                     var trail = AttributedString(" ")
-                    trail.font = Theme.font(14.5)
+                    trail.font = Theme.font(max(13, fontSize - 0.5))
                     result.append(trail)
                 }
             }

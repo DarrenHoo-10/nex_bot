@@ -117,7 +117,17 @@ public struct SyncIdentity: Codable, Sendable, Equatable {
         return coreId == previous.coreId && privacyEpoch > previous.privacyEpoch
     }
     public func canKeepWorkspace(after previous: SyncIdentity) -> Bool {
-        cursor >= previous.cursor && (sameDurableStore(as: previous) || isCallRetention(after: previous))
+        if sameGeneration(as: previous) { return true }
+        return cursor >= previous.cursor && (sameDurableStore(as: previous) || isCallRetention(after: previous))
+    }
+    /// True when `self` and `other` belong to the same Core workspace (`coreId`) and `self` predates `other`
+    /// under Core's durable ordering (`privacyEpoch`, then `cursor`, and `revision` only within the same `bootId`).
+    func isOlder(than other: SyncIdentity) -> Bool {
+        guard !coreId.isEmpty, coreId == other.coreId else { return false }
+        if privacyEpoch != other.privacyEpoch { return privacyEpoch < other.privacyEpoch }
+        if cursor != other.cursor { return cursor < other.cursor }
+        if bootId == other.bootId, let mine = revision, let theirs = other.revision { return mine < theirs }
+        return false
     }
     /// True when cached content from `self` may be merged with content from `other` (cursor may differ).
     public func sameGeneration(as other: SyncIdentity) -> Bool {

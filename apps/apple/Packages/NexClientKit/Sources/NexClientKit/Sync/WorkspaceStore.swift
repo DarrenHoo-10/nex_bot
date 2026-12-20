@@ -267,8 +267,9 @@ public final class WorkspaceStore {
     }
 
     private func scopeTodoDrafts(to next: SyncIdentity) {
-        if let old = todoDraftIdentity, !next.canKeepWorkspace(after: old) {
-            clearTodoDrafts()
+        if let old = todoDraftIdentity {
+            if next.isOlder(than: old) { return }
+            if !next.canKeepWorkspace(after: old) { clearTodoDrafts() }
         }
         todoDraftIdentity = next
     }
@@ -678,6 +679,7 @@ public final class WorkspaceStore {
     @discardableResult
     public func refresh() async -> Bool {
         debounceTask?.cancel(); debounceTask = nil
+        refreshQueued = false
         return await reload()
     }
 
@@ -736,10 +738,14 @@ public final class WorkspaceStore {
     }
 
     func observeGeneration(_ next: SyncIdentity, legacyReset: Bool = false) {
-        scopeTodoDrafts(to: next)
         let previous = pendingGeneration ?? sync
+        if !legacyReset, let previous, next.isOlder(than: previous) {
+            return
+        }
+        scopeTodoDrafts(to: next)
         if legacyReset || previous.map({ !next.canKeepWorkspace(after: $0) }) == true {
-            clearContent()
+            let sameCore = previous.map { !$0.coreId.isEmpty && $0.coreId == next.coreId } ?? false
+            clearContent(invalidateDisk: true, preserveAcceptedOptimistic: sameCore)
             return
         }
         guard let previous, !previous.sameGeneration(as: next) else { return }
@@ -757,9 +763,18 @@ public final class WorkspaceStore {
     }
 
     func handleChange(_ change: ChangeEvent) {
-        observeGeneration(change.sync, legacyReset: change.reset && change.sync.revision == nil)
+        let legacyReset = change.reset && change.sync.revision == nil
         let liveBot = chatVisible && activeTopic == nil ? selectedBotID : nil
         let liveReply = liveBot.map { state?.unfinishedTask(botID: $0) != nil || conversations[$0]?.streaming.isEmpty == false } ?? false
+        if !legacyReset, let current = pendingGeneration ?? sync, change.sync.isOlder(than: current) {
+            if needsLiveCatchUp && liveReply {
+                scheduleRefresh()
+            } else if connection != .connected {
+                connection = .connected; notice = nil
+            }
+            return
+        }
+        observeGeneration(change.sync, legacyReset: legacyReset)
         if change.sync.revision == nil || sync != change.sync || (needsLiveCatchUp && liveReply) {
             scheduleRefresh()
         } else {
@@ -859,6 +874,7 @@ public final class WorkspaceStore {
         let next = try await client.workspaceState(page: chatVisible ? "chat" : "tasks",
             botID: chatVisible ? topic?.bot ?? current : nil, conversationID: topic?.id, resources: visibleResources.sorted())
         guard startedAt == serial else { return }
+        if let existing = pendingGeneration ?? sync, next.sync.isOlder(than: existing) { return }
         observeGeneration(next.sync)
         let request = serial
         let nextBot = next.bots.first(where: { $0.id == current })
@@ -918,7 +934,12 @@ public final class WorkspaceStore {
             while let page = feed {
                 guard request == serial, selectedBotID == current else { return }
                 guard page.sync.sameGeneration(as: next.sync) else {
-                    observeGeneration(page.sync)
+                    let currentSync = pendingGeneration ?? sync
+                    let isStalePage = page.sync.isOlder(than: next.sync)
+                        || currentSync.map { page.sync.isOlder(than: $0) } == true
+                    if !isStalePage {
+                        observeGeneration(page.sync)
+                    }
                     scheduleRefresh(after: 0)
                     return
                 }
@@ -978,8 +999,14 @@ public final class WorkspaceStore {
                     conv.streaming.first(where: { $0.taskId == partial.taskId && $0.text.hasPrefix(partial.text) }) ?? partial
                 }
             } ?? conv.streaming
-            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: target == nil ? nextTopics : nil)
-            if target == nil, feed != nil, let scope = diskCacheScope {
+            let serverExpectsHistory = (next.historySeq ?? 0) > 0
+                || !(nextBot?.lastMessage?.isEmpty ?? true)
+            let unexpectedEmptySnapshot = target == nil
+                && history.isEmpty
+                && !conv.messages.isEmpty
+                && (serverExpectsHistory || conv.hasAcceptedOptimisticMessages)
+            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: target == nil ? nextTopics : nil, preserveExistingIfEmpty: unexpectedEmptySnapshot)
+            if target == nil, feed != nil, !unexpectedEmptySnapshot, let scope = diskCacheScope {
                 let page = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
                 Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: "history:" + current) }
             }
