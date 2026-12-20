@@ -1531,7 +1531,7 @@ public enum HeadlessHandoffBootGate {
         appBundlePath: String = "/Applications/NexBot.app",
         coordinatorPid: Int = Int(ProcessInfo.processInfo.processIdentifier),
         coordinatorCreateTime: String? = nil,
-        lockObserveTimeoutSeconds: TimeInterval = 5.0,
+        lockObserveTimeoutSeconds: TimeInterval = 10.0,
         pollIntervalNanoseconds: UInt64 = 50_000_000,
         acquireHandoffLock: @MainActor (_ baseDir: URL) async throws -> (@MainActor () -> Void) = { baseDir in
             let handle = try await UpdateHandoffLockHandle.acquire(baseDir: baseDir)
@@ -1835,7 +1835,7 @@ public enum HeadlessHandoffBootGate {
         coordinatorCreateTime: String? = nil,
         needsCleanupOnly: Bool,
         lockTimeoutSeconds: TimeInterval = 2.0,
-        lockObserveTimeoutSeconds: TimeInterval = 2.0,
+        lockObserveTimeoutSeconds: TimeInterval = 10.0,
         pollIntervalNanoseconds: UInt64 = 50_000_000,
         acquireHandoffLock: @MainActor (_ baseDir: URL, _ timeout: TimeInterval) async throws -> (@MainActor () -> Void) = { baseDir, timeout in
             let handle = try await UpdateHandoffLockHandle.acquire(baseDir: baseDir, timeoutSeconds: timeout)

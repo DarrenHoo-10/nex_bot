@@ -271,6 +271,8 @@ export interface DesktopDaemonOptions {
   checkMacTcc?: () => MacTccStatus | null;
   /** Optional environment overrides for Agent sessions (e.g. macOS login shell env). */
   agentEnv?: NodeJS.ProcessEnv;
+  /** Optional background promise resolving Agent session env so startup locks & IPC never wait on login shells. */
+  agentEnvPromise?: Promise<NodeJS.ProcessEnv | undefined>;
   lockEnv?: LockEnvironment;
   /** Optional test seam overriding file unlink in session/pending-revoke cleanup (S2.21 / R5.01). */
   unlinkFile?: (filePath: string) => void;
@@ -564,6 +566,8 @@ export class NexBotDesktopDaemon {
   private localBootError: string | null = null;
   private offlineBootstrapPendingOnlineConfirm = false;
   private macTccStatus: MacTccStatus | null = null;
+  private resolvedAgentEnv: NodeJS.ProcessEnv | undefined;
+  private agentEnvResolved = false;
   /** Deferred ledger version sync when `recordActiveScope` fails during token rotation (bound to exact session identity, retried on tick, S2.09 / S2.16). */
   private pendingLedgerVersionSync: {
     origin: string;
@@ -612,6 +616,23 @@ export class NexBotDesktopDaemon {
 
   private get pendingRevokesPath(): string {
     return path.join(this.locks.daemonDir, "pending-revokes.json");
+  }
+
+  private async resolveAgentEnv(): Promise<NodeJS.ProcessEnv | undefined> {
+    if (this.options.fixtureMode) return undefined;
+    if (this.options.agentEnv) return this.options.agentEnv;
+    if (this.agentEnvResolved) return this.resolvedAgentEnv;
+    if (!this.options.agentEnvPromise) {
+      this.agentEnvResolved = true;
+      return undefined;
+    }
+    try {
+      this.resolvedAgentEnv = await this.options.agentEnvPromise;
+    } catch {
+      this.resolvedAgentEnv = undefined;
+    }
+    this.agentEnvResolved = true;
+    return this.resolvedAgentEnv;
   }
 
   private assertOriginAllowed(origin: string): void {
@@ -3520,9 +3541,12 @@ export class NexBotDesktopDaemon {
         this.encryptWrite(keyPath, vaultKey.toString("base64"));
       }
 
+      const agentEnv = await this.resolveAgentEnv();
+      if (isStale()) return;
+
       const nodeOptions: { autoConnect?: boolean; cliAgents?: boolean | Record<string, unknown> } & DeviceNodeRuntimeOptions = {
         autoConnect: false,
-        cliAgents: this.options.agentEnv && !this.options.fixtureMode ? { env: this.options.agentEnv } : true,
+        cliAgents: agentEnv && !this.options.fixtureMode ? { env: agentEnv } : true,
         computer: {
           getProtectedIdentities: () => this.collectProtectedIdentities(),
         },
@@ -3694,9 +3718,11 @@ export class NexBotDesktopDaemon {
     try {
       assertWorkspaceDbPathsSafe(this.profileDir, folder);
       mkdirSync(path.join(folder, "node"), { recursive: true, mode: 0o700 });
+      const agentEnv = await this.resolveAgentEnv();
+      if (this.closed || !this.acceptingWork || this.runtime) return;
       const nodeOptions: { autoConnect?: boolean; cliAgents?: boolean | Record<string, unknown> } & DeviceNodeRuntimeOptions = {
         autoConnect: false,
-        cliAgents: this.options.agentEnv && !this.options.fixtureMode ? { env: this.options.agentEnv } : true,
+        cliAgents: agentEnv && !this.options.fixtureMode ? { env: agentEnv } : true,
         computer: {
           getProtectedIdentities: () => this.collectProtectedIdentities(),
         },
@@ -5838,7 +5864,12 @@ async function runCli(): Promise<void> {
     fixtureMode,
   };
 
-  const agentEnv = process.platform === "darwin" && !fixtureMode ? await captureMacLoginEnv() : undefined;
+  // Capture macOS login shell env in the background (and skip for --cleanup-only) so
+  // `daemon.start()` acquires `runtime.lock` and opens IPC immediately without blocking on `.zshrc`.
+  const agentEnvPromise =
+    process.platform === "darwin" && !fixtureMode && !cleanupOnly
+      ? captureMacLoginEnv().catch(() => undefined)
+      : undefined;
 
   const daemon = new NexBotDesktopDaemon({
     profileDir,
@@ -5855,7 +5886,7 @@ async function runCli(): Promise<void> {
     fixtureMode,
     autoRelaunch,
     cleanupOnly,
-    agentEnv,
+    agentEnvPromise,
     log: (level, msg) => process.stderr.write(`[${level}] ${msg}\n`),
     onExit: (code) => process.exit(code),
   });
@@ -5876,7 +5907,16 @@ async function runCli(): Promise<void> {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+const cliEntryRealPath = (() => {
+  if (!process.argv[1]) return null;
+  try {
+    return realpathSync(process.argv[1]);
+  } catch {
+    return path.resolve(process.argv[1]);
+  }
+})();
+
+if (cliEntryRealPath && import.meta.url === pathToFileURL(cliEntryRealPath).href) {
   void runCli().catch((error) => {
     process.stderr.write(`[desktop-daemon] fatal: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exit(1);

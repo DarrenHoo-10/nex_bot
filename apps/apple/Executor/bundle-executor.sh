@@ -75,44 +75,8 @@ done
 # Matches the unified schema of `server/personal-os/runtime-manifest.ts`. Fail closed if manifest cannot be regenerated!
 rm -f "$DEST/runtime-manifest.json"
 if [ -x /usr/bin/python3 ]; then
-  /usr/bin/python3 - "$DEST" "${MARKETING_VERSION:-0.0.0}" "${CURRENT_ARCH:-$(uname -m)}" <<'PY'
-import hashlib, json, os, sys, time
-root, app_version, arch = sys.argv[1], sys.argv[2], sys.argv[3]
-if arch == "x86_64":
-    arch = "x64"
-files = {}
-for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-    dirnames.sort()
-    filenames.sort()
-    for name in filenames:
-        full = os.path.join(dirpath, name)
-        rel = os.path.relpath(full, root).replace(os.sep, "/")
-        if rel in ("runtime-manifest.json", ".bundled", "VERSION"):
-            continue
-        if os.path.islink(full):
-            raise RuntimeError(f"Refusing symlink in executor bundle: {rel}")
-        h = hashlib.sha256()
-        size = 0
-        with open(full, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
-                size += len(chunk)
-                h.update(chunk)
-        files[rel] = {"sha256": h.hexdigest(), "size": size}
-sorted_entries = [[k, files[k]["sha256"], files[k]["size"]] for k in sorted(files)]
-root_digest = hashlib.sha256(json.dumps(sorted_entries, separators=(",", ":")).encode("utf-8")).hexdigest()
-manifest = {
-    "version": 1,
-    "appVersion": app_version,
-    "platform": "darwin",
-    "arch": arch,
-    "generatedAt": int(time.time() * 1000),
-    "files": files,
-    "rootDigest": root_digest,
-}
-with open(os.path.join(root, "runtime-manifest.json"), "w", encoding="utf-8") as out:
-    json.dump(manifest, out, indent=2, sort_keys=True)
-    out.write("\n")
-PY
+  /usr/bin/python3 "$SRCROOT/Executor/runtime-manifest.py" generate "$DEST" "${MARKETING_VERSION:-0.0.0}" "${CURRENT_ARCH:-$(uname -m)}"
+  /usr/bin/python3 "$SRCROOT/Executor/runtime-manifest.py" verify "$DEST"
 elif [ -x "$DEST/node" ]; then
   "$DEST/node" -e '
 const fs = require("node:fs");

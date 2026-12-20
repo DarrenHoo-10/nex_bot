@@ -29,6 +29,15 @@ struct SettingsDevicesPane: View {
     private var activeAgentCount: Int {
         devices.filter(\.isComputer).reduce(0) { $0 + $1.activeSessions }
     }
+    private var localStatusMessage: String? {
+        guard local.available && !local.connected else { return nil }
+        let text = local.status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+    private var localStatusIsTransient: Bool {
+        guard let text = localStatusMessage else { return true }
+        return text == "正在连接此电脑" || text == "正在重新连接后台服务" || text == "等待系统解锁后连接" || text == "更新交接进行中，暂缓重连"
+    }
 
     var body: some View {
         ZStack {
@@ -72,6 +81,12 @@ struct SettingsDevicesPane: View {
                         if !loaded { Text("正在加载…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
                         else if !listError && devices.isEmpty { Text("暂无在线设备").font(Theme.font(12)).foregroundStyle(Theme.muted) }
                         if listError { Text("设备列表加载失败").font(Theme.font(12)).foregroundStyle(Theme.danger) }
+                        if let localStatusMessage {
+                            Text(localStatusMessage)
+                                .font(Theme.font(12))
+                                .foregroundStyle(localStatusIsTransient ? Theme.muted : Theme.danger)
+                                .textSelection(.enabled)
+                        }
                         if let actionError { Text(actionError).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
                         ForEach(local.unknownCalls) { localUnknownCard($0) }
                         ForEach(state?.node?.unknownCalls ?? []) { unknownCallCard($0) }

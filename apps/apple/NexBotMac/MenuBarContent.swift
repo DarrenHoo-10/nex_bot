@@ -38,10 +38,10 @@ struct MenuBarContent: View {
                     show()
                 }
             }
-            if device.state.available && device.state.authorized {
+            if device.state.available {
                 Divider()
                 // Control of this Mac follows the login; there is no pause.
-                Text(device.state.connected ? "本机控制 · 在线" : "本机控制 · 连接中")
+                Text(localControlLabel)
             }
         } else {
             Text("未连接")
@@ -56,6 +56,13 @@ struct MenuBarContent: View {
         }
         Button("打开 NexBot") { show() }
         Button("退出 NexBot") { TerminationCoordinator.shared.requestQuit(reason: .userInteractive) }.keyboardShortcut("q")
+    }
+
+    private var localControlLabel: String {
+        if device.state.connected { return "本机控制 · 在线" }
+        if device.state.authorized { return "本机控制 · 连接中" }
+        let status = device.state.status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return status.isEmpty ? "本机控制 · 未连接" : "本机控制 · \(status)"
     }
 
     private func show() {

@@ -338,9 +338,18 @@ EOF
 
   MAC_APP="build/signed/mac-export/NexBot.app"
   [ -x "$MAC_APP/Contents/Resources/Executor/node" ] || fail "Bundled node executor missing from $MAC_APP"
+  # xcodebuild -exportArchive re-signs nested Mach-O binaries inside Resources/Executor,
+  # which invalidates the archive-time runtime-manifest.json. Regenerate the manifest from
+  # the final signed executor binaries and re-seal ONLY the outer .app bundle (never --deep,
+  # so nested Mach-O binaries and their manifest hashes stay untouched).
+  python3 Executor/runtime-manifest.py generate "$MAC_APP/Contents/Resources/Executor" "$VERSION" "$MAC_ARCH"
+  codesign --force --sign "$APPLE_MAC_SIGN_IDENTITY" --options runtime --timestamp --entitlements NexBotMac/NexBotMac.entitlements "$MAC_APP"
   codesign --verify --deep --strict --verbose=2 "$MAC_APP"
+  python3 Executor/runtime-manifest.py verify "$MAC_APP/Contents/Resources/Executor"
   verify_devid_binary "$MAC_APP"
   verify_devid_binary "$MAC_APP/Contents/Resources/Executor/node"
+  verify_devid_binary "$MAC_APP/Contents/Resources/Executor/client-executor/mac-helper/mac-activity.node"
+  verify_devid_binary "$MAC_APP/Contents/Resources/Executor/client-executor/mac-helper/nexbot-mac-helper"
   if codesign -d --entitlements :- "$MAC_APP" 2>/dev/null | grep -Fq "get-task-allow"; then
     fail "$MAC_APP still contains get-task-allow entitlement"
   fi

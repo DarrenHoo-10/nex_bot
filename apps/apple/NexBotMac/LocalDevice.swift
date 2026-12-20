@@ -1392,7 +1392,7 @@ final class LocalDeviceController {
         } else {
             resolvedMachineId = try? KeychainCredentialStore(profile: targetProfileName).clientInstanceId()
         }
-        let appExe = appBundleURL.appendingPathComponent("Contents/MacOS/NexBot").path
+        let appExe = appBundleURL.appendingPathComponent("Contents/MacOS/NexBot").resolvingSymlinksInPath().standardizedFileURL.path
         // S3.46: Build launch arguments via shared `DaemonLaunchArgumentsBuilder` so `--cleanup-only` NEVER passes `--auto-relaunch`!
         let args = DaemonLaunchArgumentsBuilder.buildHandoffArguments(
             daemonScriptPath: daemonScript.path,
@@ -2190,8 +2190,18 @@ final class LocalDeviceController {
                     return
                 case .blocked(let reason):
                     state.connected = false
-                    state.status = "后台启动未核实，已暂停重连"
-                    fputs("[nexbot-gui] daemon spawn blocked: \(reason)\n", stderr)
+                    let retryableCleanExit =
+                        reason == "spawned_exited" ||
+                        reason.hasSuffix(":child_exited") ||
+                        reason.hasSuffix(":child_terminated")
+                    if retryableCleanExit {
+                        state.status = "后台启动超时或退出，正在重试"
+                        fputs("[nexbot-gui] daemon spawn retryable block: \(reason)\n", stderr)
+                        scheduleReconnect()
+                    } else {
+                        state.status = "后台启动未核实，已暂停重连"
+                        fputs("[nexbot-gui] daemon spawn blocked: \(reason)\n", stderr)
+                    }
                     return
                 case .cleanupOnlyCompleted:
                     state.connected = false
@@ -2295,7 +2305,7 @@ final class LocalDeviceController {
             requireCodeSignature: requireSig,
             isFixture: isFixture,
             machineId: resolvedMachineId,
-            appExecutablePath: Bundle.main.executablePath,
+            appExecutablePath: Bundle.main.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path ?? Bundle.main.executablePath,
             currentGuiExecutablePath: nil
         )
 
@@ -2698,27 +2708,32 @@ private enum InstallProfileRegistry {
         return found
     }
 
-    private static func hasUsedInstallStateWithoutRegistry(baseDir: URL, registryURL: URL, fallback: URL?) -> Bool {
+    private static func hasDaemonStateOrUnreadableDir(baseDir: URL, fallback: URL?) -> Bool {
         let fm = FileManager.default
-        if fm.fileExists(atPath: initMarkerURL(for: registryURL).path) {
+        if let fallback, fm.fileExists(atPath: fallback.appendingPathComponent("daemon").path) {
             return true
-        }
-        if let fallback {
-            if fm.fileExists(atPath: fallback.appendingPathComponent("daemon").path) ||
-               fm.fileExists(atPath: fallback.appendingPathComponent("devices").path) {
-                return true
-            }
         }
         guard let entries = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: nil) else {
             return fm.fileExists(atPath: baseDir.path)
         }
         for entry in entries {
-            if fm.fileExists(atPath: entry.appendingPathComponent("daemon").path) ||
-               fm.fileExists(atPath: entry.appendingPathComponent("devices").path) {
+            if fm.fileExists(atPath: entry.appendingPathComponent("daemon").path) {
                 return true
             }
         }
         return false
+    }
+
+    /// True only when a Stage 2+ installation lost `install-profiles.json` (the `.initialized` marker or any
+    /// profile's `daemon/` directory already exists, or `baseDir` cannot be enumerated). Pre-Stage-2 upgrades
+    /// (only legacy `devices/` directories with neither `.initialized` nor `daemon/`) return `false` so first-time
+    /// migration seeds discovered profiles cleanly without blocking future updates (S2.24).
+    private static func hasUsedInstallStateWithoutRegistry(baseDir: URL, registryURL: URL, fallback: URL?) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: initMarkerURL(for: registryURL).path) {
+            return true
+        }
+        return hasDaemonStateOrUnreadableDir(baseDir: baseDir, fallback: fallback)
     }
 
     /// Serialized, lossless registration — NEVER truncates profiles, NEVER resets a corrupt registry, and NEVER masks
@@ -2732,6 +2747,7 @@ private enum InstallProfileRegistry {
             var reg = RegistryFile(version: 1, installs: [:], incomplete: nil, incompleteReason: nil)
             var st = stat()
             var needsWrite = false
+            let baseDir = url.deletingLastPathComponent()
             if lstat(url.path, &st) == 0 {
                 guard (st.st_mode & S_IFMT) == S_IFREG else {
                     throw CoreError(kind: .unsupported, message: "安装配置登记表类型异常")
@@ -2747,12 +2763,30 @@ private enum InstallProfileRegistry {
                     }
                 }
                 reg = decoded
+                // Self-heal the 0.2.95 legacy-upgrade false positive ONLY when NO profile has ever created a
+                // Stage 2 `daemon/` directory (and baseDir is readable); once any daemon exists, missing-registry
+                // `incomplete` stays sticky (S2.24).
+                if reg.incomplete == true,
+                   reg.incompleteReason == "registry_missing_on_used_install",
+                   !hasDaemonStateOrUnreadableDir(baseDir: baseDir, fallback: profileDir) {
+                    var merged = reg.installs[installKey] ?? []
+                    for discovered in discoverSiblingProfilesWithState(baseDir: baseDir) where !merged.contains(discovered) {
+                        merged.append(discovered)
+                    }
+                    reg.installs[installKey] = merged
+                    reg.incomplete = nil
+                    reg.incompleteReason = nil
+                    needsWrite = true
+                }
             } else if errno == ENOENT {
                 needsWrite = true
-                if hasUsedInstallStateWithoutRegistry(baseDir: url.deletingLastPathComponent(), registryURL: url, fallback: profileDir) {
+                let discovered = discoverSiblingProfilesWithState(baseDir: baseDir)
+                if !discovered.isEmpty {
+                    reg.installs[installKey] = discovered
+                }
+                if hasUsedInstallStateWithoutRegistry(baseDir: baseDir, registryURL: url, fallback: profileDir) {
                     reg.incomplete = true
                     reg.incompleteReason = "registry_missing_on_used_install"
-                    reg.installs[installKey] = discoverSiblingProfilesWithState(baseDir: url.deletingLastPathComponent())
                 }
             } else {
                 throw CoreError(kind: .unsupported, message: "无法读取安装配置登记表 (\(errno))")
