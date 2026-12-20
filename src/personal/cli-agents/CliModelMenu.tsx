@@ -174,7 +174,9 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
   const dynamicCatalog = engine === "agy" || engine === "zcode";
   const levelsFor = (model: string) => models.find((row) => row.id === (model || fallback))?.efforts ?? [];
   const levels = dynamicCatalog ? levelsFor(choice.model) : CLI_REASONING_LEVELS;
-  const selectedEffort = dynamicCatalog ? resolveCliEffort(engine, levels, choice.effort || catalog.currentEffort) ?? ""
+  const preferredDynamicEffort = choice.effort || catalog.currentEffort;
+  const selectedEffort = dynamicCatalog
+    ? (preferredDynamicEffort || !existingSession ? resolveCliEffort(engine, levels, preferredDynamicEffort) ?? "" : "")
     : existingSession && !choice.effort ? "" : cliReasoningChoice(choice.effort);
   const commitLevel = (next: string) => {
     if (!disabled && next !== choice.effort) onChange({ ...choice, effort: next });
@@ -185,7 +187,12 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
     const pickedRow = models.find((row) => row.id === model);
     if (pickedRow?.provider?.trim()) setPickedProvider(pickedRow.provider.trim());
     else if (!model) setPickedProvider("");
-    onChange({ model, effort: dynamicCatalog ? resolveCliEffort(engine, levelsFor(model), selectedEffort) ?? "" : selectedEffort });
+    onChange({
+      model,
+      effort: dynamicCatalog
+        ? (selectedEffort ? resolveCliEffort(engine, levelsFor(model), selectedEffort) ?? "" : "")
+        : selectedEffort,
+    });
   };
 
   const showDefaultRow = !query && !(dynamicCatalog && running) && (!activeGroup || activeGroup.id === defaultProviderId);

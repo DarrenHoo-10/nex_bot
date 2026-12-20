@@ -1112,9 +1112,10 @@ export class CliAgentWorkbench {
     if (startedSession.state === "running" || startedSession.state === "waiting") {
       throw new CliOpError("busy", "新会话正在运行，请等待结束后再更改设置");
     }
+    const supportsLaunchOptions = this.hub.hasFeature(startedSession.deviceId, "launchOptions");
     const effectiveLaunch: CliLaunchOptions = {
-      ...(updated.model ? { model: updated.model } : {}),
-      ...(updated.effort ? { effort: updated.effort } : {}),
+      ...(updated.model && (supportsLaunchOptions || launch.model !== undefined) ? { model: updated.model } : {}),
+      ...(updated.effort && (supportsLaunchOptions || launch.effort !== undefined) ? { effort: updated.effort } : {}),
       ...(updated.permissions ? { permissions: updated.permissions } : { permissions: "ask" }),
     };
     if (effectiveLaunch.permissions && !this.hub.supportsPermission(startedSession.deviceId, effectiveLaunch.permissions)) {
@@ -1472,6 +1473,7 @@ export class CliAgentWorkbench {
           return { mode: "native", session: this.workbenchView(this.rowOf(wbId) as Row) };
         }
 
+        const supportsLaunchOptions = this.hub.hasFeature(effectiveSession.deviceId, "launchOptions");
         const payload: PendingHandoffPayload = {
           handoffGen: id(),
           ...(effectiveBaseAccountId ? { sourceAccountId: effectiveBaseAccountId } : {}),
@@ -1481,8 +1483,8 @@ export class CliAgentWorkbench {
           handoffContext,
           cwd: effectiveSession.cwd,
           engine: effectiveSession.engine,
-          model: existingPending?.model ?? effectiveSession.model ?? undefined,
-          effort: existingPending?.effort,
+          model: existingPending?.model ?? (supportsLaunchOptions ? effectiveSession.model : undefined) ?? undefined,
+          effort: existingPending?.effort ?? (supportsLaunchOptions ? effectiveSession.effort : undefined),
           // Default to safe "ask" when the current session's permission mode is unknown.
           permissions: existingPending?.permissions ?? effectiveSession.permissions ?? "ask",
         };
@@ -1655,9 +1657,11 @@ export class CliAgentWorkbench {
           this.savePendingPayload(workbenchId, parsed);
         }
       }
+      const deviceSupportsLaunchOptions = !handoffDeviceId || this.hub.hasFeature(handoffDeviceId, "launchOptions");
+      const allowInheritedLaunch = deviceSupportsLaunchOptions || parsed.launchDirty === true;
       const launch: CliLaunchOptions = {
-        ...(parsed.model ? { model: parsed.model } : {}),
-        ...(parsed.effort ? { effort: parsed.effort } : {}),
+        ...(parsed.model && (allowInheritedLaunch || overrideLaunch?.model !== undefined) ? { model: parsed.model } : {}),
+        ...(parsed.effort && (allowInheritedLaunch || overrideLaunch?.effort !== undefined) ? { effort: parsed.effort } : {}),
         ...(parsed.permissions ? { permissions: parsed.permissions } : { permissions: "ask" }),
       };
 

@@ -2024,6 +2024,23 @@ describe("launch options, search and attachments", () => {
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=high", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false"]);
   });
 
+  it("honours the CLI's configured default effort when start or continue omits effort", async () => {
+    claudeWritesTranscript();
+    codexRollout(XID(1), "resume codex");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({ effortLevel: "xhigh" }));
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(path.join(codexHome, "config.toml"), 'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "xhigh"\n');
+    const t = setup({ env: { CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexHome } });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const id = (started.result as { ref: string }).ref.slice("claude:".length);
+    expect(hc.last().argv).toEqual(["/fake/bin/claude", "--session-id", id, "--effort", "xhigh", "--dangerously-skip-permissions"]);
+    expect((await t.call("continue", { ref: `codex:${XID(1)}` })).ok).toBe(true);
+    expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=xhigh", "-c", "check_for_update_on_startup=false"]);
+  });
+
   it.each(["allow", "discuss"])("uses keys for a screen-only approval and reports when it could not forward a reason (%s)", async action => {
     claudeWritesTranscript();
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0 });

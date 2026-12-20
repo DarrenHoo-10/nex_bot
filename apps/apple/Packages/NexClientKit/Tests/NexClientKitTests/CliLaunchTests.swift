@@ -47,6 +47,12 @@ final class CliLaunchLogicTests: XCTestCase {
         XCTAssertEqual(CliLaunches.sessionEffort(reported: session.effort, chosen: "high", applied: "high"), "xhigh")
         XCTAssertEqual(CliLaunches.sessionEffort(reported: session.effort, chosen: "medium", applied: "high"), "medium")
         XCTAssertEqual(CliLaunches.sessionEffort(reported: nil, chosen: nil, applied: nil), "")
+        let levels = ["low", "medium", "high", "xhigh"]
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: "xhigh", chosen: nil, applied: nil, catalogDefault: nil), "xhigh")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: "xhigh", chosen: "high", applied: "high", catalogDefault: nil), "xhigh")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: "xhigh", chosen: "medium", applied: "xhigh", catalogDefault: nil), "medium")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: nil, chosen: nil, applied: nil, catalogDefault: "xhigh"), "xhigh")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: nil, chosen: nil, applied: nil, catalogDefault: nil), "")
     }
 
     func testCatalogAndCapabilityDecode() throws {

@@ -24,14 +24,25 @@ export function EffortChoices<Level extends string>({ levels, value, label, onCh
     {last > 0 && <div className="model-menu-effort-slider">
       <input type="range" min={0} max={last} step="any" value={position} disabled={disabled}
         aria-label="思考强度" aria-valuetext={text}
-        onPointerDown={() => { dragging.current = true; setPreview(position); }}
+        onPointerDown={(event) => {
+          dragging.current = true;
+          setPreview(position);
+          try { event.currentTarget.setPointerCapture?.(event.pointerId); } catch { /* synthetic/unsupported pointer */ }
+        }}
         onChange={(event) => {
           const next = event.currentTarget.valueAsNumber;
           if (dragging.current) setPreview(next);
           else commit(next);
         }}
-        onPointerUp={(event) => { if (dragging.current) commit(event.currentTarget.valueAsNumber); }}
-        onPointerCancel={() => { dragging.current = false; setPreview(null); }}
+        onPointerUp={(event) => {
+          if (!dragging.current) return;
+          try { event.currentTarget.releasePointerCapture?.(event.pointerId); } catch { /* ignore */ }
+          commit(event.currentTarget.valueAsNumber);
+        }}
+        onPointerCancel={() => {
+          dragging.current = false;
+          setPreview(null);
+        }}
         onKeyDown={(event) => {
           const steps: Record<string, number> = {
             ArrowLeft: position - 1, ArrowDown: position - 1,

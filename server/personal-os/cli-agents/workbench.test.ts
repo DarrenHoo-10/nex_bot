@@ -75,7 +75,7 @@ interface Device {
   kill(): void;
 }
 
-async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name: string): Promise<Device> {
+async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name: string, features?: readonly string[]): Promise<Device> {
   const pair = (await f.call("devices", { name })).data as { deviceId: string; token: string };
   const origin = f.app.origin.replace("http:", "ws:");
   const ws = new WebSocket(origin + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
@@ -111,7 +111,7 @@ async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name: strin
   const failed = new Promise<never>((_, reject) => ws.on("error", reject));
   ws.on("open", () => ws.send(JSON.stringify({
     type: "hello", policyVersion: 1, read: true, exec: true, computer: false, platform: "macos",
-    identity: { hostname: name, supported: ["device.info"] }, cliAgents: CAP,
+    identity: { hostname: name, supported: ["device.info"] }, cliAgents: features ? { ...CAP, features: [...features] } : CAP,
   })));
   await Promise.race([until(() => device.msgs.find((m) => m.type === "bound"), "bound"), failed]);
   return device;
@@ -1300,5 +1300,53 @@ describe("notes", () => {
     expect(resumed.status).toBe(200);
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
     await until(() => device.ops("send").some((op) => op.args.text === "排队消息"), "queued message sent after human resume");
+  });
+
+  it("carries inherited effort across account handoff only when the device supports launchOptions", async () => {
+    const runCase = async (withLaunchOptions: boolean) => {
+      const f = await fixture();
+      const features = withLaunchOptions ? [...CLI_FEATURES] : CLI_FEATURES.filter((feat) => feat !== "launchOptions");
+      const device = await connectDevice(f, withLaunchOptions ? "handoff-effort-full" : "handoff-effort-legacy", features);
+      device.send({
+        type: "cli.accounts",
+        accounts: [
+          { id: "default:claude", engine: "claude", name: "默认", builtIn: true, isDefault: true, sharedHome: false, continuationKey: "home-a", dirLabel: "", status: "ok" },
+          { id: "work:claude", engine: "claude", name: "工作", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "home-b", dirLabel: "~/.claude-work", status: "ok" },
+        ],
+      });
+      await until(() => f.app.cliHub.list().devices.find((d) => d.id === device.id)?.accounts?.length === 2, "accounts synced");
+      const oldKey = keyOf(device, "h1");
+      const newKey = keyOf(device, "h2");
+      device.onOp = (message) => {
+        if (message.op === "stop_session") return { ok: true, result: { stopped: true } };
+        if (message.op === "read") return { ok: true, result: { items: [], more: false } };
+        if (message.op === "start") {
+          device.sessions([runningWire("h2", { state: "idle", accountId: "work:claude" })]);
+          return { ok: true, result: { ref: "claude:h2", terminal: "hc://h2" } };
+        }
+        if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+        return { ok: true, result: {} };
+      };
+      device.sessions([runningWire("h1", { state: "idle", model: "opus", effort: "xhigh", accountId: "default:claude" })], { full: true });
+      await until(() => f.app.cliHub.session(oldKey)?.effort === "xhigh", "session listed with effort");
+
+      const switched = await f.call("cli-agents/sessions/switch-account", { key: oldKey, accountId: "work:claude" });
+      expect(switched.status).toBe(200);
+      expect(switched.data.mode).toBe("handoff");
+
+      const materialized = await f.call("cli-agents/sessions/materialize-handoff", { key: oldKey });
+      expect(materialized.status).toBe(200);
+      expect(materialized.data.key).toBe(newKey);
+      const startArgs = device.ops("start").at(-1)?.args as Record<string, unknown>;
+      if (withLaunchOptions) {
+        expect(startArgs.effort).toBe("xhigh");
+        expect(startArgs.model).toBe("opus");
+      } else {
+        expect(startArgs.effort).toBeUndefined();
+        expect(startArgs.model).toBeUndefined();
+      }
+    };
+    await runCase(true);
+    await runCase(false);
   });
 });

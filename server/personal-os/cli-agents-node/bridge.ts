@@ -5527,7 +5527,7 @@ export class CliAgentBridge {
       const env = { ...(this.options.env ?? process.env), ...this.launchEnvironment(engine, configDir) };
       const catalog = await cliModels(engine, { platform: this.platform, env, homedir: this.options.homedir });
       const model = args.model ?? sessionModel ?? catalog.current ?? "";
-      effort = resolveCliEffort(engine, cliModelEfforts(engine, catalog.models, model), effort);
+      effort = resolveCliEffort(engine, cliModelEfforts(engine, catalog.models, model), effort ?? catalog.currentEffort);
     }
     return { ...launchOptionsOf(args, fallback), ...(effort === undefined ? {} : { effort }) };
   }

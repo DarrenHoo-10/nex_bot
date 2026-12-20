@@ -637,9 +637,18 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     }
     if (!retry && ((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (launchChanged || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
-      if (Object.keys(next).length) await continueSession(key, next);
-      setApplied(launch);
-      if (pendingMode) tookPermission(key, pendingMode);
+      let continued: Awaited<ReturnType<typeof continueSession>> | undefined;
+      if (Object.keys(next).length) {
+        continued = await continueSession(key, next);
+        if (continued?.key) {
+          key = continued.key;
+          if (key !== session.key) replacementKey.current = key;
+        }
+      }
+      if (!continued?.pendingHandoff) {
+        markApplied(key, launch);
+        if (pendingMode) tookPermission(key, pendingMode);
+      }
     }
     let claudeSettings = retry?.options.claudeSettings;
     // When a handoff is still pending, update via /continue instead so config commands never consume the first handoff message.
