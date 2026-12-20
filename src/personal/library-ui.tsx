@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
-import { BookOpen, Star } from "lucide-react";
+import { Star } from "lucide-react";
+import { FeltLibraryMark } from "./components/FeltLibraryMark";
 import type { LibraryChapterSummary, LibraryPosition, LibraryReadingUpdate, LibraryRequests } from "../../shared/memory-library";
 import { api } from "./api";
 
@@ -101,7 +102,7 @@ export function LibraryStatus({ error, retry, empty, children }: {
 }) {
   if (!empty && !error) return <div className="library-loading" role="status" aria-label="正在读取记忆"><i/><i/><i/></div>;
   return <div className="library-empty" role={error ? "alert" : "status"}>
-    <BookOpen size={32} aria-hidden="true"/><strong>{error || empty}</strong>
+    <FeltLibraryMark size={60}/><strong>{error || empty}</strong>
     {error && retry ? <button type="button" onClick={retry}>重试</button> : children}
   </div>;
 }
