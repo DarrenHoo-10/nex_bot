@@ -383,23 +383,16 @@ struct CreateHubSheet: View {
                             Spacer()
                             Text("选填").font(Theme.font(11)).foregroundStyle(Theme.muted.opacity(0.75))
                         }
-                        ZStack(alignment: .topLeading) {
-                            if botInstructions.isEmpty {
-                                Text("角色、职责或偏好的沟通方式")
-                                    .font(Theme.font(13.5))
-                                    .foregroundStyle(Theme.muted.opacity(0.65))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                                    .allowsHitTesting(false)
-                            }
-                            TextEditor(text: $botInstructions)
-                                .font(Theme.font(13.5))
-                                .scrollContentBackground(.hidden)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(minHeight: 88, maxHeight: 130)
-                                .accessibilityLabel("身份与职责")
-                        }
+                        MultilinePlaceholderEditor(
+                            placeholder: "角色、职责或偏好的沟通方式",
+                            text: $botInstructions,
+                            fontSize: 13.5,
+                            placeholderColor: Theme.muted.opacity(0.65),
+                            horizontalInset: 14,
+                            verticalInset: 11,
+                            accessibilityLabelText: "身份与职责"
+                        )
+                        .frame(minHeight: 88, maxHeight: 130)
                         .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
                     }
