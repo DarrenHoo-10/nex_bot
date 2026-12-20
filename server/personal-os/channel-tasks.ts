@@ -307,16 +307,10 @@ export function resolveNativeChannelContext(
       if (taskQueue.length || todoQueue.length) continue;
     }
 
-    const feishuConv = safeGet(
-      store,
-      "SELECT message_id, app_id, chat_id, chat_type, sender_open_id, thread_id, created_at FROM personal_feishu_messages WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-      conversationId,
-    );
-    if (feishuConv) {
-      const ctx = feishuContextFromRow(store, feishuConv);
-      if (ctx) return ctx;
-    }
-
+    // A conversation can contain older messages from a native channel while a
+    // later task is started directly from NexBot. The conversation alone is
+    // not provenance for that task. Native messages are resolved only through
+    // an exact task, an explicit ancestor/job/todo edge, or topic metadata.
     const topicCtx = contextFromTopic(store, conversationId);
     if (topicCtx) return topicCtx;
   }

@@ -605,6 +605,23 @@ describe("the main chat", () => {
     );
     const sentDedup = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
     expect(sentDedup).not.toContain("来源通道：");
+
+    // A direct main-conversation dispatch must not inherit an unrelated
+    // Feishu message that happens to share the conversation record.
+    f.app.botLinks.cancelDispatch({ key: f.key });
+    const directConversation = f.app.store.createConversation(f.bot, "主对话");
+    f.app.store.accept(directConversation, "直接派给 Agent", "direct-main-dispatch-1");
+    f.app.store.run(
+      "INSERT INTO personal_feishu_messages(message_id,app_id,chat_id,chat_type,sender_open_id,task_id,conversation_id,state,created_at) VALUES(?,?,?,?,?,?,?,'routed',?)",
+      "om_unrelated", "cli_app_1", "oc_unrelated_group", "group", "ou_unrelated", "unrelated-task", directConversation, feishuTs,
+    );
+    await reviewExec(
+      { id: "call-direct-main-dispatch", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: directConversation },
+      { key: f.key, title: "主会话直接派活", text: "请直接处理这个任务", attachmentIds: [] },
+    );
+    const directSent = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
+    expect(directSent).not.toContain("来源通道：");
+    expect(directSent).not.toContain("oc_unrelated_group");
   }, 60_000);
 
   it("refuses Bot launches rather than letting an older executor choose its own permissions", async () => {
