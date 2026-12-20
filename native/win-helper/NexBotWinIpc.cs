@@ -49,7 +49,18 @@ namespace NexBot.WinIpc
 
         public const int ERROR_PIPE_CONNECTED = 535;
         public const int ERROR_PIPE_BUSY = 231;
+        public const int ERROR_IO_PENDING = 997;
         public const int ProcessBasicInformation = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct OVERLAPPED
+        {
+            public IntPtr Internal;
+            public IntPtr InternalHigh;
+            public uint Offset;
+            public uint OffsetHigh;
+            public IntPtr hEvent;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PROCESS_BASIC_INFORMATION
@@ -143,6 +154,36 @@ namespace NexBot.WinIpc
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DisconnectNamedPipe(SafeFileHandle hNamedPipe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ReadFile(
+            SafeFileHandle hFile,
+            IntPtr lpBuffer,
+            uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool WriteFile(
+            SafeFileHandle hFile,
+            IntPtr lpBuffer,
+            uint nNumberOfBytesToWrite,
+            out uint lpNumberOfBytesWritten,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            [MarshalAs(UnmanagedType.Bool)] bool bWait);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern SafeFileHandle CreateFileW(
@@ -477,33 +518,145 @@ namespace NexBot.WinIpc
 
     internal sealed class PipeConnection
     {
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
         public readonly int Id;
         public readonly SafeFileHandle Handle;
-        public readonly FileStream Stream;
-        public readonly StreamWriter Writer;
         public readonly object WriteLock = new object();
         public volatile bool Closed;
+
+        private readonly byte[] _readChunk = new byte[65536];
+        private readonly MemoryStream _lineBuf = new MemoryStream();
+        private readonly Queue<string> _pendingLines = new Queue<string>();
 
         public PipeConnection(int id, SafeFileHandle handle)
         {
             Id = id;
             Handle = handle;
-            Stream = new FileStream(handle, FileAccess.ReadWrite, 4096, false);
-            Writer = new StreamWriter(Stream, new UTF8Encoding(false)) { AutoFlush = true };
+        }
+
+        public string ReadLine()
+        {
+            if (_pendingLines.Count > 0) return _pendingLines.Dequeue();
+
+            int ovSize = Marshal.SizeOf(typeof(NativeMethods.OVERLAPPED));
+            IntPtr pOv = Marshal.AllocHGlobal(ovSize);
+            GCHandle pin = GCHandle.Alloc(_readChunk, GCHandleType.Pinned);
+            using (ManualResetEvent evt = new ManualResetEvent(false))
+            {
+                try
+                {
+                    while (!Closed)
+                    {
+                        evt.Reset();
+                        NativeMethods.OVERLAPPED ov = new NativeMethods.OVERLAPPED();
+                        ov.hEvent = evt.SafeWaitHandle.DangerousGetHandle();
+                        Marshal.StructureToPtr(ov, pOv, false);
+
+                        uint bytesRead = 0;
+                        bool ok = NativeMethods.ReadFile(Handle, pin.AddrOfPinnedObject(), (uint)_readChunk.Length, out bytesRead, pOv);
+                        if (!ok)
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            if (err == NativeMethods.ERROR_IO_PENDING)
+                            {
+                                if (!NativeMethods.GetOverlappedResult(Handle, pOv, out bytesRead, true))
+                                {
+                                    return null;
+                                }
+                            }
+                            else
+                            {
+                                return null;
+                            }
+                        }
+                        if (bytesRead == 0) return null;
+
+                        int start = 0;
+                        int count = (int)bytesRead;
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (_readChunk[i] == (byte)'\n')
+                            {
+                                if (i > start) _lineBuf.Write(_readChunk, start, i - start);
+                                byte[] raw = _lineBuf.ToArray();
+                                _lineBuf.SetLength(0);
+                                int len = raw.Length;
+                                if (len > 0 && raw[len - 1] == (byte)'\r') len--;
+                                _pendingLines.Enqueue(Utf8NoBom.GetString(raw, 0, len));
+                                start = i + 1;
+                            }
+                        }
+                        if (start < count) _lineBuf.Write(_readChunk, start, count - start);
+                        if (_pendingLines.Count > 0) return _pendingLines.Dequeue();
+                    }
+                    return null;
+                }
+                finally
+                {
+                    if (pin.IsAllocated) pin.Free();
+                    Marshal.FreeHGlobal(pOv);
+                }
+            }
         }
 
         public void SendLine(string line)
         {
+            byte[] payload = Utf8NoBom.GetBytes((line ?? "") + "\n");
             lock (WriteLock)
             {
                 if (Closed) return;
-                try
+                int ovSize = Marshal.SizeOf(typeof(NativeMethods.OVERLAPPED));
+                IntPtr pOv = Marshal.AllocHGlobal(ovSize);
+                GCHandle pin = GCHandle.Alloc(payload, GCHandleType.Pinned);
+                using (ManualResetEvent evt = new ManualResetEvent(false))
                 {
-                    Writer.WriteLine(line);
-                }
-                catch
-                {
-                    Close();
+                    try
+                    {
+                        int offset = 0;
+                        while (!Closed && offset < payload.Length)
+                        {
+                            evt.Reset();
+                            NativeMethods.OVERLAPPED ov = new NativeMethods.OVERLAPPED();
+                            ov.hEvent = evt.SafeWaitHandle.DangerousGetHandle();
+                            Marshal.StructureToPtr(ov, pOv, false);
+
+                            uint written = 0;
+                            IntPtr ptr = new IntPtr(pin.AddrOfPinnedObject().ToInt64() + offset);
+                            bool ok = NativeMethods.WriteFile(Handle, ptr, (uint)(payload.Length - offset), out written, pOv);
+                            if (!ok)
+                            {
+                                int err = Marshal.GetLastWin32Error();
+                                if (err == NativeMethods.ERROR_IO_PENDING)
+                                {
+                                    if (!NativeMethods.GetOverlappedResult(Handle, pOv, out written, true))
+                                    {
+                                        Close();
+                                        return;
+                                    }
+                                }
+                                else
+                                {
+                                    Close();
+                                    return;
+                                }
+                            }
+                            if (written == 0)
+                            {
+                                Close();
+                                return;
+                            }
+                            offset += (int)written;
+                        }
+                    }
+                    catch
+                    {
+                        Close();
+                    }
+                    finally
+                    {
+                        if (pin.IsAllocated) pin.Free();
+                        Marshal.FreeHGlobal(pOv);
+                    }
                 }
             }
         }
@@ -512,8 +665,8 @@ namespace NexBot.WinIpc
         {
             if (Closed) return;
             Closed = true;
+            try { NativeMethods.CancelIoEx(Handle, IntPtr.Zero); } catch { }
             try { NativeMethods.DisconnectNamedPipe(Handle); } catch { }
-            try { Stream.Dispose(); } catch { }
             try { Handle.Dispose(); } catch { }
         }
     }
@@ -664,7 +817,7 @@ namespace NexBot.WinIpc
 
                 SafeFileHandle handle = NativeMethods.CreateNamedPipeW(
                     pipeName,
-                    NativeMethods.PIPE_ACCESS_DUPLEX,
+                    NativeMethods.PIPE_ACCESS_DUPLEX | NativeMethods.FILE_FLAG_OVERLAPPED,
                     NativeMethods.PIPE_TYPE_BYTE | NativeMethods.PIPE_READMODE_BYTE | NativeMethods.PIPE_WAIT | NativeMethods.PIPE_REJECT_REMOTE_CLIENTS,
                     NativeMethods.PIPE_UNLIMITED_INSTANCES,
                     65536,
@@ -676,6 +829,32 @@ namespace NexBot.WinIpc
             finally
             {
                 Marshal.FreeHGlobal(sdPtr);
+            }
+        }
+
+        private static bool ConnectPipeOverlapped(SafeFileHandle handle)
+        {
+            int ovSize = Marshal.SizeOf(typeof(NativeMethods.OVERLAPPED));
+            IntPtr pOv = Marshal.AllocHGlobal(ovSize);
+            using (ManualResetEvent evt = new ManualResetEvent(false))
+            {
+                try
+                {
+                    NativeMethods.OVERLAPPED ov = new NativeMethods.OVERLAPPED();
+                    ov.hEvent = evt.SafeWaitHandle.DangerousGetHandle();
+                    Marshal.StructureToPtr(ov, pOv, false);
+                    bool ok = NativeMethods.ConnectNamedPipe(handle, pOv);
+                    if (ok) return true;
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == NativeMethods.ERROR_PIPE_CONNECTED) return true;
+                    if (err != NativeMethods.ERROR_IO_PENDING) return false;
+                    uint transferred;
+                    return NativeMethods.GetOverlappedResult(handle, pOv, out transferred, true);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(pOv);
+                }
             }
         }
 
@@ -762,9 +941,7 @@ namespace NexBot.WinIpc
                     Thread.Sleep(50);
                     continue;
                 }
-                bool connected = NativeMethods.ConnectNamedPipe(handle, IntPtr.Zero);
-                int lastErr = Marshal.GetLastWin32Error();
-                if (!connected && lastErr != NativeMethods.ERROR_PIPE_CONNECTED)
+                if (!ConnectPipeOverlapped(handle))
                 {
                     handle.Dispose();
                     continue;
@@ -796,17 +973,14 @@ namespace NexBot.WinIpc
                 {
                     try
                     {
-                        using (StreamReader reader = new StreamReader(conn.Stream, utf8, false, 4096, true))
+                        string line;
+                        while (!conn.Closed && (line = conn.ReadLine()) != null)
                         {
-                            string line;
-                            while (!conn.Closed && (line = reader.ReadLine()) != null)
-                            {
-                                Dictionary<string, object> msgEvt = new Dictionary<string, object>();
-                                msgEvt["type"] = "message";
-                                msgEvt["connId"] = cid;
-                                msgEvt["line"] = line;
-                                EmitStdout(stdout, msgEvt);
-                            }
+                            Dictionary<string, object> msgEvt = new Dictionary<string, object>();
+                            msgEvt["type"] = "message";
+                            msgEvt["connId"] = cid;
+                            msgEvt["line"] = line;
+                            EmitStdout(stdout, msgEvt);
                         }
                     }
                     catch { }
@@ -842,7 +1016,7 @@ namespace NexBot.WinIpc
                     0,
                     IntPtr.Zero,
                     NativeMethods.OPEN_EXISTING,
-                    NativeMethods.SECURITY_SQOS_PRESENT | NativeMethods.SECURITY_IDENTIFICATION,
+                    NativeMethods.FILE_FLAG_OVERLAPPED | NativeMethods.SECURITY_SQOS_PRESENT | NativeMethods.SECURITY_IDENTIFICATION,
                     IntPtr.Zero);
                 if (!handle.IsInvalid) break;
                 int err = Marshal.GetLastWin32Error();
@@ -886,16 +1060,13 @@ namespace NexBot.WinIpc
             {
                 try
                 {
-                    using (StreamReader reader = new StreamReader(conn.Stream, utf8, false, 4096, true))
+                    string line;
+                    while (!conn.Closed && (line = conn.ReadLine()) != null)
                     {
-                        string line;
-                        while (!conn.Closed && (line = reader.ReadLine()) != null)
-                        {
-                            Dictionary<string, object> msgEvt = new Dictionary<string, object>();
-                            msgEvt["type"] = "message";
-                            msgEvt["line"] = line;
-                            EmitStdout(stdout, msgEvt);
-                        }
+                        Dictionary<string, object> msgEvt = new Dictionary<string, object>();
+                        msgEvt["type"] = "message";
+                        msgEvt["line"] = line;
+                        EmitStdout(stdout, msgEvt);
                     }
                 }
                 catch { }
