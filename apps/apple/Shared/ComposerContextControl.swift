@@ -15,7 +15,14 @@ struct ComposerModelLabel: View {
         HStack(spacing: 4) {
             Text(name).lineLimit(1).truncationMode(.tail)
             #if os(macOS)
-            if !model.isEmpty { Text(effort).foregroundStyle(Theme.muted).fixedSize() }
+            if !model.isEmpty {
+                Text(effort)
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
             Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.muted)
             #endif
         }
