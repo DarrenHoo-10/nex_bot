@@ -2,7 +2,7 @@
 // file: it follows appended lines (fs.watch plus a 1 s stat fallback), keeps a
 // partial last line for the next read, resets when the file is truncated or
 // replaced, and serves backward paging from a lazily built line-start index.
-import { watch, type FSWatcher } from "node:fs";
+import { realpathSync, watch, type FSWatcher } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, isCliCompactNotice, type CliEngine, type CliItem } from "../../../shared/cli-agents.ts";
@@ -112,7 +112,8 @@ export class TranscriptReader {
     if (this.closed) return page;
     if (this.opts.watch !== false) {
       try {
-        this.watcher = watch(this.file, { persistent: false }, () => void this.poll());
+        const watchPath = typeof realpathSync.native === "function" ? realpathSync.native(this.file) : this.file;
+        this.watcher = watch(watchPath, { persistent: false }, () => void this.poll());
         this.watcher.on("error", () => {
           this.watcher?.close();
           this.watcher = null;

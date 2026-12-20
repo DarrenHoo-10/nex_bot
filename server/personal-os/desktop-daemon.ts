@@ -3913,7 +3913,10 @@ export class NexBotDesktopDaemon {
       }
     };
     try {
-      this.ledgerWatcher = watch(this.locks.daemonDir, (_eventType, fileName) => {
+      // On Windows, libuv aborts (`!_wcsnicmp(filename, dir, dirlen)`) if `fs.watch` is given an 8.3 short path
+      // (such as `C:\Users\ADMINI~1\...` from `os.tmpdir()`); resolve via `realpathSync.native` first.
+      const watchDir = typeof realpathSync.native === "function" ? realpathSync.native(this.locks.daemonDir) : this.locks.daemonDir;
+      this.ledgerWatcher = watch(watchDir, (_eventType, fileName) => {
         if (!fileName || String(fileName).includes("desired-state")) {
           checkLedger();
         }
