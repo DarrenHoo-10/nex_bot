@@ -3925,7 +3925,19 @@ private struct ProfileControlLedger: Sendable {
 
     func hasPersistedProfileState() -> Bool {
         let fm = FileManager.default
+        var daemonStat = stat()
+        if lstat(daemonDir.path, &daemonStat) != 0 {
+            if errno == ENOENT {
+                // Pre-Stage-2 profile: legacy `devices/` without a `daemon/` directory means no Stage 2
+                // background daemon has ever run here, so missing `runtime.lock` is not a crashed residual.
+                return false
+            }
+            return true
+        }
         if fm.fileExists(atPath: desiredStateURL.path) { return true }
+        if let daemonEntries = try? fm.contentsOfDirectory(atPath: daemonDir.path), !daemonEntries.isEmpty {
+            return true
+        }
         let devicesDir = profileDir.appendingPathComponent("devices", isDirectory: true)
         if let entries = try? fm.contentsOfDirectory(atPath: devicesDir.path), !entries.isEmpty {
             return true

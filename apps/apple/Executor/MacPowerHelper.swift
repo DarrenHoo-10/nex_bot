@@ -1302,7 +1302,16 @@ private enum ControlledRollbackHelper {
 
     private static func hasPersistedProfileState(_ profileURL: URL) -> Bool {
         let fm = FileManager.default
-        if fm.fileExists(atPath: profileURL.appendingPathComponent("daemon/desired-state.json").path) { return true }
+        let daemonDir = profileURL.appendingPathComponent("daemon", isDirectory: true)
+        var daemonStat = stat()
+        if lstat(daemonDir.path, &daemonStat) != 0 {
+            if errno == ENOENT {
+                return false
+            }
+            return true
+        }
+        if fm.fileExists(atPath: daemonDir.appendingPathComponent("desired-state.json").path) { return true }
+        if let daemonEntries = try? fm.contentsOfDirectory(atPath: daemonDir.path), !daemonEntries.isEmpty { return true }
         let devicesDir = profileURL.appendingPathComponent("devices", isDirectory: true)
         if let entries = try? fm.contentsOfDirectory(atPath: devicesDir.path), !entries.isEmpty { return true }
         return false
