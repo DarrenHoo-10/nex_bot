@@ -524,3 +524,25 @@ it("keeps touch taps on the native editor and starts dictation only on hold", as
     delete (window as unknown as { nex?: unknown }).nex;
   }
 });
+
+it("recovers mic taps when Android WebView delivers isPrimary=false, skips pointerdown, or pauses mid-hold", async () => {
+  // 1. Touch pointerdown with isPrimary=false (Chromium phantom primary pointer) still starts dictation.
+  const ghostDown = new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 220, clientY: 300 });
+  Object.defineProperties(ghostDown, { pointerId: { value: 9 }, isPrimary: { value: false }, pointerType: { value: "touch" } });
+  await act(async () => { micButton().dispatchEvent(ghostDown); });
+  const firstSession = capture.current;
+  expect(firstSession).not.toBeNull();
+
+  // 2. Android pause event clears an active touch hold so the next press is never stuck.
+  await act(async () => { window.dispatchEvent(new Event("nex-android-pause")); });
+  expect(capture.cancel).toHaveBeenCalledTimes(1);
+
+  // 3. If pointerdown is skipped completely, a real tap click (detail=1) falls back to hands-free dictation.
+  nowMs += 1_000;
+  await act(async () => {
+    micButton().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+  });
+  expect(capture.current).not.toBeNull();
+  expect(capture.current).not.toBe(firstSession);
+  expect(listeningPill()).not.toBeNull();
+});
