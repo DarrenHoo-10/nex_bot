@@ -166,7 +166,14 @@ targets:
       Release: Config/iOS.xcconfig
     sources:
       - Activity
-      - NexActivityWidget
+      - path: NexActivityWidget
+        excludes:
+          - Fonts
+          - "Fonts/**"
+      - path: NexActivityWidget/Fonts
+        includes:
+          - "*.ttf"
+        buildPhase: resources
       - path: ../../public/companions/plush/blue.webp
         buildPhase: resources
       - path: ../../public/companions/plush/blue-eyes.webp
@@ -177,6 +184,9 @@ targets:
         CFBundleDisplayName: NexBot
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UIAppFonts:
+          - NexPlushWorking.ttf
+          - NexPlushWaiting.ttf
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
