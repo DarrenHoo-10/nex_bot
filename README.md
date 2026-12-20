@@ -40,13 +40,13 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.106 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.106-preview.1/NexBot-0.9.106-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
-| Android 8.0+ · 0.2.105 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.106-preview.1/nexbot-0.2.105-debug.apk) | 可覆盖安装同签名的 0.2.104 / 0.2.103 |
+| Windows x64 · 0.9.107 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.107-preview.1/NexBot-0.9.107-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.106 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.107-preview.1/nexbot-0.2.106-debug.apk) | 可覆盖安装同签名的 0.2.105 / 0.2.104 |
 | Mac（Apple 芯片）· 0.2.97 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.106-preview.1/NexBot-0.2.97-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
 | iPhone（iOS 17+）· 0.2.97 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.106-preview.1/NexBot-0.2.97-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
-| 校验文件 | [0.9.106 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.106-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对四端安装包 |
+| 校验文件 | [0.9.107 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.107-preview.1/SHA256SUMS.txt) · [Apple 0.2.97 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.106-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-当前最新预览版：[0.9.106 发布说明（全量四端 · 连接器改版与企微官方图标、未读分段、灵动岛动画与安卓语音修复）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.106-preview.1)（Windows 安装包尚无发布者签名；Android 自行构建见 [Android 说明](android/README.md)）。
+当前最新预览版：[0.9.107 发布说明（Core / Windows / Android · 修复安卓连接器页飞书图标裂图）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.107-preview.1)（Mac / iPhone 保留最新已验证的 [0.9.106 / 0.2.97](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.106-preview.1)；Windows 安装包尚无发布者签名；Android 自行构建见 [Android 说明](android/README.md)）。
 
 ### Windows
 1. 下载并运行 `NexBot-<版本>-x64-Client-Setup.exe`（从便携版迁移前先退出旧进程）。
