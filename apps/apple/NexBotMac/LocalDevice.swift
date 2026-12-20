@@ -2724,19 +2724,63 @@ private enum InstallProfileRegistry {
         registryURL.deletingLastPathComponent().appendingPathComponent("install-profiles.json.initialized")
     }
 
-    private static func discoverSiblingProfilesWithState(baseDir: URL) -> [String] {
+    private struct ProfileDiscovery {
+        let complete: Bool
+        let profiles: [String]
+    }
+
+    private static func normalizedPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private static func isInside(_ path: String, baseDir: URL) -> Bool {
+        let base = normalizedPath(baseDir)
+        return path == base || path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
+    }
+
+    private static func isDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// Enumerates every profile carrying daemon state. An incomplete enumeration is never treated as safe.
+    private static func discoverSiblingProfilesWithStateStrict(baseDir: URL, fallback: URL?) -> ProfileDiscovery {
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: nil) else {
-            return []
+        guard let entries = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return ProfileDiscovery(complete: false, profiles: [])
         }
         var found: [String] = []
+        func add(_ url: URL) -> Bool {
+            guard isDirectory(url) else { return true }
+            let path = normalizedPath(url)
+            guard isInside(path, baseDir: baseDir) else { return false }
+            if !found.contains(path) { found.append(path) }
+            return true
+        }
+        if let fallback, isDirectory(fallback), !add(fallback) {
+            return ProfileDiscovery(complete: false, profiles: [])
+        }
         for entry in entries {
+            guard isDirectory(entry) else { continue }
             if fm.fileExists(atPath: entry.appendingPathComponent("daemon").path) ||
                fm.fileExists(atPath: entry.appendingPathComponent("devices").path) {
-                found.append(entry.resolvingSymlinksInPath().standardizedFileURL.path)
+                guard add(entry) else { return ProfileDiscovery(complete: false, profiles: []) }
             }
         }
-        return found
+        return ProfileDiscovery(complete: true, profiles: found)
+    }
+
+    private static func normalizedExistingProfiles(_ paths: [String], baseDir: URL) -> [String]? {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in paths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let path = normalizedPath(URL(fileURLWithPath: trimmed))
+            guard isInside(path, baseDir: baseDir), isDirectory(URL(fileURLWithPath: path)) else { return nil }
+            if seen.insert(path).inserted { result.append(path) }
+        }
+        return result
     }
 
     private static func hasDaemonStateOrUnreadableDir(baseDir: URL, fallback: URL?) -> Bool {
@@ -2767,8 +2811,63 @@ private enum InstallProfileRegistry {
         return hasDaemonStateOrUnreadableDir(baseDir: baseDir, fallback: fallback)
     }
 
-    /// Serialized, lossless registration — NEVER truncates profiles, NEVER resets a corrupt registry, and NEVER masks
-    /// a deleted registry on an already-used installation (marks `incomplete: true` so unsafe swap/uninstall stays blocked, S2.24).
+    /// Repairs only the known 2.96 → 2.97 migration marker. Unknown or corrupt registry states stay blocked.
+    private static func repairLegacyIncompleteRegistry(_ reg: inout RegistryFile, baseDir: URL, fallback: URL?) -> Bool {
+        guard reg.incomplete == true, reg.incompleteReason == "registry_missing_on_used_install" else { return false }
+        guard let existing = normalizedExistingProfiles(reg.installs[installKey] ?? [], baseDir: baseDir) else { return false }
+        let discovery = discoverSiblingProfilesWithStateStrict(baseDir: baseDir, fallback: fallback)
+        guard discovery.complete else { return false }
+        var merged = existing
+        for path in discovery.profiles where !merged.contains(path) { merged.append(path) }
+        reg.installs[installKey] = merged
+        reg.incomplete = nil
+        reg.incompleteReason = nil
+        return true
+    }
+
+    private static func writeRegistry(_ reg: RegistryFile, to url: URL) throws {
+        let encoded = try JSONEncoder().encode(reg)
+        try encoded.write(to: url, options: .atomic)
+        let marker = initMarkerURL(for: url)
+        if !FileManager.default.fileExists(atPath: marker.path) {
+            try? Data("1\n".utf8).write(to: marker, options: .atomic)
+        }
+    }
+
+    /// Repairs known legacy state while holding the same lock used by registration writes.
+    /// Returns false for a fresh unused install or a state that cannot be enumerated completely.
+    @discardableResult
+    private static func repairLegacyStateIfPossible(fallback: URL?) -> Bool {
+        guard let url = registryURL() else { return false }
+        do {
+            return try withRegistryLock(url: url) {
+                let baseDir = url.deletingLastPathComponent()
+                var st = stat()
+                if lstat(url.path, &st) == 0 {
+                    guard (st.st_mode & S_IFMT) == S_IFREG,
+                          let data = try? Data(contentsOf: url),
+                          var reg = try? JSONDecoder().decode(RegistryFile.self, from: data),
+                          reg.version == 1 else { return false }
+                    guard repairLegacyIncompleteRegistry(&reg, baseDir: baseDir, fallback: fallback) else { return false }
+                    try writeRegistry(reg, to: url)
+                    return true
+                }
+                guard errno == ENOENT,
+                      hasUsedInstallStateWithoutRegistry(baseDir: baseDir, registryURL: url, fallback: fallback) else { return false }
+                let discovery = discoverSiblingProfilesWithStateStrict(baseDir: baseDir, fallback: fallback)
+                guard discovery.complete else { return false }
+                var reg = RegistryFile(version: 1, installs: [:], incomplete: nil, incompleteReason: nil)
+                reg.installs[installKey] = discovery.profiles
+                try writeRegistry(reg, to: url)
+                return true
+            }
+        } catch {
+            return false
+        }
+    }
+
+    /// Serialized, lossless registration — NEVER truncates profiles or resets a corrupt registry. The known legacy
+    /// missing-registry marker is repaired only after strict profile enumeration succeeds.
     static func register(profileDir: URL) throws {
         guard let url = registryURL() else {
             throw CoreError(kind: .unsupported, message: "无法定位安装配置登记表")
@@ -2794,28 +2893,12 @@ private enum InstallProfileRegistry {
                     }
                 }
                 reg = decoded
-                // Self-heal the 0.2.95 legacy-upgrade false positive ONLY when NO profile has ever created a
-                // Stage 2 `daemon/` directory (and baseDir is readable); once any daemon exists, missing-registry
-                // `incomplete` stays sticky (S2.24).
-                if reg.incomplete == true,
-                   reg.incompleteReason == "registry_missing_on_used_install",
-                   !hasDaemonStateOrUnreadableDir(baseDir: baseDir, fallback: profileDir) {
-                    var merged = reg.installs[installKey] ?? []
-                    for discovered in discoverSiblingProfilesWithState(baseDir: baseDir) where !merged.contains(discovered) {
-                        merged.append(discovered)
-                    }
-                    reg.installs[installKey] = merged
-                    reg.incomplete = nil
-                    reg.incompleteReason = nil
-                    needsWrite = true
-                }
+                if repairLegacyIncompleteRegistry(&reg, baseDir: baseDir, fallback: profileDir) { needsWrite = true }
             } else if errno == ENOENT {
                 needsWrite = true
-                let discovered = discoverSiblingProfilesWithState(baseDir: baseDir)
-                if !discovered.isEmpty {
-                    reg.installs[installKey] = discovered
-                }
-                if hasUsedInstallStateWithoutRegistry(baseDir: baseDir, registryURL: url, fallback: profileDir) {
+                let discovery = discoverSiblingProfilesWithStateStrict(baseDir: baseDir, fallback: profileDir)
+                if discovery.complete { reg.installs[installKey] = discovery.profiles }
+                if !discovery.complete && hasUsedInstallStateWithoutRegistry(baseDir: baseDir, registryURL: url, fallback: profileDir) {
                     reg.incomplete = true
                     reg.incompleteReason = "registry_missing_on_used_install"
                 }
@@ -2829,18 +2912,13 @@ private enum InstallProfileRegistry {
                 needsWrite = true
             }
             if needsWrite {
-                let encoded = try JSONEncoder().encode(reg)
-                try encoded.write(to: url, options: .atomic)
-                let marker = initMarkerURL(for: url)
-                if !FileManager.default.fileExists(atPath: marker.path) {
-                    try? Data("1\n".utf8).write(to: marker, options: .atomic)
-                }
+                try writeRegistry(reg, to: url)
             }
         }
     }
 
     /// Fail-closed profile enumeration: returns `ok: false` if the registry is symlinked, unreadable, corrupt,
-    /// marked `incomplete` after loss, contains invalid entries, OR is missing (`ENOENT`) on an already-used installation (S2.24).
+    /// contains invalid entries, or a known legacy state cannot be repaired completely.
     static func listProfilesStrict(fallback: URL?) -> (ok: Bool, profiles: [URL]) {
         var seen = Set<String>()
         var result: [URL] = []
@@ -2854,17 +2932,23 @@ private enum InstallProfileRegistry {
         if lstat(url.path, &st) != 0 {
             if errno == ENOENT {
                 if hasUsedInstallStateWithoutRegistry(baseDir: url.deletingLastPathComponent(), registryURL: url, fallback: fallback) {
-                    return (false, result)
+                    guard repairLegacyStateIfPossible(fallback: fallback), lstat(url.path, &st) == 0 else { return (false, result) }
+                } else {
+                    return (true, result)
                 }
-                return (true, result)
-            }
-            return (false, result)
+            } else { return (false, result) }
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else { return (false, result) }
         guard let data = try? Data(contentsOf: url),
-              let reg = try? JSONDecoder().decode(RegistryFile.self, from: data),
+              var reg = try? JSONDecoder().decode(RegistryFile.self, from: data),
               reg.version == 1
         else { return (false, result) }
+        if reg.incomplete == true, repairLegacyStateIfPossible(fallback: fallback) {
+            guard let repaired = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode(RegistryFile.self, from: repaired),
+                  decoded.version == 1 else { return (false, result) }
+            reg = decoded
+        }
         if let list = reg.installs[installKey] {
             for p in list {
                 if p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
