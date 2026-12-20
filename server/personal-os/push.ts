@@ -12,7 +12,7 @@ import type { Vault } from "./vault.ts";
 
 type Alert = { title: string; body: string; event: string } & (
   | { cliSessionKey: string; completedAt?: number }
-  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; report?: boolean }
+  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; report?: boolean; reminderMessageId?: string }
 );
 
 function parseIdList(raw: unknown): string[] {
@@ -43,6 +43,7 @@ export function pushLine(value: string, fallback: string) {
 }
 
 export class WorkspacePush {
+  allowReminder?: (botId: string, source: string) => boolean;
   otherWorkspaces?: () => CoreStore[];
   private closed = false;
   private readonly live: LiveActivities;
@@ -213,6 +214,7 @@ export class WorkspacePush {
     const { report, urgent, title, body } = botMessagePreview(this.vault, row);
     if (report) this.live.changed();
     this.enqueue({ event: "reply:" + messageId, title, body, botID: String(row.bot_id),
+      reminderMessageId: String(row.source_key).startsWith("knowledge-reminder:") ? messageId : undefined,
       kind: "reply", urgent, report });
   }
 
@@ -257,6 +259,10 @@ export class WorkspacePush {
       // The registration may have rotated while authorization was in flight. Rebind once to
       // the current row so a one-shot publication does not lose the alert at this race window.
       return retryPreflight ? this.send(device, alert, thread, false) : false;
+    }
+    if ("botID" in alert && alert.reminderMessageId) {
+      const row = unreadBotMessage(this.store, { messageId: alert.reminderMessageId });
+      if (row?.bot_id !== alert.botID || !this.allowReminder?.(alert.botID, String(row.source_key))) return false;
     }
     const binding = [device.token_hash, device.session_id, device.updated_at];
     const where = "token_hash=? AND session_id=? AND updated_at=?";
