@@ -30,35 +30,45 @@ must **never** be committed to the repository:
 
 ## Production deploys and releases
 
-`main` is the stable integration branch. For every production deploy (Core, web
-UI) and published client release, cut a **new** `release/*` branch (for example
-`release/v<version>` for client releases or `release/core-<sha8>-<date>` for
-Core-only releases) from the target pushed commit on `main`, push it to
-`origin`, and deploy/build exclusively from that pushed `release/*` branch.
-Never deploy or publish directly from `main`, a feature/worktree branch, or
-uncommitted files. Merge or cherry-pick any hotfix made on a `release/*` branch
-back into `main`. To roll back, redeploy a previous `release/*` branch (or its
-staged release directory / `manifest*` snapshot). This rule is not overridden
-by subdirectory `AGENTS.md` files.
+Branching model: **`dev` → `release/*` → `main`**.
 
-主分支（`main`）作为稳定集成分支；每次发版或部署线上（Core、Web UI 及客户端安装包）必须基于已推送的
-`main` 提交新拉一条 `release/*` 分支（如 `release/v0.9.107` 或纯 Core 的 `release/core-<sha8>-<date>`）并推送到
-`origin`，仅从该已推送的 `release/*` 分支构建和部署。严禁直接从 `main`、其他功能/工作树分支或未提交的代码部署线上或打包发布。在
-`release/*` 分支上的热修必须回并 `main`；回滚时切回上一条 `release/*` 分支（或对应发布目录 / `manifest*` 快照）。
+- `dev` is the default integration branch for day-to-day development and PRs.
+- `main` is the stable production branch and holds only verified released
+  versions.
+- For every production deploy (Core, web UI) and published client release, cut a
+  **new** `release/*` branch (for example `release/v<version>` for client
+  releases or `release/core-<sha8>-<date>` for Core-only releases) from the
+  target pushed commit on `dev`, push it to `origin`, finish any release fixes
+  and verification on it, and deploy/build exclusively from that pushed
+  `release/*` branch.
+- After the release is verified and published, merge `release/*` into `main`
+  with a merge commit (`--no-ff`, not squash) and tag it, and merge/sync
+  `release/*` back into `dev` so release fixes and version bumps are preserved.
+- Hotfixes branch from `main` (e.g. `release/v<patch>` or `hotfix/*`), deploy
+  from a pushed `release/*` branch, and merge back into both `main` and `dev`.
+- Never deploy or publish directly from `main`, `dev`, a feature/worktree
+  branch, or uncommitted files. To roll back, redeploy a previous `release/*`
+  branch or tag (or its staged release directory / `manifest*` snapshot). This
+  rule is not overridden by subdirectory `AGENTS.md` files.
+
+分支流程：**`dev` → `release/*` → `main`**。`dev` 承接日常开发与 PR；`main` 仅保留已验证上线的稳定版本。每次发版或部署线上（Core、Web UI 及客户端安装包）必须基于已推送的 `dev` 新拉一条 `release/*` 分支（如 `release/v0.9.108` 或纯 Core 的 `release/core-<sha8>-<date>`）并推送到 `origin`，仅从该已推送的 `release/*` 分支构建和部署；严禁直接从 `main`、`dev`、功能/工作树分支或未提交代码部署或打包发布。发布验收完成后，用 merge commit（`--no-ff`，勿 squash）把 `release/*` 合入 `main` 并打 tag，同时合回/同步到 `dev`。紧急热修从 `main` 拉出，走 `release/*` 验证部署后同时合回 `main` 与 `dev`；回滚时切回上一条 `release/*` 分支 / tag（或对应发布目录 / `manifest*` 快照）。
 
 ## Shipping a change
 
 For a user-requested release, follow the steps below and report any verification
 limits.
 
-1. **Source.** Merge into `main` and push. Re-check `origin/main` right before
-   pushing. If it moved, integrate it without rewriting pushed history, then
-   rerun the static checks on the merged tree. For the release itself, cut a
-   new `release/*` branch from that pushed `main` commit (e.g.
+1. **Source.** Land changes and PRs on `dev` and push. Re-check `origin/dev`
+   right before pushing; if it moved, integrate it without rewriting pushed
+   history, then rerun the static checks on the merged tree. For the release
+   itself, cut a new `release/*` branch from the pushed `dev` commit (e.g.
    `release/v<windows>` or `release/core-<sha8>-<date>`), push it to `origin`,
-   and build all release artifacts from the pushed `release/*` commit. If
-   GitHub is unreachable, use the machine's proxy on git/`gh` commands only
-   (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change global config.
+   finish any release fixes on it, and build all release artifacts from the
+   pushed `release/*` commit. After verification and publish (steps 2–6), merge
+   `release/*` into `main` with `--no-ff` (no squash) and merge/sync it back
+   into `dev`. If GitHub is unreachable, use the machine's proxy on git/`gh`
+   commands only (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change
+   global config.
    Use the static-only pre-push hook (lint, typecheck, locale catalogs). Perform
    artifact checks during release preparation as described below.
 2. **Core and web UI → Mac Air** (`ssh mac-air`; root `~/nexbot`). Since
