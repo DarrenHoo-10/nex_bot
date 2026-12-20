@@ -120,7 +120,7 @@ struct Composer: View {
                         plusButton
                         Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
                             .buttonStyle(TonePressStyle(.button)).disabled(controlsDisabled)
-                            .popover(isPresented: modelMenuOpen, arrowEdge: .top) { modelMenu }
+                            .popover(isPresented: modelMenuOpen, arrowEdge: .bottom) { modelMenu }
                         Spacer(minLength: 8)
                         ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                         DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
