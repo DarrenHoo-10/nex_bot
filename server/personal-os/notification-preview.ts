@@ -219,6 +219,37 @@ export function mobileSessionTitle(title: string, clean: (value: string) => stri
   return clipPreview(chosen, 28);
 }
 
+/**
+ * Resolves a safe, sanitized device display name for iOS lock-screen / Notification Center subtitles.
+ * Omits technical IDs, paths, URLs, emails, IPs, FQDNs, or secret-bearing names rather than leaking them.
+ */
+export function mobileDeviceSubtitle(
+  rawName: unknown,
+  clean: (value: string) => string,
+  deviceId?: string,
+): string | undefined {
+  if (typeof rawName !== "string") return undefined;
+  const raw = rawName.trim();
+  if (!raw) return undefined;
+  if (/[/\\:]/.test(raw)) return undefined;
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return undefined;
+  }
+  if (/\S+@\S+\.\S+/.test(raw)) return undefined;
+  if (/\b(?:\d{1,3}\.){3}\d{1,3}\b/.test(raw)) return undefined;
+  const withoutLocal = raw.replace(/\.local$/i, "").trim();
+  if (!withoutLocal) return undefined;
+  if (/^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}$/.test(withoutLocal)) return undefined;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(withoutLocal)) return undefined;
+  if (/^[0-9a-f]{12,}$/i.test(withoutLocal)) return undefined;
+  if (/^(?:dev|device|node|inst|session|sess|machine|host|client)[_-][0-9a-f-]{6,}$/i.test(withoutLocal)) return undefined;
+  if (deviceId && raw === deviceId && /^[A-Za-z0-9_-]{12,}$/.test(raw) && /\d/.test(raw)) return undefined;
+  const cleaned = clean(withoutLocal).trim();
+  if (!cleaned || cleaned === "…") return undefined;
+  return clipPreview(cleaned, 32);
+}
+
 export const approvalLabels = new Map([
   ["bash", "执行终端命令"], ["shell", "执行终端命令"], ["device.exec", "执行终端命令"],
   ["apply_patch", "修改文件"], ["edit", "编辑文件"], ["write", "写入文件"], ["read", "读取文件"],

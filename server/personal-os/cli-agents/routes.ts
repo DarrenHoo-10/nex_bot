@@ -1558,14 +1558,22 @@ export class CliAgentRoutes {
     const hasAll = Object.hasOwn(data, "all") && data.all !== undefined;
     const hasKey = Object.hasOwn(data, "key") && data.key !== undefined;
     if (hasAll === hasKey) return cliErrorResult("invalid");
+    const hasSource = Object.hasOwn(data, "source") && data.source !== undefined;
+    let source: "explicit" | "desktop-auto" | "mobile" = "explicit";
+    if (hasSource) {
+      if (data.source !== "explicit" && data.source !== "desktop-auto" && data.source !== "mobile") {
+        return cliErrorResult("invalid");
+      }
+      source = data.source;
+    }
     if (hasAll) {
-      if (data.all !== true) return cliErrorResult("invalid");
+      if (data.all !== true || (hasSource && source !== "explicit")) return cliErrorResult("invalid");
       attention.seenAll();
       return { status: 200, body: { ok: true } };
     }
     const key = this.key(data.key);
     if (!key) return cliErrorResult("invalid");
-    attention.seen(key);
+    attention.seen(key, source);
     return { status: 200, body: { ok: true } };
   }
 

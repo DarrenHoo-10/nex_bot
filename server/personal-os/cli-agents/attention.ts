@@ -5,6 +5,7 @@ import {
   CLI_LIMITS,
   type CliAttentionPhase,
   type CliAttentionView,
+  type CliSeenSource,
 } from "../../../shared/cli-agents.ts";
 import type { TurnDigest } from "../../../shared/cli-timeline.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
@@ -15,6 +16,8 @@ export const ATTENTION_DEBOUNCE_MS = 300;
 export const ATTENTION_MAX_WAIT_MS = 1_500;
 /** Unread results and failures must survive this long before interrupting a person. */
 export const ATTENTION_GRACE_MS = 20_000;
+/** Desktop-auto mobile pending results older than grace + this delay expire without replaying. */
+export const MOBILE_PENDING_MAX_DELAY_MS = 120_000;
 export const DRAFT_TTL_MS = 20_000;
 export const HUMAN_SEND_COOLDOWN_MS = 30_000;
 export const INPUT_GUARD_MAX_MS = 90_000;
@@ -74,6 +77,7 @@ export interface CliAttentionSnapshot {
   sessions: CliAttentionView[];
   needsYou: number;
   unread: number;
+  mobileCompletions?: CliAttentionView[];
 }
 
 export interface CliAttentionOptions {
@@ -122,6 +126,17 @@ export class CliAttention {
     // Drop orphaned attention rows left by sessions that were deleted while Core was down.
     this.store.run(
       "DELETE FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=? AND session_key NOT IN (SELECT key FROM cli_agent_sessions)",
+      this.store.workspace,
+      this.store.owner,
+    );
+    // Retire pre-restart desktop-auto pending rows so a Core restart never replays stale mobile alerts.
+    this.store.run(
+      `UPDATE cli_session_attention
+       SET mobile_seen_at=MAX(mobile_seen_at, seen_at)
+       WHERE workspace_id=? AND owner_user_id=?
+         AND turn_ended_at IS NOT NULL
+         AND seen_at>=turn_ended_at
+         AND mobile_seen_at<turn_ended_at`,
       this.store.workspace,
       this.store.owner,
     );
@@ -201,18 +216,69 @@ export class CliAttention {
     return () => { this.listeners.delete(listener); };
   }
 
+  /** Whether desktop auto-seen may leave `mobile_seen_at` behind so a real main session's
+   * completion or error still reaches mobile after the 20s grace unless mobile views it. */
+  private canPreserveMobilePending(key: string, row: Row, at: number): boolean {
+    if (typeof row.turn_ended_at !== "number") return false;
+    if (row.turn_ended_at <= Number(row.mobile_seen_at ?? 0)) return false;
+    if (at >= row.turn_ended_at + ATTENTION_GRACE_MS) return false;
+    if (row.turn_by_bot) return false;
+    const session = this.hub.session(key);
+    if (!session || session.hidden || session.archived || session.state === "running") return false;
+    if (typeof this.hub.mobileRoots === "function" && !this.hub.mobileRoots([session.key]).has(session.key)) return false;
+    const { dispatches } = this.botLinks.attentionData();
+    if (dispatches.has(key)) return false;
+    const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
+    if (session.online && (pendingRequests.has(key) || (session.state === "waiting" && !held.has(key)))) return false;
+    const route = this.turnRouting([key]).get(key);
+    if (typeof route?.worker_lead === "string" || typeof route?.dispatch_status === "string") return false;
+    if (!this.hub.automationPaused() && route?.supervised === 1) return false;
+    if (session.online && session.state !== "stopped" && this.hub.workbench?.autoSendingKeys([key]).has(key)) return false;
+    const turnReason = typeof row.turn_reason === "string" ? row.turn_reason : null;
+    // `.asked` surfaces immediately with no 20s grace (already notified), whereas `done` and `error`
+    // are still inside the 20s grace window and must still reach mobile unless mobile views them.
+    if (turnReason !== "error" && this.turnAsked(key, row)) return false;
+    return true;
+  }
+
   /** Marks one existing session as seen at current Core time and recomputes immediately. Unknown keys are ignored. */
-  seen(key: string): void {
+  seen(key: string, source: CliSeenSource = "explicit"): void {
     if (this.closed) return;
     if (!this.hub.session(key)) return;
     const at = this.clock();
+    if (source === "desktop-auto") {
+      const existing = this.store.get(
+        "SELECT * FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=? AND session_key=?",
+        this.store.workspace,
+        this.store.owner,
+        key,
+      );
+      if (existing && this.canPreserveMobilePending(key, existing, at)) {
+        // Desktop focus auto-seen during the 20s grace clears desktop unread/error without
+        // suppressing mobile's alert for a real main session unless mobile views it or an explicit read occurs.
+        this.store.run(
+          `UPDATE cli_session_attention
+           SET seen_at=MAX(seen_at, ?)
+           WHERE workspace_id=? AND owner_user_id=? AND session_key=?`,
+          at,
+          this.store.workspace,
+          this.store.owner,
+          key,
+        );
+        this.flush();
+        return;
+      }
+    }
     this.store.run(
-      `INSERT INTO cli_session_attention(session_key, workspace_id, owner_user_id, turn_by_bot, seen_at)
-       VALUES(?,?,?,0,?)
-       ON CONFLICT(session_key) DO UPDATE SET seen_at=MAX(cli_session_attention.seen_at, excluded.seen_at)`,
+      `INSERT INTO cli_session_attention(session_key, workspace_id, owner_user_id, turn_by_bot, seen_at, mobile_seen_at)
+       VALUES(?,?,?,0,?,?)
+       ON CONFLICT(session_key) DO UPDATE SET
+         seen_at=MAX(cli_session_attention.seen_at, excluded.seen_at),
+         mobile_seen_at=MAX(cli_session_attention.mobile_seen_at, excluded.mobile_seen_at)`,
       key,
       this.store.workspace,
       this.store.owner,
+      at,
       at,
     );
     this.questions.delete(key);
@@ -224,7 +290,8 @@ export class CliAttention {
     if (this.closed) return;
     const at = this.clock();
     this.store.run(
-      "UPDATE cli_session_attention SET seen_at=MAX(seen_at, ?) WHERE workspace_id=? AND owner_user_id=?",
+      "UPDATE cli_session_attention SET seen_at=MAX(seen_at, ?), mobile_seen_at=MAX(mobile_seen_at, ?) WHERE workspace_id=? AND owner_user_id=?",
+      at,
       at,
       this.store.workspace,
       this.store.owner,
@@ -239,7 +306,8 @@ export class CliAttention {
     // update arrives within the same debounce. A turn can end before discovery
     // stops reporting "running", so repeated running upserts do not qualify.
     const resumed: string[] = [];
-    for (const { key, state } of delta.upserts) {
+    const hiddenOrArchived: string[] = [];
+    for (const { key, state, hidden, archived } of delta.upserts) {
       if (state !== "running") {
         this.running.delete(key);
       } else if (!this.running.has(key)) {
@@ -247,13 +315,29 @@ export class CliAttention {
         this.questions.delete(key);
         resumed.push(key);
       }
+      if (hidden || archived) hiddenOrArchived.push(key);
     }
     if (resumed.length) {
       this.store.run(
-        `UPDATE cli_session_attention SET seen_at=turn_ended_at
-         WHERE workspace_id=? AND owner_user_id=? AND turn_ended_at>seen_at
-         AND session_key IN (SELECT value FROM json_each(?))`,
+        `UPDATE cli_session_attention
+         SET seen_at=MAX(seen_at, turn_ended_at),
+             mobile_seen_at=MAX(mobile_seen_at, turn_ended_at)
+         WHERE workspace_id=? AND owner_user_id=?
+           AND (turn_ended_at>seen_at OR turn_ended_at>mobile_seen_at)
+           AND session_key IN (SELECT value FROM json_each(?))`,
         this.store.workspace, this.store.owner, JSON.stringify(resumed),
+      );
+    }
+    if (hiddenOrArchived.length) {
+      this.store.run(
+        `UPDATE cli_session_attention
+         SET mobile_seen_at=MAX(mobile_seen_at, turn_ended_at)
+         WHERE workspace_id=? AND owner_user_id=?
+           AND turn_ended_at IS NOT NULL
+           AND seen_at>=turn_ended_at
+           AND turn_ended_at>mobile_seen_at
+           AND session_key IN (SELECT value FROM json_each(?))`,
+        this.store.workspace, this.store.owner, JSON.stringify(hiddenOrArchived),
       );
     }
     if (delta.removes.length) {
@@ -514,14 +598,22 @@ export class CliAttention {
     const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 
     const existingRows = this.loadRows(visible.map((session) => session.key));
-    const unseenKeys: string[] = [];
+    const desktopUnseenKeys = new Set<string>();
+    const mobileOnlyKeys: string[] = [];
     for (const [key, row] of existingRows) {
-      if (typeof row.turn_ended_at === "number" && row.turn_ended_at > Number(row.seen_at)) {
-        unseenKeys.push(key);
+      if (typeof row.turn_ended_at !== "number") continue;
+      if (row.turn_ended_at > Number(row.seen_at)) {
+        desktopUnseenKeys.add(key);
+      } else if (row.turn_ended_at > Number(row.mobile_seen_at ?? 0)) {
+        mobileOnlyKeys.push(key);
       }
     }
-    const routing = this.turnRouting(unseenKeys);
-    const autoSending = this.hub.workbench?.autoSendingKeys(unseenKeys);
+    const routingKeys = [...desktopUnseenKeys, ...mobileOnlyKeys];
+    const routing = this.turnRouting(routingKeys);
+    const autoSending = this.hub.workbench?.autoSendingKeys(routingKeys);
+    const mobileOnlyRoots = mobileOnlyKeys.length && typeof this.hub.mobileRoots === "function"
+      ? this.hub.mobileRoots(mobileOnlyKeys)
+      : new Set(mobileOnlyKeys);
     const runningLeads = new Set<string>(visible
       .filter(s => s.online && s.state === "running" && !pendingRequests.has(s.key))
       .map(s => s.key));
@@ -532,6 +624,8 @@ export class CliAttention {
     }
 
     const views: CliAttentionView[] = [];
+    const mobileCompletions: CliAttentionView[] = [];
+    const mobileConsumed: Array<{ key: string; since: number }> = [];
     const updates: Array<{ key: string; phase: CliAttentionPhase; since: number }> = [];
     let needsYou = 0;
     let unread = 0;
@@ -542,7 +636,8 @@ export class CliAttention {
       const dispatch = dispatches.get(session.key);
       const turnReason = typeof row?.turn_reason === "string" ? row.turn_reason : null;
       const turnError = typeof row?.turn_error === "string" && row.turn_error.length > 0 ? row.turn_error : undefined;
-      const route = routing.get(session.key);
+      const route = desktopUnseenKeys.has(session.key) ? routing.get(session.key) : undefined;
+      const mobileRoute = route === undefined ? routing.get(session.key) : undefined;
       // Workers can still fail or ask for help even when launched automatically.
       const child = typeof route?.worker_lead === "string"
         || dispatch !== undefined || typeof route?.dispatch_status === "string";
@@ -591,8 +686,49 @@ export class CliAttention {
           pendingResult = true;
         }
       }
+
+      let mobilePendingResult = false;
+      if (mobileRoute !== undefined && row && typeof row.turn_ended_at === "number") {
+        const endedAt = row.turn_ended_at;
+        const mobileChild = typeof mobileRoute.worker_lead === "string"
+          || dispatch !== undefined || typeof mobileRoute.dispatch_status === "string";
+        const mobileHandling = mobileRoute.dispatch_status === "accepted"
+          || (!paused && (mobileRoute.supervised === 1
+            || (typeof mobileRoute.worker_lead === "string" && runningLeads.has(mobileRoute.worker_lead))));
+        const mobileDraining = session.online && session.state !== "stopped" && autoSending?.has(session.key);
+        const mobileIsError = turnReason === "error";
+        const mobileEligible = phase === "idle"
+          && !session.hidden && !session.archived
+          && mobileOnlyRoots.has(session.key)
+          && !row.turn_by_bot && !mobileChild && !mobileHandling && !mobileDraining
+          && session.state !== "running"
+          && (mobileIsError || !this.turnAsked(session.key, row));
+        if (!mobileEligible) {
+          // Never leave an ineligible session with `mobile_seen_at` lagging behind `turn_ended_at`.
+          mobileConsumed.push({ key: session.key, since: endedAt });
+        } else {
+          const due = endedAt + ATTENTION_GRACE_MS;
+          if (at < due) {
+            nextGraceAt = Math.min(nextGraceAt ?? due, due);
+            mobilePendingResult = true;
+          } else {
+            if (at <= due + MOBILE_PENDING_MAX_DELAY_MS) {
+              mobileCompletions.push({
+                key: session.key,
+                phase: mobileIsError ? "error" : "done",
+                rank: mobileIsError ? PHASE_RANK.error : PHASE_RANK.done,
+                counted: mobileIsError,
+                since: endedAt,
+                ...(mobileIsError && turnError !== undefined ? { error: turnError } : {}),
+              });
+            }
+            mobileConsumed.push({ key: session.key, since: endedAt });
+          }
+        }
+      }
+
       const inSnapshot = displayPhase !== "idle" || dispatch !== undefined
-        || (pendingResult && this.hub.isWatched(session.key));
+        || ((pendingResult || mobilePendingResult) && this.hub.isWatched(session.key));
 
       const prevPhase = typeof row?.phase === "string" ? row.phase : null;
       const prevSince = typeof row?.phase_since === "number" ? row.phase_since : null;
@@ -624,36 +760,48 @@ export class CliAttention {
       const counted = COUNTED_PHASES.has(displayPhase);
       if (counted) needsYou++;
       if (displayPhase === "done" || displayPhase === "asked") unread++;
+      const viewSince = mobilePendingResult && typeof row?.turn_ended_at === "number"
+        ? Number(row.turn_ended_at)
+        : since;
       views.push({
         key: session.key,
         phase: displayPhase,
         rank: PHASE_RANK[displayPhase],
         counted,
-        since,
+        since: viewSince,
         ...(dispatch ? { dispatch } : {}),
         ...(pendingResult ? { pendingResult: true } : {}),
+        ...(mobilePendingResult ? { mobilePendingResult: true } : {}),
         ...(displayPhase === "error" && turnError !== undefined ? { error: turnError } : {}),
       });
     }
 
     const clean = this.hub.notificationText;
-    if (clean && views.length) {
-      const candidates = views.filter(v => !v.dispatch && v.phase !== "idle");
-      const roots = this.hub.mobileRoots(candidates.map(v => v.key));
-      const rootKeys = candidates.filter(v => roots.has(v.key)).map(v => v.key);
-      const titles = this.hub.mobileTitles(rootKeys, new Map(visible.map(s => [s.key, s.title])));
-      const cards = pendingRequests.size ? this.hub.requestsByKey() : undefined;
-      for (const view of candidates) {
-        if (!roots.has(view.key)) continue;
-        view.mobileTitle = titles.get(view.key) ?? "Agent 会话";
-        const detail = view.phase === "error" ? clean(view.error ?? "")
-          : view.phase === "needs_you" ? cards?.get(view.key)?.[0]?.mobilePreview
-          : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;
-        if (detail) view.mobilePreview = detail;
+    if (clean && (views.length || mobileCompletions.length)) {
+      const viewCandidates = views.filter(v => !v.dispatch && v.phase !== "idle");
+      const allCandidates = [...viewCandidates, ...mobileCompletions];
+      if (allCandidates.length) {
+        const roots = this.hub.mobileRoots(allCandidates.map(v => v.key));
+        const rootKeys = [...new Set(allCandidates.filter(v => roots.has(v.key)).map(v => v.key))];
+        const titles = this.hub.mobileTitles(rootKeys, new Map(visible.map(s => [s.key, s.title])));
+        const subtitles = typeof this.hub.mobileSubtitles === "function"
+          ? this.hub.mobileSubtitles(rootKeys, new Map(visible.map(s => [s.key, s.deviceId])))
+          : new Map<string, string>();
+        const cards = pendingRequests.size ? this.hub.requestsByKey() : undefined;
+        for (const view of allCandidates) {
+          if (!roots.has(view.key)) continue;
+          view.mobileTitle = titles.get(view.key) ?? "Agent 会话";
+          const subtitle = subtitles.get(view.key);
+          if (subtitle) view.mobileSubtitle = subtitle;
+          const detail = view.phase === "error" ? clean(view.error ?? "")
+            : view.phase === "needs_you" ? cards?.get(view.key)?.[0]?.mobilePreview
+            : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;
+          if (detail) view.mobilePreview = detail;
+        }
       }
     }
 
-    if (updates.length) {
+    if (updates.length || mobileConsumed.length) {
       this.store.transaction(() => {
         for (const update of updates) {
           this.store.run(
@@ -667,13 +815,31 @@ export class CliAttention {
             update.since,
           );
         }
+        for (const item of mobileConsumed) {
+          this.store.run(
+            `UPDATE cli_session_attention
+             SET mobile_seen_at=MAX(mobile_seen_at, ?)
+             WHERE workspace_id=? AND owner_user_id=? AND session_key=?`,
+            item.since,
+            this.store.workspace,
+            this.store.owner,
+            item.key,
+          );
+        }
       });
+      for (const item of mobileConsumed) this.questions.delete(item.key);
     }
 
     this.graceAt = nextGraceAt;
     this.armTimer();
     views.sort((a, b) => a.rank - b.rank || b.since - a.since || a.key.localeCompare(b.key));
-    return { sessions: views, needsYou, unread };
+    mobileCompletions.sort((a, b) => a.rank - b.rank || b.since - a.since || a.key.localeCompare(b.key));
+    return {
+      sessions: views,
+      needsYou,
+      unread,
+      ...(mobileCompletions.length ? { mobileCompletions } : {}),
+    };
   }
 }
 

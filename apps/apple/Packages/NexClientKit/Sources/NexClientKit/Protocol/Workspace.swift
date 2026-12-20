@@ -298,6 +298,10 @@ public struct WorkspaceState: Codable, Sendable {
     public var activityItems: [LiveActivityItem]?
     /// Present only when this Core can send iOS alerts.
     public var apnsTopic: String?
+    /// Whether this login session currently has an active APNs device row on Core. Nil on older Cores.
+    public var apnsRegistered: Bool?
+    /// Whether Core recently recorded an APNs delivery error or backoff for this login session. Nil when healthy or on older Cores.
+    public var apnsDeliveryIssue: Bool?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
     public var userAvatar: UserAvatarPreference?
@@ -365,6 +369,8 @@ public struct WorkspaceState: Codable, Sendable {
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
         activityItems = try? c.decodeIfPresent([LiveActivityItem].self, forKey: .init("activityItems"))
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
+        apnsRegistered = c.lenient(.init("apnsRegistered"))?.boolValue
+        apnsDeliveryIssue = c.lenient(.init("apnsDeliveryIssue"))?.boolValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
         userProfile = try? c.decodeIfPresent(UserProfile.self, forKey: .init("userProfile"))

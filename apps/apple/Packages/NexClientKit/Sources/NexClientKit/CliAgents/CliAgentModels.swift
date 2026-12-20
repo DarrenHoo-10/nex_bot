@@ -545,6 +545,7 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var summary: String
     public var reviewReason: String?
     public var mobileTitle: String?
+    public var mobileSubtitle: String?
     public var mobilePreview: String?
     /// The tool's arguments in full, when the computer sent them.
     public var detail: String?
@@ -995,7 +996,7 @@ public enum CliServerMessage: Sendable {
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
     case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
     case suggestion(key: CliSessionKey, suggestion: CliSuggestion)
-    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int)
+    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int, mobileCompletions: [CliAttentionView] = [])
     case pong
 
     private struct Envelope: Decodable { let type: String }
@@ -1011,7 +1012,7 @@ public enum CliServerMessage: Sendable {
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
     private struct SuggestionBody: Decodable { let key: String; let text: String; let id: String?; let turnId: String?; let source: String? }
-    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
+    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int; let mobileCompletions: LossyList<CliAttentionView>? }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
     private struct AccountsBody: Decodable { let deviceId: String; let accounts: LossyList<CliAccountView> }
     private struct AuthBody: Decodable { let flow: CliAuthFlowView }
@@ -1067,7 +1068,12 @@ public enum CliServerMessage: Sendable {
         }
         case "attention":
             guard let b = body(AttentionBody.self), b.needsYou >= 0, b.unread >= 0 else { return nil }
-            return .attention(sessions: b.sessions.values, needsYou: b.needsYou, unread: b.unread)
+            return .attention(
+                sessions: b.sessions.values,
+                needsYou: b.needsYou,
+                unread: b.unread,
+                mobileCompletions: b.mobileCompletions?.values ?? []
+            )
         case "pong": return .pong
         default: return nil
         }

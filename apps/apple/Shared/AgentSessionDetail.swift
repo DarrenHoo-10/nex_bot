@@ -1848,19 +1848,39 @@ struct AgentSessionDetail: View {
     @State private var minimizedRequestID: String?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var actionError = ""
+    #if os(iOS)
+    @State private var visibilityToken = UUID()
+    #endif
+
+    private var isVisiblyViewingSession: Bool {
+        guard detailVisible, scenePhase == .active, model.selectedKey == key,
+              !CliLaunches.isLaunchKey(key), session != nil else { return false }
+        #if os(macOS)
+        guard controlActiveState == .key else { return false }
+        #else
+        guard phoneNavigation == nil
+                || (!phoneNavigation!.showMenu
+                    && ((phoneNavigation!.rootTab == .agent && phoneNavigation!.path.isEmpty)
+                        || phoneNavigation!.path.last == .agentSessions)),
+              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
+              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return false }
+        #endif
+        return true
+    }
 
     private var visibleAttention: CliAttentionView? {
-        guard detailVisible, scenePhase == .active, model.selectedKey == key,
-              !CliLaunches.isLaunchKey(key), session != nil else { return nil }
-        #if os(macOS)
-        guard controlActiveState == .key else { return nil }
-        #else
-        guard phoneNavigation == nil || phoneNavigation?.rootTab == .agent || phoneNavigation?.path.last == .agentSessions,
-              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
-              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return nil }
-        #endif
+        guard isVisiblyViewingSession else { return nil }
         return model.attention(for: key)
     }
+
+    #if os(iOS)
+    private var visibleSessionKeysForNotifications: Set<CliSessionKey> {
+        guard isVisiblyViewingSession else { return [] }
+        var keys: Set<CliSessionKey> = [key]
+        if resolvedKey != key { keys.insert(resolvedKey) }
+        return keys
+    }
+    #endif
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var resolvedKey: CliSessionKey { model.resolvedRekeyTarget(for: key) }
@@ -2057,6 +2077,7 @@ struct AgentSessionDetail: View {
             #if os(iOS)
             contextPanelOpen = false
             composerFocusBridge.overlayOpen = false
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: [])
             #endif
             if let session {
                 let t = model.transcript(key)
@@ -2065,8 +2086,19 @@ struct AgentSessionDetail: View {
             model.closeSession(key)
         }
         .onChange(of: visibleAttention, initial: true) { _, view in
-            if let view { model.markSeenIfNeeded(view) }
+            if let view {
+                #if os(macOS)
+                model.markSeenIfNeeded(view, source: .desktopAuto)
+                #else
+                model.markSeenIfNeeded(view, source: .mobile)
+                #endif
+            }
         }
+        #if os(iOS)
+        .onChange(of: visibleSessionKeysForNotifications, initial: true) { _, keys in
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: keys)
+        }
+        #endif
         .onChange(of: key, initial: true) { _, nextKey in
             mountState.activeKey = nextKey
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)

@@ -672,6 +672,12 @@ export async function createPersonalApp(options: AppOptions) {
       ...base.tasks.filter(task => task.ended_at == null),
       ...base.tasks.filter(task => task.ended_at != null && task.bot_id === botId && task.origin === "owner").slice(0, 12),
     ] : []) : base.tasks;
+    const apnsRow = options.apns && session.client_name && session.user_id === store.owner
+      ? store.get(
+        "SELECT last_error, retry_after FROM apns_devices WHERE session_id=? AND workspace_id=? AND owner_user_id=? AND bundle_id=? LIMIT 1",
+        String(session.id), store.workspace, store.owner, options.apns.topic,
+      )
+      : undefined;
     return {
       ...base,
       tasks: tasks.map(publicTask),
@@ -718,7 +724,11 @@ export async function createPersonalApp(options: AppOptions) {
       onlineDevices: [...gateway.sockets.keys()],
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
-      ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
+      ...(options.apns && session.client_name && session.user_id === store.owner ? {
+        apnsTopic: options.apns.topic,
+        apnsRegistered: Boolean(apnsRow),
+        ...(apnsRow && (apnsRow.last_error != null || Number(apnsRow.retry_after ?? 0) > Date.now()) ? { apnsDeliveryIssue: true } : {}),
+      } : {}),
       ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), userProfile: store.userProfile(), activityItems: botActivityItems(store, vault) } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: options.isAdmin === false ? "" : store.dir,
