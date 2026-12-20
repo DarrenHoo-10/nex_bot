@@ -1,6 +1,6 @@
 import {useContext,useEffect,useMemo,useRef,useState} from "react";
-import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,KeyRound,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
-import type {CliAccountView,CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
+import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
+import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,folderLabel,samePath,worktreeName} from "./session-model";
 import { terminalLabels } from "./terminal-i18n";
 import { sessionActivity, type ActivityEntry } from "../../../shared/cli-session-activity";
@@ -11,7 +11,6 @@ import type { CliStream } from "./stream";
 import { CliApiError, fetchSessionActivity, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
 import { parseFileRef, resolveFileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext } from "./file-open";
-import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 const GIT_REFRESH_MS = 10_000;
 
@@ -33,7 +32,7 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
       {entry.state==="已完成"?<CheckCircle2 size={13}/>:<Circle size={12}/>}<span title={compact ? entry.title : undefined}>{entry.title}</span><small>{entry.state}</small></li>)}</ul>
   </details>;
 }
-export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream,accounts,activeAccountId,onOpenAccountSwitch}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void;accounts?:readonly CliAccountView[];activeAccountId?:string;onOpenAccountSwitch?:()=>void}){
+export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
   const review=useReview(), checkout=review?.checkouts?.[session.cwd], openFile=useContext(CliFileOpenContext);
   const deviceOnline = device?.online ?? session.online;
   const [git,setGit]=useState<CliGitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
@@ -190,21 +189,6 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
         </div>
         {!deviceOnline ? <small>离线</small> : null}
       </div>
-      {(() => {
-        const list = engineAccounts(accounts ?? device?.accounts, session.engine);
-        if (list.length <= 1) return null;
-        const current = resolveAccount(list, session.engine, activeAccountId ?? session.accountId);
-        return (
-          <div className="na-info-row">
-            <KeyRound size={15}/>
-            <span>账号</span>
-            <b title={current?.name}>{current?.name ?? "默认"}</b>
-            {onOpenAccountSwitch ? (
-              <button type="button" className="na-info-row-btn" onClick={onOpenAccountSwitch}>切换</button>
-            ) : null}
-          </div>
-        );
-      })()}
       <div className="na-info-row">
         <GitBranch size={15}/><span>分支</span>
         {branch && open ? <BranchName key={branch} name={branch}/> : <b>—</b>}

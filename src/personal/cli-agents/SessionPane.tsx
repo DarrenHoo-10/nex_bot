@@ -141,7 +141,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
-  const [modelMenuSignal,setModelMenuSignal]=useState(0);
   const [teamOpen,setTeamOpen]=useState(false);
   const labels = terminalLabels();
   const terminalAvailable = !!terminal && !terminalBlocker(session, hasPendingHandoff);
@@ -983,7 +982,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           activeAccountId={activeAccountId}
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}
-          modelMenuSignal={modelMenuSignal}
           suggestion={composerSuggestion}
           onDismissSuggestion={dismissSuggestion}
         />
@@ -1103,9 +1101,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
           onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
           <SessionInfoCard key={session.key} stream={stream} session={session} device={device} items={workspaceOpen ? itemsRef.current : NO_ITEMS} open={workspaceOpen && paneVisible && terminal?.visible !== false}
-            onTerminalOpen={terminalAvailable ? () => changeView("terminal") : undefined}
-            accounts={device?.accounts} activeAccountId={activeAccountId}
-            onOpenAccountSwitch={onSwitchAccount ? () => { changeView("chat"); setModelMenuSignal((n) => n + 1); } : undefined}/>
+            onTerminalOpen={terminalAvailable ? () => changeView("terminal") : undefined}/>
         </div>
       </div>}
     </section>
