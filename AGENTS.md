@@ -30,12 +30,21 @@ must **never** be committed to the repository:
 
 ## Production deploys and releases
 
-Deploy production (Core, web UI) and build published client packages only from
-a commit on `main` that has been pushed to `origin`. Never deploy or publish from
-any other branch, a worktree branch, or uncommitted files. Merge the change into
-`main` first. This rule is not overridden by subdirectory `AGENTS.md` files.
+`main` is the stable integration branch. For every production deploy (Core, web
+UI) and published client release, cut a **new** `release/*` branch (for example
+`release/v<version>` for client releases or `release/core-<sha8>-<date>` for
+Core-only releases) from the target pushed commit on `main`, push it to
+`origin`, and deploy/build exclusively from that pushed `release/*` branch.
+Never deploy or publish directly from `main`, a feature/worktree branch, or
+uncommitted files. Merge or cherry-pick any hotfix made on a `release/*` branch
+back into `main`. To roll back, redeploy a previous `release/*` branch (or its
+staged release directory / `manifest*` snapshot). This rule is not overridden
+by subdirectory `AGENTS.md` files.
 
-项目必须用主分支（`main`）部署线上，严禁用非主分支或未提交的代码部署线上或打包发布。
+主分支（`main`）作为稳定集成分支；每次发版或部署线上（Core、Web UI 及客户端安装包）必须基于已推送的
+`main` 提交新拉一条 `release/*` 分支（如 `release/v0.9.107` 或纯 Core 的 `release/core-<sha8>-<date>`）并推送到
+`origin`，仅从该已推送的 `release/*` 分支构建和部署。严禁直接从 `main`、其他功能/工作树分支或未提交的代码部署线上或打包发布。在
+`release/*` 分支上的热修必须回并 `main`；回滚时切回上一条 `release/*` 分支（或对应发布目录 / `manifest*` 快照）。
 
 ## Shipping a change
 
@@ -44,10 +53,12 @@ limits.
 
 1. **Source.** Merge into `main` and push. Re-check `origin/main` right before
    pushing. If it moved, integrate it without rewriting pushed history, then
-   rerun the static checks on the merged tree. Build release artifacts from the
-   pushed commit. If GitHub is unreachable, use the machine's proxy on git/`gh`
-   commands only (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change global
-   config.
+   rerun the static checks on the merged tree. For the release itself, cut a
+   new `release/*` branch from that pushed `main` commit (e.g.
+   `release/v<windows>` or `release/core-<sha8>-<date>`), push it to `origin`,
+   and build all release artifacts from the pushed `release/*` commit. If
+   GitHub is unreachable, use the machine's proxy on git/`gh` commands only
+   (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change global config.
    Use the static-only pre-push hook (lint, typecheck, locale catalogs). Perform
    artifact checks during release preparation as described below.
 2. **Core and web UI → Mac Air** (`ssh mac-air`; root `~/nexbot`). Since
@@ -57,7 +68,7 @@ limits.
    `127.0.0.1:8799`, and public traffic reaches it through Cloudflare and the
    Seoul relay. Build with `node scripts/build-personal.mjs --core`, package
    `core`, `ui`, `package.json` and `SOURCE_COMMIT` as an overlay, and stage a new
-   `~/nexbot/releases/main-<sha8>-<date>` copied from the current release. Before
+   `~/nexbot/releases/release-<name>-<sha8>-<date>` copied from the current release. Before
    deploying, rehearse any new migrations on SQLite `.backup` copies of every
    workspace database (`data/core.db` and `data/account-workspaces/*`), then
    verify the candidate in a throwaway Core. Deploy only with no active tasks,
@@ -68,7 +79,7 @@ limits.
    unchanged. After a verified deploy, prune old artifacts on the Mac: remove
    `~/nexbot/staging`, `staging-*`, `mirror-*`, and `prepare-*`, keep only the
    active release plus the 5 newest entries in `~/nexbot/releases`, and keep
-   only the 5 newest `main-*-pre` backups in `~/nexbot/backups` (retaining
+   only the 5 newest `release-*-pre` / `main-*-pre` backups in `~/nexbot/backups` (retaining
    `manifest*` rollback snapshots and any special manual backups). Reuse the
    newest `release/deployment-mac-air-*/` scripts in the main checkout as the
    template. Verify over the public URL: the HTML and every referenced asset
