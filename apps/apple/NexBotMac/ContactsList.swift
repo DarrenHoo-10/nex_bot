@@ -716,7 +716,7 @@ private struct WorkspaceAccountTrigger: View {
                 .layoutPriority(1)
                 Button(action: action) {
                     Color.clear
-                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28)
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28, maxHeight: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
