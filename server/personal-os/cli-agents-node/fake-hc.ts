@@ -9,16 +9,29 @@ import type { HcLike } from "./bridge.ts";
 import type { TermAttachParams, TermStream } from "./streams.ts";
 
 export class FakeStream extends EventEmitter implements TermStream {
-  readonly terminal: { cols: number; rows: number };
+  readonly terminal: {
+    cols: number;
+    rows: number;
+    address?: string;
+    pid?: number | null;
+    state?: string;
+    labels?: Record<string, string>;
+  };
   readonly observe: boolean;
   readonly writes: Buffer[] = [];
   readonly acks: number[] = [];
   readonly resizes: Array<[number, number]> = [];
   closed = false;
 
-  constructor(readonly address: string, readonly params: TermAttachParams, cols: number, rows: number) {
+  constructor(
+    readonly address: string,
+    readonly params: TermAttachParams,
+    cols: number,
+    rows: number,
+    identity?: { address?: string; pid?: number | null; state?: string; labels?: Record<string, string> },
+  ) {
     super();
-    this.terminal = { cols, rows };
+    this.terminal = { cols, rows, ...(identity ?? { address }) };
     this.observe = params.observe;
   }
 
@@ -185,7 +198,12 @@ export class FakeHc extends EventEmitter implements HcLike {
 
   async attach(params: TermAttachParams & { resizeNotifications?: boolean }): Promise<TermStream> {
     const terminal = this.live(params.terminal);
-    const stream = new FakeStream(terminal.address, params, terminal.cols, terminal.rows);
+    const stream = new FakeStream(terminal.address, params, terminal.cols, terminal.rows, {
+      address: terminal.address,
+      pid: terminal.pid,
+      state: terminal.state,
+      labels: { ...terminal.labels },
+    });
     terminal.streams.push(stream);
     return stream;
   }

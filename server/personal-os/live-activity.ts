@@ -98,6 +98,7 @@ export function botActivityItems(
     at,
   );
   for (const row of approvals) {
+    if (store.reviewingApprovals.has(String(row.id))) continue;
     const botId = String(row.bot_id);
     if (row.job_id) representedJobs.add(String(row.job_id));
     items.push({

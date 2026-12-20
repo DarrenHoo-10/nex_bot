@@ -1655,6 +1655,7 @@ struct AgentSessionDetail: View {
     @State private var contextComposerTopY: CGFloat = 0
     @State private var contextAnchorCache = IOSContextAnchorCache()
     @State private var contextCompactRequestNonce = 0
+    @State private var phoneBottomSafeInset: CGFloat = AgentSessionLayout.initialBottomSafeInset
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var composerFocusBridge = IOSKeyboardDismissBridge()
@@ -1856,8 +1857,15 @@ struct AgentSessionDetail: View {
     }
 
     /// A session being started shows as itself at once; the computer starts it in the background.
+    private var resolvedKey: CliSessionKey { model.resolvedRekeyTarget(for: key) }
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
-    private var session: CliSession? { model.session(for: key).flatMap { model.isDeleted($0) ? nil : $0 } ?? launch.map(CliLaunches.row) }
+    private var session: CliSession? {
+        if let direct = model.session(for: key), !model.isDeleted(direct) { return direct }
+        if resolvedKey != key, let rekeyed = model.session(for: resolvedKey), !model.isDeleted(rekeyed) {
+            return rekeyed
+        }
+        return launch.map(CliLaunches.row)
+    }
 
     /// Web's header chip: a starting session's launch status, else 运行中 / 离线 / 已停止.
     private static func headerStatus(_ session: CliSession, launch: CliLaunch?) -> (text: String, tone: CliTone)? {
@@ -2525,6 +2533,9 @@ struct AgentSessionDetail: View {
         )
 
         #if os(iOS)
+        let phoneExtendsBottomSafeArea = AgentSessionLayout.isPhone && !hideComposer
+        let overlayBottomSafeInset: CGFloat = (phoneExtendsBottomSafeArea && phoneBottomSafeInset > 0 && phoneBottomSafeInset <= 44) ? phoneBottomSafeInset : 0
+        let iosComposerBottomPadding: CGFloat = overlayBottomSafeInset > 0 ? 16 : 10
         let contextOverlay = AgentIOSContextOverlay(
             open: $contextPanelOpen,
             anchorCache: contextAnchorCache,
@@ -2532,6 +2543,8 @@ struct AgentSessionDetail: View {
             compactRequestNonce: contextCompactRequestNonce
         )
         #else
+        let overlayBottomSafeInset: CGFloat = 0
+        let iosComposerBottomPadding: CGFloat = 10
         let contextOverlay = AgentIOSContextOverlay()
         #endif
 
@@ -2638,7 +2651,7 @@ struct AgentSessionDetail: View {
                 iosKeyboardDismissBlocked: keyboardDismissBlocked
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(key)
+            .id(model.logicalSessionIdentity(for: key))
             .environment(\.agentSelectionCoordinator, selectionCoordinator)
             .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
                 if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, auto: settings.auto, version: settings.version) }
@@ -2727,6 +2740,7 @@ struct AgentSessionDetail: View {
                 },
                 focusBridge: composerFocusBridge,
                 contextOverlay: contextOverlay,
+                iosBottomPadding: iosComposerBottomPadding,
                 onKeyChange: { next in onKeyChange(next) }
             )
             .disabled(revision != nil)
@@ -2773,11 +2787,12 @@ struct AgentSessionDetail: View {
                 onOpenSide: canSideChat ? { quote in
                     sideChatQuote = quote
                     openInspector(.sideChats)
-                } : nil
+                } : nil,
+                bottomSafeInset: overlayBottomSafeInset
             )
 
             if !phoneTerminal {
-                sessionPanels(session, teamRuns: teamRuns, attach: attach)
+                sessionPanels(session, teamRuns: teamRuns, attach: attach, bottomSafeInset: overlayBottomSafeInset)
             }
             #if os(iOS)
             if !phoneTerminal && !hideComposer && contextPanelOpen {
@@ -2788,6 +2803,11 @@ struct AgentSessionDetail: View {
             // The iPhone file sheet must outlive the floating card that opened it.
             .agentFileLinks(model: model, key: key)
         }
+        #if os(iOS)
+        // Match Android's low bottom composer dock on iPhone by extending into the home-indicator
+        // container safe area while keeping the `.keyboard` safe area intact.
+        .ignoresSafeArea(phoneExtendsBottomSafeArea ? .container : [], edges: .bottom)
+        #endif
         .animation(.easeOut(duration: 0.16), value: sessionInfoOpen)
         .animation(.easeOut(duration: 0.16), value: teamPanelOpen)
         #if os(iOS)
@@ -2870,6 +2890,11 @@ struct AgentSessionDetail: View {
                         phoneHeader(session, teamRuns: teamRuns, attach: attach)
                     }
                     phoneLayout(conversationColumn, session: session, attach: attach, teamRuns: teamRuns)
+                        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
+                            guard AgentSessionLayout.isPhone else { return }
+                            let rounded = inset.rounded()
+                            if phoneBottomSafeInset != rounded { phoneBottomSafeInset = rounded }
+                        }
                 }
             }
         }
@@ -3037,9 +3062,9 @@ struct AgentSessionDetail: View {
     }
     #endif
 
-    @ViewBuilder private func sessionPanels(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool) -> some View {
+    @ViewBuilder private func sessionPanels(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool, bottomSafeInset: CGFloat = 0) -> some View {
         if sessionInfoOpen {
-            floatingWorkspaceLayer(compact: !usesSidePane) {
+            floatingWorkspaceLayer(compact: !usesSidePane, bottomSafeInset: bottomSafeInset) {
                 AgentSessionInfoCard(
                     model: model,
                     session: session,
@@ -3055,7 +3080,7 @@ struct AgentSessionDetail: View {
         }
         #if os(iOS)
         if !usesSidePane && teamPanelOpen {
-            floatingWorkspaceLayer(compact: true) {
+            floatingWorkspaceLayer(compact: true, bottomSafeInset: bottomSafeInset) {
                 teamPanel(teamRuns, embedded: true)
             }
         }
@@ -3063,12 +3088,13 @@ struct AgentSessionDetail: View {
     }
 
     /// Top-right floating workspace/team overlay matching Android & Web `.na-workspace-layer`.
-    private func floatingWorkspaceLayer<Card: View>(compact: Bool, @ViewBuilder card: @escaping () -> Card) -> some View {
+    private func floatingWorkspaceLayer<Card: View>(compact: Bool, bottomSafeInset: CGFloat = 0, @ViewBuilder card: @escaping () -> Card) -> some View {
         let topInset: CGFloat = compact ? 8 : 12
         let trailingInset: CGFloat = compact ? 9 : 14
+        let bottomInset = max(topInset, bottomSafeInset)
         return GeometryReader { geo in
             let cardWidth = min(354, max(220, geo.size.width - trailingInset * 2))
-            let maxCardHeight = max(200, geo.size.height - topInset * 2)
+            let maxCardHeight = max(200, geo.size.height - topInset - bottomInset)
             ZStack(alignment: .topTrailing) {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
@@ -5025,9 +5051,11 @@ private struct AgentTranscript: View {
             settleSubmissions(queue?.entries ?? [])
             AgentSendStore.shared.pruneIfIdle(for: key, items: t.items, engine: engine, currentEpoch: t.epoch)
         }
-        .onChange(of: key) { _, _ in
-            visibleTurns.ids.removeAll()
-            activeTurn.id = nil
+        .onChange(of: key) { previous, next in
+            if model.logicalSessionIdentity(for: previous) != model.logicalSessionIdentity(for: next) {
+                visibleTurns.ids.removeAll()
+                activeTurn.id = nil
+            }
             flashTurnID = nil
             flashTask?.cancel()
             #if os(macOS)
@@ -5096,11 +5124,7 @@ private struct AgentTranscript: View {
         )
         .onChange(of: FollowChange(rowID: displayList.last?.id, messageID: messageID, working: working,
                                    livePreview: livePreview, lastItemCount: lastItemCount)) {
-            #if os(macOS)
             follow.refreshIfNeeded(proxy)
-            #else
-            follow.refresh(proxy)
-            #endif
         }
         .onChange(of: messageID) { previous, _ in
             if let previous { follow.received(newReplies(after: previous, in: display.rows)) }
@@ -5220,21 +5244,12 @@ private struct AgentTranscript: View {
         guard hasContent, !follow.reading, !followPaused else { return }
         let generation = follow.generation
         #if os(iOS)
-        // Rely on the system bottom anchor and actual layout geometry instead of fixed-delay sleeps.
-        if !follow.atBottom {
-            follow.refreshIfNeeded(proxy)
-        }
-        await follow.waitForFrame()
-        guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-        if !follow.atBottom {
-            follow.refreshIfNeeded(proxy)
-            await follow.waitForFrame()
-            guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-        }
-        if loaded && !initialScrollSettled { initialScrollSettled = true }
+        let attempts = 4
         #else
+        let attempts = 3
+        #endif
         // Rely on the bottom anchor and observed geometry instead of fixed-delay sleeps.
-        for _ in 0..<3 {
+        for _ in 0..<attempts {
             if !follow.atBottom {
                 follow.refreshIfNeeded(proxy)
             }
@@ -5244,7 +5259,6 @@ private struct AgentTranscript: View {
             if follow.hasMeasured && follow.atBottom { break }
         }
         if loaded && !initialScrollSettled { initialScrollSettled = true }
-        #endif
     }
 
     @ViewBuilder
@@ -7596,7 +7610,8 @@ struct AgentRequestCard: View {
 
     private var permissionIsland: some View {
         let diffs = CliToolEdits.permissionDiffs(tool: request.tool, detail: request.detail)
-        let showSummaryDetail = request.summary.count > 64
+        let summary = request.tool == "permissions" ? (request.detail ?? request.summary) : request.summary
+        let showSummaryDetail = summary.count > 64
         let bodyContent = VStack(alignment: .leading, spacing: 10) {
             if !isModal {
                 HStack(spacing: 4) {
@@ -7611,9 +7626,9 @@ struct AgentRequestCard: View {
                         DiffBlockView(file: file)
                     }
                 }
-            } else if !request.summary.isEmpty {
+            } else if !summary.isEmpty {
                 HStack(alignment: .center, spacing: 8) {
-                    Text(request.summary)
+                    Text(summary)
                         .font(.system(size: 12.5, design: .monospaced))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(3)
@@ -7628,7 +7643,7 @@ struct AgentRequestCard: View {
                                 requestID: request.id,
                                 questionIndex: nil,
                                 title: "\(request.tool) 完整内容",
-                                text: request.summary,
+                                text: summary,
                                 description: nil,
                                 mono: true,
                                 pickLabel: nil
@@ -7643,6 +7658,9 @@ struct AgentRequestCard: View {
                         .disabled(busy != nil)
                     }
                 }
+            }
+            if let reason = request.reviewReason {
+                Text("转人工：\(reason)").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
         }
@@ -8270,6 +8288,7 @@ private struct AgentComposer: View {
     let shouldFollowRekey: @MainActor (CliSessionKey) -> Bool
     let focusBridge: IOSKeyboardDismissBridge
     let contextOverlay: AgentIOSContextOverlay
+    var iosBottomPadding: CGFloat = 10
     let onKeyChange: (CliSessionKey) -> Void
 
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
@@ -9015,7 +9034,8 @@ private struct AgentComposer: View {
         .padding(.horizontal, 18).padding(.top, showCompanions ? 24 : 4).padding(.bottom, 14)
         #else
         .padding(.horizontal, AgentSessionLayout.isPhone ? 9 : 16)
-        .padding(.top, showCompanions ? (AgentSessionLayout.isPhone ? 16 : 22) : 4).padding(.bottom, 10)
+        .padding(.top, showCompanions ? (AgentSessionLayout.isPhone ? 16 : 22) : 4)
+        .padding(.bottom, AgentSessionLayout.isPhone ? iosBottomPadding : 10)
         #endif
     }
 
@@ -9628,7 +9648,7 @@ private struct AgentComposer: View {
                         input: composerInput,
                         fontSize: AgentSessionLayout.isPhone ? 15 : 14,
                         lineLimitRange: (AgentSessionLayout.isPhone || activeSuggestion != nil) ? 2...6 : 1...6,
-                        minimumHeight: AgentSessionLayout.isPhone ? 54 : 24,
+                        minimumHeight: AgentSessionLayout.isPhone ? 48 : 24,
                         onSubmit: {
                             if !dictating && !composerInput.composing { triggerSend() }
                         },
@@ -9652,8 +9672,8 @@ private struct AgentComposer: View {
                         }
                     )
                         .padding(.horizontal, AgentSessionLayout.isPhone ? 18 : 14)
-                        .padding(.top, AgentSessionLayout.isPhone ? 16 : 10)
-                        .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 10)
+                        .padding(.top, AgentSessionLayout.isPhone ? 14 : 10)
+                        .padding(.bottom, AgentSessionLayout.isPhone ? 2 : 10)
                         .overlay(alignment: .topLeading) {
                             if composerFocused, let suggestion = activeSuggestion {
                                 HStack(alignment: .top, spacing: 8) {
@@ -9683,8 +9703,8 @@ private struct AgentComposer: View {
                                     .accessibilityLabel("填入下一步建议")
                                 }
                                 .padding(.horizontal, AgentSessionLayout.isPhone ? 18 : 14)
-                                .padding(.top, AgentSessionLayout.isPhone ? 16 : 10)
-                                .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 10)
+                                .padding(.top, AgentSessionLayout.isPhone ? 14 : 10)
+                                .padding(.bottom, AgentSessionLayout.isPhone ? 2 : 10)
                             }
                         }
                         .layoutPriority(1)
@@ -9831,7 +9851,7 @@ private struct AgentComposer: View {
                     }
                     #if os(iOS)
                     .padding(.horizontal, AgentSessionLayout.isPhone ? 10 : 5)
-                    .padding(.bottom, AgentSessionLayout.isPhone ? 6 : 3)
+                    .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 3)
                     #else
                     .padding(.horizontal, 10).padding(.bottom, 9)
                     #endif

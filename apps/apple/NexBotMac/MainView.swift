@@ -458,12 +458,18 @@ struct MainView: View {
             if !visible { ui.libraryItemID = nil }
         }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
-            FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
-            await device.stop(revoke: true)
+            let stopResult = await device.stop(revoke: true)
+            guard stopResult.verified else {
+                return stopResult.error ?? "部分后台任务未能确认停止，请重试退出登录"
+            }
+            guard stopResult.revoked != false else {
+                return stopResult.error ?? "本机后台已停止，但远端设备撤销尚未确认，请联网后重试或手动撤销"
+            }
+            FloatingPanelController.shared.close()
             ui.openTopics.removeAll()
             await model.logout()
-            return model.workspace == nil
+            return model.workspace == nil ? nil : "退出未完成，请重试"
         }
         #if DEBUG
         .task { await runDebugCommands(workspace: workspace, ui: ui) }
@@ -491,8 +497,8 @@ struct MainView: View {
             }
             agents.onUnauthorized = {
                 Task {
-                    await workspace.refresh()
-                    if workspace.connection == .connected { agents.reconnect(force: true) }
+                    let ok = await model.verifyOrRefreshAuth()
+                    if ok && workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
             AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
@@ -513,7 +519,9 @@ struct MainView: View {
             workspace.onNotify = { title, body, botID, kind in
                 AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
             }
-            AppUpdater.shared.start { workspace.client }
+            if AppUpdater.shared.handoffRecoveryCompleted && AppUpdater.shared.handoffBlockMessage == nil {
+                AppUpdater.shared.start { workspace.client }
+            }
         }
         .onDisappear {
             if model.workspace !== workspace {

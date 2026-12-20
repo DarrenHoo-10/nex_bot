@@ -107,6 +107,7 @@ public struct Approval: RowBacked {
     }
     public var expiresAt: Date? { dateFromMilliseconds(row.double("expires_at")) }
     public var title: String { ToolLabels.approvalTitle(toolName) }
+    public var reviewReason: String? { row.string("review_reason") }
     /// Core supplies the scope only when it supports remembered approvals.
     public var rememberLabel: String? { row.string("remember_label").flatMap { $0.isEmpty ? nil : $0 } }
     /// True when Core disables "始终允许" (e.g. plan proposals or cross-origin secret usage).
@@ -282,6 +283,7 @@ public struct WorkspaceState: Codable, Sendable {
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
     public var userAvatar: UserAvatarPreference?
+    public var userProfile: UserProfile?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
     public var wecom: WecomState?
     public var feishu: FeishuState?
@@ -347,6 +349,7 @@ public struct WorkspaceState: Codable, Sendable {
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
+        userProfile = try? c.decodeIfPresent(UserProfile.self, forKey: .init("userProfile"))
         wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)

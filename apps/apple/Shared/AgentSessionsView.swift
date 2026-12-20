@@ -207,7 +207,7 @@ struct AgentSessionsView: View {
                         key: key,
                         openAssistant: openAssistant
                     ) { model.select($0) }
-                        .id(model.launchedFrom[key] ?? key)
+                        .id(model.logicalSessionIdentity(for: key))
                 } else {
                     VStack(spacing: 12) {
                         BrandMark(size: 40, agent: true)
@@ -246,7 +246,7 @@ struct AgentSessionsView: View {
                 pauseBanner
                 AgentSessionDetail(model: model, workspace: workspace, key: current, autoFocusComposer: autoFocusKey == current,
                                    openAssistant: openAssistant, onKeyChange: change)
-                    .id(model.launchedFrom[current] ?? current)
+                    .id(model.logicalSessionIdentity(for: current))
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             // The detail controls its own navigation bar, including the execution page.

@@ -77,6 +77,29 @@ public struct CliTranslationSelection: Codable, Sendable, Equatable {
     }
 }
 
+public struct AutoApprovalSettings: Decodable, Sendable {
+    public let enabled: Bool
+    public let selection: CliTranslationSelection?
+    public let available: Bool
+    public let script: String
+    public let defaultScript: String
+    public let version: Int
+    public var rules: String { script.isEmpty ? defaultScript : script }
+}
+
+public struct AutoApprovalRecord: Decodable, Identifiable, Sendable {
+    public let id: Int
+    public let createdAt: Int
+    public let source: String
+    public let tool: String
+    public let summary: String
+    public let model: String
+    public let version: Int
+    public let decision: String
+    public let reason: String
+    public let elapsedMs: Int
+}
+
 public struct CliTranslationSettings: Decodable, Sendable, Equatable {
     public let selection: CliTranslationSelection?
     public let available: Bool
@@ -185,6 +208,33 @@ public struct CliDispatchDefaults: Codable, Sendable, Equatable {
 extension CoreClient {
     public func cliTranslationSettings(summary: Bool = false) async throws -> CliTranslationSettings {
         try await get(Self.cliBase + (summary ? "/summary-settings" : "/translation-settings"))
+    }
+
+    public func autoApprovalSettings() async throws -> AutoApprovalSettings {
+        try await get(Self.cliBase + "/auto-approval")
+    }
+
+    public func autoApprovalHistory() async throws -> [AutoApprovalRecord] {
+        try await get(Self.cliBase + "/auto-approval/history")
+    }
+
+    public func saveAutoApproval(enabled: Bool, selection: CliTranslationSelection?, script: String, version: Int) async throws -> AutoApprovalSettings {
+        struct Body: Encodable {
+            let enabled: Bool
+            let selection: CliTranslationSelection?
+            let script: String
+            let version: Int
+            enum CodingKeys: String, CodingKey { case enabled, selection, script, version }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(enabled, forKey: .enabled)
+                try c.encode(selection, forKey: .selection)
+                try c.encode(script, forKey: .script)
+                try c.encode(version, forKey: .version)
+            }
+        }
+        let body = Body(enabled: enabled, selection: selection, script: script, version: version)
+        return try await send(request(Self.cliBase + "/auto-approval", query: [], body: JSONEncoder().encode(body), method: "PUT"), as: AutoApprovalSettings.self)
     }
 
     public func cliNextStepSettings() async throws -> CliNextStepSettings {

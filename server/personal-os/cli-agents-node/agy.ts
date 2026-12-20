@@ -75,6 +75,9 @@ interface AgyOptions {
   onStreamDone?: (id: string, info: { model?: string }) => void;
   verifyIsolatedDir?: (dir: string, accountId?: string) => Promise<AgyVerifiedDirIdentity | void>;
   assertCanConnectDir?: (dir: string) => void;
+  /** Crash-recovery provenance hooks for owned AGY child processes (S2.07). */
+  onProcessSpawned?: (pid: number) => void;
+  onProcessExited?: (pid: number) => void;
 }
 
 interface Session {
@@ -919,12 +922,15 @@ export class AgyRuntime {
         throw operationError(error);
       }
       this.processes.add(acp);
+      if (acp.pid) this.options.onProcessSpawned?.(acp.pid);
       session.acp = acp;
       const abortIfDisposed = () => {
         if (!this.disposed) return;
         this.processes.delete(acp);
         if (session.acp === acp) session.acp = undefined;
-        void acp.close().catch(() => {});
+        void acp.close().finally(() => {
+          if (acp.pid) this.options.onProcessExited?.(acp.pid);
+        }).catch(() => {});
         throw new AgyError("paused", "本机控制已暂停");
       };
       try {
@@ -1007,6 +1013,7 @@ export class AgyRuntime {
     void closing.then(
       () => {
         this.processes.delete(acp);
+        if (acp.pid) this.options.onProcessExited?.(acp.pid);
         if (session.closing === closing) session.closing = undefined;
       },
       () => { /* Retain the failure so this session cannot acquire a second writer. */ },

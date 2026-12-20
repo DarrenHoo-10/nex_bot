@@ -134,6 +134,7 @@ export interface CliRouteExtras {
   attention?: CliAttention;
   inputGuard?: CliInputGuard;
   nextStep?: CliNextStepService;
+  autoApproval?: import("../auto-approval.ts").AutoApproval;
 }
 
 export class CliAgentRoutes {
@@ -170,6 +171,8 @@ export class CliAgentRoutes {
     try {
       if (get) {
         switch (pathname) {
+          case "/api/cli-agents/auto-approval": return this.extras.autoApproval ? { status: 200, body: this.extras.autoApproval.settings() } : cliErrorResult("not_found");
+          case "/api/cli-agents/auto-approval/history": return this.extras.autoApproval ? { status: 200, body: this.extras.autoApproval.history() } : cliErrorResult("not_found");
           case "/api/cli-agents/summary-settings": return { status: 200, body: this.hub.summaries.settings() };
           case "/api/cli-agents/session-summary": {
             const key = request.search.get("key") ?? "";
@@ -233,6 +236,7 @@ export class CliAgentRoutes {
       }
       const data = request.data ?? {};
       if (put) {
+        if (pathname === "/api/cli-agents/auto-approval") return this.extras.autoApproval?.save(data) ?? cliErrorResult("not_found");
         if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
         if (pathname === "/api/cli-agents/next-step/settings") {
           if (!this.extras.nextStep) return cliErrorResult("not_found");
@@ -1248,7 +1252,7 @@ export class CliAgentRoutes {
     const { model, effort, permissions } = data;
     if (model !== undefined && model !== null && model !== "" && !isCliModel(model)) return null;
     if (effort !== undefined && effort !== null && effort !== "" && !isCliEffort(engine, effort)) return null;
-    const mode = CLI_PERMISSION_MODES.find((entry) => entry === permissions);
+    const mode = permissions === "auto" && engine === "claude" ? "ask" : CLI_PERMISSION_MODES.find((entry) => entry === permissions);
     if (permissions !== undefined && permissions !== null && (!mode || !cliPermissionModes(engine).includes(mode))) return null;
     return {
       ...(typeof model === "string" && model ? { model } : {}),
@@ -1733,6 +1737,8 @@ const POST_ROUTES = new Set([
 ]);
 
 const GET_ROUTES = new Set([
+  "/api/cli-agents/auto-approval",
+  "/api/cli-agents/auto-approval/history",
   "/api/cli-agents/file",
   "/api/cli-agents/session-summary",
   "/api/cli-agents/summary-settings",
@@ -1768,6 +1774,7 @@ const GET_ROUTES = new Set([
 ]);
 
 const PUT_ROUTES = new Set([
+  "/api/cli-agents/auto-approval",
   "/api/cli-agents/summary-settings",
   "/api/cli-agents/next-step/settings",
   "/api/cli-agents/supervision",

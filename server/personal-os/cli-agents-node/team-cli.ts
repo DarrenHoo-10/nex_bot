@@ -255,24 +255,57 @@ export function posixWrapper(nodePath: string, script?: string): string {
   ].join("\n");
 }
 
+export interface CollabUnknownReply {
+  ok: false;
+  status: "unknown";
+  uncertain: true;
+  requestId: string;
+  error: string;
+}
+
+/** Classifies whether a transport error occurred strictly BEFORE any request bytes were written (R09). */
+export function isRetryablePreWriteError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { notWritten?: unknown; code?: unknown; message?: unknown };
+  if (rec.notWritten === false) return false;
+  const msg = typeof rec.message === "string" ? rec.message : "";
+  if (msg.startsWith("UNCERTAIN_")) return false;
+  if (rec.notWritten === true) return true;
+  const code = typeof rec.code === "string" ? rec.code : "";
+  return code === "ECONNREFUSED" || code === "ENOENT" || code === "EADDRNOTAVAIL" || msg === "CONNECT_TIMEOUT";
+}
+
+/** Builds the canonical explicit `unknown` reply when a mutating collaborative write lost contact after write-out (R09). */
+export function buildCollabUnknownReply(requestId: string, customError?: string): CollabUnknownReply {
+  const hint =
+    customError && customError.includes(requestId)
+      ? customError
+      : `${customError ? `${customError}（` : "操作结果未知（"}requestId: ${requestId}），可能已送达服务端，严禁自动重复提交；请运行 \`nex status\` 或 \`nex inbox\` 核对实际状态。`;
+  return { ok: false, status: "unknown", uncertain: true, requestId, error: hint };
+}
+
 // ---------------------------------------------------------------------------
 // Zero-dependency `nex.mjs` CLI source (executed via ELECTRON_RUN_AS_NODE=1)
 
 export const NEX_CLI_SOURCE = `// NexAgent CLI (zero dependencies; native harnesses may only list targets and open sessions).
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-const MUTATING = new Set(["open", "start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate"]);
+const MUTATING = new Set(["open", "start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate", "note"]);
 const OPEN_UNCERTAIN = "创建结果待确认，请先查看 NexAgent 会话列表，不要重复创建。";
+const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const TIMEOUT_MS = 65_000;
 const SECRET_WAIT_TIMEOUT_MS = 560_000;
 const SECRET_ACK_TIMEOUT_MS = 10_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
+const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
+const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
 
 // --- Inline secret masking (must stay behaviour-identical to shared/secrets.ts) ---
 function escapeRegExp(literal) {
@@ -552,6 +585,10 @@ function buildPayload(command, positional, flags) {
   return args;
 }
 
+function makeTransportError(message, { notWritten, code } = {}) {
+  return Object.assign(new Error(message), { notWritten: Boolean(notWritten), ...(code ? { code } : {}) });
+}
+
 function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -560,8 +597,8 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     let byteLen = 0;
     const socket = net.connect(pipe);
     const timer = setTimeout(() => {
-      finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT"));
-    }, timeoutMs);
+      finish(makeTransportError(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !sent, code: sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" }));
+    }, Math.max(50, timeoutMs));
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -570,8 +607,15 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       if (err) reject(err);
       else resolve(value);
     };
-    socket.on("error", (err) => finish(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    socket.on("close", () => finish(new Error(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED")));
+    socket.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (!sent) {
+        finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+      } else {
+        finish(makeTransportError("UNCERTAIN_ERROR", { notWritten: false, code }));
+      }
+    });
+    socket.on("close", () => finish(makeTransportError(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED", { notWritten: !sent, code: sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED" })));
     socket.on("connect", () => {
       sent = true;
       socket.write(JSON.stringify(payload) + "\\n");
@@ -579,7 +623,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     socket.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
       byteLen += buf.length;
-      if (byteLen > REPLY_LIMIT) return finish(new Error("REPLY_TOO_LARGE"));
+      if (byteLen > REPLY_LIMIT) return finish(makeTransportError("REPLY_TOO_LARGE", { notWritten: false }));
       chunks.push(buf);
       if (buf.indexOf(0x0a) < 0) return;
       const merged = Buffer.concat(chunks);
@@ -588,7 +632,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       try {
         finish(null, JSON.parse(merged.subarray(0, nl).toString("utf8")));
       } catch {
-        finish(new Error("INVALID_REPLY"));
+        finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
       }
     });
   });
@@ -596,7 +640,15 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
 
 function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let sent = false;
+    let settled = false;
+    let connected = false;
+    let written = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value);
+    };
     const url = new URL(route, httpUrl);
     const body = JSON.stringify(payload);
     const req = http.request(
@@ -610,9 +662,10 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
           "Content-Length": Buffer.byteLength(body),
           Authorization: \`Bearer \${token}\`,
         },
-        timeout: timeoutMs,
+        timeout: Math.max(50, timeoutMs),
       },
       (res) => {
+        written = true;
         const chunks = [];
         let size = 0;
         let overflow = false;
@@ -626,27 +679,76 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
         });
         res.on("end", () => {
           if (overflow) {
-            reject(new Error("REPLY_TOO_LARGE"));
+            finish(makeTransportError("REPLY_TOO_LARGE", { notWritten: false }));
             return;
           }
           try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (res.statusCode === 503 && parsed && typeof parsed === "object" && parsed.ok === false) {
+              const nextData = parsed.data && typeof parsed.data === "object" ? { ...parsed.data, retryable: true } : { retryable: true };
+              finish(null, { ...parsed, data: nextData });
+              return;
+            }
+            finish(null, parsed);
           } catch {
-            reject(new Error("INVALID_REPLY"));
+            if (res.statusCode === 503) {
+              finish(null, { ok: false, error: "服务暂不可用", data: { retryable: true } });
+              return;
+            }
+            finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
           }
         });
       },
     );
-    req.on("timeout", () => {
-      req.destroy(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT"));
+    req.on("socket", (sock) => {
+      if (!sock.connecting) connected = true;
+      sock.once("connect", () => {
+        connected = true;
+        written = true;
+      });
     });
-    req.on("error", (err) => reject(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    req.on("finish", () => { sent = true; });
+    req.on("finish", () => {
+      if (connected || (req.socket && req.socket.bytesWritten > 0)) {
+        written = true;
+      }
+    });
+    req.on("timeout", () => {
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      req.destroy(makeTransportError(actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !actuallyWritten, code: actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" }));
+    });
+    req.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      if (!actuallyWritten && (PRE_WRITE_CODES.has(code) || err.notWritten === true)) {
+        finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+        return;
+      }
+      if (actuallyWritten) {
+        finish(makeTransportError(err instanceof Error && err.message.startsWith("UNCERTAIN_") ? err.message : "UNCERTAIN_CLOSED", { notWritten: false, code }));
+        return;
+      }
+      finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: false, code }));
+    });
     req.end(body);
   });
 }
 
-async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS) {
+function formatUnknownReply(requestId, customError) {
+  const base = customError && typeof customError === "string" && customError.trim()
+    ? customError.trim()
+    : "操作结果未知，可能已送达服务端，严禁自动重复提交；请运行 \`nex status\` 或 \`nex inbox\` 核对实际状态。";
+  const error = base.includes(requestId) ? base : \`\${base}（requestId: \${requestId}）\`;
+  return { ok: false, status: "unknown", uncertain: true, requestId, error };
+}
+
+/**
+ * End-to-end R09 transport:
+ * - Generates ONE stable UUID \`requestId\` per logical operation (invariant across retries & pipe->HTTP fallback).
+ * - Bounded backoff strictly accounted inside the original \`timeoutMs\` budget ONLY when confirmed NOT written
+ *   or when the server explicitly returns HTTP 503 / \`{ retryable: true }\`.
+ * - NEVER retries blindly after bytes were written to the socket; surfaces explicit \`unknown\` with \`requestId\`.
+ */
+async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS, explicitRequestId) {
   let pipe = process.env.NEX_PIPE;
   let httpUrl = process.env.NEX_HTTP;
   let token = process.env.NEX_SESSION;
@@ -661,20 +763,62 @@ async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS)
   if (!token || (!pipe && !httpUrl)) {
     throw new Error("原生会话仅支持 nex devices 和 nex open；其他命令需要由 NexBot 启动的会话。");
   }
-  const payload = { v: 1, kind, token, command, args };
+  const requestId = typeof explicitRequestId === "string" && explicitRequestId.trim() ? explicitRequestId.trim() : randomUUID();
+  const payload = { v: 1, kind, token, requestId, command, args };
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  if (pipe) {
-    try {
-      return await callPipe(pipe, payload, timeoutMs);
-    } catch (error) {
-      const code = error && typeof error === "object" ? error.code : undefined;
-      if (httpUrl && (code === "EPERM" || code === "EACCES" || code === "ENOENT")) {
-        return await callHttp(httpUrl, token, payload, route, timeoutMs);
+  const effectiveTimeoutMs = Number(process.env.NEX_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.NEX_REQUEST_TIMEOUT_MS) : timeoutMs;
+  const deadline = Date.now() + effectiveTimeoutMs;
+
+  const attemptOnce = async (budgetMs) => {
+    if (pipe) {
+      try {
+        return await callPipe(pipe, payload, budgetMs);
+      } catch (error) {
+        const code = error && typeof error === "object" ? error.code : undefined;
+        // Fall back to loopback HTTP ONLY when confirmed NOT written on pipe (R09).
+        if (httpUrl && error && error.notWritten === true && (code === "EPERM" || code === "EACCES" || code === "ENOENT" || code === "ECONNREFUSED")) {
+          const left = deadline - Date.now();
+          if (left <= 50) throw makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" });
+          return await callHttp(httpUrl, token, payload, route, left);
+        }
+        throw error;
       }
-      throw error;
     }
+    return await callHttp(httpUrl, token, payload, route, budgetMs);
+  };
+
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw Object.assign(makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" }), { requestId });
+    }
+    let reply;
+    try {
+      reply = await attemptOnce(remaining);
+    } catch (error) {
+      const canRetry = Boolean(error && error.notWritten === true);
+      if (!canRetry || attempt >= PRE_WRITE_BACKOFF_MS.length) {
+        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { requestId });
+      }
+      const leftAfter = deadline - Date.now();
+      if (leftAfter <= 50) {
+        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { requestId });
+      }
+      const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    const serverRetryable = Boolean(reply && reply.ok === false && reply.data && reply.data.retryable === true);
+    if (!serverRetryable || attempt >= PRE_WRITE_BACKOFF_MS.length) {
+      return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
+    }
+    const leftAfter = deadline - Date.now();
+    if (leftAfter <= 50) {
+      return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
+    }
+    const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
-  return await callHttp(httpUrl, token, payload, route, timeoutMs);
 }
 
 function readStdinUtf8() {
@@ -731,11 +875,17 @@ ${parseNexMemoryArgs.toString()}
 ${parseNexKbArgs.toString()}
 
 // Core answers "retryable" only before it ran anything (the computer just reconnected), so sending again is safe.
+// \`sendRequest\` already enforces bounded retry with ONE invariant \`requestId\` strictly within \`timeoutMs\` (R09).
 async function sendSecretRequest(command, args, timeoutMs = TIMEOUT_MS) {
-  for (let attempt = 0; ; attempt++) {
-    const reply = await sendRequest(command, args, "secret", timeoutMs);
-    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  const requestId = randomUUID();
+  try {
+    return await sendRequest(command, args, "secret", timeoutMs, requestId);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (MUTATING_SECRET.has(command) && msg.startsWith("UNCERTAIN_")) {
+      return formatUnknownReply(requestId, "密钥写操作连接中断或超时，结果未知");
+    }
+    throw error;
   }
 }
 
@@ -972,11 +1122,7 @@ async function runSecretCli(rawArgv) {
 }
 
 async function sendTodoRequest(command, args, timeoutMs = TIMEOUT_MS) {
-  for (let attempt = 0; ; attempt++) {
-    const reply = await sendRequest(command, args, "todo", timeoutMs);
-    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
+  return await sendRequest(command, args, "todo", timeoutMs, randomUUID());
 }
 
 async function runTodoCli(rawArgv) {
@@ -1202,25 +1348,26 @@ async function main() {
     process.exit(0);
   }
   const args = buildPayload(command, positional.slice(1), flags);
+  const requestId = randomUUID();
   let reply;
   try {
-    reply = await sendRequest(command, args);
+    reply = await sendRequest(command, args, "team", TIMEOUT_MS, requestId);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (MUTATING.has(command) && !args.list && msg.startsWith("UNCERTAIN_")) {
-      const uncertain = { ok: false, uncertain: true, error: command === "open" ? OPEN_UNCERTAIN : "结果待确认，请运行 \`nex status\` 或 \`nex inbox\` 确认，不要盲目重试。" };
+      const uncertain = formatUnknownReply(requestId, command === "open" ? OPEN_UNCERTAIN : undefined);
       if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
       else process.stderr.write(uncertain.error + "\\n");
       process.exit(2);
     }
-    if (json) process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + "\\n");
+    if (json) process.stdout.write(JSON.stringify({ ok: false, requestId, error: msg }, null, 2) + "\\n");
     else process.stderr.write(msg + "\\n");
     process.exit(1);
   }
 
   if (reply?.uncertain && command === "open" && args.list) reply = { ok: false, error: "读取运行工具列表失败，请检查本机 NexBot 连接。" };
-  if (reply && reply.uncertain && MUTATING.has(command)) {
-    const uncertain = { ok: false, uncertain: true, error: command === "open" ? OPEN_UNCERTAIN : reply.error || "结果待确认，请运行 \`nex status\` 或 \`nex inbox\` 确认，不要盲目重试。" };
+  if (reply && (reply.uncertain || reply.status === "unknown") && MUTATING.has(command)) {
+    const uncertain = formatUnknownReply(reply.requestId || requestId, command === "open" ? OPEN_UNCERTAIN : reply.error);
     if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
     else process.stderr.write(uncertain.error + "\\n");
     process.exit(2);
@@ -1249,11 +1396,14 @@ main().catch((error) => {
 export const NEX_MCP_SOURCE = `// Thin stdio MCP bridge for NexAgent collaboration & secrets (runs outside Codex sandbox).
 // Security boundary: NEVER reads local file paths on behalf of a sandboxed model;
 // callers pass UTF-8 strings inline via JSON tool arguments (body/text).
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 
 const TIMEOUT_MS = 65_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
+const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
+const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
 
 const TOOLS = [
   { name: "nex_guide", command: "guide", description: "打印当前版本的多 Agent 协作完整指南、规则与用户协作配置脚本。", inputSchema: { type: "object", properties: {} } },
@@ -1644,6 +1794,10 @@ const TOOLS = [
 
 const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
+function makeTransportError(message, { notWritten, code } = {}) {
+  return Object.assign(new Error(message), { notWritten: Boolean(notWritten), ...(code ? { code } : {}) });
+}
+
 function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1651,7 +1805,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     const chunks = [];
     let byteLen = 0;
     const socket = net.connect(pipe);
-    const timer = setTimeout(() => finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT")), timeoutMs);
+    const timer = setTimeout(() => finish(makeTransportError(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !sent, code: sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" })), Math.max(50, timeoutMs));
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -1660,8 +1814,12 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       if (err) reject(err);
       else resolve(value);
     };
-    socket.on("error", (err) => finish(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    socket.on("close", () => finish(new Error(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED")));
+    socket.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (!sent) finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+      else finish(makeTransportError("UNCERTAIN_ERROR", { notWritten: false, code }));
+    });
+    socket.on("close", () => finish(makeTransportError(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED", { notWritten: !sent, code: sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED" })));
     socket.on("connect", () => {
       sent = true;
       socket.write(JSON.stringify(payload) + "\\n");
@@ -1669,7 +1827,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     socket.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
       byteLen += buf.length;
-      if (byteLen > REPLY_LIMIT) return finish(new Error("返回内容过大"));
+      if (byteLen > REPLY_LIMIT) return finish(makeTransportError("返回内容过大", { notWritten: false }));
       chunks.push(buf);
       if (buf.indexOf(0x0a) < 0) return;
       const merged = Buffer.concat(chunks);
@@ -1678,7 +1836,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       try {
         finish(null, JSON.parse(merged.subarray(0, nl).toString("utf8")));
       } catch {
-        finish(new Error("返回格式无效"));
+        finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
       }
     });
   });
@@ -1686,7 +1844,15 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
 
 function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let sent = false;
+    let settled = false;
+    let connected = false;
+    let written = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value);
+    };
     const url = new URL(route, httpUrl);
     const body = JSON.stringify(payload);
     const req = http.request(
@@ -1700,9 +1866,10 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
           "Content-Length": Buffer.byteLength(body),
           Authorization: \`Bearer \${token}\`,
         },
-        timeout: timeoutMs,
+        timeout: Math.max(50, timeoutMs),
       },
       (res) => {
+        written = true;
         const chunks = [];
         let size = 0;
         let overflow = false;
@@ -1716,17 +1883,54 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
         });
         res.on("end", () => {
           if (overflow) {
-            reject(new Error("返回内容过大"));
+            finish(makeTransportError("返回内容过大", { notWritten: false }));
             return;
           }
-          try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
-          catch { reject(new Error("返回格式无效")); }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (res.statusCode === 503 && parsed && typeof parsed === "object" && parsed.ok === false) {
+              const nextData = parsed.data && typeof parsed.data === "object" ? { ...parsed.data, retryable: true } : { retryable: true };
+              finish(null, { ...parsed, data: nextData });
+              return;
+            }
+            finish(null, parsed);
+          } catch {
+            if (res.statusCode === 503) {
+              finish(null, { ok: false, error: "服务暂不可用", data: { retryable: true } });
+              return;
+            }
+            finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
+          }
         });
       },
     );
-    req.on("timeout", () => req.destroy(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT")));
-    req.on("error", (err) => reject(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    req.on("finish", () => { sent = true; });
+    req.on("socket", (sock) => {
+      if (!sock.connecting) connected = true;
+      sock.once("connect", () => {
+        connected = true;
+        written = true;
+      });
+    });
+    req.on("finish", () => {
+      if (connected || (req.socket && req.socket.bytesWritten > 0)) written = true;
+    });
+    req.on("timeout", () => {
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      req.destroy(makeTransportError(actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !actuallyWritten, code: actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" }));
+    });
+    req.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      if (!actuallyWritten && (PRE_WRITE_CODES.has(code) || err.notWritten === true)) {
+        finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+        return;
+      }
+      if (actuallyWritten) {
+        finish(makeTransportError(err instanceof Error && err.message.startsWith("UNCERTAIN_") ? err.message : "UNCERTAIN_CLOSED", { notWritten: false, code }));
+        return;
+      }
+      finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: false, code }));
+    });
     req.end(body);
   });
 }
@@ -1745,39 +1949,72 @@ async function invokeTool(tool, rawArgs) {
   const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : tool.kind === "memory" ? "memory" : tool.kind === "kb" ? "kb" : "team";
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
   const timeoutMs = (kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && tool.command === "delete") ? 560_000 : TIMEOUT_MS;
-  const payload = { v: 1, kind, token, command: tool.command, args };
-  const sendOnce = async () => {
+  const requestId = randomUUID();
+  const payload = { v: 1, kind, token, requestId, command: tool.command, args };
+  const deadline = Date.now() + timeoutMs;
+
+  const sendOnce = async (budgetMs) => {
     if (pipe) {
       try {
-        return await callPipe(pipe, payload, timeoutMs);
+        return await callPipe(pipe, payload, budgetMs);
       } catch (error) {
         const code = error && typeof error === "object" ? error.code : undefined;
-        const msg = error instanceof Error ? error.message : String(error);
-        // Only fall back to loopback HTTP when connecting failed BEFORE sending, never after a mutating write.
-        if (msg.startsWith("UNCERTAIN_")) {
-          if (kind === "todo") return { ok: false, error: "读取待办超时或连接中断，请重试。" };
-          return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
+        // Only fall back to loopback HTTP when connecting failed strictly BEFORE sending (R09).
+        if (httpUrl && error && error.notWritten === true && (code === "EPERM" || code === "EACCES" || code === "ENOENT" || code === "ECONNREFUSED")) {
+          const left = deadline - Date.now();
+          if (left <= 50) throw makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" });
+          return await callHttp(httpUrl, token, payload, route, left);
         }
-        if (!httpUrl || (code !== "EPERM" && code !== "EACCES" && code !== "ENOENT")) return { ok: false, error: msg };
+        throw error;
       }
     }
+    return await callHttp(httpUrl, token, payload, route, budgetMs);
+  };
+
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { ok: false, requestId, error: "连接超时，未发送请求，请重试。" };
+    }
+    let reply;
     try {
-      return await callHttp(httpUrl, token, payload, route, timeoutMs);
+      reply = await sendOnce(remaining);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      if (msg.startsWith("UNCERTAIN_")) {
-        if (kind === "todo") return { ok: false, error: "读取待办超时或连接中断，请重试。" };
-        return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
+      if (error && error.notWritten === true && attempt < PRE_WRITE_BACKOFF_MS.length) {
+        const leftAfter = deadline - Date.now();
+        if (leftAfter > 50) {
+          const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+          if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
       }
-      return { ok: false, error: msg };
+      if (msg.startsWith("UNCERTAIN_")) {
+        if (kind === "todo") return { ok: false, requestId, error: "读取待办超时或连接中断，请重试。" };
+        return {
+          ok: false,
+          status: "unknown",
+          uncertain: true,
+          requestId,
+          error: \`结果未知（requestId: \${requestId}），可能已送达服务端，请调用 nex_status 或 nex_inbox 核对，不要盲目重试。\`,
+        };
+      }
+      return { ok: false, requestId, error: msg };
     }
-  };
-  for (let attempt = 0; ; attempt++) {
-    const reply = await sendOnce();
-    if (attempt >= 2 || (kind !== "secret" && kind !== "todo" && kind !== "memory" && kind !== "kb") || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) {
-      return reply;
+    const serverRetryable = Boolean(reply && reply.ok === false && reply.data && reply.data.retryable === true);
+    if (!serverRetryable || attempt >= PRE_WRITE_BACKOFF_MS.length) {
+      if (reply && (reply.uncertain || reply.status === "unknown")) {
+        const errText = reply.error && String(reply.error).includes(requestId)
+          ? String(reply.error)
+          : \`\${reply.error || "结果未知，请调用 nex_status 或 nex_inbox 核对，不要盲目重试。"}（requestId: \${reply.requestId || requestId}）\`;
+        return { ok: false, status: "unknown", uncertain: true, requestId: reply.requestId || requestId, error: errText };
+      }
+      return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
     }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const leftAfter = deadline - Date.now();
+    if (leftAfter <= 50) return reply;
+    const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 }
 

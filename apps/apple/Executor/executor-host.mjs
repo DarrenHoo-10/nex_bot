@@ -152,17 +152,35 @@ export async function runHost({ input, output, directory, ClientDevice, createNo
     const state = device.state(), json = JSON.stringify(state);
     if (json !== last) { last = json; send({ event: "state", state }); }
   };
-  // Ask the login shell once, in the background; `start` waits for the answer before a node is created.
+  const machineId = typeof init.machineId === "string" && init.machineId.trim() ? init.machineId.trim() : undefined;
+  const profileName = typeof init.profile === "string" && init.profile.trim() ? init.profile.trim() : undefined;
+  const fixtureMode = init.fixtureMode === true || process.env.NEXBOT_FIXTURE === "1";
+  const protectedIdentities = Array.isArray(init.protectedIdentities)
+    ? init.protectedIdentities.filter((entry) => entry && typeof entry === "object")
+    : [];
+  const getProtectedIdentities = protectedIdentities.length > 0 ? () => protectedIdentities : undefined;
+  // Ask the login shell once, in the background — NEVER in isolated fixture mode (P1.12).
   let agentEnv;
-  const loginReady = Promise.resolve().then(() => (typeof loginEnv === "function" ? loginEnv() : loginEnv))
-    .then((result) => { agentEnv = result?.env; }, (error) => { log(`login environment failed: ${error?.message ?? error}`); });
+  const loginReady = fixtureMode
+    ? Promise.resolve()
+    : Promise.resolve().then(() => (typeof loginEnv === "function" ? loginEnv() : loginEnv))
+        .then((result) => { agentEnv = result?.env; }, (error) => { log(`login environment failed: ${error?.message ?? error}`); });
   const createAgentNode = (dir, key, changed, origin, options = {}) => {
     const agents = options.cliAgents;
-    if (!agents || !agentEnv) return createNode(dir, key, changed, origin, options);
+    if (!agents || !agentEnv || fixtureMode) return createNode(dir, key, changed, origin, options);
     return createNode(dir, key, changed, origin, { ...options, cliAgents: { ...(typeof agents === "object" ? agents : {}), env: agentEnv } });
   };
-  const machineId = typeof init.machineId === "string" && init.machineId.trim() ? init.machineId.trim() : undefined;
-  device = new ClientDevice({ directory, safeStorage, request: requestImpl, createNode: createAgentNode, changed: publish, machineId });
+  device = new ClientDevice({
+    directory,
+    safeStorage,
+    request: requestImpl,
+    createNode: createAgentNode,
+    changed: publish,
+    machineId,
+    ...(getProtectedIdentities ? { getProtectedIdentities } : {}),
+    ...(fixtureMode ? { fixtureMode: true, powerHelper: false } : { powerHelper: { enabled: true } }),
+    ...(profileName ? { profileName } : {}),
+  });
   async function handle(message) {
     switch (message.op) {
       case "start": await loginReady; await device.start(validSession(message.session)); return device.state();

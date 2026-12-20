@@ -141,7 +141,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
-  const [modelMenuSignal,setModelMenuSignal]=useState(0);
   const [teamOpen,setTeamOpen]=useState(false);
   const labels = terminalLabels();
   const terminalAvailable = !!terminal && !terminalBlocker(session, hasPendingHandoff);
@@ -747,7 +746,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const result = await sendMessage(session.key, text, {
       delivery: "send", clientMessageId: requestId, requestId, revisesMessageId: messageId,
     });
-    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || result.delivery === "unconfirmed") {
+    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || (result.delivery === "unconfirmed" && !result.nativeQueued)) {
       void refreshQueue();
       if (result.status === "withdrawn") throw new CliApiError("本轮已结束", "turn_changed");
       throw new CliApiError(deliveryNote(result) || "发送结果待确认");
@@ -967,7 +966,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           draftStream={reportDraft ? stream : undefined}
           onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
           compactOutstanding={compactOutstanding}
-          queueBusy={compactBlocksMessages}
+          queueBusy={compactBlocksMessages || awaitingActive || projectedRunning}
           features={features} launch={launch} appliedEffort={applied.effort} onLaunch={chooseLaunch}
           permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
           onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
@@ -983,7 +982,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           activeAccountId={activeAccountId}
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}
-          modelMenuSignal={modelMenuSignal}
           suggestion={composerSuggestion}
           onDismissSuggestion={dismissSuggestion}
         />
@@ -1103,9 +1101,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
           onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
           <SessionInfoCard key={session.key} stream={stream} session={session} device={device} items={workspaceOpen ? itemsRef.current : NO_ITEMS} open={workspaceOpen && paneVisible && terminal?.visible !== false}
-            onTerminalOpen={terminalAvailable ? () => changeView("terminal") : undefined}
-            accounts={device?.accounts} activeAccountId={activeAccountId}
-            onOpenAccountSwitch={onSwitchAccount ? () => { changeView("chat"); setModelMenuSignal((n) => n + 1); } : undefined}/>
+            onTerminalOpen={terminalAvailable ? () => changeView("terminal") : undefined}/>
         </div>
       </div>}
     </section>

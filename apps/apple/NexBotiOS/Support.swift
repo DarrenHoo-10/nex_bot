@@ -25,9 +25,9 @@ private struct WorkspaceAgentAvatar: View {
     }
 }
 
-/// The signed-in account's display name from Core (`/api/auth/status`).
+/// The signed-in account's display name or custom nickname from Core.
 @MainActor func accountName(_ workspace: WorkspaceStore) -> String {
-    workspace.account?.displayName ?? "NexorAI 账号"
+    resolvedNickname(workspace)
 }
 
 extension View {

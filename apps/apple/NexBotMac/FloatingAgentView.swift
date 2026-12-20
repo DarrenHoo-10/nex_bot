@@ -236,7 +236,7 @@ struct FloatingAgentView: View {
                         openAssistant: { botID in controller.openAssistantInMain(botID) },
                         onKeyChange: { next in controller.selectedKey = next }
                     )
-                    .id(agents.launchedFrom[active.key] ?? active.key)
+                    .id(agents.logicalSessionIdentity(for: active.key))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     sessionListBody

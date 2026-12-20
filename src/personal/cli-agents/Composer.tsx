@@ -174,6 +174,7 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
 export const UNCONFIRMED_NOTE = "已发送，未确认";
+export const NATIVE_QUEUED_NOTE = "已排队";
 /** An idle Claude session on the computer did not take the message in: Claude holds it for approval there. */
 export const HELD_NOTE = "Claude 尚未收下，可能需在电脑上批准";
 export const WAITING_NOTE = "将在电脑上回答问题后读取";
@@ -182,7 +183,7 @@ export const WAITING_NOTE = "将在电脑上回答问题后读取";
 export function deliveryNote(result: unknown): string {
   const sent = (result && typeof result === "object" ? result : {}) as Partial<SendResult>;
   if (sent.held) return HELD_NOTE;
-  return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
+  return [sent.nativeQueued ? NATIVE_QUEUED_NOTE : sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
 import { readNotes, storeNotes, useReview, type Note } from "./WorkbenchReview";
@@ -261,7 +262,6 @@ export interface ComposerProps {
   activeAccountId?: string;
   onSwitchAccount?(accountId: string): void;
   onManageAccounts?(): void;
-  modelMenuSignal?: number;
   /** Optional integrated top cap rendered inside the top of the composer card (used by desktop New Session). */
   header?: ReactNode;
   /** Auto-suggested next-step prompt shown as ghost text when the draft is empty. */
@@ -270,7 +270,7 @@ export interface ComposerProps {
   onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, header, suggestion, onDismissSuggestion }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, header, suggestion, onDismissSuggestion }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -281,9 +281,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const modelName = launch?.model || model || "";
   const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
-  useEffect(() => {
-    if (modelMenuSignal) setPanel("model");
-  }, [modelMenuSignal]);
   const compact = useCompactComposer();
   const modelTrigger = compact ? "na-model-button na-model-chip" : "na-model-button";
   const [slashSearch, setSlashSearch] = useState(false);

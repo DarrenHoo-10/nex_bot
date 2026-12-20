@@ -501,6 +501,9 @@ extension CoreClient {
     public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
         try await post("/api/user/avatar", body: avatar)
     }
+    public func updateUserNickname(_ nickname: String) async throws -> UserProfile {
+        try await post("/api/user/nickname", body: ["nickname": nickname], as: UserProfile.self)
+    }
     /// Maximum byte size accepted by `POST /api/bots/avatars` (10 MiB).
     public static let botAvatarMaxBytes = 10 * 1024 * 1024
     /// Matches Core's `CUSTOM_AVATAR_ID_PATTERN` (`/^[A-Za-z0-9_-]{8,64}$/`).

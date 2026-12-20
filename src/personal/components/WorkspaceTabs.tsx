@@ -1,3 +1,5 @@
+import type { UserNicknameQuota, UserProfile } from "../../../shared/user-profile";
+import { NicknameField } from "./NicknameField";
 import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
 import { useRef, type CSSProperties } from "react";
 import { ChevronLeft, Plus } from "lucide-react";
@@ -12,6 +14,8 @@ export interface WorkspaceTabsProps {
   botUnread?: number;
   agentWaiting: number;
   userName: string;
+  nicknameQuota?: UserNicknameQuota;
+  onUpdateNickname?(nickname: string): Promise<UserProfile>;
   connected: boolean;
   onSelect(tab: WorkspaceTab): void;
   onCreate?(): void;
@@ -80,6 +84,8 @@ export function WorkspaceTabs({
   botUnread = 0,
   agentWaiting,
   userName,
+  nicknameQuota,
+  onUpdateNickname,
   connected,
   onSelect,
   onCreate,
@@ -96,23 +102,40 @@ export function WorkspaceTabs({
 
   return (
     <nav hidden={hidden} className="workspace-tabs workspace-tabs-top" aria-label="主导航" data-active={active}>
-      <button
-        type="button"
-        className={`workspace-top-avatar ${active === "me" ? "is-active" : ""}`}
-        data-tab="me"
-        aria-label={active === "me" ? "返回工作区" : "我的"}
-        aria-current={active === "me" ? "page" : undefined}
-        onClick={() => onSelect(active === "me" ? lastWorkspace.current : "me")}
-      >
-        {active === "me" ? (
+      {active === "me" ? (
+        <button
+          type="button"
+          className="workspace-top-avatar is-active"
+          data-tab="me"
+          aria-label="返回工作区"
+          aria-current="page"
+          onClick={() => onSelect(lastWorkspace.current)}
+        >
           <ChevronLeft size={21} aria-hidden="true" />
-        ) : (
-          <span className="account-avatar workspace-top-avatar-disc" aria-hidden="true">
-            {canEdit ? <UserAvatar/> : Array.from(userName.trim())[0] || "?"}
-            <i className={connected ? "online" : "offline"} />
-          </span>
-        )}
-      </button>
+        </button>
+      ) : (
+        <div className="workspace-top-user">
+          <button
+            type="button"
+            className="workspace-top-avatar"
+            data-tab="me"
+            aria-label="我的"
+            onClick={() => onSelect("me")}
+          >
+            <span className="account-avatar workspace-top-avatar-disc" aria-hidden="true">
+              {canEdit ? <UserAvatar/> : Array.from(userName.trim())[0] || "?"}
+              <i className={connected ? "online" : "offline"} />
+            </span>
+          </button>
+          <NicknameField
+            value={userName}
+            quota={nicknameQuota}
+            onSave={onUpdateNickname}
+            variant="topbar"
+            className="workspace-top-nickname"
+          />
+        </div>
+      )}
 
       {showAgent ? (
         active === "me" ? <strong className="workspace-top-heading">我的</strong> : null

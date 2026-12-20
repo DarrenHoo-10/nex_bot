@@ -182,6 +182,7 @@ public final class CliAgentsModel {
     public private(set) var workspaceGeneration: Int = 0
     public private(set) var rekeyVersion: Int = 0
     @ObservationIgnored private var rekeyTargets: [CliSessionKey: CliSessionKey] = [:]
+    @ObservationIgnored private var logicalIdentities: [CliSessionKey: CliSessionKey] = [:]
     public private(set) var queueAnchors: [CliSessionKey: [String: QueueAnchor]] = [:] {
         didSet { syncQueueBoxes() }
     }
@@ -200,6 +201,8 @@ public final class CliAgentsModel {
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     @ObservationIgnored private var nextCloseToken = 0
     @ObservationIgnored private var closeTokens: [CliSessionKey: Int] = [:]
+    @ObservationIgnored private var streamSubTasks: [CliSessionKey: (id: UInt64, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var nextStreamSubID: UInt64 = 0
     public private(set) var supervision: CliSupervision?
     /// Workspace-wide automation pause toggle (Bot dispatches, Team deliveries, automatic supervision).
     public private(set) var automationPaused = false
@@ -908,6 +911,10 @@ public final class CliAgentsModel {
         }
         return current
     }
+    /// Stable view identity shared across launch promotion and session rekeys so SwiftUI keeps the transcript mounted.
+    public func logicalSessionIdentity(for key: CliSessionKey) -> CliSessionKey {
+        logicalIdentities[key] ?? launchedFrom[key] ?? key
+    }
     private func notifySessionRekey(from oldKey: CliSessionKey, to newKey: CliSessionKey) {
         guard oldKey != newKey else { return }
         if rekeyTargets[oldKey] != nil {
@@ -920,6 +927,22 @@ public final class CliAgentsModel {
         }
         let resolvedNew = resolvedRekeyTarget(for: newKey)
         guard oldKey != resolvedNew else { return }
+        let identity = logicalSessionIdentity(for: oldKey)
+        logicalIdentities[oldKey] = identity
+        logicalIdentities[resolvedNew] = identity
+        // Carry existing items into the new key as an unloaded preview (epoch 0) so continuing or rekeying a session
+        // never blanks out the transcript while the new key's authoritative snapshot is on the way.
+        if let prior = transcripts[oldKey], !prior.items.isEmpty, transcripts[resolvedNew]?.items.isEmpty != false {
+            var preview = Transcript()
+            preview.items = prior.items
+            preview.view = prior.view
+            preview.translationEnabled = prior.translationEnabled
+            preview.translationAuto = prior.translationAuto
+            preview.translationVerdicts = prior.translationVerdicts
+            closedTranscripts[resolvedNew] = nil
+            closeTokens[resolvedNew] = nil
+            transcripts[resolvedNew] = preview
+        }
         for (k, v) in rekeyTargets where v == oldKey && k != resolvedNew {
             rekeyTargets[k] = resolvedNew
         }
@@ -1090,11 +1113,13 @@ public final class CliAgentsModel {
     private func clearWorkspace() {
         workspaceGeneration &+= 1
         rekeyTargets.removeAll()
+        logicalIdentities.removeAll()
         rekeyVersion = 0
         sentPreviews.removeAllObjects()
         disconnect()
         closedTranscripts.removeAll()
         closeTokens.removeAll()
+        streamSubTasks.removeAll()
         transcripts.removeAll()
         olderPageCursors.removeAll()
         prefetchedActivity.removeAll()
@@ -1404,6 +1429,22 @@ public final class CliAgentsModel {
         if subscribed[key] == 1 { beginSubscription(key) }
     }
 
+    @discardableResult
+    private func enqueueStreamSessionOp(for key: CliSessionKey, _ op: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        let previous = streamSubTasks[key]?.task
+        nextStreamSubID &+= 1
+        let id = nextStreamSubID
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            await op()
+            if let self, self.streamSubTasks[key]?.id == id {
+                self.streamSubTasks[key] = nil
+            }
+        }
+        streamSubTasks[key] = (id, task)
+        return task
+    }
+
     private func beginSubscription(_ key: CliSessionKey) {
         guard let openingStream = stream, authorized else { return }
         let interruptedPrefetch = (prefetchKey == key)
@@ -1430,19 +1471,25 @@ public final class CliAgentsModel {
                 transcripts[key] = preview
             }
             let knownMarks = scope == nil ? nil : (cached?.marks.filter { !$0.isEmpty } ?? [])
-            await openingStream.subscribeSession(key, known: knownMarks)
+            await enqueueStreamSessionOp(for: key) {
+                await openingStream.subscribeSession(key, known: knownMarks)
+            }.value
+            guard openGeneration[key] == generation, authorized, stream === openingStream else { return }
             // the session's own updates come over this socket: do not wait out a silently dead one
             await openingStream.checkAlive()
             guard openGeneration[key] == generation, authorized else { return }
             if !connected { Task { await loadRequests(key, generation: generation) } }
             // A warm transcript is readable, but not proof that this subscription received its first page.
-            if cached != nil || transcript(key).loaded { try? await Task.sleep(for: .milliseconds(1200)) }
+            let currentTranscript = transcript(key)
+            if cached != nil || currentTranscript.loaded || !currentTranscript.items.isEmpty { try? await Task.sleep(for: .milliseconds(1200)) }
             if openGeneration[key] == generation, pendingSnapshots.contains(key) { await loadTranscript(key) }
         }
     }
 
     private func discardTranscript(_ key: CliSessionKey, permanentlyDeleted: Bool) {
-        if subscribed.removeValue(forKey: key) != nil, let stream { Task { await stream.unsubscribeSession(key) } }
+        if subscribed.removeValue(forKey: key) != nil, let stream {
+            enqueueStreamSessionOp(for: key) { await stream.unsubscribeSession(key) }
+        }
         openGeneration[key] = nil
         pendingSnapshots.remove(key)
         readingFirstPage.remove(key)
@@ -1548,7 +1595,9 @@ public final class CliAgentsModel {
             fragments[key] = nil
             if telemetries[key] != nil { telemetries[key] = nil }
             if suggestions[key] != nil { suggestions[key] = nil }
-            if let stream { Task { await stream.unsubscribeSession(key) } }
+            if let stream {
+                enqueueStreamSessionOp(for: key) { await stream.unsubscribeSession(key) }
+            }
         } else { subscribed[key] = count - 1 }
     }
 

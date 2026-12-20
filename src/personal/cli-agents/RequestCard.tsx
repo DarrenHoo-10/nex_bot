@@ -589,6 +589,7 @@ export function RequestCard({
 
   if (!question) {
     const diffs = permissionDiffs(view.tool, view.detail);
+    const summary = view.tool === "permissions" && view.detail ? view.detail : view.summary;
     return (
       <>
         <div
@@ -618,13 +619,14 @@ export function RequestCard({
             </div>
 
             <div className="na-request-modal-body">
-              {diffs ? diffs.map((file, index) => <DiffBlock key={index} file={file}/>) : view.summary ? (
+              {diffs ? diffs.map((file, index) => <DiffBlock key={index} file={file}/>) : summary ? (
                 <PermissionCommandRow
-                  summary={view.summary}
+                  summary={summary}
                   disabled={!!busy}
-                  onInspect={() => setDetail({ title: `${view.tool} 完整内容`, text: view.summary, mono: true })}
+                  onInspect={() => setDetail({ title: `${view.tool} 完整内容`, text: summary, mono: true })}
                 />
               ) : null}
+              {view.reviewReason ? <small>转人工：{view.reviewReason}</small> : null}
               {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
             </div>
 

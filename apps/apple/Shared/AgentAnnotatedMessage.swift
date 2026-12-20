@@ -1986,6 +1986,7 @@ struct AgentSelectionFloatingOverlay: View {
     var onDeleteNote: ((String) -> Void)?
     var onOpenSide: ((String) -> Void)?
     var onQuote: ((_ messageID: String, _ text: String) -> Void)?
+    var bottomSafeInset: CGFloat = 0
 
     @FocusState private var noteFieldFocused: Bool
     @State private var menuSize: CGSize = .zero
@@ -1996,7 +1997,7 @@ struct AgentSelectionFloatingOverlay: View {
     var body: some View {
         GeometryReader { geo in
             let containerW = geo.size.width
-            let containerH = geo.size.height
+            let containerH = max(0, geo.size.height - bottomSafeInset)
 
             ZStack(alignment: .topLeading) {
                 if let editing = coordinator.editingNote {

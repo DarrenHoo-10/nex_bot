@@ -79,7 +79,7 @@ private struct ModelRowItem: Identifiable, Equatable {
 /// With `emptyLabel` the first row is the empty id (follow the default). With `allowCustom` a typed id that is not listed is offered.
 struct ModelListView: View {
     let models: [String]
-    var value = ""
+    var value: String? = ""
     var selected: Set<String>?
     var emptyLabel: String?
     var allowCustom = false
@@ -374,7 +374,7 @@ struct ModelListView: View {
 /// (`modelVisibility.models`); when nil the provider catalog from `source` is used. The current `value` is always listed.
 struct ModelPickerPopover: View {
     let label: String
-    let value: String
+    let value: String?
     var emptyLabel: String?
     var models: [String]?
     var source: ModelSource?
@@ -393,7 +393,8 @@ struct ModelPickerPopover: View {
     }
 
     private var options: [String] {
-        var out: [String] = value.isEmpty ? [] : [value]
+        var out: [String] = []
+        if let value, !value.isEmpty { out.append(value) }
         out += models ?? loader.catalog?.models ?? []
         return out
     }
@@ -404,7 +405,7 @@ struct ModelPickerPopover: View {
                           names: mergedNames, onSelect: { onSelect($0) }, onEscape: close)
             if loader.loading { status("正在获取模型…") }
             if let error = loader.error { status(error, danger: true) }
-            if models == nil, loader.catalog?.hasMore == true { status("服务仍有未返回的模型，可输入完整 ID。") }
+            if allowCustom, models == nil, loader.catalog?.hasMore == true { status("服务仍有未返回的模型，可输入完整 ID。") }
             if source != nil, models == nil {
                 Hairline()
                 Button { reload(force: true) } label: {
@@ -438,7 +439,7 @@ struct ModelPickerPopover: View {
 struct ModelPickerField: View {
     let label: String
     var title: String?
-    let value: String
+    let value: String?
     var emptyLabel: String?
     var models: [String]?
     var source: ModelSource?
@@ -454,7 +455,8 @@ struct ModelPickerField: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var displayValue: String {
-        value.isEmpty ? (emptyLabel ?? "选择模型") : (names[value] ?? value)
+        guard let value else { return "选择模型" }
+        return value.isEmpty ? (emptyLabel ?? "选择模型") : (names[value] ?? value)
     }
 
     var body: some View {
@@ -465,7 +467,7 @@ struct ModelPickerField: View {
             Button { isOpen.toggle() } label: {
                 HStack(spacing: 8) {
                     Text(displayValue).font(Theme.font(12.5)).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(value.isEmpty && emptyLabel == nil ? Theme.muted : Theme.foreground)
+                        .foregroundStyle(value == nil || (value == "" && emptyLabel == nil) ? Theme.muted : Theme.foreground)
                     Spacer(minLength: 6)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -484,7 +486,7 @@ struct ModelPickerField: View {
             }
             .buttonStyle(TonePressStyle(.row)).disabled(disabled).focused($triggerFocused)
             .onHover { hovering = $0 }
-            .help(value.isEmpty ? (emptyLabel ?? label) : displayValue)
+            .help(value == nil || (value == "" && emptyLabel == nil) ? label : displayValue)
             .accessibilityLabel(label).accessibilityValue(displayValue)
             .accessibilityIdentifier(identifier ?? label)
             .popover(isPresented: $isOpen, arrowEdge: .bottom) {

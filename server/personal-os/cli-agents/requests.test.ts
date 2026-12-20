@@ -5,7 +5,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { startFakeModel } from "../../runtime/pi/p0/fake-model.ts";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPersonalApp } from "../index.ts";
@@ -108,6 +109,144 @@ async function ready() {
   cleanups.push(off);
   return { f, device, heard, key: keyOf(device, "s1") };
 }
+
+const approvalRoute = "cli-agents/auto-approval";
+async function enableReviewer(f: Fixture) {
+  const fake = await startFakeModel();
+  cleanups.push(() => fake.close());
+  const connectionId = f.app.store.saveConnection({
+    name: "Reviewer", provider: "openai", endpoint: `${fake.origin}/v1`, apiKey: "synthetic-reviewer", defaultModel: "other",
+  });
+  f.app.store.saveModelVisibility({ connectionId, models: ["review", "other"], version: 0 });
+  const settings = { enabled: true, selection: { connectionId, model: "review" }, script: "只允许读取当前项目。", version: 0 };
+  expect((await f.call(approvalRoute, settings, "PUT")).status).toBe(200);
+  return { fake, settings: { ...settings, version: 1 } };
+}
+
+const verdict = (decision: string, reason: string) => ({ kind: "openai-text" as const, text: JSON.stringify({ decision, reason }) });
+
+describe("workspace approval reviewer", () => {
+  it("uses the chosen model and replacement rules, claims before other reviewers and never remembers a grant", async () => {
+    const { f, device, heard } = await ready();
+    const initial = (await f.call(approvalRoute)).data;
+    expect(initial).toMatchObject({ enabled: false, version: 0, script: "", selection: null });
+    const { fake, settings } = await enableReviewer(f);
+    expect((await f.call(approvalRoute, { ...settings, version: 0 }, "PUT")).status).toBe(409);
+    expect((await f.call(approvalRoute, { ...settings, selection: { ...settings.selection, model: "hidden" } }, "PUT")).status).toBe(400);
+    expect(f.app.store.get("SELECT script FROM auto_approval_settings")?.script).not.toContain(settings.script);
+    const seen: string[] = [];
+    cleanups.push(f.app.cliHub.onRequestCreated(req => seen.push(req.id)));
+    fake.scripts.push(verdict("allow", "只读"), verdict("deny", "禁止修改"));
+    const first = permission("once", "s1", { summary: "ls", options: ["allow", "deny"], always: true });
+    device.send(first); device.send(first);
+    await until(() => device.ops("answer").length === 1, "allowed once");
+    device.send(permission("deny", "s1", { summary: "touch a" }));
+    await until(() => f.app.store.all("SELECT id FROM auto_approval_log").length === 2, "both logged");
+    expect(device.ops("answer").map(op => op.args)).toEqual([{ id: "once", decision: "allow" }, { id: "deny", decision: "deny", message: "禁止修改" }]);
+    expect(fake.requests).toHaveLength(2);
+    const payload = JSON.parse(fake.requests[0].body);
+    expect(payload.model).toBe("review");
+    expect(payload.messages[0].content).toContain(settings.script);
+    expect(payload.messages[0].content).not.toContain(initial.defaultScript);
+    expect(payload.tools).toBeUndefined();
+    expect(seen).toEqual([]);
+    expect(heard.some(m => m.type === "requests" && m.requests.length)).toBe(false);
+    expect(JSON.stringify(f.app.store.all("SELECT * FROM auto_approval_log"))).not.toContain("禁止修改");
+    expect((await f.call(`${approvalRoute}/history`)).data).toMatchObject([{ decision: "deny", reason: "禁止修改" }, { decision: "allow", version: 1 }]);
+    expect(f.app.store.all("SELECT * FROM auto_approval_usage WHERE status='succeeded'")).toHaveLength(2);
+  });
+
+  it("hands questions, private inputs, incomplete grants and invalid or uncertain replies to the owner", async () => {
+    const { f, device, key } = await ready();
+    const { fake } = await enableReviewer(f);
+    fake.scripts.push(verdict("ask", "需要明确授权"), { kind: "openai-text", text: '{"decision":"allow","always":true,"reason":"ok"}' });
+    device.send(permission("ask"));
+    await until(() => f.app.cliHub.requests(key).some(r => r.reviewReason === "需要明确授权"));
+    device.send(permission("invalid"));
+    device.send(question("q"));
+    device.send(permission("private", "s1", { detail: JSON.stringify({ env: [{ name: "API_KEY", value: "synthetic-private" }] }) }));
+    device.send(permission("clipped", "s1", { detail: "x".repeat(4000) }));
+    device.sessions([wire("s2", { engine: "codex" })]);
+    device.send(permission("missing-scope", "s2", { ref: "codex:s2", tool: "permissions", summary: "needs access", detail: "目录：/work" }));
+    await until(() => f.app.cliHub.requests().length === 6, "manual cards");
+    expect(fake.requests).toHaveLength(2);
+    expect(JSON.stringify(fake.requests)).not.toContain("synthetic-private");
+    expect(device.ops("answer")).toEqual([]);
+  });
+
+  it.each(["codex", "agy", "zcode"])("reviews a complete %s request through the same provider", async engine => {
+    const { f, device } = await ready();
+    const { fake } = await enableReviewer(f);
+    fake.scripts.push(verdict("allow", "符合规则"));
+    device.sessions([wire("s2", { engine })]);
+    device.send(permission("native", "s2", { ref: `${engine}:s2`, tool: "shell", summary: "ls", always: true, detail: '{"command":"ls"}' }));
+    await until(() => device.ops("answer").length === 1);
+    expect(device.ops("answer")[0].args).toEqual({ id: "native", decision: "allow" });
+    expect(JSON.parse(JSON.parse(fake.requests[0].body).messages[1].content).context.engine).toBe(engine);
+  });
+
+  it("never silently falls back from a hidden model, and permits disabling while unavailable", async () => {
+    const { f, device, key } = await ready();
+    const { fake, settings } = await enableReviewer(f);
+    f.app.store.saveModelVisibility({ connectionId: settings.selection.connectionId, models: ["other"], version: 1 });
+    expect((await f.call(approvalRoute)).data).toMatchObject({ enabled: true, available: false });
+    device.send(permission("hidden"));
+    await until(() => f.app.cliHub.requests(key).some(r => r.reviewReason === "审批模型不可用"));
+    expect(fake.requests).toEqual([]);
+    expect(device.ops("answer")).toEqual([]);
+    expect((await f.call(approvalRoute, { ...settings, enabled: false }, "PUT")).status).toBe(200);
+    const before = (await f.call(approvalRoute)).data;
+    const restored = await f.call(approvalRoute, { ...before, selection: null, script: before.defaultScript }, "PUT");
+    expect(restored.data).toMatchObject({ available: true, enabled: false, script: "", selection: null });
+  });
+
+  it.each(["disable", "pause", "resolved"])("discards an in-flight decision after %s", async event => {
+    const { f, device, key } = await ready();
+    const { fake, settings } = await enableReviewer(f);
+    let release!: () => void;
+    const waitFor = new Promise<void>(resolve => { release = resolve; });
+    cleanups.push(release);
+    fake.scripts.push({ ...verdict("allow", "只读"), waitFor });
+    device.send(permission("late"));
+    await until(() => fake.requests.length === 1);
+    expect(f.app.cliHub.requests(key)).toHaveLength(0);
+    expect(f.app.cliHub.requests(key, { includeHidden: true })).toHaveLength(1);
+    if (event === "disable") expect((await f.call(approvalRoute, { ...settings, enabled: false }, "PUT")).status).toBe(200);
+    else if (event === "pause") f.app.cliHub.setAutomationPaused(OWNER, true);
+    else device.send({ type: "cli.request.resolved", id: "late", by: "terminal" });
+    await until(() => f.app.store.get("SELECT status FROM auto_approval_usage")?.status === "unknown", "review cancelled");
+    release();
+    expect(f.app.cliHub.requests(key)).toHaveLength(event === "resolved" ? 0 : 1);
+    expect(device.ops("answer")).toEqual([]);
+  });
+
+  it("reviews ordinary Bot tools using the same settings but leaves personal confirmations untouched", async () => {
+    const f = await fixture();
+    const agent = await startFakeModel();
+    cleanups.push(() => agent.close());
+    f.app.store.saveConfig({ provider: "openai", endpoint: `${agent.origin}/v1`, model: "agent", apiKey: "synthetic-agent" });
+    const botId = f.app.store.createBot("审批测试");
+    f.app.agents.updateApprovalMode({ id: botId, mode: "standard", version: 1 });
+    const { fake } = await enableReviewer(f);
+    f.app.store.run("INSERT INTO bot_skills(id,bot_id,title,content) VALUES(?,?,?,?)", "skill-a", botId, "技能 A", "内容 A");
+    fake.scripts.push(verdict("deny", "禁止删除"));
+    agent.scripts.push(
+      { kind: "openai-tool", calls: [{ id: "del", name: "broker", args: JSON.stringify({ action: "skill.delete", skillId: "skill-a", expectedVersion: 1 }) }] },
+      { kind: "openai-text", text: "已保留技能" },
+    );
+    const turn = await f.call("agents/input", { botId, text: "删除技能 A", clientId: randomUUID() });
+    expect(turn.status).toBe(202);
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", turn.data.taskId)?.status === "succeeded", "Bot resumed", 10000);
+    expect(f.app.store.get("SELECT status FROM approvals")?.status).toBe("rejected");
+    expect(f.app.store.get("SELECT details_json FROM audit_records WHERE action='approval.decide'")?.details_json).toContain("auto-approval");
+    const secret = f.app.vault.putDirect({ requester: "user", actor: "user:1", scene: "测试条目", form: { fields: [{ key: "api_key", label: "key", type: "password" }] }, values: { api_key: "synthetic-only" } });
+    agent.scripts.push({ kind: "openai-tool", calls: [{ id: "private", name: "broker", args: JSON.stringify({ action: "secret.delete", secretId: secret.id, expectedVersion: 1 }) }] });
+    await f.call("agents/input", { botId, text: "删除测试条目", clientId: randomUUID() });
+    await until(() => f.app.store.get("SELECT id FROM approvals WHERE status='pending'"), "personal confirmation", 10000);
+    expect((await f.call("state")).data.approvals).toMatchObject([{ tool_name: "secret.delete" }]);
+    expect(fake.requests).toHaveLength(1);
+  }, 30000);
+});
 
 describe("pending requests", () => {
   it("stores a request, pushes it to list and session subscribers and lists it over HTTP", async () => {

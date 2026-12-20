@@ -114,7 +114,7 @@
   color: var(--foreground);
   text-align: left;
 }
-.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"] { background: var(--wash); }
+.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"], .rk-workspace .workspace-account-name.is-editing { background: var(--wash); }
 .rk-workspace .workspace-account-copy { display: grid; min-width: 0; }
 .rk-workspace .workspace-account-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
 .rk-workspace .workspace-account-copy small { color: var(--muted-foreground); font-size: 12px; }
@@ -151,6 +151,7 @@
 .acct-menu .acct-head .acct-avatar-btn { padding: 0; border: 0; cursor: pointer; transition: opacity 140ms var(--ease-out); }
 .acct-menu .acct-head .acct-avatar-btn:hover { opacity: 0.85; }
 .acct-menu .acct-head .acct-avatar-btn:focus-visible { outline: 2px solid var(--ring, var(--brand)); outline-offset: 2px; }
+.acct-menu .acct-head .acct-head-copy { min-width: 0; flex: 1; }
 .acct-menu .acct-head strong { display: block; font-weight: 600; }
 .acct-menu .acct-head span { color: var(--muted-foreground); font-size: 13px; }
 .acct-menu > button {

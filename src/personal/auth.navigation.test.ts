@@ -3,9 +3,26 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as undefined | { mode: string } }));
-vi.mock("./api", () => ({ api: fixture.api, get desktop() { return fixture.desktop; } }));
-import { AccountControls, LoginGate } from "./auth";
+const fixture = vi.hoisted(() => ({
+  api: vi.fn(),
+  desktop: undefined as undefined | {
+    mode: string;
+    checkSessionAuth?: ReturnType<typeof vi.fn>;
+    stopDevice?: ReturnType<typeof vi.fn>;
+    forgetLogin?: ReturnType<typeof vi.fn>;
+    onSessionChanged?: (cb: (snap: { loginGeneration: number; tokenVersion: number; state?: string }) => void) => () => void;
+  },
+}));
+vi.mock("./api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./api")>();
+  return {
+    ...actual,
+    api: fixture.api,
+    get desktop() { return fixture.desktop; },
+  };
+});
+import { resetSessionAuthVersion, updateSessionAuthVersion } from "./api";
+import { AccountControls, LoginGate, useAccount } from "./auth";
 import { UserAvatarProvider } from "./components/UserAvatar";
 
 let root: Root, host: HTMLDivElement;
@@ -13,6 +30,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
   history.replaceState(null, "", "/");
+  resetSessionAuthVersion();
   fixture.desktop = undefined;
   fixture.api.mockReset().mockResolvedValue({ authenticated: true, initialized: true });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
@@ -246,5 +264,106 @@ it("focuses the email input when the login dialog opens instead of leaving focus
     expect(document.activeElement).toBe(emailInput);
   } finally {
     HTMLDialogElement.prototype.showModal = origShowModal;
+  }
+});
+
+it("keeps the workspace alive when a late invalidated reply loses to a newer session version or main-process kept guard (R2.04 / S2.09)", async () => {
+  let resolveAuthCheck!: (val: { action: "invalidated" | "valid" | "use_newer_token" | "network_error"; reason?: string }) => void;
+  let onSessionCb: ((snap: { loginGeneration: number; tokenVersion: number; state?: string }) => void) | null = null;
+  const checkSessionAuth = vi.fn().mockImplementation(
+    () => new Promise((resolve) => { resolveAuthCheck = resolve; }),
+  );
+  const forgetLogin = vi.fn().mockResolvedValue({ kept: true, reason: "valid" });
+  fixture.desktop = {
+    mode: "client",
+    checkSessionAuth,
+    forgetLogin,
+    onSessionChanged: (cb) => { onSessionCb = cb; return () => { onSessionCb = null; }; },
+  };
+  updateSessionAuthVersion({ loginGeneration: 1, tokenVersion: 1 });
+  await render();
+  const draft = host.querySelector("textarea")!;
+  draft.value = "正在编辑的内容";
+
+  let expiredEvents = 0;
+  let rotatedEvents = 0;
+  const onExp = () => { expiredEvents += 1; };
+  const onRot = () => { rotatedEvents += 1; };
+  window.addEventListener("nex-session-expired", onExp);
+  window.addEventListener("nex-session-rotated", onRot);
+  try {
+    // 1. Trigger suspected auth failure for V1; while Daemon check is in flight, V2 arrives via sessionChanged.
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("nex-auth-check-needed", { detail: { loginGeneration: 1, tokenVersion: 1 } }));
+    });
+    expect(checkSessionAuth).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      onSessionCb?.({ loginGeneration: 1, tokenVersion: 2, state: "active" });
+      resolveAuthCheck({ action: "invalidated", reason: "stale_v1" });
+      await Promise.resolve();
+    });
+    expect(expiredEvents).toBe(0);
+    expect(rotatedEvents).toBeGreaterThanOrEqual(1);
+    expect(forgetLogin).not.toHaveBeenCalled();
+    expect(host.querySelector("textarea")).toBe(draft);
+    expect(draft.value).toBe("正在编辑的内容");
+
+    // 2. When checkSessionAuth returns invalidated for current V2, but main process forgetLogin returns { kept: true },
+    //    UI MUST remain usable (not stuck in loading / returningToLogin) and MUST NOT emit nex-session-expired!
+    checkSessionAuth.mockResolvedValueOnce({ action: "invalidated", reason: "race" });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("nex-auth-check-needed", { detail: { loginGeneration: 1, tokenVersion: 2 } }));
+      await Promise.resolve();
+    });
+    expect(forgetLogin).toHaveBeenCalledTimes(1);
+    expect(expiredEvents).toBe(0);
+    expect(host.querySelector("textarea")).toBe(draft);
+    expect(draft.value).toBe("正在编辑的内容");
+  } finally {
+    window.removeEventListener("nex-session-expired", onExp);
+    window.removeEventListener("nex-session-rotated", onRot);
+  }
+});
+
+it("aborts renderer logout immediately when desktop.stopDevice returns skipped=true so Account B is never logged out (S2.19)", async () => {
+  const stopDevice = vi.fn().mockResolvedValue({ skipped: true, reason: "session_mismatch" });
+  const forgetLogin = vi.fn().mockResolvedValue({ kept: false });
+  fixture.desktop = {
+    mode: "client",
+    stopDevice,
+    forgetLogin,
+  };
+  fixture.api.mockResolvedValue({ authenticated: true, initialized: true, sessionId: "sess-B" });
+  const TriggerLogout = () => {
+    const account = useAccount();
+    return createElement("button", { type: "button", className: "trigger-logout", onClick: () => void account?.logout() }, "退出");
+  };
+  await act(async () =>
+    root.render(
+      createElement(
+        LoginGate,
+        null,
+        createElement("div", null, createElement("textarea", { "aria-label": "草稿", defaultValue: "账号 B 草稿" }), createElement(TriggerLogout)),
+      ),
+    ),
+  );
+  const draft = host.querySelector("textarea")!;
+  let rotatedEvents = 0;
+  const onRot = () => { rotatedEvents += 1; };
+  window.addEventListener("nex-session-rotated", onRot);
+  try {
+    const trigger = host.querySelector<HTMLButtonElement>("button.trigger-logout")!;
+    await act(async () => trigger.click());
+    const confirmBtn = host.querySelector<HTMLButtonElement>(".account-logout-modal .logout-actions button.primary");
+    expect(confirmBtn).toBeTruthy();
+    await act(async () => { confirmBtn!.click(); await Promise.resolve(); });
+    expect(stopDevice).toHaveBeenCalledTimes(1);
+    expect(fixture.api.mock.calls.some(([route]) => route === "auth/logout")).toBe(false);
+    expect(forgetLogin).not.toHaveBeenCalled();
+    expect(rotatedEvents).toBeGreaterThanOrEqual(1);
+    expect(host.querySelector("textarea")).toBe(draft);
+    expect(draft.value).toBe("账号 B 草稿");
+  } finally {
+    window.removeEventListener("nex-session-rotated", onRot);
   }
 });

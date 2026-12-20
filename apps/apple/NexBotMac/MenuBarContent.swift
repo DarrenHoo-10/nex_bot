@@ -55,7 +55,7 @@ struct MenuBarContent: View {
             }
         }
         Button("打开 NexBot") { show() }
-        Button("退出 NexBot") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        Button("退出 NexBot") { TerminationCoordinator.shared.requestQuit(reason: .userInteractive) }.keyboardShortcut("q")
     }
 
     private func show() {
