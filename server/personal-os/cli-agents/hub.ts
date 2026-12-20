@@ -3579,12 +3579,6 @@ export class CliAgentHub {
          WHERE w.deleted_at IS NULL AND w.session_key IS NOT NULL AND s.session_key != w.session_key
        )
        AND key NOT IN (
-         SELECT w.session_key FROM cli_agent_workbench w
-         WHERE w.deleted_at IS NULL AND w.session_key IS NOT NULL
-           AND (w.parent_id IS NOT NULL OR w.kind IN ('fork','side','worker'))
-         UNION SELECT session_key FROM cli_team_workers WHERE session_key IS NOT NULL
-       )
-       AND key NOT IN (
          SELECT session_key FROM cli_agent_abandoned_starts WHERE session_key IS NOT NULL
        )
        ORDER BY last_activity_at DESC,key LIMIT ?`,
@@ -3618,8 +3612,15 @@ export class CliAgentHub {
   }
 
   /** Non-hidden, non-archived sessions within the exact same truncated logical directory scope as `list()`. */
-  directoryVisibleSessions(): CliSessionView[] {
-    return this.logicalDirectorySessions().filter((session) => !session.hidden && !session.archived);
+  directoryVisibleSessions(includeChildren = true): CliSessionView[] {
+    const sessions = this.logicalDirectorySessions().filter((session) => !session.hidden && !session.archived);
+    if (includeChildren) return sessions;
+    const childKeys = new Set(this.store.all(
+      `SELECT session_key FROM cli_agent_workbench
+       WHERE session_key IS NOT NULL AND (parent_id IS NOT NULL OR kind IN ('fork','side','worker'))
+       UNION SELECT session_key FROM cli_team_workers WHERE session_key IS NOT NULL`,
+    ).map((row) => String(row.session_key)));
+    return sessions.filter((session) => !session.forkOf && !session.sideOf && !childKeys.has(session.key));
   }
 
   /** Whether any client is currently subscribed to live updates for `key`. */

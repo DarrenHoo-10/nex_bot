@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { createPortal } from "react-dom";
 import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, isChildSession, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
@@ -371,6 +371,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const narrow = usePhoneWidth();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
+  /** Parent sessions with children the user explicitly opened. Child branches start closed. */
+  const [openedChildren,setOpenedChildren]=useState<Set<CliSessionKey>>(()=>new Set());
   /** projects whose earlier history is expanded; collapsed by default */
   const [earlier,setEarlier]=useState<Set<string>>(()=>new Set());
   /** lead sessions whose historical collaboration workers are expanded */
@@ -491,7 +493,6 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   }, []);
   const meta=useCallback((key:CliSessionKey)=>review?.records[key] ?? workbench?.get(key),[review,workbench]);
   const workerBinding=useCallback((key:CliSessionKey):TeamWorkerBinding|undefined=>teams?.workerBySession.get(key),[teams]);
-  const childKeys=useMemo(()=>new Set(teams?.workerBySession.keys()),[teams?.workerBySession]);
   const isWorker=useCallback((s:CliSessionView)=>meta(s.key)?.kind==="worker" || !!workerBinding(s.key),[meta,workerBinding]);
   const label=useCallback((s:CliSessionView)=>{
     const own=meta(s.key);
@@ -507,7 +508,14 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return Boolean(meta(s.key)?.archived);
   },[review,meta,deviceOf]);
   const ownRow=(key:CliSessionKey)=>{const own=meta(key);return own&&"id" in own&&own.id?own as WorkbenchMeta:undefined};
-  function toggle(id:string){setClosed(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
+  function toggle(id:string){
+    const childKey=id as CliSessionKey;
+    if(childParentKeys.has(childKey)){
+      setOpenedChildren(previous=>{const next=new Set(previous);if(next.has(childKey))next.delete(childKey);else next.add(childKey);return next});
+      return;
+    }
+    setClosed(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next});
+  }
   function toggleEarlier(id:string){setEarlier(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
   function toggleTeamHistory(leadKey:CliSessionKey){setTeamHistoryOpen(previous=>{const next=new Set(previous);if(next.has(leadKey))next.delete(leadKey);else next.add(leadKey);return next})}
   const query=searchText.trim();
@@ -557,6 +565,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const title=label(row)+"（fork）";
     const known=new Set(groups.flatMap(group=>group.agents.flatMap(agent=>agent.sessions.map(session=>session.key))));
     setForking({parent:row,title,known});
+    setOpenedChildren(current=>{const next=new Set(current);next.add(row.key);return next});
     setClosed(current=>{const next=new Set(current);next.delete(row.key);return next});
     onSelect(row.key);
     try {
@@ -674,7 +683,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           dragProject:orderCtx.projectKey,
           dragParent:parent,
         })}
-        {has&&(filter||!closed.has(s.key))&&depth<24?<div className="na-branch">
+        {has&&(filter||isChildBranchOpen(s.key))&&depth<24?<div className="na-branch">
           {creatingChild && <div className="na-node"><div className="cli-row" data-level={placeholderDepth} data-end={!kids.length && !rails.length ? "1" : undefined} role="status" aria-label="正在创建分支"
             style={{ "--tree-indent": String(treeIndent(placeholderDepth, narrow)) + "px" } as CSSProperties}>
             {placeholderGuides.map(level =>
@@ -820,7 +829,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         ? [counts.waiting && `${counts.waiting} 项待处理`, teamPaused ? "协作已暂停" : counts.working && `${counts.working} 个 Agent 工作中`].filter(Boolean).join(" · ")
         : undefined;
       const summary = waiting || view?.phase === "error" ? detail : progress || detail;
-      const isOpen = filter || !closed.has(s.key);
+      const isOpen = filter || isChildBranchOpen(s.key);
       const childCount = options?.childCount ?? 0;
       const childStatus = status || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
       const devAccounts = deviceById.get(s.deviceId)?.accounts;
@@ -907,7 +916,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     s.deviceId!==forking.parent.deviceId || s.engine!==forking.parent.engine || s.cwd!==forking.parent.cwd ||
     (forking.key ? s.key!==forking.key || forkReady : !!meta(s.key)?.parent && meta(s.key)?.parent!==forking.parent.key),[forking,forkReady,meta]);
   const isFailedWorker=useCallback((s:CliSessionView)=>{const binding=workerBinding(s.key);return !!binding && !isWorkerVisible(binding.worker);},[workerBinding]);
-  const eligible=useCallback((agents:DeviceGroup["agents"])=>agents.flatMap(a=>a.sessions).filter(visibleDuringFork).filter(s=>!meta(s.key)?.deleted && !isChildSession(s,meta(s.key),childKeys) && !isFailedWorker(s)),[visibleDuringFork,meta,childKeys,isFailedWorker]);
+  const eligible=useCallback((agents:DeviceGroup["agents"])=>agents.flatMap(a=>a.sessions).filter(visibleDuringFork).filter(s=>!meta(s.key)?.deleted && meta(s.key)?.kind!=="side" && !s.sideOf && !isFailedWorker(s)),[visibleDuringFork,meta,isFailedWorker]);
   /** Group sessions into projects with the same merge rules (same-name folders merge) everywhere. */
   const groupProjects=useCallback((rows:readonly CliSessionView[])=>{
     const byKey=new Map(rows.map(s=>[s.key,s]));
@@ -977,6 +986,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     ()=>treeParents(allListedSessions,parentOf),
     [allListedSessions,parentOf],
   );
+  const childParentKeys=useMemo(()=>new Set([...allParents.values()].filter((key):key is CliSessionKey=>Boolean(key))),[allParents]);
+  const isChildBranchOpen=useCallback((key:CliSessionKey)=>{
+    if(childParentKeys.has(key)||openedChildren.has(key))return openedChildren.has(key);
+    return !closed.has(key);
+  },[childParentKeys,openedChildren,closed]);
   const childWaitingKeys=useMemo(()=>{
     const out=new Set<CliSessionKey>();
     for(const s of allListedSessions){
@@ -1057,10 +1071,10 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       allListedSessions,
       flat,
       parentOf,
-      key=>!filter&&closed.has(key),
+      key=>!filter&&!isChildBranchOpen(key),
       siblings=>orderRecentChildren(siblings,pendingOrders),
     );
-  },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed,pendingOrders]);
+  },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed,pendingOrders,isChildBranchOpen]);
   const splitOutline=useMemo(()=>{
     if(!outline||filter||archived)return null;
     const pinned:typeof outline=[], rest:typeof outline=[];
@@ -1257,7 +1271,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           const visit = (s: CliSessionView) => {
             add(s.key);
             const has = (childCounts.get(s.key) ?? 0) > 0;
-            if (has && (filter || !closed.has(s.key)) && depth < 24) {
+            if (has && (filter || isChildBranchOpen(s.key)) && depth < 24) {
               walk(s.key, depth + 1, new Set([...ancestors, s.key]));
             }
           };
@@ -1311,7 +1325,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           {row(session, totalChildren > 0, depth === 0 ? sessionContext(session) : undefined, { childCount: totalChildren, depth, guides, historyStyle })}
         </div>,
       );
-      if (creatingChild && (filter || !closed.has(session.key))) {
+      if (creatingChild && (filter || isChildBranchOpen(session.key))) {
         const placeholderDepth = depth + 1;
         const placeholderGuides = childCount > 0 && placeholderDepth <= 4 ? [...guides, placeholderDepth] : guides;
         out.push(
