@@ -1191,6 +1191,23 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     return () => window.removeEventListener("nex-android-back", back);
   }, [active, showingSettings, peek, pastePreview, sideChats, sidebarList, mobileView, leavePane]);
 
+  const compactRailSessions = useMemo(() => {
+    if (!active || !slotted) return EMPTY_LISTED;
+    const rows = listed.filter((session) => {
+      const meta = listMeta.get(session.key);
+      if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
+      if (meta?.archived || session.archived || session.hidden) return false;
+      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
+      const worker = teams.index.workerBySession.get(session.key);
+      if (worker && session.key !== selectedKey) return false;
+      return true;
+    });
+    rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+    return rows.slice(0, 24);
+  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+
+  if (!active) return null;
+
   const hasGroups = devices.length > 0 || launcher.launches.length > 0 || sessions.some((session) => !pendingRemoval.has(session.key));
   const reading = !loaded && !hasGroups && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
@@ -1234,22 +1251,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         onCreate={openComposer}
       />
   );
-  const compactRailSessions = useMemo(() => {
-    if (!active || !slotted) return EMPTY_LISTED;
-    const rows = listed.filter((session) => {
-      const meta = listMeta.get(session.key);
-      if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
-      if (meta?.archived || session.archived || session.hidden) return false;
-      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
-      const worker = teams.index.workerBySession.get(session.key);
-      if (worker && session.key !== selectedKey) return false;
-      return true;
-    });
-    rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
-    return rows.slice(0, 24);
-  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
-
-  if (!active) return null;
 
   const compactList = (
     <div className="rail-session-list" role="list" aria-label="最近会话">
