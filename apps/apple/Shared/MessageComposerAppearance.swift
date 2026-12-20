@@ -282,6 +282,7 @@ struct IOSComposerTextView: UIViewRepresentable {
     var onEscape: (() -> Bool)? = nil
     var onPasteLongText: ((String) -> Bool)? = nil
     var onPasteImage: ((Data, String) -> Void)? = nil
+    var onPasteFiles: (([NSItemProvider]) -> Void)? = nil
 
     private struct LayoutMetrics {
         let font: UIFont
@@ -338,6 +339,7 @@ struct IOSComposerTextView: UIViewRepresentable {
         view.onEscape = onEscape
         view.onPasteLongText = onPasteLongText
         view.onPasteImage = onPasteImage
+        view.onPasteFiles = onPasteFiles
         view.delegate = context.coordinator
         view.text = text
         view.setPlaceholder(prompt, font: m.font)
@@ -409,6 +411,7 @@ struct IOSComposerTextView: UIViewRepresentable {
         view.onEscape = onEscape
         view.onPasteLongText = onPasteLongText
         view.onPasteImage = onPasteImage
+        view.onPasteFiles = onPasteFiles
 
         // Apply only external SwiftUI mutations (restore, clear, dictation, skill insert, card expand).
         // Skip echoes of user edits so cursor, undo stack, and IME marked text stay untouched.
@@ -567,6 +570,7 @@ struct IOSComposerTextView: UIViewRepresentable {
             uiView.onEscape = nil
             uiView.onPasteLongText = nil
             uiView.onPasteImage = nil
+            uiView.onPasteFiles = nil
             if parent.input.responder === uiView {
                 parent.input.responder = nil
             }
@@ -639,6 +643,7 @@ final class ComposerUITextView: UITextView {
     var onEscape: (() -> Bool)?
     var onPasteLongText: ((String) -> Bool)?
     var onPasteImage: ((Data, String) -> Void)?
+    var onPasteFiles: (([NSItemProvider]) -> Void)?
 
     private let placeholderLabel = UILabel()
     private var cachedHeight: (width: CGFloat, min: CGFloat, max: CGFloat, height: CGFloat, scrollable: Bool)?
@@ -753,7 +758,9 @@ final class ComposerUITextView: UITextView {
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(UIResponderStandardEditActions.paste(_:)),
-           isEditable, onPasteImage != nil, pasteboard.hasImages {
+           isEditable,
+           (onPasteImage != nil && pasteboard.hasImages)
+               || (onPasteFiles != nil && Self.hasMediaOrFile(in: pasteboard)) {
             return true
         }
         return super.canPerformAction(action, withSender: sender)
@@ -778,6 +785,15 @@ final class ComposerUITextView: UITextView {
     private func handlePaste(allowImage: Bool) -> Bool {
         guard isEditable else { return false }
         let board = pasteboard
+        if let onPasteFiles {
+            let fileURLProviders = board.itemProviders.filter {
+                $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            }
+            if !fileURLProviders.isEmpty {
+                onPasteFiles(fileURLProviders)
+                return true
+            }
+        }
         if allowImage, let onPasteImage, board.hasImages, !board.hasStrings {
             if let jpeg = board.data(forPasteboardType: UTType.jpeg.identifier), !jpeg.isEmpty {
                 onPasteImage(jpeg, "粘贴的图片.jpg")
@@ -793,6 +809,13 @@ final class ComposerUITextView: UITextView {
             }
             return false
         }
+        if let onPasteFiles, !board.hasStrings {
+            let fileProviders = Self.nonStringFileProviders(in: board)
+            if !fileProviders.isEmpty {
+                onPasteFiles(fileProviders)
+                return true
+            }
+        }
         guard let onPasteLongText else { return false }
         guard !Self.hasMediaOrFile(in: board) else { return false }
         // Only intercept a single plain-text paste; short pastes and multi-item clipboards keep UIKit behavior.
@@ -805,12 +828,45 @@ final class ComposerUITextView: UITextView {
         return onPasteLongText(text)
     }
 
+    private static func isNonTextFileType(_ type: UTType) -> Bool {
+        if type.conforms(to: .plainText)
+            || type.conforms(to: .utf8PlainText)
+            || type.conforms(to: .rtf)
+            || type.conforms(to: .rtfd)
+            || type.conforms(to: .html)
+            || type.conforms(to: .url)
+            || type.conforms(to: .text) {
+            return false
+        }
+        return type.conforms(to: .movie)
+            || type.conforms(to: .video)
+            || type.conforms(to: .pdf)
+            || type.conforms(to: .archive)
+            || type.conforms(to: .image)
+            || (type.conforms(to: .data) && type != .data && type != .item && type != .content)
+    }
+
+    private static func nonStringFileProviders(in board: UIPasteboard) -> [NSItemProvider] {
+        board.itemProviders.filter { provider in
+            provider.registeredTypeIdentifiers.contains { identifier in
+                guard let type = UTType(identifier) else { return false }
+                return isNonTextFileType(type)
+            }
+        }
+    }
+
     private static func hasMediaOrFile(in board: UIPasteboard) -> Bool {
         if board.hasImages { return true }
         for provider in board.itemProviders {
             for identifier in provider.registeredTypeIdentifiers {
                 guard let type = UTType(identifier) else { continue }
-                if type.conforms(to: .image) || type.conforms(to: .movie) || type.conforms(to: .video) || type.conforms(to: .fileURL) {
+                if type.conforms(to: .image)
+                    || type.conforms(to: .movie)
+                    || type.conforms(to: .video)
+                    || type.conforms(to: .fileURL)
+                    || type.conforms(to: .pdf)
+                    || type.conforms(to: .archive)
+                    || (!board.hasStrings && isNonTextFileType(type)) {
                     return true
                 }
             }

@@ -125,6 +125,7 @@ enum Theme {
     static let approvalSoft = dynamic(light: 0xB77D0C, dark: 0xFFC53D, lightAlpha: 0.12, darkAlpha: 0.16)
     static let success = dynamic(light: 0x1A7E64, dark: 0x3DD68C)
     static let successSoft = dynamic(light: 0x1A7E64, dark: 0x3DD68C, lightAlpha: 0.12, darkAlpha: 0.16)
+    static let deviceOnline = dynamic(light: 0x22C55E, dark: 0x4ADE80)
     static let danger = dynamic(light: 0xCE2D32, dark: 0xE5484D)
     static let offline = dynamic(light: 0x929088, dark: 0x6B6A63)
     /// Unread result indicator dot in Agent area (`--brand`).

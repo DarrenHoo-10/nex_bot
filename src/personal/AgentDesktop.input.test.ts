@@ -1047,6 +1047,26 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(container.querySelector(".attachment-image-draft.is-uploading")).toBeNull();
     expect(container.querySelector<HTMLImageElement>(".attachment-image-draft img.attachment-thumb-tile")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
   });
+
+  it("attaches pasted non-image files", async () => {
+    fixture.api.mockImplementation(async (route: string, body?: { name?: string }) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+      if (route === "attachments") return { id: "file-pdf", botId: "agent", name: body?.name, size: 4, mime: "application/pdf" };
+      return {};
+    });
+    const pdf = new File([Uint8Array.from([0x25, 0x50, 0x44, 0x46])], "report.pdf", { type: "application/pdf" });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: { items: [{ kind: "file", type: "application/pdf", getAsFile: () => pdf }], files: [pdf] },
+    });
+    await act(async () => { composer().dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(fixture.api).toHaveBeenCalledWith("attachments", expect.objectContaining({ botId: "agent", name: "report.pdf" }), expect.any(AbortSignal));
+    expect(container.querySelector(".attachment-file-draft")?.textContent).toContain("report.pdf");
+    expect(container.querySelector(".attachment-image-draft")).toBeNull();
+  });
 });
 
 describe("Background jobs in the chat (Web, Electron and Android WebView)", () => {

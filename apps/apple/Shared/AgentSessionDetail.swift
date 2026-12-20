@@ -3570,7 +3570,7 @@ private struct ProjectSessionPicker: View {
                 let active = item.key == current.key
                 Button { choose(item.key) } label: {
                     HStack(spacing: 12) {
-                        Circle().fill(item.online ? Theme.success : Theme.offline)
+                        Circle().fill(item.online ? Theme.deviceOnline : Theme.offline)
                             .frame(width: 7, height: 7)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(model.displayTitle(for: item)).font(Theme.font(15, weight: .medium)).lineLimit(1)

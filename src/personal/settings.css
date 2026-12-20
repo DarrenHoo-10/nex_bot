@@ -151,7 +151,7 @@
 .device-switch { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; white-space: nowrap; cursor: pointer; }
 .device-switch input:disabled { cursor: default; }
 .device-presence i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted-foreground); }
-.device-presence i[data-online="true"] { background: #3569e8; }
+.device-presence i[data-online="true"] { background: var(--device-online, #22c55e); }
 @media (max-width: 650px) { .signed-in-device { flex-wrap: wrap; gap: 12px; } .signed-in-device-name { flex-basis: calc(100% - 40px); } .signed-in-device > button { margin-left: auto; } }
 .local-device-unresolved { margin-top: 20px; }
 .model-limits { margin-top: 24px; }

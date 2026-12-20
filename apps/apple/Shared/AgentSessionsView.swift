@@ -1136,7 +1136,7 @@ struct AgentSessionList: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if let online {
-                    Circle().fill(online ? Theme.success : Theme.offline).frame(width: 6, height: 6)
+                    Circle().fill(online ? Theme.deviceOnline : Theme.offline).frame(width: 6, height: 6)
                 }
                 Text(name).lineLimit(1)
                 Text("\(count)").font(.caption).monospacedDigit().opacity(0.72)
@@ -1231,7 +1231,7 @@ struct AgentSessionList: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 if let online {
-                    Circle().fill(online ? Theme.success : Theme.offline).frame(width: 5.5, height: 5.5)
+                    Circle().fill(online ? Theme.deviceOnline : Theme.offline).frame(width: 5.5, height: 5.5)
                 }
                 Text(name).lineLimit(1)
                 Text("\(count)").font(Theme.font(10)).monospacedDigit().opacity(0.72)
@@ -2478,7 +2478,7 @@ struct AgentSessionList: View {
                         HStack(spacing: 8) {
                             Image(systemName: isClosed(deviceNodeId) ? "chevron.right" : "chevron.down")
                                 .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
-                            Circle().fill(group.device.online ? Theme.success : Theme.offline).frame(width: 7, height: 7)
+                            Circle().fill(group.device.online ? Theme.deviceOnline : Theme.offline).frame(width: 7, height: 7)
                             Text(group.device.name).font(.callout.weight(.semibold)).lineLimit(1)
                             Text(group.device.online ? "\(group.count)" : "离线")
                                 .font(.footnote).monospacedDigit().foregroundStyle(Theme.muted)
@@ -2505,7 +2505,7 @@ struct AgentSessionList: View {
                             .frame(width: 14, height: 14)
                     }
                     .buttonStyle(.plain)
-                    Circle().fill(group.device.online ? Theme.success : Theme.offline).frame(width: 7, height: 7)
+                    Circle().fill(group.device.online ? Theme.deviceOnline : Theme.offline).frame(width: 7, height: 7)
                     Text(group.device.name).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                     Text(group.device.online ? "\(group.count)" : "离线").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     Spacer()

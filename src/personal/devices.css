@@ -89,8 +89,8 @@
 }
 
 .nb-dev-dot[data-state="online"] {
-  background: var(--success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 18%, transparent);
+  background: var(--device-online, #22c55e);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--device-online, #22c55e) 22%, transparent);
 }
 
 .nb-devices-error {
@@ -242,7 +242,7 @@
 }
 
 .nb-dev-status[data-state="online"] {
-  background: color-mix(in srgb, var(--success) 12%, transparent);
+  background: color-mix(in srgb, var(--device-online, #22c55e) 14%, transparent);
   color: var(--success-ink);
 }
 

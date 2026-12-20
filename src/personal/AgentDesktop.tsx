@@ -118,7 +118,7 @@ import { FailureNotice } from "./components/FailureNotice";
 import { publicTaskFailure } from "../../shared/public-errors";
 import { JobReportCard, type JobCardActions } from "./components/JobReportCard";
 import { copyText as writeCopyText } from "../lib/copy-text";
-import { findUnreadJumpTarget, mediaFilesFromClipboard, optimisticOutgoing, SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
+import { filesFromClipboard, findUnreadJumpTarget, optimisticOutgoing, SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
 import { ComputerPreviewEntry } from "./computer-preview/ComputerPreviewEntry";
 import { ComputerPreviewViewer } from "./computer-preview/ComputerPreviewViewer";
 import { findActiveComputerTask, type ActiveComputerTaskTarget } from "./computer-preview/state";
@@ -685,7 +685,7 @@ export function AgentDesktop() {
     try {
       const data = chatArchiveMime(item.file.name) ? undefined : await readFile(item.file);
       if (item.controller.signal.aborted) return;
-      const uploaded = data === undefined ? await uploadArchive(item) : await api<Attachment>("attachments", { botId, name: item.file.name.trim() || "截图.png", data }, item.controller.signal);
+      const uploaded = data === undefined ? await uploadArchive(item) : await api<Attachment>("attachments", { botId, name: item.file.name.trim() || (item.file.type.startsWith("image/") ? "截图.png" : "粘贴的文件"), data }, item.controller.signal);
       if (item.controller.signal.aborted) return;
       setPendingFiles(target, (pendingDrafts.current.get(target) ?? []).filter((entry) => entry.key !== item.key));
       const mime = uploaded.mime || item.file.type || "";
@@ -728,10 +728,14 @@ export function AgentDesktop() {
     else pasteDrafts.current.delete(target);
     if (destination.current === target) setPasteCards(next);
   };
-  const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = mediaFilesFromClipboard(event.clipboardData);
+  const pasteFiles = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = filesFromClipboard(event.clipboardData);
     if (files.length) {
       event.preventDefault();
+      if (replyJob) {
+        setError("回复后台任务时不能附带文件");
+        return;
+      }
       void upload(files);
       return;
     }
@@ -3002,7 +3006,7 @@ export function AgentDesktop() {
             running={tasks.length > 0}
             placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`}
             onChange={changeDraft}
-            onPaste={pasteImages}
+            onPaste={pasteFiles}
             onSubmit={send}
             onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }}
             onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}

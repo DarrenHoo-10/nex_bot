@@ -51,7 +51,7 @@
 .na-stage .cli-app .cli-device>header{min-height:32px;padding:2px 3px;gap:6px}
 .na-stage .cli-app .cli-device>header strong{font-size:13px;font-weight:640}
 .na-stage .cli-app .cli-device>header small{font-size:11px;display:flex;align-items:center;gap:4px}
-.na-online::before{content:"";width:5px;height:5px;border-radius:50%;background:#259560}
+.na-online::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--device-online,#22c55e)}
 .na-project{margin-left:9px}.na-folder{min-height:31px;padding:0 6px 0 2px;font-size:12px}
 .na-folder strong{flex:1;min-width:0;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-folder small,.na-folder svg{color:var(--na-muted)}
@@ -500,7 +500,7 @@
 .na-stage .cli-app .cli-list .na-device-pills button small{font-size:10px;font-variant-numeric:tabular-nums;opacity:.72}
 .na-stage .cli-app .cli-list .na-device-pills button[aria-pressed="true"]{background:var(--na-ink);color:var(--na-paper)}
 .na-device-dot{display:inline-block;width:5.5px;height:5.5px;border-radius:50%;flex:none;background:var(--na-muted);opacity:.55}
-.na-device-dot[data-online="1"]{background:#259560;opacity:1}
+.na-device-dot[data-online="1"]{background:var(--device-online,#22c55e);opacity:1}
 .na-stage .cli-app .cli-list .na-folder strong{flex:0 1 auto}
 .na-stage .cli-app .cli-list .na-folder .na-folder-new{margin-inline-start:auto}
 .na-stage .cli-app .cli-list .na-folder:not(:has(.na-folder-new)) .na-project-more{margin-inline-start:auto}

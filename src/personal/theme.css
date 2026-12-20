@@ -147,6 +147,7 @@
     /* Semantic status: exceptions only */
     --success: #1a7e64;
     --success-ink: #17785e;
+    --device-online: #22c55e;
     --warning: #b77d0c;
     --warning-ink: #9a6a0a;
     --destructive: #ce2d32;
@@ -246,6 +247,7 @@
 
     --success: #3dd68c;
     --success-ink: #4cc38a;
+    --device-online: #4ade80;
     --warning: #ffc53d;
     --warning-ink: #fcd34d;
     --destructive: #e5484d;
@@ -2249,8 +2251,8 @@
     font-weight: 600;
   }
   .device-presence i[data-online="true"] {
-    background: var(--success);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 20%, transparent);
+    background: var(--device-online, #22c55e);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--device-online, #22c55e) 22%, transparent);
   }
   .rk-workspace .device-switch {
     padding: 5px 10px;

@@ -129,6 +129,8 @@ struct Composer: View {
     private var textInput: some View {
         ComposerTextEditor(text: $conversation.draft, focused: $focused, font: AppFonts.platformFont(14), onPasteImage: { data, name in
             Task { await conversation.addAttachment(name: name, data: data) }
+        }, onPasteFiles: { urls in
+            Task { await conversation.addFiles(urls) }
         }, onPasteLongText: { longText in
             var list = agentUI.pastedTextCards[botID] ?? []
             list.append(PastedTextCard(text: longText))

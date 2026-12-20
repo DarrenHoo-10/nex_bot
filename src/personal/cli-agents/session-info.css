@@ -28,7 +28,7 @@
 .na-info-branch[aria-expanded="true"]{display:block;white-space:normal;overflow-wrap:anywhere}
 .na-info-device{display:inline-flex;align-items:center;gap:6px;min-width:0}.na-info-device b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-info-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--na-muted);opacity:.65}
-.na-info-dot[data-online="true"]{background:var(--success,#16a34a);opacity:1}
+.na-info-dot[data-online="true"]{background:var(--device-online,#22c55e);opacity:1}
 .na-info-card summary{list-style:none}.na-info-card summary::-webkit-details-marker{display:none}
 .na-diff em{font-style:normal;font-variant-numeric:tabular-nums;color:#32834b}.na-diff em:last-child{color:#b25750}
 .na-info-activity,.na-info-card footer{border-top:1px solid var(--na-line);margin-top:8px;padding-top:7px}

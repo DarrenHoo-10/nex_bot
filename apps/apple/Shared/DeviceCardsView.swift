@@ -162,7 +162,7 @@ struct DeviceSummaryBar: View {
             if onlineCount > 0 {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(Theme.success)
+                        .fill(Theme.deviceOnline)
                         .frame(width: 7, height: 7)
                     Text("\(onlineCount) 台在线")
                         .font(Theme.font(12))
@@ -355,7 +355,7 @@ struct DeviceComputerCard: View {
                 HStack(spacing: 6) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(Theme.success)
+                            .fill(Theme.deviceOnline)
                             .frame(width: 6, height: 6)
                         Text("在线")
                             .font(Theme.font(isCompact ? 11 : 11.5, weight: .medium))
@@ -364,7 +364,7 @@ struct DeviceComputerCard: View {
                     .foregroundStyle(Theme.success)
                     .padding(.horizontal, 8)
                     .padding(.vertical, isCompact ? 3.5 : 4)
-                    .background(Theme.successSoft, in: Capsule())
+                    .background(Theme.deviceOnline.opacity(0.14), in: Capsule())
                     .fixedSize(horizontal: true, vertical: false)
 
                     if canDelete {
@@ -619,7 +619,7 @@ struct DeviceClientRow: View {
                 }
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(Theme.success)
+                        .fill(Theme.deviceOnline)
                         .frame(width: 6, height: 6)
                     Text("在线")
                         .font(Theme.font(11.5))
