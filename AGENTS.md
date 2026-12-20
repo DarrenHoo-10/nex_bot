@@ -50,16 +50,17 @@ Branching model: **`dev` → `release/*` → `main`**.
 - Hotfixes branch from `main` (e.g. `release/v<patch>` or `hotfix/*`), deploy
   from a pushed `release/*` branch, and merge back into both `main` (via PR
   `--merge`) and `dev` (via PR).
-- GitHub rulesets: `dev-protect` gates PRs into `dev` (1 approving review,
-  admin bypass `always`) as the sole human review gate; `main-protect` keeps 0
-  required approvals and allows only merge commits (`merge`) so verified
-  `release/* → main` PRs finish automatically.
+- GitHub rulesets: `dev-protect` requires PRs into `dev` (0 approving reviews,
+  admin bypass `always`) — after pre-push static checks pass, agents may open a
+  PR into `dev` and merge it directly without waiting for human approval;
+  `main-protect` keeps 0 required approvals and allows only merge commits
+  (`merge`) so verified `release/* → main` PRs finish automatically.
 - Never deploy or publish directly from `main`, `dev`, a feature/worktree
   branch, or uncommitted files. To roll back, redeploy a previous `release/*`
   branch or tag (or its staged release directory / `manifest*` snapshot). This
   rule is not overridden by subdirectory `AGENTS.md` files.
 
-分支流程：**`dev` → `release/*` → `main`**。`dev` 承接日常开发与 PR（`dev-protect` 要求 PR 且 1 人审批，管理员可绕过，作为唯一人工审批关卡）；`main` 仅保留已验证上线的稳定版本（`main-protect` 要求 PR、0 审批、仅允许 merge commit）。每次发版或部署线上（Core、Web UI 及客户端安装包）必须基于已推送的 `dev` 新拉一条 `release/*` 分支（如 `release/v0.9.108` 或纯 Core 的 `release/core-<sha8>-<date>`）并推送到 `origin`，仅从该已推送的 `release/*` 分支构建和部署；严禁直接从 `main`、`dev`、功能/工作树分支或未提交代码部署或打包发布。发布验收全部通过后，由发版收尾自动执行 `gh pr create --base main --head release/*` + `gh pr merge --merge`（禁止 squash，任意校验失败绝不合入 `main`），再提 PR 将 `release/*` 同步回 `dev`。紧急热修从 `main` 拉出，走 `release/*` 验证部署后同样通过 PR 合回 `main` 与 `dev`；回滚时切回上一条 `release/*` 分支 / tag（或对应发布目录 / `manifest*` 快照）。
+分支流程：**`dev` → `release/*` → `main`**。`dev` 承接日常开发与 PR（`dev-protect` 要求 PR、0 审批、禁直推/强推/删除，管理员可绕过；静态检查通过后 Agent 可直接提 PR 并合入 `dev`，无需等待人工审批）；`main` 仅保留已验证上线的稳定版本（`main-protect` 要求 PR、0 审批、仅允许 merge commit）。每次发版或部署线上（Core、Web UI 及客户端安装包）必须基于已推送的 `dev` 新拉一条 `release/*` 分支（如 `release/v0.9.108` 或纯 Core 的 `release/core-<sha8>-<date>`）并推送到 `origin`，仅从该已推送的 `release/*` 分支构建和部署；严禁直接从 `main`、`dev`、功能/工作树分支或未提交代码部署或打包发布。发布验收全部通过后，由发版收尾自动执行 `gh pr create --base main --head release/*` + `gh pr merge --merge`（禁止 squash，任意校验失败绝不合入 `main`）；若 `release/*` 存在尚未合入 `dev` 的提交，再提 PR 同步回 `dev`。紧急热修从 `main` 拉出，走 `release/*` 验证部署后同样通过 PR 合回 `main` 与 `dev`；回滚时切回上一条 `release/*` 分支 / tag（或对应发布目录 / `manifest*` 快照）。
 
 ## Shipping a change
 
@@ -75,7 +76,8 @@ limits.
    pushed `release/*` commit. After verification and publish (steps 2–6) all
    pass, automatically open and merge a PR from `release/*` into `main`
    (`gh pr create --base main --head <release>` && `gh pr merge --merge`, no
-   squash), and open a PR to sync `release/*` back into `dev`. If GitHub is
+   squash), and open/merge a PR to sync `release/*` back into `dev` when
+   `release/*` has commits ahead of `dev`. If GitHub is
    unreachable, use the machine's proxy on git/`gh` commands only
    (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change global config.
    Use the static-only pre-push hook (lint, typecheck, locale catalogs). Perform
