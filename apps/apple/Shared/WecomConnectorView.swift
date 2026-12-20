@@ -5,28 +5,17 @@ struct WecomLogo: View {
     let size: CGFloat
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                .fill(Color.white)
-                .overlay {
-                    RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                        .strokeBorder(Theme.border)
-                }
-            Image(systemName: "bubble.left.fill")
-                .font(.system(size: size * 0.44, weight: .regular))
-                .foregroundStyle(LinearGradient(colors: [Color(red: 0.23, green: 0.58, blue: 1.0), Color(red: 0.11, green: 0.40, blue: 0.90)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .offset(x: -size * 0.10, y: -size * 0.08)
-            Image(systemName: "bubble.right.fill")
-                .font(.system(size: size * 0.34, weight: .regular))
-                .foregroundStyle(Color.white)
-                .offset(x: size * 0.12, y: size * 0.11)
-            Image(systemName: "bubble.right.fill")
-                .font(.system(size: size * 0.28, weight: .regular))
-                .foregroundStyle(LinearGradient(colors: [Color(red: 0.28, green: 0.82, blue: 0.42), Color(red: 0.13, green: 0.66, blue: 0.29)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .offset(x: size * 0.12, y: size * 0.11)
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+        Image("WeCom")
+            .resizable()
+            .scaledToFit()
+            .padding(size * 0.10)
+            .frame(width: size, height: size)
+            .background(.white, in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                    .strokeBorder(Theme.border)
+            }
+            .accessibilityHidden(true)
     }
 }
 

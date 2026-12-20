@@ -48,6 +48,7 @@ function connectionStatus(item: ConnectorView) {
 const ConnectorIcon = ({ gmail = false, github = false }: { gmail?: boolean; github?: boolean }) => <span className={`connector-icon ${gmail ? "is-gmail" : github ? "is-github" : ""}`} aria-hidden="true">{gmail ? <img src={gmailIcon} alt="" width="48" height="48"/> : github ? <img src={githubMark} alt="" width="48" height="48"/> : <Plug size={24}/>}</span>;
 
 type CatalogStatus = { label: string; tone?: "ready" | "error" };
+type CatalogFilter = "all" | "connected" | "mcp";
 
 function accountCatalogStatus(accounts: ConnectorView[], available = true): CatalogStatus {
   if (!available) return { label: "暂不可用" };
@@ -81,23 +82,53 @@ function feishuCatalogStatus(feishu?: FeishuState): CatalogStatus {
   return connected === enabled.length ? { label: "已连接", tone: "ready" } : { label: "部分已连接" };
 }
 
-function CatalogState({ label, tone }: CatalogStatus) {
-  return <span className={`connector-catalog-state ${tone ? "is-" + tone : ""}`}>{label}</span>;
+function CatalogPill({ label, tone }: CatalogStatus) {
+  return <span className={`connector-pill ${tone ? "is-" + tone : ""}`}>{label}</span>;
 }
 
-function CatalogApp({ id, name, icon, description, status, count, open, children }: {
-  id: string; name: string; icon: ReactNode; description: string; status: CatalogStatus;
-  count?: string; open(): void; children?: ReactNode;
-}) {
-  return <div className="connector-catalog-item">
-    <button type="button" className="connector-app-open" data-connector={id} onClick={open}>
-      {icon}
-      <strong className="connector-app-name">{name}</strong>
-      <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
-      <span className="connector-app-description" title={description}>{description}</span>
-      {!children && <span className="connector-app-meta"><CatalogState {...status}/>{count && <span>{count}</span>}</span>}
+interface BuiltinAppRow {
+  id: "gmail" | "github" | "wecom" | "feishu";
+  name: string;
+  description: string;
+  icon: ReactNode;
+  status: CatalogStatus;
+  count?: string;
+  connected: boolean;
+  action?: ReactNode;
+  open(): void;
+}
+
+function CatalogRow({ item }: { item: BuiltinAppRow }) {
+  const pillLabel = item.status.tone === "ready" && item.count ? item.count : item.status.label;
+  if (item.connected) {
+    return <div className="connector-row">
+      <button type="button" className="connector-row-main" data-connector={item.id} onClick={item.open}>
+        <span className="connector-row-icon">
+          {item.icon}
+          <i className={`connector-live-dot ${item.status.tone ? "is-" + item.status.tone : "is-muted"}`} aria-hidden="true"/>
+        </span>
+        <span className="connector-row-copy">
+          <strong className="connector-row-name">{item.name}</strong>
+          <span className="connector-row-desc" title={item.description}>{item.description}</span>
+        </span>
+        <span className="connector-row-end">
+          <CatalogPill label={pillLabel} tone={item.status.tone}/>
+          <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
+        </span>
+      </button>
+    </div>;
+  }
+  return <div className="connector-row is-available">
+    <button type="button" className="connector-row-main" data-connector={item.id} onClick={item.open}>
+      <span className="connector-row-icon">{item.icon}</span>
+      <span className="connector-row-copy">
+        <strong className="connector-row-name">{item.name}</strong>
+        <span className="connector-row-desc" title={item.description}>{item.description}</span>
+      </span>
     </button>
-    {children}
+    <div className="connector-row-action">
+      {item.action ?? <button type="button" className="connector-connect-pill" onClick={item.open}>连接</button>}
+    </div>
   </div>;
 }
 
@@ -109,6 +140,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const [selectedId, setSelectedId] = useState("");
   const [managedAccount, setManagedAccount] = useState("");
   const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<CatalogFilter>("all");
   const searchInput = useRef<HTMLInputElement>(null);
   const clearSearch = () => { setSearch(""); searchInput.current?.focus(); };
   const [busy, setBusy] = useState("");
@@ -189,6 +221,59 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   };
   const connected = async (id: string) => { setSelectedId(id); setConfirmRemove(""); await refresh(); setNotice("Gmail 已连接"); };
   const githubConnected = async (id: string) => { setSelectedId(id); setConfirmRemove(""); await refresh(); setNotice("GitHub 已连接"); };
+  const allBuiltinApps: BuiltinAppRow[] = [
+    {
+      id: "gmail", name: "Gmail", icon: <ConnectorIcon gmail/>, description: "搜索和读取邮件",
+      status: accountCatalogStatus(accounts, gmailAvailable),
+      count: accounts.length ? `${accounts.length} 个账户` : undefined,
+      connected: accounts.length > 0,
+      action: !accounts.length && gmailAvailable
+        ? <GmailConnect available={!busy} label="连接" variant="subtle" connected={connected}/>
+        : !accounts.length && !gmailAvailable ? <CatalogPill label="暂不可用"/> : undefined,
+      open: () => openDetail("gmail"),
+    },
+    {
+      id: "github", name: "GitHub", icon: <ConnectorIcon github/>, description: "仓库、PR、CI 与 Issue",
+      status: accountCatalogStatus(githubAccounts),
+      count: githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined,
+      connected: githubAccounts.length > 0,
+      action: !githubAccounts.length && githubAvailable
+        ? <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>
+        : undefined,
+      open: () => openDetail("github"),
+    },
+    ...(state.wecom ? [{
+      id: "wecom" as const, name: "企业微信", icon: <WecomIcon/>, description: wecomNames || "接收和回复企业微信消息",
+      status: { label: wecomLabel, tone: (wecomLabel === "已连接" ? "ready" : wecomLabel === "连接异常" ? "error" : undefined) as CatalogStatus["tone"] },
+      count: wecomApps.length ? `${wecomApps.length} 个机器人` : undefined,
+      connected: wecomApps.length > 0,
+      open: () => openDetail("wecom"),
+    }] : []),
+    {
+      id: "feishu", name: "飞书", icon: <FeishuLogo/>, description: feishuNames || "接收和回复飞书消息",
+      status: feishuCatalogStatus(state.feishu),
+      count: feishuApps.length ? `${feishuApps.length} 个应用` : undefined,
+      connected: feishuApps.length > 0,
+      open: () => openDetail("feishu"),
+    },
+  ];
+  const visibleBuiltinIds = new Set([
+    ...(showGmail ? ["gmail"] : []),
+    ...(showGithub ? ["github"] : []),
+    ...(showWecom ? ["wecom"] : []),
+    ...(showFeishu ? ["feishu"] : []),
+  ]);
+  const matchedBuiltinApps = allBuiltinApps.filter((item) => visibleBuiltinIds.has(item.id));
+  const connectedBuiltinApps = matchedBuiltinApps.filter((item) => item.connected);
+  const availableBuiltinApps = matchedBuiltinApps.filter((item) => !item.connected);
+  const totalCount = allBuiltinApps.length + connections.length;
+  const connectedCount = allBuiltinApps.filter((item) => item.connected).length + connections.filter(ready).length;
+  const mcpCount = connections.length;
+  const showConnectedGroup = filter !== "mcp" && connectedBuiltinApps.length > 0;
+  const showAvailableGroup = filter === "all" && availableBuiltinApps.length > 0;
+  const filteredMcpConnections = filter === "connected" ? otherConnections.filter(ready) : otherConnections;
+  const showMcpGroup = filter === "mcp" ? (!query || filteredMcpConnections.length > 0) : filteredMcpConnections.length > 0;
+  const hasVisibleCatalogItems = showConnectedGroup || showAvailableGroup || filteredMcpConnections.length > 0;
   const action = async (key: string, operation: () => Promise<unknown>, success?: string) => {
     setBusy(key); setError(""); setNotice("");
     try { const result = await operation() as { warning?: string } | undefined; await refresh(); if (result?.warning || success) setNotice(result?.warning ?? success ?? ""); }
@@ -246,44 +331,79 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
     {view === "catalog" && <section className="connector-catalog" aria-labelledby="connector-directory-title">
       <div className="connector-catalog-heading">
         <h1 id="connector-directory-title">连接器</h1>
+        <button type="button" className="primary connector-add-btn" onClick={() => { setEditing("new"); setError(""); }}><Plus size={15} aria-hidden="true"/>添加连接器</button>
+      </div>
+      <div className="connector-catalog-controls">
         <div className="connector-search" role="search">
           <Search size={16} aria-hidden="true"/>
           <input ref={searchInput} type="search" aria-label="搜索连接器" placeholder="搜索连接器" value={search} onChange={(event) => setSearch(event.target.value)}/>
           {search && <button type="button" onClick={clearSearch} aria-label="清除搜索"><X size={15}/></button>}
         </div>
-        <button type="button" className="primary" onClick={() => { setEditing("new"); setError(""); }}><Plus size={16} aria-hidden="true"/>添加连接器</button>
+        <div className="connector-filter-pills" role="tablist" aria-label="筛选连接器">
+          {([
+            ["all", "全部", totalCount],
+            ["connected", "已连接", connectedCount],
+            ["mcp", "自定义 MCP", mcpCount],
+          ] as const).map(([key, label, count]) => (
+            <button key={key} type="button" role="tab" aria-selected={filter === key}
+              className={`connector-filter-pill ${filter === key ? "is-active" : ""}`}
+              onClick={() => setFilter(key)}>
+              {label}<span className="connector-filter-count">{count}</span>
+            </button>
+          ))}
+        </div>
       </div>
-      {(showGmail || showGithub || showFeishu || showWecom) && <section className="connector-directory-section" aria-labelledby="connector-apps-heading">
-        <h2 id="connector-apps-heading">应用</h2>
-        <div className="connector-app-grid">
-          {showGmail && <CatalogApp id="gmail" name="Gmail" icon={<ConnectorIcon gmail/>} description="搜索和读取邮件"
-            status={accountCatalogStatus(accounts, gmailAvailable)} count={accounts.length ? `${accounts.length} 个账户` : undefined} open={() => openDetail("gmail")}>
-            {!accounts.length && gmailAvailable && <GmailConnect available={!busy} label="连接" variant="subtle" connected={connected}/>}
-          </CatalogApp>}
-          {showGithub && <CatalogApp id="github" name="GitHub" icon={<ConnectorIcon github/>} description="仓库、PR、CI 与 Issue"
-            status={accountCatalogStatus(githubAccounts)} count={githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined} open={() => openDetail("github")}>
-            {!githubAccounts.length && githubAvailable && <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>}
-          </CatalogApp>}
-          {showWecom && <CatalogApp id="wecom" name="企业微信" icon={<WecomIcon/>} description={wecomNames || "接收和回复企业微信消息"}
-            status={{ label: wecomLabel, tone: wecomLabel === "已连接" ? "ready" : wecomLabel === "连接异常" ? "error" : undefined }}
-            count={wecomApps.length ? `${wecomApps.length} 个机器人` : undefined} open={() => openDetail("wecom")}/>}
-          {showFeishu && <CatalogApp id="feishu" name="飞书" icon={<FeishuLogo/>} description={feishuNames || "接收和回复飞书消息"}
-            status={feishuCatalogStatus(state.feishu)} count={feishuApps.length ? `${feishuApps.length} 个应用` : undefined} open={() => openDetail("feishu")}/>}
+      {showConnectedGroup && <section className="connector-directory-section" aria-labelledby="connector-connected-heading">
+        <div className="connector-section-head">
+          <h2 id="connector-connected-heading">已连接<span>{connectedBuiltinApps.length}</span></h2>
+        </div>
+        <div className="connector-group-card">
+          {connectedBuiltinApps.map((item) => <CatalogRow key={item.id} item={item}/>)}
         </div>
       </section>}
-      {otherConnections.length > 0 && <section className="connector-directory-section" aria-labelledby="connector-mcp-heading">
-        <h2 id="connector-mcp-heading">自定义 MCP</h2>
-        <div className="connector-mcp-list">
-          {otherConnections.map((item) => <button type="button" className="connector-mcp-row" data-connector={item.id} key={item.id} onClick={() => openDetail("mcp", item.id)}>
-            <ConnectorIcon/>
-            <span className="connector-mcp-copy"><strong>{item.name}</strong><span>{item.transport === "sse" ? "SSE" : "Streamable HTTP"}{item.checkedAt ? ` · ${item.tools.length} 个工具` : ""}</span></span>
-            <CatalogState label={connectionStatus(item)} tone={ready(item) ? "ready" : item.enabled && item.error ? "error" : undefined}/>
-            <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
-          </button>)}
+      {showAvailableGroup && <section className="connector-directory-section" aria-labelledby="connector-apps-heading">
+        <div className="connector-section-head">
+          <h2 id="connector-apps-heading">{connectedBuiltinApps.length > 0 ? "可连接" : "应用"}<span>{availableBuiltinApps.length}</span></h2>
+        </div>
+        <div className="connector-group-card">
+          {availableBuiltinApps.map((item) => <CatalogRow key={item.id} item={item}/>)}
         </div>
       </section>}
-      {!showGmail && !showGithub && !showFeishu && !showWecom && !otherConnections.length && <div className="connector-no-results">
+      {showMcpGroup && <section className="connector-directory-section" aria-labelledby="connector-mcp-heading">
+        <div className="connector-section-head">
+          <h2 id="connector-mcp-heading">自定义 MCP<span>{filteredMcpConnections.length}</span></h2>
+          {filter !== "connected" && <button type="button" className="connector-section-add" onClick={() => { setEditing("new"); setError(""); }}><Plus size={13} aria-hidden="true"/>添加</button>}
+        </div>
+        {filteredMcpConnections.length > 0 ? <div className="connector-group-card">
+          {filteredMcpConnections.map((item) => {
+            const tone = ready(item) ? "ready" : item.enabled && item.error ? "error" : undefined;
+            return <div className="connector-row" key={item.id}>
+              <button type="button" className="connector-row-main" data-connector={item.id} onClick={() => openDetail("mcp", item.id)}>
+                <span className="connector-row-icon">
+                  <ConnectorIcon/>
+                  <i className={`connector-live-dot ${tone ? "is-" + tone : "is-muted"}`} aria-hidden="true"/>
+                </span>
+                <span className="connector-row-copy">
+                  <strong className="connector-row-name">{item.name}</strong>
+                  <span className="connector-row-desc">{item.transport === "sse" ? "SSE" : "Streamable HTTP"}{item.checkedAt ? ` · ${item.tools.length} 个工具` : ""}</span>
+                </span>
+                <span className="connector-row-end">
+                  <CatalogPill label={connectionStatus(item)} tone={tone}/>
+                  <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
+                </span>
+              </button>
+            </div>;
+          })}
+        </div> : <button type="button" className="connector-mcp-empty" onClick={() => { setEditing("new"); setError(""); }}>
+          <Plus size={16} aria-hidden="true"/>
+          <span><strong>添加自定义 MCP 连接器</strong><small>支持 Streamable HTTP 或 SSE 服务</small></span>
+        </button>}
+      </section>}
+      {!hasVisibleCatalogItems && query && <div className="connector-no-results">
         <Search size={24} aria-hidden="true"/><p role="status">没有匹配的连接器</p><button type="button" className="text-button" onClick={clearSearch}>清除搜索</button>
+      </div>}
+      {!hasVisibleCatalogItems && !query && filter === "connected" && <div className="connector-no-results">
+        <Plug size={24} aria-hidden="true"/><p role="status">暂无已连接的连接器</p><button type="button" className="text-button" onClick={() => setFilter("all")}>查看全部</button>
       </div>}
     </section>}
     {view === "gmail" && <section className="connector-detail connector-profile" aria-label="Gmail 连接器详情">

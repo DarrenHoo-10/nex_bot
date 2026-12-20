@@ -43,36 +43,46 @@ struct GithubCatalogButton: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: open) {
-                ConnectorAppLabel(name: "GitHub", description: "仓库、PR、CI 与 Issue", status: direct ? nil : .accounts(accounts),
-                                  count: accounts.isEmpty ? nil : "\(accounts.count) 个账户") { GithubMark(size: 36) }
-            }.buttonStyle(.plain).accessibilityIdentifier("github-catalog")
-            if direct {
-                VStack(alignment: .leading, spacing: 6) {
-                    Divider()
-                    if authorization.attempt == nil {
-                        Button {
-                            Task { if let url = await authorization.start() { launch(url) } }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if authorization.starting { ProgressView().controlSize(.small) }
-                                Text(authorization.starting ? "准备连接…" : "连接")
+            ConnectorCatalogRow(
+                name: "GitHub",
+                description: "仓库、PR、CI 与 Issue",
+                connected: !accounts.isEmpty,
+                status: .accounts(accounts),
+                count: accounts.isEmpty ? nil : "\(accounts.count) 个账户",
+                accessibilityID: "github-catalog",
+                open: open,
+                mark: { GithubMark(size: 40) },
+                trailing: {
+                    if direct {
+                        if authorization.attempt == nil {
+                            ConnectorConnectPill(title: authorization.starting ? "准备中…" : "连接", busy: authorization.starting, disabled: authorization.busy) {
+                                Task { if let url = await authorization.start() { launch(url) } }
                             }
-                            .font(.subheadline.weight(.medium)).foregroundStyle(Theme.brandInk)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
+                            .accessibilityIdentifier("github-catalog-connect")
                         }
-                        .buttonStyle(.plain).disabled(authorization.busy).accessibilityIdentifier("github-catalog-connect")
                     } else {
-                        status
+                        ConnectorConnectPill { open() }
                     }
-                }.padding(.horizontal, 14).padding(.bottom, 9)
+                }
+            )
+            if direct && authorization.attempt != nil {
+                status
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.leading, 66)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
             }
             if let error = authorization.error {
-                Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 14).padding(.bottom, 8)
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(Theme.danger)
+                    .padding(.leading, 66)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
             }
         }
-        .modifier(ConnectorCatalogCard())
         .task(id: "\(authorization.attempt?.id ?? "")-\(scenePhase == .active)") {
             if scenePhase == .active { await authorization.waitForCompletion() }
         }
