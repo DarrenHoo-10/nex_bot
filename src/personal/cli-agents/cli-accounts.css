@@ -502,22 +502,6 @@
   white-space: nowrap;
 }
 
-/* SessionInfoCard switch action */
-.na-info-row-btn {
-  margin-left: auto;
-  padding: 0 4px;
-  border: 0;
-  background: transparent;
-  color: var(--na-accent, var(--primary, #176643));
-  font-size: 11.5px;
-  cursor: pointer;
-  flex: none;
-}
-
-.na-info-row-btn:hover {
-  text-decoration: underline;
-}
-
 @media (max-width: 720px) {
   .na-acc-backdrop {
     align-items: flex-end;
