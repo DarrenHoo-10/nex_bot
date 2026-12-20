@@ -33,7 +33,7 @@ struct AgentQueuedMessage: Identifiable {
     /// Single-line readable summary for the docked queue tray row.
     static func previewText(_ raw: String, pasteRanges: [CliPasteRange]? = nil) -> String {
         let split = CliPasteRange.split(raw, ranges: pasteRanges)
-        let unwrapped = CliTranscript.unwrapPastedContent(split.text)
+        let unwrapped = CliTranscript.stripLeadingMemoryContext(CliTranscript.unwrapPastedContent(split.text))
         var cleaned = unwrapped.replacingOccurrences(
             of: #"!\[[^\]]*\]\([^)]+\)"#,
             with: "[图片]",

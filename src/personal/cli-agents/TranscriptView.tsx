@@ -8,7 +8,7 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, splitCliPastes, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
+import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, parseLeadingMemoryContext, splitCliPastes, stripLeadingMemoryContext, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
 import { ImageGalleryContext, MessageImages, toLightboxImageItem, type ImageGalleryController } from "../components/MessageImages";
 import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightbox";
 import { parseMessageMedia } from "../message-media";
@@ -35,6 +35,7 @@ import { extractTimelineTurns, MessageTimeline, type TimelineTurn } from "./Mess
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext, SessionFileContext, useSessionFileOpener } from "./file-open";
 import { UserMessageContent } from "./UserMessageContent";
+import { RecalledMemoryStrip } from "./RecalledMemoryStrip";
 import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
 import { RegenerationEditor, SentMessageActions, type MessageSelection, type Regenerate } from "./SentMessageActions";
@@ -449,13 +450,15 @@ const BlockView = memo(function BlockView({
       if (isInterruptRecord(block.item.text)) return wrapAnnotated(<div className="cli-notice">你已中断本次请求</div>);
       const teamCard = block.item.pasteRanges ? null : parseTeamCard(block.item.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
+      const parsedMemory = parseLeadingMemoryContext(unwrapPastedContent(block.item.text));
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
+      const cleanUserText = [parsedMemory.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !parsedMemory.text.includes(path))].filter(Boolean).join("\n");
       const edit = editableEpoch === undefined ? undefined : () =>
-        selectMessage?.({ id: block.id, edit: { text: fullUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } });
+        selectMessage?.({ id: block.id, edit: { text: cleanUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } });
       const toggle = selectMessage && !block.item.queued ? () => {
         if (!window.getSelection()?.toString()) selectMessage(selected ? null : { id: block.id });
       } : undefined;
-      return wrapAnnotated(
+      const userNode = wrapAnnotated(
         <div ref={setTurnRef} className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs}
           data-message-selected={selected ? "1" : undefined} data-timeline-flash={flash ? "1" : undefined}
           onClick={event => {
@@ -463,11 +466,16 @@ const BlockView = memo(function BlockView({
             if (event.target instanceof Element && event.target.closest(".message-media") && !event.currentTarget.querySelector(".cli-bubble")) toggle?.();
           }}>
           <UserMessageContent text={fullUserText} pasteRanges={block.item.pasteRanges} messageKey={block.id} toggle={toggle} expanded={!!selected} onEdit={edit}/>
-          {selected && <SentMessageActions text={fullUserText} onEdit={edit}/>}
+          {selected && <SentMessageActions text={cleanUserText} onEdit={edit}/>}
           {guideStatus && <small>{guideStatus}</small>}
           {block.item.queued ? <small>排队中</small> : null}
         </div>,
       );
+      if (!parsedMemory.memory) return userNode;
+      return <>
+        {userNode}
+        <RecalledMemoryStrip memory={parsedMemory.memory}/>
+      </>;
     }
     case "assistant": {
       const executionNode = executionTurnId && (onOpenExecution ? (executionHasDetails || executionDuration || executionPlan) : executionPlan)
@@ -1636,7 +1644,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       switch (block.kind) {
         case "user": {
           if (isInterruptRecord(block.item.text)) return;
-          const text = unwrapPastedContent(block.item.text);
+          const text = stripLeadingMemoryContext(unwrapPastedContent(block.item.text));
           if (text.trim()) out.push({ id: block.id, text });
           return;
         }
@@ -1908,7 +1916,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           if (row.kind === "user") {
             if (isInterruptRecord(row.item.text) || parseTeamCard(row.item.text)) continue;
             const fullUserText = [row.item.text, ...(row.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !row.item.text.includes(path))].filter(Boolean).join("\n");
-            pushImages(row.id, parseMessageMedia(unwrapPastedContent(splitCliPastes(fullUserText, row.item.pasteRanges).text), true).images);
+            pushImages(row.id, parseMessageMedia(stripLeadingMemoryContext(unwrapPastedContent(splitCliPastes(fullUserText, row.item.pasteRanges).text)), true).images);
           } else if (row.kind === "assistant") {
             if (parseTeamCard(row.item.text)) continue;
             const shown = (trans && Object.hasOwn(trans, row.item.text) ? trans[row.item.text] : undefined) || row.item.text;

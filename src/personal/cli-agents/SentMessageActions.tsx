@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy, RotateCcw, X } from "lucide-react";
-import { MAX_SEND_TEXT, unwrapPastedContent, utf8ByteLength } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, stripLeadingMemoryContext, unwrapPastedContent, utf8ByteLength } from "../../../shared/cli-agents";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { CliApiError, cliErrorText } from "./api";
 import { extractRestoredAttachments } from "./composer-additions";
@@ -29,7 +29,7 @@ export function EditMessageButton({ onEdit }: { onEdit(): void }) {
 
 export function SentMessageActions({ text, onEdit }: { text: string; onEdit?: () => void }) {
   return <div className="na-sent-actions">
-    <CopyMessage text={unwrapPastedContent(text)}/>
+    <CopyMessage text={stripLeadingMemoryContext(unwrapPastedContent(text))}/>
     {onEdit && <EditMessageButton onEdit={onEdit}/>}
   </div>;
 }
@@ -39,7 +39,7 @@ export function RegenerationEditor({ id, text, current, regenerate, close }: {
   id: string; text: string; current: boolean; regenerate?: Regenerate; close(): void;
 }) {
   const [original] = useState(() => {
-    const raw = unwrapPastedContent(text);
+    const raw = stripLeadingMemoryContext(unwrapPastedContent(text));
     return { raw, ...extractRestoredAttachments(raw) };
   });
   const [draft, setDraft] = useState(original.body);

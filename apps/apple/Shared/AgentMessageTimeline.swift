@@ -69,7 +69,9 @@ enum AgentTimelineBuilder {
             let hadImages = !item.images.isEmpty
                 || hasImageAPI
                 || (hasImageBang && imageMarkdownRegex.firstMatch(in: item.text, range: NSRange(item.text.startIndex..., in: item.text)) != nil)
-            let unwrapped = item.text.contains("<pasted_content") ? replace(pastedWrapperRegex, in: item.text, with: "$1") : item.text
+            let unwrapped = CliTranscript.stripLeadingMemoryContext(
+                item.text.contains("<pasted_content") ? replace(pastedWrapperRegex, in: item.text, with: "$1") : item.text
+            )
             var withoutImages = hasImageBang ? replace(imageMarkdownRegex, in: unwrapped, with: "") : unwrapped
             if hasImageAPI { withoutImages = replace(standaloneImageRegex, in: withoutImages, with: "") }
             let summarized = CliTranscript.summarizeUserMessage(withoutImages)

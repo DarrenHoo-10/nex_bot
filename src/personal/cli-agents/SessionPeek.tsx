@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { Network, Pin, X } from "lucide-react";
 import {
   isInterruptRecord,
+  stripLeadingMemoryContext,
   summarizeUserMessage,
   unwrapPastedContent,
   type CliItem,
@@ -75,7 +76,7 @@ export function extractPeekMessages(items: readonly CliItem[]): PeekMessages {
     const item = items[i]!;
     if (lastUser === null && item.kind === "user") {
       if (!isInterruptRecord(item.text) && !parseTeamCard(item.text)) {
-        const unwrapped = unwrapPastedContent(item.text);
+        const unwrapped = stripLeadingMemoryContext(unwrapPastedContent(item.text));
         const media = parseMessageMedia(unwrapped, true);
         const raw = summarizeUserMessage(media.images.length ? media.text : unwrapped);
         const line = raw.replace(/\s+/g, " ").trim()

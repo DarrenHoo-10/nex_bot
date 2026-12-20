@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FileText, MessageSquareText, Quote } from "lucide-react";
-import { isPlainUserMessageParts, parseSentAnnotations, parseUserMessageParts, splitCliPastes, unwrapPastedContent, type CliPasteRange, type CliSentAnnotation } from "../../../shared/cli-agents";
+import { isPlainUserMessageParts, parseSentAnnotations, parseUserMessageParts, splitCliPastes, stripLeadingMemoryContext, unwrapPastedContent, type CliPasteRange, type CliSentAnnotation } from "../../../shared/cli-agents";
 import { parseFileRef } from "../../../shared/cli-files";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia, type MessageImage } from "../message-media";
@@ -143,7 +143,7 @@ export function UserMessageContent({ text: raw, pasteRanges, localImages = NO_LO
 }) {
   const openFile = useSessionFileOpener();
   const { text: visible, pastes } = useMemo(() => splitCliPastes(raw, pasteRanges), [raw, pasteRanges]);
-  const text = unwrapPastedContent(visible);
+  const text = stripLeadingMemoryContext(unwrapPastedContent(visible));
   const media = useMemo(() => parseMessageMedia(text, true), [text]);
   const caption = media.images.length ? media.text : text;
   const parsedAnn = useMemo(() => (caption ? parseSentAnnotations(caption) : { text: "", annotations: [] }), [caption]);

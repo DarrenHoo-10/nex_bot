@@ -1321,6 +1321,42 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliTranscript.summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar"), "请按注释修改 · 1 条注释")
     }
 
+    func testParseLeadingMemoryContext() {
+        let raw = """
+        <nexbot-memory-context>
+        ## NexBot 自动召回记忆（nex_bot）
+        - [decision] 「进行中」状态应使用亮绿色。：「进行中」状态应使用亮绿色。
+        - [rule] 提交只做静态检查：严禁在此阶段构建。
+        - [知识库:cli-render] 渲染管线：先剥离记忆再渲染气泡
+        </nexbot-memory-context>
+
+        1、设备在线标识应该是亮绿色
+        """
+        let parsed = CliTranscript.parseLeadingMemoryContext(raw)
+        XCTAssertEqual(parsed.text, "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(parsed.memory?.mode, .recall)
+        XCTAssertEqual(parsed.memory?.heading, "自动召回记忆")
+        XCTAssertEqual(parsed.memory?.project, "nex_bot")
+        XCTAssertEqual(parsed.memory?.items, [
+            CliRecalledMemoryItem(kind: .decision, kindLabel: "决策", title: "「进行中」状态应使用亮绿色。", snippet: ""),
+            CliRecalledMemoryItem(kind: .rule, kindLabel: "规范", title: "提交只做静态检查", snippet: "严禁在此阶段构建。"),
+            CliRecalledMemoryItem(kind: .kb, kindLabel: "知识库", kbSlug: "cli-render", title: "渲染管线", snippet: "先剥离记忆再渲染气泡"),
+        ])
+        XCTAssertEqual(CliTranscript.summarizeUserMessage(raw), "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(CliTurnText.request(raw), "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(CliQueuedEntry.echoText(raw), "1、设备在线标识应该是亮绿色")
+
+        let wrapped = "<pasted_content id=\"1\"><nexbot-memory-context>\n## NexBot 项目记忆摘要（nex_bot）\n- [observation] 转义标签：内部含 <\\/nexbot-memory-context> 文本\n</nexbot-memory-context>\n\n真正的问题</pasted_content>"
+        let parsedWrapped = CliTranscript.parseLeadingMemoryContext(wrapped)
+        XCTAssertEqual(parsedWrapped.text, "真正的问题")
+        XCTAssertEqual(parsedWrapped.memory?.mode, .index)
+        XCTAssertEqual(parsedWrapped.memory?.items.first?.snippet, "内部含 </nexbot-memory-context> 文本")
+
+        let mid = "这里提到了 <nexbot-memory-context> 标签"
+        XCTAssertNil(CliTranscript.parseLeadingMemoryContext(mid).memory)
+        XCTAssertEqual(CliTranscript.stripLeadingMemoryContext(mid), mid)
+    }
+
     func testAutomationPauseRoutesAndProtocolDecoding() async throws {
         final class PauseBox: @unchecked Sendable {
             private let lock = NSLock()

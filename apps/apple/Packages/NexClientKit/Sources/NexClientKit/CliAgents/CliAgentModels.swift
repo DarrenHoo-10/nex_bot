@@ -927,7 +927,7 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
 
     /// A harness may wrap pasted text or record the signed URL used to deliver a private image.
     public static func echoText(_ text: String) -> String {
-        var body = CliTranscript.unwrapPastedContent(text)
+        var body = CliTranscript.stripLeadingMemoryContext(CliTranscript.unwrapPastedContent(text))
         if body.contains("?ticket=") {
             body = body.replacingOccurrences(of: #"https?://[^/\s()\"'<>]+(/api/cli-agents/images/[0-9a-fA-F-]{36})\?ticket=[0-9]+\.[0-9a-f]{64}"#,
                                              with: "$1", options: .regularExpression)

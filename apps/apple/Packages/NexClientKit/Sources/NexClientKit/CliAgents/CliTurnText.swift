@@ -22,7 +22,7 @@ public enum CliTurnText {
     private static let codexPreamble = regex(#"^\s*#\s*(Files mentioned by the user|Response annotations|Context from my IDE setup)\b"#)
     private static let codexGoal = regex(#"^\s*<codex_internal_context\s+source="user_goal"[^>]*>\s*User set the goal:\s*"([\s\S]*?)(?:"\s*\n|"?\s*</codex_internal_context>|"?$)"#)
     private static let codexContinue = regex(#"^\s*<codex_internal_context\s+source="goal""#)
-    private static let contextBlock = regex(#"<(persona-context|system-reminder|environment_context|user_instructions|codex_internal_context|local-command-stdout|local-command-stderr|local-command-caveat|command-message|command-args|ide_[a-z_]+|user-prompt-submit-hook|task-notification|agent-message|cross-session-message|teammate-message|bash-stdout|bash-stderr)\b[^>]*>[\s\S]*?(?:</\1>|$)"#)
+    private static let contextBlock = regex(#"<(persona-context|nexbot-memory-context|system-reminder|environment_context|user_instructions|codex_internal_context|local-command-stdout|local-command-stderr|local-command-caveat|command-message|command-args|ide_[a-z_]+|user-prompt-submit-hook|task-notification|agent-message|cross-session-message|teammate-message|bash-stdout|bash-stderr)\b[^>]*>[\s\S]*?(?:</\1>|$)"#)
     private static let commandName = regex(#"<command-name>\s*([^<\s]*)\s*</command-name>"#)
     private static let bashInput = regex(#"<bash-input>([\s\S]*?)(?:</bash-input>|$)"#)
     private static let image = regex(#"!\[[^\]\n]*\](?:\([^)\s]*\)?)?|<image\b[^>]*>(?:\s*</image>)?|\[Image #\d+\]"#)
@@ -133,7 +133,7 @@ public enum CliTurnText {
 
     /// The request of a turn in the user's own words. Returns "" when the stored text held only context or an image.
     public static func request(_ raw: String) -> String {
-        var text = CliTranscript.unwrapPastedContent(normalized(raw))
+        var text = CliTranscript.stripLeadingMemoryContext(CliTranscript.unwrapPastedContent(normalized(raw)))
         if let line = team(text) { return line }
         for (pattern, line) in pointers where test(pattern, text) { return line }
         if let goal = groups(codexGoal, text) {

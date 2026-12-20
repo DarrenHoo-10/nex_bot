@@ -823,8 +823,9 @@ struct AgentImageMessage: View {
                     photoQueueStrip(for: images)
                 }
             } else {
-                let parsedAnn = CliTranscript.parseSentAnnotations(caption)
-                let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
+                let cleanCaption = CliTranscript.stripLeadingMemoryContext(caption)
+                let parsedAnn = CliTranscript.parseSentAnnotations(cleanCaption)
+                let bodyText = parsedAnn.annotations.isEmpty ? cleanCaption : parsedAnn.text
                 let trailingLayout = !embedded
                 VStack(alignment: trailingLayout ? .trailing : .leading, spacing: 6) {
                     if !bodyText.isEmpty {

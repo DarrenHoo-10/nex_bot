@@ -2,7 +2,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ComponentProps } from "react";
 import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
-import { parseSentAnnotations, splitCliPastes, unwrapPastedContent } from "../../../shared/cli-agents";
+import { parseSentAnnotations, splitCliPastes, stripLeadingMemoryContext, unwrapPastedContent } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { extractRestoredAttachments, type RestoredAttachment } from "./composer-additions";
 import { UserMessageContent } from "./UserMessageContent";
@@ -60,7 +60,7 @@ function QueueIcon({ size = 15 }: { size?: number }) {
 /** Single-line readable summary of a queued message (unwrapping pasted cards, annotations, and media URLs). */
 export function queuePreviewText(raw: string, pasteRanges?: CliQueueEntry["pasteRanges"]): string {
   const { text, pastes } = splitCliPastes(raw, pasteRanges);
-  const unwrapped = unwrapPastedContent(text);
+  const unwrapped = stripLeadingMemoryContext(unwrapPastedContent(text));
   const { text: mediaText, images } = parseMessageMedia(unwrapped, true);
   const caption = images.length ? mediaText : unwrapped;
   const { text: bodyText, annotations } = caption ? parseSentAnnotations(caption) : { text: "", annotations: [] };

@@ -1516,6 +1516,12 @@ private extension CliItem {
         let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !text.contains($0) }
         return ([text] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
     }
+
+    var cleanUserMessageText: String {
+        let cleanText = CliTranscript.stripLeadingMemoryContext(text)
+        let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !cleanText.contains($0) }
+        return ([cleanText] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 }
 
 /// Owned above the lazy rows so a queue reconciliation or a stream reset cannot lose the edit.
@@ -1533,7 +1539,7 @@ private extension CliItem {
         self.target = target
         self.original = original
         // Devices without file upload append inline text files after the prompt.
-        let text = original.userMessageText
+        let text = original.cleanUserMessageText
         let split = text.range(of: #"(?:^|\n\n)文件：[^\r\n]+\r?\n"#, options: .regularExpression)?.lowerBound ?? text.endIndex
         let inlineFiles = String(text[split...]).trimmingCharacters(in: .newlines)
         let (caption, images) = AgentImageMessage.contents(of: String(text[..<split]))
@@ -1548,7 +1554,7 @@ private extension CliItem {
     }
 
     var message: String {
-        if draft == initialDraft { return original.userMessageText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if draft == initialDraft { return original.cleanUserMessageText.trimmingCharacters(in: .whitespacesAndNewlines) }
         return [draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
@@ -5640,7 +5646,7 @@ private struct AgentTranscript: View {
                     load: { _ in bytes }
                 ))
             }
-            let (_, images) = AgentImageMessage.contents(of: CliPasteRange.split(text, ranges: pasteRanges).text)
+            let (_, images) = AgentImageMessage.contents(of: CliTranscript.stripLeadingMemoryContext(CliPasteRange.split(text, ranges: pasteRanges).text))
             for item in images where !ChatAttachment.isVideoFileName(item.name) {
                 let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && item.path == clickedPath
                 if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
@@ -5705,7 +5711,8 @@ private struct AgentTranscript: View {
             guard let block = row.block else { return nil }
             let text: String
             switch block {
-            case .user(let item), .assistant(let item): text = item.text
+            case .user(let item): text = CliTranscript.stripLeadingMemoryContext(item.text)
+            case .assistant(let item): text = item.text
             case .notice(_, _, let notice): text = notice
             case .activity: return nil
             }
@@ -6107,18 +6114,20 @@ private struct AgentBlockView: View, Equatable {
                 )
             } else {
                 let sent = !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:")
+                let recalledMemory = CliTranscript.parseLeadingMemoryContext(item.text).memory
                 let text = item.userMessageText
+                let cleanText = item.cleanUserMessageText
                 let bubble = AgentImageMessage(text: text, pasteRanges: item.pasteRanges, linkSentFiles: sent, messageID: item.id, load: loadImage,
                                                loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                     .environment(\.agentAnnotationMessageID, item.id)
-                HStack {
+                let userRow = HStack {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 2) {
                         if sent {
                             #if os(iOS)
                             bubble.contentShape(Rectangle())
                                 .contextMenu {
-                                    AgentMessageActions(text: text, startRevision: startRevision)
+                                    AgentMessageActions(text: cleanText, startRevision: startRevision)
                                 }
                             #else
                             let selected = isSelected
@@ -6130,7 +6139,7 @@ private struct AgentBlockView: View, Equatable {
                                 .onKeyPress(.return) { toggle(); return .handled }
                                 .onKeyPress(.space) { toggle(); return .handled }
                             if selected {
-                                AgentMessageActions(text: text, startRevision: startRevision)
+                                AgentMessageActions(text: cleanText, startRevision: startRevision)
                             }
                             #endif
                         } else {
@@ -6139,6 +6148,14 @@ private struct AgentBlockView: View, Equatable {
                         if let guideStatus { Text(guideStatus).font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                         if item.queued { Text("排队中").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                     }
+                }
+                if let recalledMemory {
+                    VStack(alignment: .leading, spacing: 10) {
+                        userRow
+                        AgentRecalledMemoryStrip(memory: recalledMemory)
+                    }
+                } else {
+                    userRow
                 }
             }
         case .assistant(let item):
@@ -6246,12 +6263,223 @@ private struct AgentGuideMessageCard: View {
             .background(Theme.nexAgentSurface, in: shape)
             .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
             .contextMenu {
-                Button("复制", systemImage: "doc.on.doc") { copyAgentText(text) }
+                Button("复制", systemImage: "doc.on.doc") { copyAgentText(item.cleanUserMessageText) }
             }
             #if os(macOS)
             .frame(maxWidth: 460, alignment: .trailing)
             #endif
         }
+    }
+}
+
+private struct AgentRecalledMemoryStrip: View {
+    let memory: CliRecalledMemoryContext
+    @State private var open = false
+    @State private var showRaw = false
+
+    private var triggerText: String {
+        let count = memory.items.count
+        let scope = memory.project.map { " · \($0)" } ?? ""
+        if memory.mode == .index {
+            return "项目记忆摘要 · \(count) 条\(scope)"
+        }
+        return "已召回 \(count) 条记忆\(scope)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { open.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12, weight: .medium))
+                    Text(triggerText)
+                        .font(Theme.font(12.5, weight: .medium))
+                        .lineLimit(1)
+                    #if os(macOS)
+                    if memory.items.count == 1, !open, let first = memory.items.first {
+                        Text("· \(first.title)")
+                            .font(Theme.font(12.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    #endif
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                        .opacity(0.7)
+                }
+                .foregroundStyle(open ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    open ? Theme.nexAgentInset.opacity(0.65) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if open {
+                VStack(alignment: .leading, spacing: 0) {
+                    headerBar
+                    Divider().overlay(Theme.nexAgentBorder)
+                    if showRaw {
+                        ScrollView(.vertical) {
+                            Text(memory.raw)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(12)
+                        }
+                        .frame(maxHeight: 240)
+                        .background(Theme.nexAgentInset.opacity(0.4))
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(memory.items.enumerated()), id: \.offset) { index, item in
+                                if index > 0 {
+                                    Divider().overlay(Theme.nexAgentBorder)
+                                }
+                                AgentRecalledMemoryRow(item: item)
+                            }
+                        }
+                    }
+                }
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Theme.nexAgentBorder, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.nexAgentMuted)
+            Text(memory.heading)
+                .font(Theme.font(12.5, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+            if let project = memory.project {
+                Text(project)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Theme.nexAgentInk.opacity(0.07), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button {
+                showRaw.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(showRaw ? "结构化" : "原文")
+                        .font(Theme.font(11.5, weight: .medium))
+                }
+                .foregroundStyle(showRaw ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    showRaw ? Theme.nexAgentInset : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Theme.nexAgentInset.opacity(0.42))
+    }
+}
+
+private struct AgentRecalledMemoryRow: View {
+    let item: CliRecalledMemoryItem
+    @State private var copied = false
+
+    private var badgeText: String {
+        if let slug = item.kbSlug, !slug.isEmpty {
+            return "知识库 · \(slug)"
+        }
+        return item.kindLabel
+    }
+
+    private var badgeForeground: Color {
+        switch item.kind {
+        case .decision: Theme.nexAgentCache
+        case .rule: Theme.nexAgentWarn
+        case .lesson: Theme.nexAgentDanger
+        case .kb: Theme.nexAgentTPS
+        case .fact, .observation: Theme.nexAgentMuted
+        }
+    }
+
+    private var badgeBackground: Color {
+        switch item.kind {
+        case .decision: Theme.nexAgentCache.opacity(0.13)
+        case .rule: Theme.nexAgentWarn.opacity(0.14)
+        case .lesson: Theme.nexAgentDanger.opacity(0.12)
+        case .kb: Theme.nexAgentTPS.opacity(0.13)
+        case .fact, .observation: Theme.nexAgentInk.opacity(0.07)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(badgeText)
+                    .font(Theme.font(11, weight: .semibold))
+                    .foregroundStyle(badgeForeground)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(badgeBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                Text(item.title)
+                    .font(Theme.font(13.5, weight: .medium))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if !item.snippet.isEmpty {
+                    Text(item.snippet)
+                        .font(Theme.font(12.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                let text = item.snippet.isEmpty ? item.title : "\(item.title)：\(item.snippet)"
+                copyAgentText(text)
+                copied = true
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(copied ? Theme.success : Theme.nexAgentMuted)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(copied ? "已复制" : "复制该条记忆")
+            .accessibilityLabel(copied ? "已复制" : "复制该条记忆")
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .milliseconds(1200))
+                if !Task.isCancelled { copied = false }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }
 
