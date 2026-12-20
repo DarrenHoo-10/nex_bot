@@ -166,17 +166,18 @@ struct DialogTextEditor: View {
     var height: CGFloat = 110
 
     var body: some View {
-        TextEditor(text: $text)
-            .font(Theme.font(13)).scrollContentBackground(.hidden)
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .frame(height: height)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(alignment: .topLeading) {
-                if text.isEmpty {
-                    Text(placeholder).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.horizontal, 13).padding(.vertical, 14).allowsHitTesting(false)
-                }
-            }
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+        MultilinePlaceholderEditor(
+            placeholder: placeholder,
+            text: $text,
+            fontSize: 13,
+            placeholderColor: Theme.muted,
+            horizontalInset: 13,
+            verticalInset: 12,
+            accessibilityLabelText: placeholder
+        )
+        .frame(height: height)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
     }
 }
 
