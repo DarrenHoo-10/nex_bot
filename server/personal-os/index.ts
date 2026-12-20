@@ -12,7 +12,7 @@ import { networkInterfaces } from "node:os";
 import os from "node:os";
 import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { CoreStore, connectionEndpoint, text, optionalText, id, type Row } from "./store.ts";
+import { CoreStore, NicknameRateLimitError, connectionEndpoint, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
@@ -364,6 +364,10 @@ export async function createPersonalApp(options: AppOptions) {
   let requestRouter: ((request: IncomingMessage, response: ServerResponse) => Promise<boolean>) | undefined;
   const server = createServer((request, response) => { void (async () => { if (!await requestRouter?.(request, response)) await route(request, response); })().catch((error: unknown) => {
     if (response.headersSent) { response.end(); return; }
+    if (error instanceof NicknameRateLimitError) {
+      json(response, error.status, { error: error.message, code: error.code, quota: error.quota });
+      return;
+    }
     json(response, error instanceof IdentityError || error instanceof TodoConflict ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}) });
   }); });
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
@@ -713,7 +717,7 @@ export async function createPersonalApp(options: AppOptions) {
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
       ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
-      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), activityItems: botActivityItems(store, vault) } : {}),
+      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), userProfile: store.userProfile(), activityItems: botActivityItems(store, vault) } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: options.isAdmin === false ? "" : store.dir,
       runtime: "Pi 1.0.4",
@@ -1254,6 +1258,10 @@ export async function createPersonalApp(options: AppOptions) {
           devices: gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads()),
         });
         return;
+      }
+      if (url.pathname === "/api/user/profile" && request.method === "GET") {
+        if (session.user_id !== store.owner) throw new IdentityError(403, "仅本人可查看账号资料");
+        json(response, 200, store.userProfile()); return;
       }
       if (url.pathname === "/api/memory/retrieval" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取记忆检索设置的权限" }); return; }
@@ -2005,6 +2013,12 @@ export async function createPersonalApp(options: AppOptions) {
         const avatar = store.updateUserAvatar(data);
         changed();
         json(response, 200, avatar); return;
+      }
+      if (url.pathname === "/api/user/nickname") {
+        if (request.method !== "POST" || session.user_id !== store.owner) throw new IdentityError(403, "仅本人可修改账号昵称");
+        const profile = store.updateUserNickname(data);
+        changed();
+        json(response, 200, profile); return;
       }
       if (url.pathname === "/api/bots/avatars") { json(response, 200, store.saveCustomAvatar(data)); return; }
       if (url.pathname === "/api/bots/appearance") { agents.updateAppearance(data); json(response, 200, { ok: true }); return; }

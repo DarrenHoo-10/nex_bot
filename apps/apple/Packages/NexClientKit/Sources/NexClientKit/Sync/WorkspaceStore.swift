@@ -738,7 +738,21 @@ public final class WorkspaceStore {
         if let status = try? await client.authStatus(), status.authenticated { account = status }
     }
 
-    /// Closes the stream, timers, and any pending auth check and discards in-flight responses. Cached content is kept.
+    func applyUserProfile(_ profile: UserProfile) {
+        if var s = state {
+            s.userProfile = profile
+            state = s
+        }
+        if var existing = account {
+            existing.displayName = profile.nickname
+            existing.nicknameQuota = profile.quota
+            account = existing
+        } else {
+            account = AccountStatus(authenticated: true, displayName: profile.nickname, nicknameQuota: profile.quota)
+        }
+    }
+
+    /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
     public func stop() {
         started = false; serial += 1
         midnightTask?.cancel(); midnightTask = nil
@@ -1016,6 +1030,7 @@ public final class WorkspaceStore {
         if let current, let conv {
             if nextBot == nil {
                 state = next; sync = next.sync; pendingGeneration = nil; connection = .connected
+                if let profile = next.userProfile { applyUserProfile(profile) }
                 conv.focusedMessageID = nil; conv.reset(); selectedBotID = next.bots.first(where: { $0.row.string("replaces_id") == current })?.id ?? next.bots.first?.id; notice = nil
                 releaseAcceptedSends(request)
                 if selectedBotID != nil { scheduleRefresh(after: 0) }
@@ -1140,6 +1155,7 @@ public final class WorkspaceStore {
             let previousState = state
             needsLiveCatchUp = false
             state = next; cachedBots = []; sync = next.sync; pendingGeneration = nil; connection = .connected; notice = nil
+            if let profile = next.userProfile { applyUserProfile(profile) }
             releaseAcceptedSends(request)
             scheduleBotsSave(next.bots)
             scheduleBotPrefetch(bots: next.bots, sync: next.sync)

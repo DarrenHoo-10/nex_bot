@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { looksLikeEmail } from "../../shared/user-profile.ts";
 import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { ClientIdentity } from "./clients.ts";
 import { identityBase, IdentityError, NexUserProvider, NEX_USER_ORIGIN, type AccountAction, type AccountChoice, type BrowserProvider, type ClientContext, type ProviderCapabilities, type UpstreamSession } from "./identity-provider.ts";
@@ -121,7 +122,27 @@ export class CoreIdentity {
   }
   async status(token: string, bootstrap?: Row) {
     const session = await this.authenticate(token);
-    return { ...this.publicConfiguration(), version: 1, coreId: this.clients.coreId(), authenticated: !!session, canInitialize: !this.connected() && bootstrap?.id === this.store.session, ...(session ? { sessionId: session.id, expiresAt: session.expires_at, account: { displayName: this.store.get("SELECT display_name FROM users WHERE id=?", session.user_id)?.display_name, protocol: session.protocol, deviceName: session.client_name } } : {}) };
+    const profile = session ? this.store.userProfile(String(session.user_id)) : undefined;
+    return {
+      ...this.publicConfiguration(),
+      version: 1,
+      coreId: this.clients.coreId(),
+      authenticated: !!session,
+      canInitialize: !this.connected() && bootstrap?.id === this.store.session,
+      ...(session && profile ? {
+        sessionId: session.id,
+        expiresAt: session.expires_at,
+        account: {
+          displayName: profile.nickname,
+          nickname: profile.nickname,
+          nicknameIsCustom: profile.isCustom,
+          nicknameVersion: profile.version,
+          nicknameQuota: profile.quota,
+          protocol: session.protocol,
+          deviceName: session.client_name,
+        },
+      } : {}),
+    };
   }
   start(data: Record<string, unknown>, operator?: Row, client?: ClientContext) {
     const config = this.configuration();
@@ -345,7 +366,7 @@ export class CoreIdentity {
       }
       // Re-verify the held upstream session right before minting a Core session so an account deleted
       // between callback and poll cannot reopen or recreate a workspace.
-      let verified: { subject: string; displayName: string };
+      let verified: { subject: string; displayName: string; email?: string };
       try {
         verified = await provider.status(secret.upstream);
       } catch (error) {
@@ -356,7 +377,8 @@ export class CoreIdentity {
         await provider.revoke(secret.upstream).catch(() => {});
         throw new IdentityError(410, "该账号已注销，请重新注册");
       }
-      const freshUpstream: UpstreamSession = { ...secret.upstream, subject: verified.subject, displayName: verified.displayName };
+      const email = verified.email ?? secret.upstream.email;
+      const freshUpstream: UpstreamSession = { ...secret.upstream, subject: verified.subject, displayName: verified.displayName, ...(email ? { email } : {}) };
       return { login: await this.finishVerified(freshUpstream, provider, secret, transaction) };
     } catch (error) {
       return failClosedTransaction(error);
@@ -405,7 +427,8 @@ export class CoreIdentity {
       this.store.run("DELETE FROM secrets WHERE id=?", transaction.secret_ref);
     });
     this.untrackPending(transactionId);
-    const provider = this.provider(config), upstream = await provider.login(secret.account, data.password, client);
+    const provider = this.provider(config), rawUpstream = await provider.login(secret.account, data.password, client);
+    const upstream: UpstreamSession = !rawUpstream.email && looksLikeEmail(secret.account) ? { ...rawUpstream, email: secret.account.trim() } : rawUpstream;
     return this.finishVerified(upstream, provider, secret, transaction, operator);
   }
   /** Rotate both client credentials after verification. Only Core holds the upstream ticket. */
@@ -438,7 +461,10 @@ export class CoreIdentity {
       throw error;
     } finally { this.completingChoices.delete(transactionId); }
     if (!this.closeTransaction(transactionId)) { await provider.revoke(upstream).catch(() => {}); throw new IdentityError(410, "验证已失效，请重试"); }
-    return this.finishVerified(upstream, provider, secret, transaction);
+    const enriched: UpstreamSession = selection.choice === "link" && !upstream.email && looksLikeEmail(selection.email)
+      ? { ...upstream, email: selection.email.trim() }
+      : upstream;
+    return this.finishVerified(enriched, provider, secret, transaction);
   }
   private async respondSms(data: Record<string, unknown>, transaction: Row, secret: LoginSecret, config: Row, client: ClientContext) {
     const code = typeof data.code === "string" ? data.code.trim() : "";
@@ -483,7 +509,13 @@ export class CoreIdentity {
     if (!encrypted) throw new IdentityError(401, "登录已失效，请重新登录");
     const upstream = JSON.parse(this.store.decrypt(String(encrypted.ciphertext))) as UpstreamSession;
     const provider = this.provider();
-    if (action === "methods") return provider.account(action, {}, upstream, client);
+    if (action === "methods") {
+      const result = await provider.account(action, {}, upstream, client);
+      if ("email" in result && typeof result.email === "string" && looksLikeEmail(result.email)) {
+        this.store.syncUpstreamUserIdentity({ email: result.email.trim() }, String(session.user_id));
+      }
+      return result;
+    }
     if (action === "link/start") {
       if (data.provider !== "phone" && data.provider !== "google" && data.provider !== "apple") throw new IdentityError(400, "请选择绑定方式");
       if (typeof data.password !== "string" || !data.password || data.password.length > 4096) throw new IdentityError(400, "请输入当前账号密码");
@@ -650,7 +682,7 @@ export class CoreIdentity {
         if (session.upstream_session_ref) this.queueRevocation(session, upstream.cookie);
         this.store.audit("identity.logout", "session", String(session.id), { reason: "session_limit" });
       }
-      this.store.run("UPDATE users SET display_name=?,version=version+1 WHERE id=?", upstream.displayName, this.store.owner);
+      this.store.syncUpstreamUserIdentity({ displayName: upstream.displayName, email: upstream.email }, this.store.owner);
       if (transactionId) {
         this.store.run("UPDATE login_transactions SET status='consumed',consumed_at=? WHERE id=?", now(), transactionId);
         this.untrackPending(transactionId);

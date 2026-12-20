@@ -10,6 +10,7 @@ import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
 import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
 import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, defaultUserAppearance, parseAppearance, parseUserAppearance, storedUserAppearance, type UserAvatarPreference } from "../../shared/personal-appearance.ts";
+import { defaultNicknameFromIdentity, looksLikeEmail, NICKNAME_MONTHLY_LIMIT, NICKNAME_WINDOW_MS, nicknameLimitErrorMessage, parseNicknameInput, type UserNicknameQuota, type UserProfile } from "../../shared/user-profile.ts";
 import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
@@ -37,6 +38,13 @@ import { groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 
 export type Row = Record<string, string | number | null>;
+export class NicknameRateLimitError extends Error {
+  readonly status = 429;
+  readonly code = "nickname_rate_limited";
+  constructor(readonly quota: UserNicknameQuota) {
+    super(nicknameLimitErrorMessage(quota));
+  }
+}
 export interface TaskModelSelection {
   connectionId: string;
   provider: string;
@@ -1171,6 +1179,34 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliTeamCallReceiptsSchema);
       this.insert("schema_migrations", { version: 116, checksum: hash(cliTeamCallReceiptsSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=117")) this.transaction(() => {
+      const schema = `ALTER TABLE users ADD COLUMN nickname TEXT;
+        ALTER TABLE users ADD COLUMN email TEXT;
+        CREATE TABLE IF NOT EXISTS user_nickname_changes (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          nickname TEXT NOT NULL,
+          changed_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS user_nickname_changes_user_time ON user_nickname_changes(user_id, changed_at);
+        CREATE TRIGGER IF NOT EXISTS sync_users_UPDATE AFTER UPDATE OF display_name, nickname ON users
+        BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`;
+      applyCliAdditions(schema);
+      for (const row of this.all("SELECT id, display_name, nickname, email FROM users")) {
+        if (typeof row.nickname === "string" && row.nickname.trim()) continue;
+        const rawDisplay = typeof row.display_name === "string" ? row.display_name.trim() : "";
+        const rawEmail = typeof row.email === "string" && looksLikeEmail(row.email) ? row.email.trim() : undefined;
+        const email = rawEmail ?? (looksLikeEmail(rawDisplay) ? rawDisplay : undefined);
+        if (looksLikeEmail(rawDisplay)) {
+          const derived = defaultNicknameFromIdentity({ displayName: rawDisplay, email });
+          this.run("UPDATE users SET display_name=?, email=COALESCE(email, ?), version=version+1 WHERE id=?", derived, email ?? null, row.id);
+        } else if (!rawDisplay) {
+          const derived = defaultNicknameFromIdentity({ displayName: rawDisplay, email });
+          this.run("UPDATE users SET display_name=?, version=version+1 WHERE id=?", derived, row.id);
+        }
+      }
+      this.insert("schema_migrations", { version: 117, checksum: hash(schema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();
@@ -1179,6 +1215,7 @@ CREATE TABLE personal_connector_deliveries (
     if (!row) return;
     const review = JSON.parse(this.decrypt(String(row.body)));
     return review.decision === "ask" ? review.reason : undefined;
+
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -1519,6 +1556,86 @@ CREATE TABLE personal_connector_deliveries (
     const selection = this.taskSelection(taskId);
     if (!selection) return this.modelConfig(String(task.bot_id));
     return this.selectionConfig(String(task.bot_id), selection, !selection.botDefault);
+  }
+  userNicknameQuota(userId = this.owner, at = now()): UserNicknameQuota {
+    const cutoff = at - NICKNAME_WINDOW_MS;
+    const rows = this.all(
+      "SELECT changed_at FROM user_nickname_changes WHERE user_id=? AND changed_at>? ORDER BY changed_at ASC",
+      userId,
+      cutoff,
+    );
+    const used = rows.length;
+    const remaining = Math.max(0, NICKNAME_MONTHLY_LIMIT - used);
+    const resetAt = used >= NICKNAME_MONTHLY_LIMIT ? Number(rows[0].changed_at) + NICKNAME_WINDOW_MS : null;
+    return { used, limit: NICKNAME_MONTHLY_LIMIT, remaining, resetAt, window: "month" };
+  }
+  userProfile(userId = this.owner, at = now()): UserProfile {
+    const row = this.get("SELECT display_name, nickname, email, version FROM users WHERE id=?", userId);
+    const custom = typeof row?.nickname === "string" && row.nickname.trim() ? row.nickname.trim() : "";
+    const nickname = custom || defaultNicknameFromIdentity({
+      displayName: typeof row?.display_name === "string" ? row.display_name : undefined,
+      email: typeof row?.email === "string" ? row.email : undefined,
+    });
+    return {
+      nickname,
+      isCustom: Boolean(custom),
+      version: Number(row?.version ?? 1),
+      quota: this.userNicknameQuota(userId, at),
+    };
+  }
+  syncUpstreamUserIdentity(input: { displayName?: string; email?: string }, userId = this.owner) {
+    return this.transaction(() => {
+      const row = this.get("SELECT display_name, nickname, email FROM users WHERE id=?", userId);
+      if (!row) return;
+      const incomingEmail = looksLikeEmail(input.email)
+        ? input.email!.trim()
+        : looksLikeEmail(input.displayName)
+          ? input.displayName!.trim()
+          : undefined;
+      const existingEmail = typeof row.email === "string" && row.email.trim() ? row.email.trim() : undefined;
+      const effectiveEmail = incomingEmail ?? existingEmail;
+      if (incomingEmail && incomingEmail !== existingEmail) {
+        this.run("UPDATE users SET email=? WHERE id=?", incomingEmail, userId);
+      }
+      const hasCustom = typeof row.nickname === "string" && row.nickname.trim().length > 0;
+      if (hasCustom) return;
+      const currentDisplay = typeof row.display_name === "string" ? row.display_name : "";
+      const nextDisplay = defaultNicknameFromIdentity({
+        displayName: input.displayName !== undefined ? input.displayName : currentDisplay,
+        email: effectiveEmail,
+      });
+      if (nextDisplay !== currentDisplay) {
+        this.run("UPDATE users SET display_name=?, version=version+1 WHERE id=?", nextDisplay, userId);
+      }
+    });
+  }
+  updateUserNickname(data: Record<string, unknown>, userId = this.owner, at = now()): UserProfile {
+    const nickname = parseNicknameInput(data.nickname);
+    return this.transaction(() => {
+      const row = this.get("SELECT id, display_name, nickname, email, version FROM users WHERE id=?", userId);
+      if (!row) throw new Error("用户不存在");
+      const current = this.userProfile(userId, at);
+      if (nickname === current.nickname) {
+        return current;
+      }
+      if (current.quota.used >= NICKNAME_MONTHLY_LIMIT) {
+        throw new NicknameRateLimitError(current.quota);
+      }
+      this.insert("user_nickname_changes", {
+        id: id(),
+        user_id: userId,
+        nickname,
+        changed_at: at,
+      });
+      this.run("UPDATE users SET nickname=?, display_name=?, version=version+1 WHERE id=?", nickname, nickname, userId);
+      const updated = this.userProfile(userId, at);
+      this.audit("user.nickname.update", "user", userId, {
+        version: updated.version,
+        used: updated.quota.used,
+        limit: updated.quota.limit,
+      });
+      return updated;
+    });
   }
   userAvatar(): UserAvatarPreference {
     const row = this.get("SELECT version,value_json FROM user_preferences WHERE key='user.avatar'");

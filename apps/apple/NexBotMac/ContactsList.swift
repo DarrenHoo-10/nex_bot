@@ -370,7 +370,7 @@ struct ContactsList: View {
     // MARK: Bottom account row
 
     private var accountRow: some View {
-        let userName = workspace.account?.displayName ?? "NexorAI 账号"
+        let userName = resolvedNickname(workspace)
         let connected = workspace.connection == .connected
         return HStack(spacing: 4) {
             WorkspaceAccountTrigger(
@@ -689,35 +689,48 @@ private struct WorkspaceAccountTrigger: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-        Button(action: action) {
-            HStack(spacing: 10) {
+        HStack(spacing: 10) {
+            Button(action: action) {
                 UserAvatar(workspace: workspace, size: 28, connected: connected)
-                if !compact {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(userName)
-                            .font(Theme.font(14, weight: .medium))
-                            .foregroundStyle(Theme.foreground)
-                            .lineLimit(1)
-                        if !connected {
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(userName)，账号菜单")
+            if !compact {
+                VStack(alignment: .leading, spacing: 1) {
+                    EditableNicknameView(
+                        workspace: workspace,
+                        font: Theme.font(14, weight: .medium),
+                        compact: true,
+                        onStartEditing: { if expanded { action() } }
+                    )
+                    if !connected {
+                        Button(action: action) {
                             Text("正在重新连接…")
                                 .font(Theme.font(12))
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
                         }
+                        .buttonStyle(.plain)
                     }
-                    Spacer(minLength: 0)
                 }
+                .layoutPriority(1)
+                Button(action: action) {
+                    Color.clear
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
             }
-            .padding(.horizontal, compact ? 6 : 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
-            .background(hovering || expanded ? Theme.wash : .clear, in: shape)
-            .contentShape(shape)
         }
-        .buttonStyle(TonePressStyle(.row))
+        .padding(.horizontal, compact ? 6 : 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
+        .background(hovering || expanded ? Theme.wash : .clear, in: shape)
+        .contentShape(shape)
         .onHover { hovering = $0 }
         .help(compact ? userName : "")
-        .accessibilityLabel("\(userName)，账号菜单")
+        .accessibilityElement(children: .contain)
     }
 }
 

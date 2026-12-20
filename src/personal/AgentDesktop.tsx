@@ -488,7 +488,7 @@ function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layou
 }
 
 export function AgentDesktop() {
-  const { status: accountStatus, logout } = useAccount();
+  const { status: accountStatus, logout, updateNickname, syncUserProfile } = useAccount();
   if (accountStatus?.sessionId && !localCacheScope()) restoreLocalCacheScope(accountStatus.sessionId);
   const [state, setState] = useState<State>();
   const [serverStateLoaded, setServerStateLoaded] = useState(false);
@@ -634,6 +634,9 @@ export function AgentDesktop() {
   }, [wide, page]);
   // Desktop has no 我的 page: its account menu lives at the bottom of the sidebar.
   useEffect(() => { if (wide && page === "me") setPage("agent"); }, [wide, page]);
+  useEffect(() => {
+    if (state?.userProfile) syncUserProfile?.(state.userProfile);
+  }, [state?.userProfile, syncUserProfile]);
   useEffect(() => { if (wide && meSheetOpen) setMeSheetOpen(false); }, [wide, meSheetOpen]);
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
@@ -2744,7 +2747,15 @@ export function AgentDesktop() {
       closeDialog();
     })}/>);
   };
-  const userDisplayName = accountStatus?.account?.displayName || "个人账号";
+  const userDisplayName = state.userProfile?.nickname || accountStatus?.account?.displayName || "NexorAI 用户";
+  const userNicknameQuota = state.userProfile?.quota ?? accountStatus?.account?.nicknameQuota;
+  const handleUpdateNickname = updateNickname
+    ? async (nickname: string) => {
+        const profile = await updateNickname(nickname);
+        setState((current) => current ? { ...current, userProfile: profile } : current);
+        return profile;
+      }
+    : undefined;
   const panelOpen = page === "agent" && detail && !!displayBot, railClosed = !rail && wide;
   const routines = state.routines.filter((r) => r.bot_id === botId);
   const heroState = !connected ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : avatarState === "idle" ? "在线" : companionLabels[avatarState];
@@ -2790,7 +2801,7 @@ export function AgentDesktop() {
     ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
     : undefined;
   const accountBar = wide
-    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
+    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
         onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
     : null;
   const railBadge = botUnread > 0 || agentWaiting > 0;
@@ -2850,7 +2861,7 @@ export function AgentDesktop() {
 
     <main inert={!!preview && !wide}>
       {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} dark={dark} initialItem={libraryItem}
-        account={(compact) => <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
+        account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
           onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("model")}/>
         : page === "settings" ? settingsMain
@@ -3170,7 +3181,7 @@ export function AgentDesktop() {
     <StatsCacheContext.Provider value={statsCache}>
       <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
         <WorkspaceBody key={viewCacheScope} scope={workspaceScope} showingAgent={showingAgentWorkspace} renderAgent={cliWorkspace} main={main}
-          tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, connected, onSelect: selectTab,
+          tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, nicknameQuota: userNicknameQuota, onUpdateNickname: handleUpdateNickname, connected, onSelect: selectTab,
             onCreate: activeTab === "agent" ? () => agentCreateRef.current?.() : activeTab === "bot" ? () => setDialog("create-menu") : undefined,
             createLabel: activeTab === "agent" ? "新建会话" : "新建" }}/>
         {!wide && meSheetOpen ? (

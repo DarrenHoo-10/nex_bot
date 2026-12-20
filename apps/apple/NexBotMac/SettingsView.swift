@@ -314,7 +314,15 @@ private struct AccountPane: View {
                     HStack(spacing: 14) {
                         if let workspace = model.workspace { EditUserAvatarButton(workspace: workspace) }
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(model.workspace?.account?.displayName ?? "NexorAI 用户").font(Theme.font(15, weight: .semibold))
+                            if let workspace = model.workspace {
+                                EditableNicknameView(
+                                    workspace: workspace,
+                                    font: Theme.font(15, weight: .semibold),
+                                    showQuotaWhenIdle: true
+                                )
+                            } else {
+                                Text("NexorAI 用户").font(Theme.font(15, weight: .semibold))
+                            }
                             if let credential = model.credential {
                                 Text("本次登录有效期至 \(stamp(Date(timeIntervalSince1970: credential.expiresAt / 1000)))")
                                     .font(Theme.font(11.5)).foregroundStyle(Theme.muted)

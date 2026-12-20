@@ -545,6 +545,71 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(other.account)
     }
 
+    func testAccountNicknameQuotaUpdateAndStateSync() async throws {
+        let core = StubCore(), fake = Fake()
+        core.handle { r in
+            if r.path == "/api/auth/status" {
+                return .json([
+                    "authenticated": true,
+                    "expiresAt": 1_760_000_000_000,
+                    "account": [
+                        "displayName": "alice",
+                        "protocol": "native-v1",
+                        "deviceName": "Mac",
+                        "nicknameQuota": ["used": 2, "limit": 3, "remaining": 1, "window": "month"],
+                    ],
+                ])
+            }
+            if r.path == "/api/user/nickname" {
+                if r.json["nickname"] as? String == "阿丽" {
+                    return .json([
+                        "nickname": "阿丽",
+                        "isCustom": true,
+                        "version": 2,
+                        "quota": ["used": 3, "limit": 3, "remaining": 0, "resetAt": 1_762_592_000_000, "window": "month"],
+                    ])
+                }
+                return .json(["error": "每月最多修改 3 次昵称，本月次数已用完", "code": "nickname_rate_limited"], status: 429)
+            }
+            if r.path == "/api/state" {
+                return .json([
+                    "sync": fake.sync,
+                    "bots": [],
+                    "userProfile": [
+                        "nickname": "远端同步昵称",
+                        "isCustom": true,
+                        "version": 3,
+                        "quota": ["used": 3, "limit": 3, "remaining": 0, "window": "month"],
+                    ],
+                ])
+            }
+            return fake.handler(r)
+        }
+        let store = makeStore(core)
+        await store.loadAccount()
+        XCTAssertEqual(store.account?.displayName, "alice")
+        XCTAssertEqual(store.account?.nicknameQuota?.remaining, 1)
+
+        let updated = try await store.updateUserNickname("阿丽")
+        XCTAssertEqual(updated.nickname, "阿丽")
+        XCTAssertEqual(core.recorded("/api/user/nickname").first?.json["nickname"] as? String, "阿丽")
+        XCTAssertEqual(store.account?.displayName, "阿丽")
+        XCTAssertEqual(store.account?.nicknameQuota?.remaining, 0)
+
+        do {
+            _ = try await store.updateUserNickname("再改一次")
+            XCTFail("Expected HTTP 429 rate limit error")
+        } catch {
+            let wrapped = CoreError.wrap(error)
+            XCTAssertEqual(wrapped.status, 429)
+            XCTAssertTrue(wrapped.message.contains("每月最多修改 3 次"))
+        }
+
+        await store.refresh()
+        XCTAssertEqual(store.state?.userProfile?.nickname, "远端同步昵称")
+        XCTAssertEqual(store.account?.displayName, "远端同步昵称")
+    }
+
     func testWarmStartKeepsSnapshotUntilSyncRevisionChanges() async throws {
         let core = StubCore(), fake = Fake()
         fake.sync["revision"] = 1

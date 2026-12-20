@@ -172,6 +172,7 @@ export interface State {
   /** True for the Core's primary/admin workspace; false for isolated non-admin account workspaces. */
   workspaceAdmin?: boolean;
   userAvatar?: import("../../shared/personal-appearance").UserAvatarPreference;
+  userProfile?: import("../../shared/user-profile").UserProfile;
   node: { hosted?: boolean; status: string; origin: string; root: string; exec: boolean; computer?: boolean; computerSupported?: boolean; deviceId?: string; connected: boolean; unknownCalls: RecordRow[] };
   dataDir: string; address: string; lanEnabled: boolean;
 }
@@ -304,10 +305,14 @@ export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, 
   const reqVersion = getSessionAuthVersion();
   const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal });
   // a proxy answers a restart or an outage with an HTML page: never parse that as the reply
-  const result = await readJson<T & { error?: string; code?: string }>(response);
+  const result = await readJson<T & { error?: string; code?: string; quota?: unknown }>(response);
   if (!response.ok) {
     if (!url.startsWith("auth/") && response.status === 401) reportSuspectedAuthFailure(reqVersion);
-    throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status, ...(typeof result?.code === "string" ? { code: result.code } : {}) });
+    throw Object.assign(new Error(responseErrorText(response.status, result)), {
+      status: response.status,
+      ...(typeof result?.code === "string" ? { code: result.code } : {}),
+      ...(result && "quota" in result && result.quota !== undefined ? { quota: result.quota } : {}),
+    });
   }
   if (result === null) throw new Error(httpErrorText(502));
   return result;

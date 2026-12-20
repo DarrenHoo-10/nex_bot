@@ -73,6 +73,12 @@ extension WorkspaceStore {
     public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
         try await act { try await client.updateUserAvatar(avatar) }
     }
+    @discardableResult
+    public func updateUserNickname(_ nickname: String) async throws -> UserProfile {
+        let profile = try await act(refresh: false) { try await client.updateUserNickname(nickname) }
+        applyUserProfile(profile)
+        return profile
+    }
     /// Uploads a custom avatar image (up to 10 MiB) and caches its bytes locally.
     public func uploadBotAvatar(data: Data) async throws -> String {
         let id = try await act(refresh: false) { try await client.uploadBotAvatar(data: data) }

@@ -571,7 +571,7 @@ struct ContactsView: View {
     }
 
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             Button { nav.showMenu = true } label: {
                 UserAvatar(workspace: workspace, size: 36, connected: workspace.connection == .connected)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -582,6 +582,12 @@ struct ContactsView: View {
                 Text("我的")
                     .font(.system(size: 19, weight: .bold))
                     .padding(.leading, 2)
+            } else {
+                EditableNicknameView(
+                    workspace: workspace,
+                    font: .system(size: 16, weight: .semibold),
+                    compact: true
+                )
             }
             Spacer(minLength: 0)
             Group {

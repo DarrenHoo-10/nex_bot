@@ -1,6 +1,8 @@
 import { userErrorText } from "../lib/http-errors";
+import type { UserNicknameQuota, UserProfile } from "../../shared/user-profile";
 import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { LogOut, UserX } from "lucide-react";
+import { NicknameField } from "./components/NicknameField";
 import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, desktop, getSessionAuthVersion, isSessionVersionNewer, resetSessionAuthVersion, updateSessionAuthVersion, type SessionAuthVersion } from "./api";
@@ -12,13 +14,35 @@ export type { LoginSession } from "./LoginMethods";
 
 interface IdentityStatus {
   authenticated: boolean; initialized: boolean; canInitialize: boolean; coreId: string;
-  sessionId?: string; expiresAt?: number; account?: { displayName: string; protocol?: string; deviceName?: string };
+  sessionId?: string; expiresAt?: number;
+  account?: {
+    displayName: string;
+    nickname?: string;
+    nicknameIsCustom?: boolean;
+    nicknameVersion?: number;
+    nicknameQuota?: UserNicknameQuota;
+    protocol?: string;
+    deviceName?: string;
+  };
 }
 const SESSION_CHECK_INTERVAL = 5 * 60_000;
 const FOREGROUND_CHECK_MIN_INTERVAL = 60_000;
 
-const Account = createContext<{ status?: IdentityStatus; logout(): Promise<void>; deleteAccount(): Promise<void> }>({ logout: async () => {}, deleteAccount: async () => {} });
+interface AccountContextValue {
+  status?: IdentityStatus;
+  logout(): Promise<void>;
+  deleteAccount(): Promise<void>;
+  updateNickname?(nickname: string): Promise<UserProfile>;
+  syncUserProfile?(profile: UserProfile): void;
+}
+const Account = createContext<AccountContextValue>({ logout: async () => {}, deleteAccount: async () => {} });
 export function useAccount() { return useContext(Account); }
+
+function isNicknameQuota(value: unknown): value is UserNicknameQuota {
+  if (!value || typeof value !== "object") return false;
+  const q = value as Record<string, unknown>;
+  return typeof q.used === "number" && typeof q.limit === "number" && typeof q.remaining === "number";
+}
 
 type AccountExit = "logout" | "delete";
 const EXIT_COPY: Record<AccountExit, { title: string; detail: string; action: string; pending: string; failed: string }> = {
@@ -48,16 +72,24 @@ export function AccountDeletion() {
 }
 
 export function AccountControls() {
-  const { status, logout } = useContext(Account);
+  const { status, logout, updateNickname } = useContext(Account);
   const editAvatar = useEditUserAvatar();
   const [error, setError] = useState("");
   const name = status?.account?.displayName || "NexorAI 用户";
+  const quota = status?.account?.nicknameQuota;
   const expiresLabel = status?.expiresAt ? new Date(status.expiresAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
   return <section className="preferences-section preferences-account">
     <div className="ds-account-row">
       <button type="button" className="account-avatar" aria-label="更换我的头像" aria-haspopup="dialog" onClick={editAvatar} disabled={!editAvatar}><UserAvatar/></button>
       <div className="ds-account-meta">
-        <strong className="ds-account-name">{name}</strong>
+        <NicknameField
+          value={name}
+          quota={quota}
+          onSave={status?.authenticated ? updateNickname : undefined}
+          variant="inline"
+          textClassName="ds-account-name"
+          showQuotaInReadMode
+        />
       </div>
       <div className="ds-account-actions">
         <button onClick={() => void logout().catch(() => setError("退出未完成，请重试"))}>退出登录</button>
@@ -385,7 +417,65 @@ export function LoginGate({ children }: { children: ReactNode }) {
     checkInFlight.current = undefined;
     await refresh();
   }
-  if (status?.authenticated) return <Account.Provider key={JSON.stringify([status.coreId, status.sessionId])} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); } }}>
+  const syncUserProfile = useCallback((profile: UserProfile) => {
+    setStatus((prev) => {
+      if (!prev?.authenticated) return prev;
+      const cur = prev.account;
+      const sameQuota = cur?.nicknameQuota?.used === profile.quota.used
+        && cur?.nicknameQuota?.limit === profile.quota.limit
+        && cur?.nicknameQuota?.remaining === profile.quota.remaining
+        && cur?.nicknameQuota?.resetAt === profile.quota.resetAt;
+      if (
+        cur?.displayName === profile.nickname
+        && cur?.nickname === profile.nickname
+        && cur?.nicknameIsCustom === profile.isCustom
+        && cur?.nicknameVersion === profile.version
+        && sameQuota
+      ) {
+        return prev;
+      }
+      const next: IdentityStatus = {
+        ...prev,
+        account: {
+          ...cur,
+          displayName: profile.nickname,
+          nickname: profile.nickname,
+          nicknameIsCustom: profile.isCustom,
+          nicknameVersion: profile.version,
+          nicknameQuota: profile.quota,
+        },
+      };
+      checkedStatus.current = next;
+      return next;
+    });
+  }, []);
+  const syncNicknameQuota = useCallback((quota: UserNicknameQuota) => {
+    setStatus((prev) => {
+      if (!prev?.authenticated) return prev;
+      const next: IdentityStatus = {
+        ...prev,
+        account: {
+          ...prev.account,
+          displayName: prev.account?.displayName || "NexorAI 用户",
+          nicknameQuota: quota,
+        },
+      };
+      checkedStatus.current = next;
+      return next;
+    });
+  }, []);
+  const updateNickname = useCallback(async (nickname: string): Promise<UserProfile> => {
+    try {
+      const profile = await api<UserProfile>("user/nickname", { nickname });
+      syncUserProfile(profile);
+      return profile;
+    } catch (e) {
+      const quota = (e as { quota?: unknown })?.quota;
+      if (isNicknameQuota(quota)) syncNicknameQuota(quota);
+      throw e;
+    }
+  }, [syncUserProfile, syncNicknameQuota]);
+  if (status?.authenticated) return <Account.Provider key={JSON.stringify([status.coreId, status.sessionId])} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); }, updateNickname, syncUserProfile }}>
     {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
     <div inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
     {!home && verifying && failedChecks > 0 && <main className="boot"><p role="alert">{error}</p><button onClick={() => void refresh()}>重新检查</button></main>}

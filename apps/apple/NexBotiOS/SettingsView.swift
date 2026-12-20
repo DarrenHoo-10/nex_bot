@@ -235,9 +235,11 @@ struct SettingsDetailView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     EditUserAvatarButton(workspace: workspace)
-                    Text(workspace.account?.displayName ?? "NexorAI 用户")
-                        .font(.body.weight(.semibold))
-                        .lineLimit(1)
+                    EditableNicknameView(
+                        workspace: workspace,
+                        font: .body.weight(.semibold),
+                        showQuotaWhenIdle: true
+                    )
                     Spacer(minLength: 8)
                     Button { confirmLogout = true } label: {
                         Text("退出登录")
