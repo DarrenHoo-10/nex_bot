@@ -747,7 +747,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const result = await sendMessage(session.key, text, {
       delivery: "send", clientMessageId: requestId, requestId, revisesMessageId: messageId,
     });
-    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || result.delivery === "unconfirmed") {
+    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || (result.delivery === "unconfirmed" && !result.nativeQueued)) {
       void refreshQueue();
       if (result.status === "withdrawn") throw new CliApiError("本轮已结束", "turn_changed");
       throw new CliApiError(deliveryNote(result) || "发送结果待确认");
@@ -967,7 +967,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           draftStream={reportDraft ? stream : undefined}
           onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
           compactOutstanding={compactOutstanding}
-          queueBusy={compactBlocksMessages}
+          queueBusy={compactBlocksMessages || awaitingActive || projectedRunning}
           features={features} launch={launch} appliedEffort={applied.effort} onLaunch={chooseLaunch}
           permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
           onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}

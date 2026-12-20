@@ -174,6 +174,7 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
 export const UNCONFIRMED_NOTE = "已发送，未确认";
+export const NATIVE_QUEUED_NOTE = "已排队";
 /** An idle Claude session on the computer did not take the message in: Claude holds it for approval there. */
 export const HELD_NOTE = "Claude 尚未收下，可能需在电脑上批准";
 export const WAITING_NOTE = "将在电脑上回答问题后读取";
@@ -182,7 +183,7 @@ export const WAITING_NOTE = "将在电脑上回答问题后读取";
 export function deliveryNote(result: unknown): string {
   const sent = (result && typeof result === "object" ? result : {}) as Partial<SendResult>;
   if (sent.held) return HELD_NOTE;
-  return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
+  return [sent.nativeQueued ? NATIVE_QUEUED_NOTE : sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
 import { readNotes, storeNotes, useReview, type Note } from "./WorkbenchReview";
