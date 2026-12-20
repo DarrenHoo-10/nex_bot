@@ -6210,8 +6210,7 @@
     max-width: 118px;
   }
   .na-stage .cli-app .na-new .na-ctx-tool-btn {
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
     font-size: 13px;
     font-weight: 600;
     color: var(--na-ink);
@@ -6222,8 +6221,7 @@
     white-space: nowrap;
   }
   .na-stage .cli-app .na-new .na-ctx-acc-btn {
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
   }
   .na-stage .cli-app .na-new .na-ctx-line2 {
     display: flex;
@@ -6242,8 +6240,7 @@
     max-width: none;
   }
   .na-stage .cli-app .na-new .na-ctx-dir-btn {
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
     font-size: 11.5px;
     color: var(--na-muted);
   }
@@ -6255,8 +6252,7 @@
     width: 100%;
     justify-content: space-between;
     gap: 6px;
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
     font-size: 11.5px;
     color: var(--na-muted);
   }
