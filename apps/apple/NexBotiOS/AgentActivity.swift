@@ -173,7 +173,8 @@ final class AgentActivity {
                 var expected = current
                 while !Task.isCancelled, self.card?.id == card.id, let next = self.localState,
                       card.content.state == expected {
-                    await card.update(ActivityContent(state: next, staleDate: Date().addingTimeInterval(1800)))
+                    nonisolated(unsafe) let target = card
+                    await target.update(ActivityContent(state: next, staleDate: Date().addingTimeInterval(1800)))
                     if self.localState == next { break }
                     expected = next
                 }
@@ -265,7 +266,8 @@ final class AgentActivity {
 
     private func endIfDetached(_ activity: Card) async {
         guard card?.id != activity.id, retiring.insert(activity.id).inserted else { return }
-        await activity.end(nil, dismissalPolicy: .immediate)
+        nonisolated(unsafe) let target = activity
+        await target.end(nil, dismissalPolicy: .immediate)
         retiring.remove(activity.id)
     }
 
