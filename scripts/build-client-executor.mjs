@@ -333,15 +333,12 @@ let winNestedBinariesSigned = false;
 if (process.platform === "win32") {
   const winIpcOut = path.join(output, "win-helper", "nexbot-win-ipc.exe");
   const signCmd = process.env.NEX_WIN_SIGN_COMMAND?.trim() || "";
-  const isReleaseBuild =
-    process.argv.includes("--release") ||
-    process.env.NEX_RELEASE_BUILD === "1" ||
-    Boolean(process.env.CSC_LINK?.trim() || process.env.WIN_CSC_LINK?.trim());
+  const hasExplicitSignConfig = Boolean(signCmd || process.env.CSC_LINK?.trim() || process.env.WIN_CSC_LINK?.trim());
   const allowUnsignedDev = process.env.NEX_ALLOW_UNSIGNED_DEV === "1";
-  if (isReleaseBuild && allowUnsignedDev) {
-    throw new Error("Refusing contradictory NEX_ALLOW_UNSIGNED_DEV=1 during Windows release build (S2.26)");
+  const requireWinSign = process.env.NEX_REQUIRE_WIN_SIGN === "1" || hasExplicitSignConfig;
+  if (requireWinSign && allowUnsignedDev) {
+    throw new Error("Refusing contradictory NEX_ALLOW_UNSIGNED_DEV=1 when Windows code signing is enabled (S2.26)");
   }
-  const requireWinSign = process.env.NEX_REQUIRE_WIN_SIGN === "1" || isReleaseBuild || !allowUnsignedDev;
   const signableTargets = [];
   const collectSignable = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -364,12 +361,12 @@ if (process.platform === "win32") {
       }
     }
   }
-  if (requireWinSign || signCmd) {
+  if (requireWinSign) {
     for (const bin of signableTargets) {
       const verify = spawnSync(winIpcOut, ["--verify-file", bin], { encoding: "utf8", windowsHide: true });
       if (verify.status !== 0) {
         throw new Error(
-          `Authenticode WinVerifyTrust failed for ${bin} before manifest generation (set NEX_WIN_SIGN_COMMAND for release builds, or NEX_ALLOW_UNSIGNED_DEV=1 for local dev only; do not re-sign extraResources after manifest generation): ${verify.stdout || verify.stderr}`,
+          `Authenticode WinVerifyTrust failed for ${bin} before manifest generation (set NEX_WIN_SIGN_COMMAND for signed builds; do not re-sign extraResources after manifest generation): ${verify.stdout || verify.stderr}`,
         );
       }
     }

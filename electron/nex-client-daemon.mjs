@@ -516,9 +516,10 @@ export function probeSelfCodeSignature({ winIpcHelper, exePath = process.execPat
  * Resolves production IPC code-signature enforcement policy (S2.28):
  * - Signed ASAR anchor (`isPackaged && !fixtureMode && manifestSigned === true`) UNCONDITIONALLY requires
  *   code signatures — a runtime `NEX_ALLOW_UNSIGNED_DEV=1` env var CANNOT downgrade a signed release!
- * - Development / fixture disables enforcement; unsigned packaged dev builds require explicit `allowUnsignedDev`
- *   AND `manifestSigned === false`.
- * - Helper failures / timeouts NEVER downgrade production signature enforcement (fail closed / throw!).
+ * - Development / fixture disables enforcement; unsigned preview builds (`manifestSigned === false`)
+ *   probe the helper and disable IPC Authenticode enforcement when the executable is genuinely unsigned,
+ *   while still enforcing signatures if the executable is signed.
+ * - Helper failures / timeouts NEVER downgrade signature enforcement (fail closed / throw!).
  */
 export function resolveRequireCodeSignature({
   isPackaged,
@@ -539,7 +540,7 @@ export function resolveRequireCodeSignature({
     throw new Error(`无法验证客户端代码签名状态，已拒绝启动（${probe.error}）`);
   }
   if (probe.signed) return true;
-  if (manifestSigned === false && allowUnsignedDev) return false;
+  if (manifestSigned === false) return false;
   throw new Error("正式构建缺少有效代码签名，无法降级关闭 IPC 签名校验");
 }
 
