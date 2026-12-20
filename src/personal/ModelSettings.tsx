@@ -4,6 +4,7 @@ import { userErrorText } from "../lib/http-errors";
 import { api, modelName, str, type Connection, type State } from "./api";
 import { fetchNextStepSettings, saveNextStepSettings } from "./cli-agents/api";
 import { ModelMenu, SettingsModelRow, type ModelChoice } from "./components/ModelMenu";
+import { LibraryPreferences } from "./LibraryPreferences";
 import { ImageModelSettings } from "./ImageModelSettings";
 import { AutoApprovalSettings } from "./cli-agents/AutoApprovalSettings";
 import { GlobalDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
@@ -248,6 +249,7 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
     {route === "memory" && <div className="ms-subpage">
       <MemoryModelSettings state={state} memory={memory}/>
       <RetrievalSettings active={active && route === "memory"} compact/>
+      <LibraryPreferences active={active}/>
     </div>}
 
     {route === "images" && <div className="ms-subpage">

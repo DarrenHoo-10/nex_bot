@@ -243,13 +243,18 @@ final class AgentNotifier: NSObject, CliNotifying {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        content.sound = kind == .knowledgeReminder ? nil : .default
         content.userInfo = ["botID": botID, "kind": kind.rawValue]
         #if os(iOS)
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
         let style: DeliveryStyle = kind.silentActive ? .silentActive : kind.passive ? .passive : .timely
         configure(content, thread: "bot:" + botID, style: style)
+        #else
+        if kind == .knowledgeReminder {
+            content.interruptionLevel = .passive
+            content.threadIdentifier = "bot:" + botID
+        }
         #endif
         let id: String
         switch kind {
@@ -259,6 +264,8 @@ final class AgentNotifier: NSObject, CliNotifying {
             id = "nexbot-report-\(botID)-\(UUID().uuidString)"
         case .reply:
             id = "nexbot-reply-\(botID)"
+        case .knowledgeReminder:
+            id = "nexbot-knowledge-reminder-\(botID)"
         }
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
@@ -297,6 +304,9 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
             )
         }
         #else
+        if notification.request.content.userInfo["kind"] as? String == BotNotificationKind.knowledgeReminder.rawValue {
+            return []
+        }
         return [.banner, .sound]
         #endif
     }

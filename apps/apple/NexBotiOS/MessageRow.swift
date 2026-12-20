@@ -133,6 +133,9 @@ struct MessageRow: View {
                         FailureNotice(text: message.content).frame(maxWidth: .infinity)
                     } else {
                         Text(message.content).font(.caption).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                        if message.sourceKey.hasPrefix("knowledge-reminder:"), message.content != "[已遗忘]" {
+                            KnowledgeReminderLink(workspace: workspace)
+                        }
                     }
                 }
             } else if message.isFromUser {

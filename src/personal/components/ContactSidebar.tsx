@@ -2,7 +2,8 @@ import { messagePreviewText } from "../../../shared/public-errors";
 import { GroupContacts } from "../groups";
 import { AssistantActions } from "./AssistantActions";
 import { useCallback, useEffect, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
-import { BookOpen, ChevronRight, ListTodo, Plus, Search, X } from "lucide-react";
+import { FeltLibraryMark } from "./FeltLibraryMark";
+import { ChevronRight, ListTodo, Plus, Search, X } from "lucide-react";
 import { SidebarToggleIcon } from "./SidebarToggleIcon";
 import { BrandMark } from "./BrandMark";
 import { companionState } from "../avatars/appearance";
@@ -176,7 +177,7 @@ export function ContactSidebar(props: Props) {
               <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
             <button type="button" className="phone-dir-pill" aria-label="知识库" onClick={() => props.onPage("library")}>
-              <BookOpen size={15}/><span>知识库</span>
+              <FeltLibraryMark/><span>知识库</span>
               <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
             <span className="phone-dir-spacer"/>

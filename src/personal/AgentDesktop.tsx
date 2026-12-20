@@ -3,6 +3,7 @@ import { expireCallDetails, isCallRetention, sameDurableHistory, sameHistory, ty
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
+import { ReminderReview } from "./KnowledgeReminders";
 import { AssistantActionDialog } from "./components/AssistantActions";
 import { MemoryUpdateDetail, type MemoryUpdateNotice } from "./components/MemoryUpdateDetail";
 import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
@@ -3474,6 +3475,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
       <MessageImages images={images} messageKey={msgId} onDelete={isOptimistic ? undefined : (image) => onDeleteImage(msgId, image)}/>
       {parsedAnn.annotations.length > 0 ? <div className="na-sent-pills"><SentDetailsPill annotations={parsedAnn.annotations}/></div> : null}
       </>}
+      {m.role === "system" && str(m.source_key).startsWith("knowledge-reminder:") && text !== "[已遗忘]" && <ReminderReview/>}
       {assistant && m.references?.total && references ? <MessageReferences references={m.references} actions={references}/> : null}
       {assistant && m.asks?.length && askActions ? <AskCards asks={m.asks} answer={askAnswer} actions={askActions} busy={busy}/> : null}
       {cards}

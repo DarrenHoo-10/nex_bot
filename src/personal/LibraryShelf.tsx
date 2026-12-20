@@ -1,13 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowDownWideNarrow, ArrowLeft, BookOpen, Bot, Check, ChevronRight, History, Inbox, Layers, LayoutGrid,
+  ArrowDownWideNarrow, ArrowLeft, Bot, Check, ChevronRight, History, Inbox, Layers, LayoutGrid,
   List, LockKeyhole, Menu, Plus, Search, SquareTerminal, Star, X,
 } from "lucide-react";
 import { SidebarToggleIcon } from "./components/SidebarToggleIcon";
 import type { LibraryBookSummary, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { BrandMark } from "./components/BrandMark";
-import { libraryCovers } from "./library-covers";
+import { ReminderDialog } from "./KnowledgeReminders";
+import { FeltLibraryMark } from "./components/FeltLibraryMark";
+import { AgentAvatar } from "./components/AgentAvatar";
 import {
   ChapterStar, fullDate, Highlight, LibraryStatus, postLibrary, shortDate, useLibraryControls,
   type LibraryControls, type ReadingTarget, type UpdateReading,
@@ -34,22 +36,12 @@ const orderLabels = { default: "默认顺序", recent: "最近更新", chapters:
 type Area = keyof typeof sections | { contributor: string };
 type Order = keyof typeof orderLabels;
 
-function Cover({ book }: { book: LibraryBookSummary }) {
-  const length = [...book.title].reduce((size, letter) => size + (letter.charCodeAt(0) < 128 ? 0.57 : 1), 0);
-  return <span className="lib-cover" data-cover={book.cover} aria-hidden="true">
-    <img alt="" draggable="false" loading="lazy" src={libraryCovers[book.cover]}/>
-    <span className="lib-cover-type" data-length={length > 12 ? "long" : length > 5 ? "medium" : "short"}>
-      <strong translate="no">{book.title}</strong>
-    </span>
-    {book.chapters.some(chapter => chapter.unread) && <span className="lib-ribbon"/>}
-  </span>;
-}
-
 function ShelfGrid({ books, open }: { books: LibraryBookSummary[]; open: Props["open"] }) {
   return <div className="lib-shelves" role="group" aria-label="我的书架">
     {books.map(book => <button type="button" className="lib-volume" title={book.title} key={book.id}
       onClick={() => open({ bookId: book.id })}>
-      <Cover book={book}/><span className="sr-only" translate="no">{book.title}</span>
+      <FeltLibraryMark cover={book.cover} size={104}/>
+      <strong className="lib-book-name" translate="no">{book.title}</strong>
       <span className="lib-caption">
         {book.scope === "restricted" && <LockKeyhole size={12} aria-label="受限"/>}
         <span>{book.chapters.length} 章</span>
@@ -85,7 +77,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
   const [order, setOrder] = useState<Order>("default");
   const [list, setList] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [menu, setMenu] = useState<"nav" | "sort" | "create">();
+  const [menu, setMenu] = useState<"nav" | "sort" | "create" | "reminders">();
   const [query, setQuery] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
@@ -174,12 +166,12 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
     lastOpened.current = button;
     previousTop.current = viewport.current?.scrollTop ?? 0;
   };
-  const chooseArea = (value: Area, label: string, Icon: typeof BookOpen, badge?: string) => {
+  const chooseArea = (value: Area, label: string, Icon: typeof Star | null, badge?: string) => {
     const contributor = typeof value !== "string";
     const selected = contributor ? typeof area !== "string" && area.contributor === value.contributor : area === value;
     return <button type="button" key={`${contributor}:${label}`} aria-label={label} title={label} aria-current={selected ? "page" : undefined}
       className={contributor ? "lib-contributor" : undefined} onClick={() => switchArea(value)}>
-      {contributor ? <i><Icon size={15}/></i> : <Icon size={19}/>}
+      {!Icon ? <FeltLibraryMark/> : contributor ? <i><Icon size={15}/></i> : <Icon size={19}/>}
       <span translate={contributor ? "no" : undefined}>{label}</span>{badge && <small>{badge}</small>}
     </button>;
   };
@@ -198,7 +190,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
         <button className="lib-icon lib-mobile" type="button" ref={menu === "nav" ? closeMenu : undefined} aria-label="收起侧栏" onClick={dismiss}><X size={18}/></button>
       </div>
       <nav aria-label="我的知识库">
-        {chooseArea("home", sections.home, BookOpen)}
+        {chooseArea("home", sections.home, null)}
         {chooseArea("recent", sections.recent, History, unread ? `+${unread}` : undefined)}
         {chooseArea("saved", sections.saved, Star, String(saved))}
       </nav>
@@ -212,13 +204,17 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
       <header className="lib-topbar">
         <button type="button" className="lib-icon lib-mobile" ref={menuButton} aria-expanded={menu === "nav"} aria-label="打开侧栏" onClick={() => setMenu("nav")}><Menu size={19}/></button>
         <div className="lib-heading"><h1 title={title}>{title}</h1><span role="status">{count}</span></div>
-        <div className="lib-search">
-          <Search size={16}/>
-          <input ref={input} value={query} placeholder="搜索知识或记忆" aria-label="搜索知识或记忆" autoComplete="off" spellCheck={false}
-            maxLength={100} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing && needle) viewport.current?.querySelector<HTMLButtonElement>(".lib-result-open")?.click();
-            }}/>
-          {query ? <button type="button" className="lib-icon" aria-label="清空搜索" onClick={clear}><X size={15}/></button> : <kbd>/</kbd>}
+        <div className="lib-search-row">
+          <div className="lib-search">
+            <Search size={16}/>
+            <input ref={input} value={query} placeholder="搜索知识或记忆" aria-label="搜索知识或记忆" autoComplete="off" spellCheck={false}
+              maxLength={100} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing && needle) viewport.current?.querySelector<HTMLButtonElement>(".lib-result-open")?.click();
+              }}/>
+            {query ? <button type="button" className="lib-icon" aria-label="清空搜索" onClick={clear}><X size={15}/></button> : <kbd>/</kbd>}
+          </div>
+          {shelf.remindersAvailable && <button type="button" className="lib-reminders" aria-haspopup="dialog"
+            aria-label="回顾与提醒" onClick={() => setMenu("reminders")}><AgentAvatar appearance={{ kind: "plush", id: "apricot" }} size={25} showBadge={false}/>提醒</button>}
         </div>
         <button type="button" className="lib-icon" aria-label="新建知识库" title="新建知识库" onClick={() => {
           setNewTitle(""); setNewDesc(""); setNewContent(""); setCreateError(""); setMenu("create");
@@ -254,7 +250,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
                     bookId: book.id, chapterId: chapter.id, blockId: hit?.blockId, sourceId: hit?.sourceId, query: needle,
                     preferChange: !hit && area === "recent" && chapter.unread,
                   })}>
-                    <Cover book={book}/>
+                    <FeltLibraryMark cover={book.cover} size={44}/>
                     <span className="lib-result-body">
                       <span className="lib-result-origin">
                         {book.scope === "restricted" && <LockKeyhole size={13} aria-label="受限"/>}
@@ -282,6 +278,9 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
         </div>
       </div>
     </div>
+    {menu === "reminders" && active && shelf.remindersAvailable && (
+      <ReminderDialog onClose={dismiss}/>
+    )}
     {menu === "create" && <>
       <button type="button" className="lib-veil lib-shaded" aria-label="关闭新建知识库" onClick={dismiss}/>
       <section className="lib-editor-modal" role="dialog" aria-modal="true" aria-label="新建知识库">

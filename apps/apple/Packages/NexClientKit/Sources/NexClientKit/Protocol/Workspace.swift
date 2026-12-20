@@ -12,10 +12,10 @@ extension RowBacked {
 }
 
 public enum BotNotificationKind: String, Sendable {
-    case approval, reply, report, urgentReply
+    case approval, reply, report, urgentReply, knowledgeReminder
 
     public var requiresReplyOptIn: Bool { self != .approval }
-    public var passive: Bool { self == .reply }
+    public var passive: Bool { self == .reply || self == .knowledgeReminder }
     public var silentActive: Bool { self == .report }
 }
 
@@ -68,6 +68,10 @@ public struct Bot: RowBacked {
     public var lastMessage: String? {
         guard let text = row.string("last_message") else { return nil }
         return FailureText.preview(text, kind: row.string("last_message_kind"))
+    }
+    /// True when `last_message` is a proactive knowledge reminder digest (1/0 or Bool; false on older Cores).
+    public var lastMessageIsKnowledgeReminder: Bool {
+        row.int("last_message_is_knowledge_reminder") == 1 || row.bool("last_message_is_knowledge_reminder") == true
     }
     public var lastMessageAt: Date? { dateFromMilliseconds(row.double("last_message_at")) }
     /// Optimistic-concurrency version of the name and instructions (`bots/update`, `bots/archive`).

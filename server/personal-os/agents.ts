@@ -930,12 +930,23 @@ export class AgentModule {
     });
   }
   contacts(compact = false, mobilePreviews = false) {
-    const preview = compact ? "SUBSTR(content,1,180)" : "content";
+    const preview = compact ? "SUBSTR(latest.content,1,180)" : "latest.content";
     const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id))`;
     const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND NOT ${externalGroupTopic} AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
     const previewInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages m WHERE m.source_key NOT LIKE 'secret-submit:%' AND m.source_key NOT LIKE 'secret-dismiss:%' AND NOT ${isExternalGroupConversationSql("m.conversation_id", "p")})`;
-    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
+    // Mac uses the last visible message for local notifications. Tag that exact row without exposing its source key.
+    return this.store.all(`SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,
+        b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,
+        a.appearance_json,COALESCE(a.version,0) appearance_version,
+        (${mainUnread}+${topicUnread}) unread_count,${topicCount} topic_count,${topicUnread} topic_unread_count,
+        ${preview} last_message,latest.kind last_message_kind,latest.created_at last_message_at,
+        CASE WHEN latest.role='system' AND latest.source_key LIKE 'knowledge-reminder:%'
+          AND latest.task_id IS NULL AND latest.conversation_id IS NULL THEN 1 ELSE 0 END last_message_is_knowledge_reminder
+      FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id
+      LEFT JOIN bot_appearance a ON a.bot_id=b.id
+      LEFT JOIN agent_messages latest ON latest.id=(SELECT id FROM ${previewInbox} WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1)
+      WHERE b.status='active' ORDER BY b.created_at`)
       .map((row): Row => {
         if (row.last_message_kind === "error") row.last_message = publicModelFailure(String(row.last_message ?? ""));
         if (mobilePreviews && this.runtime.vault) {

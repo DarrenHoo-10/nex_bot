@@ -61,6 +61,7 @@ import { MessageActions } from "./message-actions.ts";
 import { AgentModule, isScreenImage } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
+import { KnowledgeReminders } from "./knowledge-reminders.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
 import { NexAgentMemory, projectOf } from "./nexagent-memory.ts";
 import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
@@ -289,6 +290,8 @@ export async function createPersonalApp(options: AppOptions) {
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
   runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const bookshelf = new MemoryBookshelf(runtime.memory);
+  const reminders = new KnowledgeReminders(store, bookshelf, agents);
+  if (push) push.allowReminder = (botId, source) => reminders.canNotify(botId, source);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
   // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
   // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
@@ -1294,6 +1297,14 @@ export async function createPersonalApp(options: AppOptions) {
         const data = request.method === "POST" ? await body(request) : {};
         if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
         const path = url.pathname.slice("/api/memory/library/".length);
+        if (path === "reminders") {
+          if (request.method === "GET") { json(response, 200, reminders.view()); return; }
+          if (request.method !== "POST") throw new IdentityError(405, "请求方法无效");
+          const view = reminders.update(data);
+          changed();
+          json(response, 200, view);
+          return;
+        }
         const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
         if (written !== undefined) { changed(); json(response, 200, written); return; }
         json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
@@ -2265,6 +2276,20 @@ export async function createPersonalApp(options: AppOptions) {
   void drainVaultWakeups();
   botLinks.recover();
   runtime.scheduleStartupMaintenance();
+  let reminderJob: Promise<void> | undefined;
+  const checkReminders = () => {
+    if (closing || reminderJob) return;
+    reminderJob = reminders.tick(async () => {
+      const allowed = await (runtime.memory.personal.authorize?.() ?? true);
+      return allowed && !closing;
+    }).then(sent => {
+      if (sent && !closing) changed();
+    }).catch(() => { console.warn("Knowledge reminder check will retry"); })
+      .finally(() => { reminderJob = undefined; });
+  };
+  const reminderTimer = setInterval(checkReminders, 5 * 60_000);
+  reminderTimer.unref();
+  checkReminders();
   routines.start();
   monitors.start();
   let archiveJob: Promise<unknown> | undefined;
@@ -2286,7 +2311,8 @@ export async function createPersonalApp(options: AppOptions) {
   }
   return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    closing = true; clearInterval(reminderTimer); autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    await reminderJob;
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

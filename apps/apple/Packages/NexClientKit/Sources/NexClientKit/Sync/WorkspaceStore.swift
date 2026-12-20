@@ -1257,8 +1257,12 @@ public final class WorkspaceStore {
             notify(reply.title, reply.body, bot.id, reply.kind)
             #else
             guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
-            let preview = bot.lastMessage.map(AttachmentLink.preview).flatMap { $0.isEmpty ? nil : $0 } ?? "收到新消息"
-            notify(bot.name, preview, bot.id, .reply)
+            if bot.lastMessageIsKnowledgeReminder {
+                notify(bot.notificationTitle, "有新的主动提醒，打开 NexBot 查看", bot.id, .knowledgeReminder)
+            } else {
+                let preview = bot.lastMessage.map(AttachmentLink.preview).flatMap { $0.isEmpty ? nil : $0 } ?? "收到新消息"
+                notify(bot.name, preview, bot.id, .reply)
+            }
             #endif
         }
     }

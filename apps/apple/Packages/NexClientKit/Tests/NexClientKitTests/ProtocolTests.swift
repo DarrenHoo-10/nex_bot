@@ -110,6 +110,17 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(s.activityItems)
     }
 
+    func testLibraryReminderShortcutAndMinimalTogglePayload() throws {
+        let legacy = try decode(MemoryShelf.self, #"{"enabled":true,"composeEnabled":false,"revision":"r","pendingCount":0,"books":[]}"#)
+        XCTAssertNil(legacy.remindersAvailable)
+        let current = try decode(MemoryShelf.self, #"{"enabled":false,"composeEnabled":false,"revision":"r","pendingCount":0,"books":[],"remindersAvailable":true}"#)
+        XCTAssertEqual(current.remindersAvailable, true)
+        let toggle = KnowledgeReminderOptions(version: 4, enabled: true, botId: "b", hour: 10, timeZone: "Asia/Shanghai", days: 7)
+        let data = try JSONEncoder().encode(toggle)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["version", "enabled", "botId", "hour", "timeZone", "days"])
+    }
+
     func testMobileBotReportsKeepOptInAndUseOnlyNotificationFields() throws {
         let prior = Bot(row: ["id": "b", "unread_count": 0])
         let old = try decode(Bot.self, #"{"id":"b","name":"raw name","unread_count":1,"last_message":"raw reply"}"#)
@@ -134,6 +145,14 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(BotNotificationKind.report.passive)
         XCTAssertTrue(BotNotificationKind.report.silentActive)
         XCTAssertFalse(BotNotificationKind.approval.requiresReplyOptIn)
+        XCTAssertTrue(BotNotificationKind.knowledgeReminder.requiresReplyOptIn)
+        XCTAssertTrue(BotNotificationKind.knowledgeReminder.passive)
+        XCTAssertFalse(BotNotificationKind.knowledgeReminder.silentActive)
+        XCTAssertFalse(old.lastMessageIsKnowledgeReminder)
+        XCTAssertTrue(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":1}"#).lastMessageIsKnowledgeReminder)
+        XCTAssertFalse(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":0}"#).lastMessageIsKnowledgeReminder)
+        XCTAssertTrue(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":true}"#).lastMessageIsKnowledgeReminder)
+        XCTAssertFalse(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":false}"#).lastMessageIsKnowledgeReminder)
         XCTAssertNil(bot.mobileReply(after: bot), "an unchanged eligible seq is not a new reply")
 
         // Normal job/routine completion report carries report title and uses silentActive delivery.
