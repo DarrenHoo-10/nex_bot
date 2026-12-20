@@ -59,7 +59,6 @@
 .sidebar-empty button { display: block; margin: 12px auto; }
 .workspace-account { position: relative; flex-shrink: 0; border-top: 1px solid var(--sidebar-border); padding: 10px 0 12px; }
 .rk-workspace .workspace-account-name { display: flex; align-items: center; justify-content: flex-start; width: 100%; min-width: 0; text-align: left; gap: 10px; padding: 10px; border: 0; border-radius: 12px; background: transparent; }
-.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"] { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
 .workspace-account-copy { flex: 1; min-width: 0; text-align: left; }
 .account-menu-chevron { flex-shrink: 0; color: var(--muted-foreground); }
 .workspace-account-name[aria-expanded="true"] .account-menu-chevron { transform: rotate(180deg); }

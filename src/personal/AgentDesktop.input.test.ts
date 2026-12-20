@@ -257,7 +257,7 @@ it("previews user portraits without changing the account until saved", async () 
   state.userAvatar = { appearance: { kind: "preset", id: "cap" }, animated: false, version: 4 };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "user-avatar" })); });
   const open = async () => {
-    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-avatar")!.click());
     const change = document.querySelector<HTMLButtonElement>('.acct-menu .acct-avatar-btn[aria-label="更换头像"]')!;
     await act(async () => change.click());
     const portraits = [...container.querySelectorAll(".user-avatar-picker [data-user-preset]")];
@@ -406,10 +406,13 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
     expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
     await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".me-sheet")).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".me-page")).toBeNull();
     expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-sheet .me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
+    expect(container.querySelector(".me-sheet")).toBeNull();
     expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
@@ -427,8 +430,30 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
 
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(false);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("opens only the bottom sheet when tapping the mobile avatar and closes it on Android back", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const minimize = vi.fn();
+  try {
+    fixture.desktop = { platform: "android", minimize };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-me-sheet" })); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
+    expect(container.querySelector(".me-sheet")).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".me-page")).toBeNull();
+
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(container.querySelector(".me-sheet")).toBeNull();
+    expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
+    expect(minimize).not.toHaveBeenCalled();
   } finally {
     window.matchMedia = originalMatchMedia;
   }

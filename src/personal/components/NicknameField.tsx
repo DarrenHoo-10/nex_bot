@@ -35,6 +35,7 @@ interface NicknameFieldProps {
   quota?: UserNicknameQuota;
   onSave?: (nickname: string) => Promise<UserProfile>;
   variant?: "inline" | "topbar" | "sidebar";
+  trigger?: "click" | "dblclick";
   className?: string;
   textClassName?: string;
   editing?: boolean;
@@ -49,6 +50,7 @@ export function NicknameField({
   quota,
   onSave,
   variant = "inline",
+  trigger = "dblclick",
   className = "",
   textClassName = "",
   editing: controlledEditing,
@@ -102,6 +104,13 @@ export function NicknameField({
     setEditing(true);
   };
 
+  const handleClick = (event: MouseEvent<HTMLElement>) => {
+    if (!canEdit || trigger !== "click") return;
+    event.preventDefault();
+    event.stopPropagation();
+    enterEdit();
+  };
+
   const handleDoubleClick = (event: MouseEvent<HTMLElement>) => {
     if (!canEdit) return;
     event.preventDefault();
@@ -110,7 +119,7 @@ export function NicknameField({
   };
 
   const handlePointerUp = (event: PointerEvent<HTMLElement>) => {
-    if (!canEdit || event.pointerType !== "touch") return;
+    if (!canEdit || trigger === "click" || event.pointerType !== "touch") return;
     const at = Date.now();
     if (at - lastTouchRef.current <= DOUBLE_TAP_WINDOW_MS) {
       lastTouchRef.current = 0;
@@ -119,6 +128,15 @@ export function NicknameField({
       enterEdit();
     } else {
       lastTouchRef.current = at;
+    }
+  };
+
+  const handleReadKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (!canEdit || trigger !== "click") return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      enterEdit();
     }
   };
 
@@ -229,13 +247,19 @@ export function NicknameField({
     );
   }
 
+  const editPrompt = trigger === "click" ? "点击修改昵称" : "双击修改昵称";
+
   return (
     <span className={`nickname-display is-${variant} ${className}`.trim()}>
       <strong
         className={`nickname-value ${canEdit ? "is-editable" : ""} ${textClassName}`.trim()}
-        title={canEdit ? (quotaHint ? `双击修改昵称 · ${quotaHint}` : "双击修改昵称") : undefined}
+        role={canEdit && trigger === "click" ? "button" : undefined}
+        tabIndex={canEdit && trigger === "click" ? 0 : undefined}
+        title={canEdit ? (quotaHint ? `${editPrompt} · ${quotaHint}` : editPrompt) : undefined}
+        onClick={handleClick}
         onDoubleClick={handleDoubleClick}
         onPointerUp={handlePointerUp}
+        onKeyDown={handleReadKeyDown}
       >
         {value}
       </strong>

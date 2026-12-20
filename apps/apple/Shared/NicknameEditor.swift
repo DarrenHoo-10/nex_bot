@@ -37,40 +37,66 @@ struct EditableNicknameView: View {
     var font: Font = .body.weight(.semibold)
     var showQuotaWhenIdle: Bool = false
     var compact: Bool = false
+    var tapCount: Int = 2
+    var dismissEditing: Bool = false
     var onStartEditing: (() -> Void)? = nil
 
     @State private var editing = false
     @State private var draft = ""
     @State private var saving = false
     @State private var error: String?
+    @State private var hovering = false
     @FocusState private var focused: Bool
 
     private var currentName: String { resolvedNickname(workspace) }
     private var quota: UserNicknameQuota? { resolvedNicknameQuota(workspace) }
     private var quotaText: String? { formatNicknameQuotaText(quota) }
+    private var editPrompt: String { tapCount == 1 ? "点击修改昵称" : "双击修改昵称" }
 
     var body: some View {
-        if editing {
-            editor
-        } else {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(currentName)
-                    .font(font)
-                    .foregroundStyle(Theme.foreground)
-                    .lineLimit(1)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { beginEdit() }
+        Group {
+            if editing {
+                editor
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Group {
+                        if tapCount == 1 {
+                            Button(action: beginEdit) {
+                                nameLabel
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            nameLabel
+                                .onTapGesture(count: tapCount) { beginEdit() }
+                        }
+                    }
+                    .onHover { hovering = $0 }
                     #if os(macOS)
-                    .help(quotaText.map { "双击修改昵称 · \($0)" } ?? "双击修改昵称")
+                    .help(quotaText.map { "\(editPrompt) · \($0)" } ?? editPrompt)
                     #endif
-                if showQuotaWhenIdle, let quotaText {
-                    Text(quotaText)
-                        .font(.caption)
-                        .foregroundStyle(quota?.remaining == 0 ? Theme.danger : Theme.muted)
-                        .lineLimit(1)
+                    if showQuotaWhenIdle, let quotaText {
+                        Text(quotaText)
+                            .font(.caption)
+                            .foregroundStyle(quota?.remaining == 0 ? Theme.danger : Theme.muted)
+                            .lineLimit(1)
+                    }
                 }
             }
         }
+        .onChange(of: dismissEditing) { _, shouldDismiss in
+            if shouldDismiss && editing && !saving { cancel() }
+        }
+    }
+
+    private var nameLabel: some View {
+        Text(currentName)
+            .font(font)
+            .foregroundStyle(Theme.foreground)
+            .lineLimit(1)
+            .padding(.horizontal, tapCount == 1 ? 4 : 0)
+            .padding(.vertical, tapCount == 1 ? 2 : 0)
+            .background(hovering ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
     }
 
     private var editor: some View {

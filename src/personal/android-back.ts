@@ -1,7 +1,7 @@
 // Android's back gesture reaches the page as a `nex-android-back` event. Whatever sits on top of the page closes first,
 // one layer per gesture; only then does a page go up a level.
 
-const ESCAPE_CLOSES = '[role="menu"], .modal-backdrop [role="dialog"], .cli-supervision-panel';
+const ESCAPE_CLOSES = '[role="menu"], .modal-backdrop [role="dialog"], .me-sheet[role="dialog"], .cli-supervision-panel';
 
 /** Closes the top layer (an image or HTML preview, a dialog, a popover, a menu) and says whether there was one. */
 export function closeTopLayer(): boolean {

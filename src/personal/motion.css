@@ -114,9 +114,31 @@
   color: var(--foreground);
   text-align: left;
 }
-.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"], .rk-workspace .workspace-account-name.is-editing { background: var(--wash); }
-.rk-workspace .workspace-account-copy { display: grid; min-width: 0; }
-.rk-workspace .workspace-account-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
+.rk-workspace .workspace-account-name.is-editing { background: var(--wash); }
+.rk-workspace .workspace-account-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: box-shadow 140ms var(--ease-out);
+}
+.rk-workspace .workspace-account-avatar:hover,
+.rk-workspace .workspace-account-avatar[aria-expanded="true"] {
+  background: transparent;
+  box-shadow: 0 0 0 4px var(--wash);
+}
+.rk-workspace .workspace-account-avatar:focus-visible {
+  outline: 2px solid var(--ring, var(--brand));
+  outline-offset: 2px;
+}
+.rk-workspace .workspace-account-copy { display: grid; justify-items: start; flex: 1; min-width: 0; }
+.rk-workspace .workspace-account-copy strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
+.rk-workspace .workspace-account-copy strong.is-editable { padding: 2px 5px; margin: -2px -5px; }
 .rk-workspace .workspace-account-copy small { color: var(--muted-foreground); font-size: 12px; }
 .rk-workspace .workspace-account .account-avatar { width: 28px; height: 28px; flex: 0 0 28px; font-size: 12px; font-weight: 600; }
 .rk-workspace .workspace-account-settings { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }

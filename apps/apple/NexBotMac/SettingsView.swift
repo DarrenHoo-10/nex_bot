@@ -318,7 +318,8 @@ private struct AccountPane: View {
                                 EditableNicknameView(
                                     workspace: workspace,
                                     font: Theme.font(15, weight: .semibold),
-                                    showQuotaWhenIdle: true
+                                    showQuotaWhenIdle: true,
+                                    tapCount: 1
                                 )
                             } else {
                                 Text("NexorAI 用户").font(Theme.font(15, weight: .semibold))

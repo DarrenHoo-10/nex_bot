@@ -685,15 +685,19 @@ private struct WorkspaceAccountTrigger: View {
     let compact: Bool
     let expanded: Bool
     let action: () -> Void
-    @State private var hovering = false
+    @State private var hoveringAvatar = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             Button(action: action) {
                 UserAvatar(workspace: workspace, size: 28, connected: connected)
+                    .padding(3)
+                    .background(hoveringAvatar || expanded ? Theme.wash : .clear, in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .onHover { hoveringAvatar = $0 }
+            .help(compact ? userName : "账号菜单")
             .accessibilityLabel("\(userName)，账号菜单")
             if !compact {
                 VStack(alignment: .leading, spacing: 1) {
@@ -701,35 +705,24 @@ private struct WorkspaceAccountTrigger: View {
                         workspace: workspace,
                         font: Theme.font(14, weight: .medium),
                         compact: true,
+                        tapCount: 1,
+                        dismissEditing: expanded,
                         onStartEditing: { if expanded { action() } }
                     )
                     if !connected {
-                        Button(action: action) {
-                            Text("正在重新连接…")
-                                .font(Theme.font(12))
-                                .foregroundStyle(Theme.muted)
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.plain)
+                        Text("正在重新连接…")
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
                     }
                 }
                 .layoutPriority(1)
-                Button(action: action) {
-                    Color.clear
-                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28, maxHeight: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHidden(true)
+                Spacer(minLength: 0)
             }
         }
-        .padding(.horizontal, compact ? 6 : 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, compact ? 3 : 5)
+        .padding(.vertical, 3)
         .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
-        .background(hovering || expanded ? Theme.wash : .clear, in: shape)
-        .contentShape(shape)
-        .onHover { hovering = $0 }
-        .help(compact ? userName : "")
         .accessibilityElement(children: .contain)
     }
 }

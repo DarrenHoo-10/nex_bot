@@ -121,7 +121,7 @@ describe("inline nickname display and editing", () => {
     expect(host.querySelector<HTMLElement>(".workspace-top-user .nickname-value")?.textContent).toBe("小爱");
   });
 
-  it("shows nickname right of desktop sidebar avatar and edits outside button on double-click", async () => {
+  it("edits nickname on single click without opening account menu, and opens menu only from avatar", async () => {
     const onUpdateNickname = vi.fn(async (nickname: string): Promise<UserProfile> => ({
       nickname,
       isCustom: true,
@@ -141,11 +141,20 @@ describe("inline nickname display and editing", () => {
       onLogout: vi.fn(),
     })));
 
+    // Clicking empty space in the account row neither opens the menu nor edits the nickname.
+    const rowEl = host.querySelector<HTMLElement>(".workspace-account-name")!;
+    expect(rowEl.tagName).toBe("DIV");
+    await act(async () => {
+      rowEl.click();
+    });
+    expect(document.querySelector(".acct-menu")).toBeNull();
+    expect(host.querySelector("input.nickname-input")).toBeNull();
+
+    // Single-clicking the name edits inline without opening the account menu popup.
     const nameEl = host.querySelector<HTMLElement>(".workspace-account-copy strong")!;
     expect(nameEl.textContent).toBe("darren");
-
     await act(async () => {
-      nameEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      nameEl.click();
     });
 
     const input = host.querySelector<HTMLInputElement>("input.nickname-input")!;
@@ -160,6 +169,23 @@ describe("inline nickname display and editing", () => {
       host.querySelector<HTMLFormElement>("form.nickname-editor")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
     expect(onUpdateNickname).toHaveBeenCalledWith("大仁");
+    expect(document.querySelector(".acct-menu")).toBeNull();
+
+    // Only clicking the avatar opens the account menu popup.
+    const avatarBtn = host.querySelector<HTMLButtonElement>("button.workspace-account-avatar")!;
+    expect(avatarBtn).not.toBeNull();
+    await act(async () => {
+      avatarBtn.click();
+    });
+    expect(document.querySelector(".acct-menu")).not.toBeNull();
+
+    // Clicking the name while the menu is open closes the menu and starts inline editing.
+    const nameAgain = host.querySelector<HTMLElement>(".workspace-account-copy strong")!;
+    await act(async () => {
+      nameAgain.click();
+    });
+    expect(document.querySelector(".acct-menu")).toBeNull();
+    expect(host.querySelector<HTMLInputElement>("input.nickname-input")).not.toBeNull();
   });
 
   it("updates AccountControls immediately and shows clear error + quota when rate-limited", async () => {
@@ -377,17 +403,19 @@ describe("inline nickname display and editing", () => {
     expect(fixture.api.mock.calls.filter(([route]) => route === "auth/status").length).toBe(authCallsBefore);
   });
 
-  it("keeps Mac ContactsList WorkspaceAccountTrigger free of a parent onTapGesture over avatar/nickname", () => {
+  it("keeps Mac ContactsList WorkspaceAccountTrigger opening popover only from avatar and single-click editing name", () => {
     const swiftPath = path.resolve(process.cwd(), "apps/apple/NexBotMac/ContactsList.swift");
-    const source = readFileSync(swiftPath, "utf8");
+    const source = readFileSync(swiftPath, "utf8").replace(/\r\n/g, "\n");
     const start = source.indexOf("private struct WorkspaceAccountTrigger: View");
     const end = source.indexOf("// MARK: - Sidebar Buttons & Rows", start);
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
     const triggerSource = source.slice(start, end);
     expect(triggerSource).not.toContain(".onTapGesture");
+    expect(triggerSource.match(/Button\(action:\s*action\)/g)).toHaveLength(1);
     expect(triggerSource).toContain("Button(action: action) {\n                UserAvatar(");
     expect(triggerSource).toContain("EditableNicknameView(");
-    expect(triggerSource).toContain("Color.clear");
+    expect(triggerSource).toContain("tapCount: 1");
+    expect(triggerSource).not.toContain("Color.clear");
   });
 });

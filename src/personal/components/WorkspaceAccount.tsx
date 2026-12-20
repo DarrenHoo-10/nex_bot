@@ -1,9 +1,9 @@
 // The account row at the bottom of the desktop sidebar, replacing the 我的 tab: the gear opens
-// Settings, the name opens the account menu with appearance and sign-out (plan §5).
+// Settings, the avatar opens the account menu, and clicking the name edits the nickname inline.
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { UserNicknameQuota, UserProfile } from "../../../shared/user-profile";
-import { formatNicknameQuotaHint, NicknameField } from "./NicknameField";
+import { NicknameField } from "./NicknameField";
 import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
 import { LogOut, Moon, Settings } from "lucide-react";
 import { eventOrigin, SegmentedControl } from "../ui/motion";
@@ -33,15 +33,14 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
   const [editing, setEditing] = useState(false);
   const [menuEditing, setMenuEditing] = useState(false);
   const [place, setPlace] = useState<{ left: number; bottom: number }>();
-  const root = useRef<HTMLElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLElement>(null), row = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null);
   const menuId = useId();
   const editAvatar = useEditUserAvatar();
   const portrait = editAvatar ? <UserAvatar/> : Array.from(props.userName.trim())[0] || "?";
-  const quotaHint = formatNicknameQuotaHint(props.nicknameQuota);
   const close = (focus = true) => { setOpen(false); setMenuEditing(false); if (focus) trigger.current?.focus(); };
   const toggle = () => {
     if (open) { close(false); return; }
-    const rect = trigger.current!.getBoundingClientRect();
+    const rect = (row.current ?? trigger.current!).getBoundingClientRect();
     // Above the row; beside it when the sidebar is collapsed to a dock.
     setPlace(props.compact
       ? { left: rect.right + 8, bottom: window.innerHeight - rect.bottom }
@@ -53,7 +52,7 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
     menu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
     const outside = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!root.current?.contains(target) && !menu.current?.contains(target)) setOpen(false);
+      if (!trigger.current?.contains(target) && !menu.current?.contains(target)) setOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || menuEditing) return;
@@ -93,6 +92,7 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
             quota={props.nicknameQuota}
             onSave={props.onUpdateNickname}
             variant="inline"
+            trigger="click"
             editing={menuEditing}
             onEditingChange={setMenuEditing}
           />
@@ -111,42 +111,58 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
     </div>, host) : null;
   return (
     <footer className="workspace-account" ref={root} data-compact={props.compact || undefined}>
-      {editing && !props.compact && props.onUpdateNickname ? (
-        <div className="workspace-account-name is-editing">
+      <div ref={row} className={`workspace-account-name${editing && !props.compact ? " is-editing" : ""}`}>
+        <button
+          type="button"
+          ref={trigger}
+          className="workspace-account-avatar"
+          aria-label={`${props.userName}，账号菜单`}
+          title={props.compact ? props.userName : "账号菜单"}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? menuId : undefined}
+          onClick={() => {
+            if (editing) setEditing(false);
+            toggle();
+          }}
+          onKeyDown={event => {
+            if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !open) {
+              event.preventDefault();
+              if (editing) setEditing(false);
+              toggle();
+            }
+          }}
+        >
           <span className="account-avatar" aria-hidden="true">{portrait}<i className={props.connected ? "online" : "offline"}/></span>
+        </button>
+        {props.compact ? null : editing && props.onUpdateNickname ? (
           <NicknameField
             value={props.userName}
             quota={props.nicknameQuota}
             onSave={props.onUpdateNickname}
             variant="sidebar"
+            trigger="click"
             editing={true}
             onEditingChange={setEditing}
           />
-        </div>
-      ) : (
-        <button type="button" ref={trigger} className="workspace-account-name" aria-label={`${props.userName}，账号菜单`} aria-haspopup="menu"
-          aria-expanded={open} aria-controls={open ? menuId : undefined} onClick={toggle}
-          onKeyDown={event => { if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !open) { event.preventDefault(); toggle(); } }}>
-          <span className="account-avatar" aria-hidden="true">{portrait}<i className={props.connected ? "online" : "offline"}/></span>
-          {props.compact ? null : (
-            <span className="workspace-account-copy">
-              <strong
-                className={props.onUpdateNickname ? "nickname-value is-editable" : undefined}
-                title={props.onUpdateNickname ? (quotaHint ? `双击修改昵称 · ${quotaHint}` : "双击修改昵称") : undefined}
-                onDoubleClick={props.onUpdateNickname ? (event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setOpen(false);
-                  setEditing(true);
-                } : undefined}
-              >
-                {props.userName}
-              </strong>
-              {props.connected ? null : <small>正在重新连接…</small>}
-            </span>
-          )}
-        </button>
-      )}
+        ) : (
+          <span className="workspace-account-copy">
+            <NicknameField
+              value={props.userName}
+              quota={props.nicknameQuota}
+              onSave={props.onUpdateNickname}
+              variant="sidebar"
+              trigger="click"
+              editing={false}
+              onEditingChange={(next) => {
+                if (next) setOpen(false);
+                setEditing(next);
+              }}
+            />
+            {props.connected ? null : <small>正在重新连接…</small>}
+          </span>
+        )}
+      </div>
       {props.compact ? null : (
         <button type="button" className="icon-button workspace-account-settings" aria-label="设置" title="设置"
           aria-current={props.settingsSelected ? "page" : undefined} onClick={props.onSettings}>
