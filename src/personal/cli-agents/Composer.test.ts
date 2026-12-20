@@ -11,7 +11,12 @@ const fetchSkills = vi.hoisted(() => vi.fn(async () => [
   { name: "agent-reach", description: "全网调研" },
   { name: "archive", description: "整理归档" },
 ]));
-vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), uploadAttachment, fetchSkills }));
+const fetchModels = vi.hoisted(() => vi.fn(async () => ({
+  models: [] as Array<{ id: string; label: string; efforts?: string[] }>,
+  current: undefined as string | undefined,
+  currentEffort: undefined as string | undefined,
+})));
+vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), uploadAttachment, fetchSkills, fetchModels }));
 const layout = vi.hoisted(() => ({ compact: false }));
 vi.mock("../components/use-compact-composer", () => ({ useCompactComposer: () => layout.compact }));
 import { Composer, deliveryNote, HELD_NOTE, NATIVE_QUEUED_NOTE, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
@@ -28,6 +33,7 @@ const sendButton = () => container.querySelector<HTMLButtonElement>("button[aria
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  fetchModels.mockReset().mockResolvedValue({ models: [], current: undefined, currentEffort: undefined });
   // the model menu is a popover; the test DOM has no popover API
   HTMLElement.prototype.showPopover ??= function () {};
   HTMLElement.prototype.hidePopover ??= function () {};
@@ -559,6 +565,50 @@ describe("the toolbar under the message", () => {
     expect(level()).toBe("中");
     await click("模型设置");
     expect(onLaunch).not.toHaveBeenCalled();
+  });
+
+  it("shows Core's persisted effort on agy sessions and does not fabricate high when effort is unknown", async () => {
+    fetchModels.mockResolvedValue({
+      models: [
+        { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
+        { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
+      ],
+      current: undefined,
+      currentEffort: undefined,
+    });
+    const onLaunch = vi.fn();
+    const render = (reported?: string, chosen = "", applied = "") => act(async () => {
+      root.render(createElement(Composer, {
+        session: session({
+          deviceId: "dev-agy-effort",
+          nativeId: "agy-1",
+          engine: "agy",
+          model: "gemini-4-neon",
+          effort: reported,
+          state: "idle",
+          liveIn: "background",
+          sendVia: "acp",
+          terminal: undefined,
+        }),
+        launch: { model: "", effort: chosen },
+        appliedEffort: applied,
+        onLaunch,
+        features: ["launchOptions", "models"],
+        onSend: async () => ({}),
+        onInterrupt: async () => ({}),
+      }));
+    });
+    const level = () => container.querySelector(".na-effort")?.textContent;
+    await render();
+    await flush();
+    expect(level()).toBeUndefined();
+    await render("xhigh");
+    await flush();
+    expect(level()).toBe("很高");
+    await render("xhigh", "high", "high");
+    expect(level()).toBe("很高");
+    await render("xhigh", "medium", "high");
+    expect(level()).toBe("中");
   });
 
   it("shows the model on one button just left of the context ring", async () => {

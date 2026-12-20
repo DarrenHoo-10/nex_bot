@@ -1845,6 +1845,79 @@ describe("search, launch options and attachments", () => {
     }
   });
 
+  it("remembers each session's chosen effort across disconnects, restarts, continues, forks, and claude settings sends", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "effort-persist", { cap: { ...FULL, engines: ["claude", "agy"], forkEngines: ["claude"], features: [...FULL.features, "launchOptions", "claudeSettings"] } });
+    const deltas: Array<{ key: string; effort?: string }> = [];
+    const unsubscribe = f.app.cliHub.onList((delta) => {
+      for (const s of delta.upserts) deltas.push({ key: s.key, effort: s.effort });
+    });
+    try {
+      const agyId = "22222222-2222-4222-8222-222222222222";
+      const agyKey = keyOf(device, agyId, "agy");
+      device.onOp = (message) => message.op === "start" || message.op === "continue"
+        ? { ok: true, result: { ref: `agy:${agyId}` } }
+        : defaultOp(message);
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "agy", cwd: "C:/proj", effort: "xhigh" })).status).toBe(200);
+      // Even when the device row omits wire.effort (like agy/zcode), Core keeps and publishes the chosen effort.
+      device.sessions([wire(agyId, { engine: "agy", liveIn: "background", sendVia: "acp" })], { full: true });
+      await until(() => f.app.cliHub.session(agyKey) !== null, "agy listed");
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("xhigh");
+
+      // Continuing without a new effort inherits the persisted effort.
+      expect((await f.call("cli-agents/continue", { key: agyKey })).status).toBe(200);
+      expect(device.ops("continue").at(-1)!.args).toEqual({ ref: `agy:${agyId}`, effort: "xhigh" });
+
+      // Continuing with a new effort updates the view and emits a list delta.
+      expect((await f.call("cli-agents/continue", { key: agyKey, effort: "medium" })).status).toBe(200);
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("medium");
+      expect(deltas.at(-1)).toEqual({ key: agyKey, effort: "medium" });
+
+      // Transient discovery removal keeps persisted effort when the session reappears (matching sessionPermissions).
+      const agyRow = wire(agyId, { engine: "agy", liveIn: "background", sendVia: "acp" });
+      device.sessions([], { removes: [`agy:${agyId}`] });
+      await until(() => f.app.cliHub.session(agyKey) === null, "agy transiently removed");
+      device.sessions([agyRow]);
+      await until(() => f.app.cliHub.session(agyKey) !== null, "agy rediscovered");
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("medium");
+
+      // Claude sessions inherit effort on fork and record claudeSettings.effort from send.
+      const claudeKey = keyOf(device, "ce1");
+      device.onOp = (message) => message.op === "start"
+        ? { ok: true, result: { ref: message.args.forkFrom ? "claude:ce2" : "claude:ce1", terminal: "t" } }
+        : message.op === "send"
+          ? { ok: true, result: { turn: 1, started: true } }
+          : defaultOp(message);
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", effort: "max" })).status).toBe(200);
+      device.sessions([wire("ce1", { liveIn: "nexbot", terminal: "t" })]);
+      await until(() => f.app.cliHub.session(claudeKey) !== null, "claude listed");
+      expect(f.app.cliHub.session(claudeKey)?.effort).toBe("max");
+
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", forkFrom: claudeKey })).status).toBe(200);
+      expect(device.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj", forkFrom: "claude:ce1", effort: "max" });
+
+      expect((await f.call("cli-agents/send", { key: claudeKey, text: "next", delivery: "send", clientMessageId: "m1", requestId: "r1", claudeSettings: { effort: "xhigh" } })).status).toBe(200);
+      expect(f.app.cliHub.session(claudeKey)?.effort).toBe("xhigh");
+
+      // Disconnecting the device does not erase Core's persisted effort.
+      device.kill();
+      await until(() => f.app.cliHub.session(agyKey)?.online === false, "offline");
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("medium");
+      expect(f.app.cliHub.session(claudeKey)?.effort).toBe("xhigh");
+
+      // Hydrating a fresh hub from the same SQLite store restores both persisted efforts.
+      const rehydrated = new CliAgentHub(f.app.store, f.app.cliHub.link, () => undefined);
+      try {
+        expect(rehydrated.session(agyKey)?.effort).toBe("medium");
+        expect(rehydrated.session(claudeKey)?.effort).toBe("xhigh");
+      } finally {
+        rehydrated.close();
+      }
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it("overrides the previous permission on desktop Antigravity takeover and keeps later manual changes", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "agy-desktop", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions", "permissionModes"] } });

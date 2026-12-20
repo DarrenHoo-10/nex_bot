@@ -659,13 +659,14 @@ struct AgentNewSessionPage: View {
             effort = ""
         } else if engine == .agy || engine == .zcode {
             if !nextModel.isEmpty {
-                let preferred = effort.isEmpty ? (activeCatalog.currentEffort ?? "high") : effort
+                let catalogDefault = activeCatalog.currentEffort?.isEmpty == false ? activeCatalog.currentEffort : nil
+                let preferred = effort.isEmpty ? (catalogDefault ?? "high") : effort
                 effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first ?? ""
             } else if !effort.isEmpty && !nextOffered.contains(effort) {
                 effort = ""
             }
         } else if !effort.isEmpty && !nextOffered.contains(effort) {
-            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high") ?? ""
+            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: effort) ?? ""
         }
     }
     private var effortLevels: [String] {

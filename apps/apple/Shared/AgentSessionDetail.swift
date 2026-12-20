@@ -8568,8 +8568,10 @@ private struct AgentComposer: View {
             AgentDrafts.efforts[canonicalSessionKey] = nil
         } else if session.engine == .agy || session.engine == .zcode {
             if !nextModel.isEmpty {
-                let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
-                let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first
+                let current = (effectiveEffort?.isEmpty == false ? effectiveEffort : nil)
+                    ?? (session.effort?.isEmpty == false ? session.effort : nil)
+                    ?? (activeCatalog.currentEffort?.isEmpty == false ? activeCatalog.currentEffort : nil)
+                let calibrated = current.flatMap { CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: $0) }
                 effort = calibrated
                 AgentDrafts.efforts[canonicalSessionKey] = calibrated
             } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
@@ -8577,7 +8579,7 @@ private struct AgentComposer: View {
                 AgentDrafts.efforts[canonicalSessionKey] = nil
             }
         } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
-            let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high")
+            let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: current)
             effort = calibrated
             AgentDrafts.efforts[canonicalSessionKey] = calibrated
         }
@@ -8585,8 +8587,14 @@ private struct AgentComposer: View {
     private var effortLevels: [String] { session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
     private var selectedEffort: String {
         if isDynamicCatalogEngine {
-            let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
-            return CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: preferred) ?? ""
+            return CliLaunches.dynamicSessionEffort(
+                engine: session.engine,
+                offered: offered,
+                reported: session.effort,
+                chosen: effectiveEffort,
+                applied: AgentDrafts.appliedEfforts[canonicalSessionKey],
+                catalogDefault: activeCatalog.currentEffort
+            )
         }
         return CliLaunches.sessionEffort(reported: session.effort, chosen: effectiveEffort, applied: AgentDrafts.appliedEfforts[canonicalSessionKey])
     }

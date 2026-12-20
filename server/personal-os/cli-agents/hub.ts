@@ -39,8 +39,11 @@ import {
   cliKey,
   cliRef,
   hasCliFeature,
+  isCliEffort,
+  isCliEngine,
   normalizeCliTaskItem,
   parseCliKey,
+  parseCliRef,
   isGitObjectId,
   parseCliOpArgs,
   parseCliAccountWeeklyWindow,
@@ -206,6 +209,7 @@ interface Pending {
   afterRelease?: Array<() => void>;
   argsJson?: string;
   permissions?: CliPermissionMode;
+  effort?: string;
   resolve(value: unknown): void;
   reject(error: CliOpError): void;
   timer: NodeJS.Timeout;
@@ -373,7 +377,8 @@ export class CliAgentHub {
   private readonly writerUnknown = new Set<string>();
   /** `sendVia` has no column either: the device reports it again on every connection. */
   private readonly sendVia = new Map<string, CliSendVia>();
-  private readonly sessionEfforts = new Map<string, string>();
+  /** Device-reported effort for sessions without a Core-recorded choice; volatile with the connection. */
+  private readonly reportedEfforts = new Map<string, string>();
   /** `repoRoot` and `forkOf` have no column either (no migration): same lifetime as `sendVia`. */
   private readonly placement = new Map<string, { repoRoot?: string; forkOf?: string; sideOf?: string }>();
   /** what each session's last request carried; it changes every turn, so it is kept here and not in the table */
@@ -384,6 +389,8 @@ export class CliAgentHub {
   private readonly archivedKeys = new Set<string>();
   /** Last permission mode Core applied, hydrated from `cli_agent_ops` and kept across discovery gaps. */
   private readonly sessionPermissions = new Map<string, CliPermissionMode>();
+  /** Last effort Core applied via `start`/`continue`/`send`, hydrated from `cli_agent_ops` and kept across discovery gaps. */
+  private readonly sessionEfforts = new Map<string, string>();
   /** NexBot-launched sessions reported live on their device's connection, with that connection's generation; cleared on disconnect/stop/remove. */
   private readonly liveNexbotSessions = new Map<string, number>();
   /** Monotonic per-session managed-live generation so stopping and restarting a session under the same ref invalidates prior delete cards. */
@@ -496,7 +503,7 @@ export class CliAgentHub {
     store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,min(?,(SELECT last_activity_at
       FROM cli_agent_sessions WHERE key=session_key))) WHERE ended_at IS NULL`, now());
     this.prune();
-    this.hydrateSessionPermissions();
+    this.hydrateSessionSettings();
     this.paused = this.loadAutomationPaused();
     this.lastSummary = { waiting: 0, running: 0, paused: this.paused };
     this.pruneTimer = setInterval(() => this.prune(), 3_600_000);
@@ -509,9 +516,9 @@ export class CliAgentHub {
     const cutoff = now() - 8 * DAY_MS;
     this.store.run("DELETE FROM cli_agent_spans WHERE ended_at<?", cutoff);
     this.store.run("DELETE FROM cli_agent_turns WHERE coalesce(ended_at,updated_at)<?", cutoff);
-    // A start or continue stays while Core still lists its session: it is what lets that session use `nex secret`.
+    // A start, continue, or Claude settings send stays while Core still lists its session so permissions/effort survive restarts and `nex secret` can verify provenance.
     this.store.run(
-      "DELETE FROM cli_agent_ops WHERE created_at<? AND NOT (op IN ('start','continue') AND status='succeeded' AND session_key IN (SELECT key FROM cli_agent_sessions))",
+      "DELETE FROM cli_agent_ops WHERE created_at<? AND NOT ((op IN ('start','continue') OR (op='send' AND args_json LIKE '%\"claudeSettings\"%')) AND status='succeeded' AND session_key IN (SELECT key FROM cli_agent_sessions))",
       now() - OPS_RETENTION_MS,
     );
     this.store.run("DELETE FROM cli_agent_requests WHERE status!='pending' AND created_at<?", now() - OPS_RETENTION_MS);
@@ -541,6 +548,8 @@ export class CliAgentHub {
     this.startRequests.clear();
     this.liveNexbotSessions.clear();
     this.sessionPermissions.clear();
+    this.sessionEfforts.clear();
+    this.reportedEfforts.clear();
     this.syncStates.clear();
     this.reconciledUnknownOps.clear();
     for (const deviceId of [...this.heldSecretCalls.keys()]) this.releaseHeldSecretCalls(deviceId, false);
@@ -856,7 +865,7 @@ export class CliAgentHub {
     }
     for (const key of [...this.writerUnknown]) if (key.startsWith(deviceId + ":")) this.writerUnknown.delete(key);
     for (const key of [...this.sendVia.keys()]) if (key.startsWith(deviceId + ":")) this.sendVia.delete(key);
-    for (const key of [...this.sessionEfforts.keys()]) if (key.startsWith(deviceId + ":")) this.sessionEfforts.delete(key);
+    for (const key of [...this.reportedEfforts.keys()]) if (key.startsWith(deviceId + ":")) this.reportedEfforts.delete(key);
     for (const key of [...this.placement.keys()]) if (key.startsWith(deviceId + ":")) this.placement.delete(key);
     for (const key of [...this.contexts.keys()]) if (key.startsWith(deviceId + ":")) this.contexts.delete(key);
     for (const key of [...this.telemetries.keys()]) if (key.startsWith(deviceId + ":")) this.telemetries.delete(key);
@@ -897,6 +906,7 @@ export class CliAgentHub {
     this.lastCaps.delete(deviceId);
     for (const key of [...this.archivedKeys]) if (key.startsWith(deviceId + ":")) this.archivedKeys.delete(key);
     for (const key of [...this.sessionPermissions.keys()]) if (key.startsWith(deviceId + ":")) this.sessionPermissions.delete(key);
+    for (const key of [...this.sessionEfforts.keys()]) if (key.startsWith(deviceId + ":")) this.sessionEfforts.delete(key);
     const removes = this.store.all("SELECT key FROM cli_agent_sessions WHERE device_id=?", deviceId).map((row) => asKey(String(row.key)));
     for (const key of removes) {
       this.conversation.forget(key);
@@ -1477,8 +1487,9 @@ export class CliAgentHub {
         const via = this.sendVia.get(key);
         const viaChanged = via !== wire.sendVia;
         if (wire.sendVia) this.sendVia.set(key, wire.sendVia); else this.sendVia.delete(key);
-        const effortChanged = this.sessionEfforts.get(key) !== wire.effort;
-        if (wire.effort) this.sessionEfforts.set(key, wire.effort); else this.sessionEfforts.delete(key);
+        const prevEffort = this.effectiveEffort(key);
+        if (wire.effort) this.reportedEfforts.set(key, wire.effort); else this.reportedEfforts.delete(key);
+        const effortChanged = prevEffort !== this.effectiveEffort(key);
         const place = this.placement.get(key);
         const placeChanged = place?.repoRoot !== wire.repoRoot || place?.forkOf !== wire.forkOf || place?.sideOf !== wire.sideOf;
         if (wire.repoRoot || wire.forkOf || wire.sideOf) this.placement.set(key, { ...(wire.repoRoot ? { repoRoot: wire.repoRoot } : {}), ...(wire.forkOf ? { forkOf: wire.forkOf } : {}), ...(wire.sideOf ? { sideOf: wire.sideOf } : {}) });
@@ -1550,7 +1561,7 @@ export class CliAgentHub {
         }
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.sessionEfforts.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); this.sessionLiveGens.delete(key); this.freshAutoContextKeys.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.reportedEfforts.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); this.sessionLiveGens.delete(key); this.freshAutoContextKeys.delete(key); }
     });
     for (const key of droppedManagedKeys) {
       this.freshAutoContextKeys.delete(key);
@@ -2384,6 +2395,12 @@ export class CliAgentHub {
               ? this.sessionPermissions.get(pending.sessionKey)
               : undefined);
             if (mode) this.recordSessionPermission(sessionKey, mode);
+            const effort = pending.effort ?? (pending.op === "continue" && pending.sessionKey && pending.sessionKey !== sessionKey
+              ? this.sessionEfforts.get(pending.sessionKey)
+              : undefined);
+            if (effort) this.recordSessionEffort(sessionKey, effort);
+          } else if (pending.op === "send" && pending.sessionKey && pending.effort) {
+            this.recordSessionEffort(asKey(pending.sessionKey), pending.effort);
           }
           pending.resolve(result);
         }
@@ -2442,6 +2459,12 @@ export class CliAgentHub {
         const mode = this.permissionFromArgs(row.args_json)
           ?? (op === "continue" && previousKey && previousKey !== sessionKey ? this.sessionPermissions.get(previousKey) : undefined);
         if (mode) this.recordSessionPermission(sessionKey, mode);
+        const effort = this.effortFromArgs(op, row.args_json, parseCliKey(sessionKey)?.engine)
+          ?? (op === "continue" && previousKey && previousKey !== sessionKey ? this.sessionEfforts.get(previousKey) : undefined);
+        if (effort) this.recordSessionEffort(sessionKey, effort);
+      } else if (op === "send" && typeof row.session_key === "string" && row.session_key) {
+        const effort = this.effortFromArgs(op, row.args_json, parseCliKey(row.session_key)?.engine);
+        if (effort) this.recordSessionEffort(asKey(row.session_key), effort);
       }
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: true, result: parsed, sessionKey });
     } else {
@@ -2683,11 +2706,13 @@ export class CliAgentHub {
       // still recognizes unconfirmed managed Codex terminal inputs even after terminal exit/removal (S1.08).
       const dispatchSendVia = sessionKey ? this.sendVia.get(sessionKey) : undefined;
       const dispatchLiveIn = sessionKey ? this.sessionRow(sessionKey)?.live_in : undefined;
+      const sendArgs = op === "send" ? parsed as CliOpArgs["send"] : undefined;
       const recorded = op === "compact" ? { ref: (parsed as CliOpArgs["compact"]).ref }
         : op === "send" || op === "steer"
         ? {
             ref: (parsed as CliOpArgs["send"]).ref,
             length: (parsed as CliOpArgs["send"]).text.length,
+            ...(sendArgs?.claudeSettings ? { claudeSettings: sendArgs.claudeSettings } : {}),
             ...(dispatchSendVia ? { sendVia: dispatchSendVia } : {}),
             ...(typeof dispatchLiveIn === "string" && dispatchLiveIn ? { liveIn: dispatchLiveIn } : {}),
           }
@@ -2713,9 +2738,10 @@ export class CliAgentHub {
       }
     }
     const opPermissions = op === "start" || op === "continue" ? this.permissionFromArgs(parsed) : undefined;
+    const opEffort = op === "start" || op === "continue" || op === "send" ? this.effortFromArgs(op, parsed) : undefined;
     const promise = new Promise<CliOpResult[K]>((resolve, reject) => {
       const pending: Pending = {
-        opId, deviceId, op, sessionKey, lock, ...(opArgsJson ? { argsJson: opArgsJson } : {}), ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
+        opId, deviceId, op, sessionKey, lock, ...(opArgsJson ? { argsJson: opArgsJson } : {}), ...(opPermissions ? { permissions: opPermissions } : {}), ...(opEffort ? { effort: opEffort } : {}), resolve: resolve as (value: unknown) => void, reject,
         timer: setTimeout(() => this.settleUnknown(pending, "unknown", "device did not answer"), timeout + this.tuning.graceMs),
       };
       pending.timer.unref?.();
@@ -2758,10 +2784,17 @@ export class CliAgentHub {
     if (branch) this.requireFeature(deviceId, "gitBranch");
     if (team) this.requireFeature(deviceId, "team");
     if (accountId !== undefined || handoffContext !== undefined) this.requireFeature(deviceId, "accounts");
-    const inherited = forkFrom ? this.sessionPermissions.get(cliKey(deviceId, forkFrom)) : undefined;
-    const effectiveLaunch: CliLaunchOptions = launch.permissions === undefined && inherited !== undefined
-      ? { ...launch, permissions: inherited }
-      : launch;
+    const forkKey = forkFrom ? cliKey(deviceId, forkFrom) : undefined;
+    const inheritedPermissions = forkKey ? this.sessionPermissions.get(forkKey) : undefined;
+    const caps = this.caps.get(deviceId);
+    const inheritedEffort = forkKey && (!caps || hasCliFeature(caps, "launchOptions"))
+      ? this.sessionEfforts.get(forkKey)
+      : undefined;
+    const effectiveLaunch: CliLaunchOptions = {
+      ...launch,
+      ...(launch.permissions === undefined && inheritedPermissions !== undefined ? { permissions: inheritedPermissions } : {}),
+      ...(launch.effort === undefined && inheritedEffort !== undefined ? { effort: inheritedEffort } : {}),
+    };
     const options = this.launchOptions(deviceId, effectiveLaunch);
     const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(forkFrom && forkAt ? { forkAt } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...(accountId ? { accountId } : {}), ...(handoffContext ? { handoffContext } : {}), ...options }, onOpId).promise;
     const startedKey = cliKey(deviceId, result.ref);
@@ -2935,6 +2968,7 @@ export class CliAgentHub {
     this.writerUnknown.delete(key);
     this.sendVia.delete(key);
     this.sessionEfforts.delete(key);
+    this.reportedEfforts.delete(key);
     this.placement.delete(key);
     this.contexts.delete(key);
     this.telemetries.delete(key);
@@ -3087,7 +3121,13 @@ export class CliAgentHub {
     const takeover = parsed.engine === "agy" && this.isAgyDesktopTakeover(actor, key, "continue");
     if (takeover && !this.supportsPermission(parsed.deviceId, "full")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
     const permissions = takeover ? "full" : launch.permissions ?? this.sessionPermissions.get(key);
-    const effectiveLaunch: CliLaunchOptions = permissions !== undefined ? { ...launch, permissions } : launch;
+    const caps = this.caps.get(parsed.deviceId);
+    const effort = launch.effort ?? (!caps || hasCliFeature(caps, "launchOptions") ? this.sessionEfforts.get(key) : undefined);
+    const effectiveLaunch: CliLaunchOptions = {
+      ...launch,
+      ...(permissions !== undefined ? { permissions } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+    };
     const options = this.launchOptions(parsed.deviceId, effectiveLaunch);
     const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...(accountId ? { accountId } : {}), ...options });
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };
@@ -3349,7 +3389,7 @@ export class CliAgentHub {
     if (row.account_id !== null && row.account_id !== undefined) view.accountId = String(row.account_id);
     const via = this.sendVia.get(key);
     if (via) view.sendVia = via;
-    const effort = this.sessionEfforts.get(key);
+    const effort = this.effectiveEffort(key);
     if (effort) view.effort = effort;
     const place = this.placement.get(key);
     if (place?.repoRoot) view.repoRoot = place.repoRoot;
@@ -3376,6 +3416,24 @@ export class CliAgentHub {
     return view;
   }
 
+  private effectiveEffort(key: string): string | undefined {
+    return this.sessionEfforts.get(key) ?? this.reportedEfforts.get(key);
+  }
+
+  private effortFromArgs(op: CliOp | string, raw: unknown, engine?: CliEngine): string | undefined {
+    let args: unknown = raw;
+    if (typeof raw === "string") {
+      try { args = JSON.parse(raw); } catch { return undefined; }
+    }
+    if (!args || typeof args !== "object") return undefined;
+    const record = args as { engine?: unknown; ref?: unknown; effort?: unknown; claudeSettings?: { effort?: unknown } };
+    const resolvedEngine = engine
+      ?? (isCliEngine(record.engine) ? record.engine : parseCliRef(record.ref)?.engine);
+    const candidate = op === "send" ? record.claudeSettings?.effort : record.effort;
+    if (typeof candidate !== "string" || !candidate) return undefined;
+    return resolvedEngine && isCliEffort(resolvedEngine, candidate) ? candidate : undefined;
+  }
+
   private permissionFromArgs(raw: unknown): CliPermissionMode | undefined {
     let args: unknown = raw;
     if (typeof raw === "string") {
@@ -3386,15 +3444,22 @@ export class CliAgentHub {
     return mode === "auto" ? "ask" : CLI_PERMISSION_MODES.find((entry) => entry === mode);
   }
 
-  private hydrateSessionPermissions() {
+  private hydrateSessionSettings() {
     const rows = this.store.all(
-      `SELECT session_key, args_json FROM cli_agent_ops
-       WHERE op IN ('start','continue') AND status='succeeded' AND session_key IS NOT NULL
+      `SELECT op, session_key, args_json FROM cli_agent_ops
+       WHERE (op IN ('start','continue') OR (op='send' AND args_json LIKE '%"claudeSettings"%'))
+         AND status='succeeded' AND session_key IS NOT NULL
        ORDER BY coalesce(finished_at, created_at) ASC, rowid ASC`,
     );
     for (const row of rows) {
-      const mode = this.permissionFromArgs(row.args_json);
-      if (mode) this.sessionPermissions.set(String(row.session_key), mode);
+      const key = String(row.session_key);
+      const op = String(row.op);
+      if (op === "start" || op === "continue") {
+        const mode = this.permissionFromArgs(row.args_json);
+        if (mode) this.sessionPermissions.set(key, mode);
+      }
+      const effort = this.effortFromArgs(op, row.args_json, parseCliKey(key)?.engine);
+      if (effort) this.sessionEfforts.set(key, effort);
     }
   }
 
@@ -3402,6 +3467,14 @@ export class CliAgentHub {
     const prev = this.sessionPermissions.get(key);
     this.sessionPermissions.set(key, mode);
     if (prev === mode) return;
+    const view = this.viewOf(key);
+    if (view) this.emitList({ upserts: [view], removes: [] });
+  }
+
+  private recordSessionEffort(key: CliSessionKey, effort: string) {
+    const prev = this.effectiveEffort(key);
+    this.sessionEfforts.set(key, effort);
+    if (prev === effort) return;
     const view = this.viewOf(key);
     if (view) this.emitList({ upserts: [view], removes: [] });
   }
