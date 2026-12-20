@@ -74,6 +74,7 @@ import {
   type CliOpArgs,
   type CliOpResult,
   type CliPermissionMode,
+  type CliReconcileUnknown,
   type CliRequestQuestion,
   type CliRequestResolvedBy,
   type CliRequestView,
@@ -202,6 +203,7 @@ interface Pending {
   lock?: Set<string>;
   /** Terminal menu replies may have to wait for the input they just unblocked. */
   afterRelease?: Array<() => void>;
+  argsJson?: string;
   permissions?: CliPermissionMode;
   resolve(value: unknown): void;
   reject(error: CliOpError): void;
@@ -249,7 +251,16 @@ export type TeamCallHandler = (
   ref: CliSessionRef | null,
   command: string,
   args: Record<string, unknown>,
-) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; uncertain?: boolean }>;
+  requestId?: string,
+) => Promise<{
+  ok: boolean;
+  text?: string;
+  data?: Record<string, unknown>;
+  error?: string;
+  status?: "unknown";
+  uncertain?: boolean;
+  requestId?: string;
+}>;
 /** Answers `nex secret`; `undelivered` runs when the answer could not go back on the link the call came from. */
 export type SecretCallHandler = (
   deviceId: string,
@@ -324,6 +335,33 @@ export function isTeamAssignment(actor: string): boolean {
   return actor === "team:open" || /^team:.*:worker$/.test(actor);
 }
 
+/** Ops allowed while a syncProtocol=2 connection is still finishing its initial reconcile/session sync (read/watch/cancel only; excludes `answer`, S1.05). */
+const CLI_SYNC_ALLOWED_OPS = new Set<CliOp>(["watch", "unwatch", "interrupt", "stop_session"]);
+const CLI_RESYNC_PAGE_SIZE = 50;
+
+interface DeviceCliSyncState {
+  syncRoundId: string;
+  cursor: { createdAt: number; id: string } | null;
+  batchId: string | null;
+  batchOpIds: Set<string>;
+  batchRepliedIds: Set<string>;
+  batchInvalidIds: Set<string>;
+  batchRetryCount: number;
+  /** Pre-sync `lastTurns` snapshots per session key so mid-sync disconnects roll back turn dedup state (S1.04). */
+  syncTurnSnapshots: Map<string, CliTurnEvent | undefined>;
+  hasMore: boolean;
+  reconcileDone: boolean;
+  cliDone: boolean;
+  synced: boolean;
+  sentTurnLedger: boolean;
+  onCliDone?: () => void;
+}
+
+export interface DeviceOnlineSyncOptions {
+  syncRoundId: string;
+  onCliDone?: () => void;
+}
+
 export class CliAgentHub {
   readonly tuning: CliHubTuning;
   private readonly caps = new Map<string, CliAgentsCapability>();
@@ -389,6 +427,10 @@ export class CliAgentHub {
   private readonly freshAutoContextKeys = new Set<string>();
   /** Per-session lock held while awaiting first-turn automatic memory recall, preventing concurrent sends from overtaking or double-injecting. */
   private readonly firstTurnInFlight = new Set<string>();
+  /** Active syncProtocol=2 reconciliation state per device until Core marks the connection `synced`. */
+  private readonly syncStates = new Map<string, DeviceCliSyncState>();
+  /** Unknown op IDs explicitly reconciled by the device during the current connection (still fenced as `unknown`). */
+  private readonly reconciledUnknownOps = new Map<string, Set<string>>();
   /** Set by the workbench module; queue snapshots ride on session subscribes. */
   workbench: WorkbenchSink | null = null;
   /** Set by the team scheduler; collaboration runs ride on list subscribes. */
@@ -498,6 +540,8 @@ export class CliAgentHub {
     this.startRequests.clear();
     this.liveNexbotSessions.clear();
     this.sessionPermissions.clear();
+    this.syncStates.clear();
+    this.reconciledUnknownOps.clear();
     for (const deviceId of [...this.heldSecretCalls.keys()]) this.releaseHeldSecretCalls(deviceId, false);
     for (const deviceId of [...this.heldTodoCalls.keys()]) this.releaseHeldTodoCalls(deviceId, false);
     for (const deviceId of [...this.heldMemoryCalls.keys()]) this.releaseHeldMemoryCalls(deviceId, false);
@@ -523,8 +567,206 @@ export class CliAgentHub {
   // -------------------------------------------------------------------------
   // Device lifecycle (called by the gateway)
 
-  deviceOnline(deviceId: string, cap: CliAgentsCapability | null) {
+  /** True while a syncProtocol=2 device is bound but still completing paginated reconcile + initial session sync. */
+  isDeviceSyncing(deviceId: string): boolean {
+    const state = this.syncStates.get(deviceId);
+    return Boolean(state && !state.synced);
+  }
+
+  /** True when the current connection has explicitly reconciled `opId` and confirmed it remains `unknown` on the device. */
+  isOpReconciledUnknown(deviceId: string, opId: string): boolean {
+    return this.reconciledUnknownOps.get(deviceId)?.has(opId) === true;
+  }
+
+  private sendNextResyncPage(deviceId: string, cap: CliAgentsCapability, state: DeviceCliSyncState) {
+    const rows = state.cursor
+      ? this.store.all(
+          `SELECT id, created_at FROM cli_agent_ops
+           WHERE device_id=? AND status='unknown'
+             AND (created_at>? OR (created_at=? AND id>?))
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?`,
+          deviceId,
+          state.cursor.createdAt,
+          state.cursor.createdAt,
+          state.cursor.id,
+          CLI_RESYNC_PAGE_SIZE + 1,
+        )
+      : this.store.all(
+          `SELECT id, created_at FROM cli_agent_ops
+           WHERE device_id=? AND status='unknown'
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?`,
+          deviceId,
+          CLI_RESYNC_PAGE_SIZE + 1,
+        );
+    const hasMore = rows.length > CLI_RESYNC_PAGE_SIZE;
+    const page = rows.slice(0, CLI_RESYNC_PAGE_SIZE);
+    const last = page.at(-1);
+    if (last) {
+      state.cursor = { createdAt: Number(last.created_at), id: String(last.id) };
+    }
+    const batchId = id();
+    const reconcileOps = page.map((row) => String(row.id));
+    state.batchId = batchId;
+    state.batchOpIds = new Set(reconcileOps);
+    state.batchRepliedIds = new Set();
+    state.batchInvalidIds = new Set();
+    state.batchRetryCount = 0;
+    state.hasMore = hasMore;
+    const includeTurnLedger = !state.sentTurnLedger && Boolean(cap.turnLedger);
+    if (includeTurnLedger) state.sentTurnLedger = true;
+    try {
+      this.link.sendCli(deviceId, {
+        type: "cli.resync",
+        syncRoundId: state.syncRoundId,
+        batchId,
+        hasMore,
+        ...(reconcileOps.length ? { reconcileOps } : {}),
+        ...(includeTurnLedger ? { turnLedger: 1 } : {}),
+      });
+    } catch { /* the link dropped again; the offline path cleans up */ }
+  }
+
+  private recordReconciledUnknownOps(deviceId: string, missingOps?: readonly CliReconcileUnknown[]) {
+    if (!missingOps?.length) return;
+    let bucket = this.reconciledUnknownOps.get(deviceId);
+    if (!bucket) {
+      bucket = new Set();
+      this.reconciledUnknownOps.set(deviceId, bucket);
+    }
+    this.store.transaction(() => {
+      for (const entry of missingOps) {
+        if (entry.reason === "in_flight") {
+          // Clear any earlier stale reconciled-unknown mark so DB (`in_flight`) and `isOpReconciledUnknown` stay consistent (S1.08).
+          bucket.delete(entry.opId);
+        } else {
+          bucket.add(entry.opId);
+        }
+        // Preserve `status='unknown'` (anti-replay write fence) while distinguishing
+        // reconciled-still-unknown (`missing_local_record`/`interrupted_local_record`),
+        // `in_flight`, and not-yet-reconciled rows via `error_code` (S1.08).
+        this.store.run(
+          "UPDATE cli_agent_ops SET error_code=? WHERE id=? AND device_id=? AND status='unknown'",
+          entry.reason,
+          entry.opId,
+          deviceId,
+        );
+      }
+    });
+  }
+
+  private rollbackUnsyncedTurns(deviceId: string) {
+    const prev = this.syncStates.get(deviceId);
+    if (!prev || prev.synced) return;
+    for (const [key, snapshot] of prev.syncTurnSnapshots) {
+      if (snapshot === undefined) this.lastTurns.delete(key);
+      else this.lastTurns.set(key, snapshot);
+    }
+    prev.syncTurnSnapshots.clear();
+  }
+
+  private onReconcilePageDone(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.reconcile.page.done" }>) {
+    const state = this.syncStates.get(deviceId);
+    const cap = this.caps.get(deviceId);
+    if (!state || !cap || state.synced || state.syncRoundId !== message.syncRoundId || state.batchId !== message.batchId) return;
+    const missing = message.missingOps ?? [];
+    // Strictly reject out-of-batch opIds (S1.08).
+    const missingIds = new Set<string>();
+    for (const entry of missing) {
+      if (!state.batchOpIds.has(entry.opId)) return;
+      missingIds.add(entry.opId);
+    }
+    const unaccounted: string[] = [];
+    const invalidOnly: string[] = [];
+    for (const expectedOpId of state.batchOpIds) {
+      if (state.batchRepliedIds.has(expectedOpId) || missingIds.has(expectedOpId)) continue;
+      if (state.batchInvalidIds.has(expectedOpId)) {
+        invalidOnly.push(expectedOpId);
+      } else {
+        unaccounted.push(expectedOpId);
+      }
+    }
+    // Strictly reject genuinely omitted opIds.
+    if (unaccounted.length > 0) return;
+    this.recordReconciledUnknownOps(deviceId, missing);
+    if (invalidOnly.length > 0) {
+      if (state.batchRetryCount < 1) {
+        // Bounded automatic re-request (1 retry) for malformed receipts in this batch (S1.08).
+        state.batchRetryCount += 1;
+        const retryBatchId = id();
+        state.batchId = retryBatchId;
+        state.batchOpIds = new Set(invalidOnly);
+        state.batchRepliedIds = new Set();
+        state.batchInvalidIds = new Set();
+        try {
+          this.link.sendCli(deviceId, {
+            type: "cli.resync",
+            syncRoundId: state.syncRoundId,
+            batchId: retryBatchId,
+            hasMore: state.hasMore,
+            reconcileOps: invalidOnly,
+          });
+        } catch { /* the link dropped again; the offline path cleans up */ }
+        return;
+      }
+      // Retry exhausted and receipt is still malformed: keep `status='unknown'` + `error_code='invalid_result'`
+      // (never settled to succeeded) and mark reconciled-unknown so one corrupt record cannot wedge sync (S1.08).
+      let bucket = this.reconciledUnknownOps.get(deviceId);
+      if (!bucket) {
+        bucket = new Set();
+        this.reconciledUnknownOps.set(deviceId, bucket);
+      }
+      for (const badId of invalidOnly) {
+        bucket.add(badId);
+      }
+    }
+    if (state.hasMore) {
+      this.sendNextResyncPage(deviceId, cap, state);
+    } else {
+      state.batchId = null;
+      state.batchOpIds.clear();
+      state.batchRepliedIds.clear();
+      state.batchInvalidIds.clear();
+      state.batchRetryCount = 0;
+      state.reconcileDone = true;
+    }
+  }
+
+  private onCliSyncDone(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.sync.done" }>) {
+    const state = this.syncStates.get(deviceId);
+    if (!state || state.cliDone || state.synced || state.syncRoundId !== message.syncRoundId) return;
+    if (!state.reconcileDone || !this.sessionsSynced.has(deviceId)) return;
+    // All per-batch missingOps are validated and recorded in onReconcilePageDone; ignore unverified extras on cli.sync.done (S1.08).
+    state.cliDone = true;
+    if (state.onCliDone) {
+      state.onCliDone();
+    } else {
+      this.notifyDeviceSynced(deviceId, message.syncRoundId);
+    }
+  }
+
+  /** Called by `DeviceGateway` once BOTH DCP reconcile and CLI resync finish for `syncRoundId`. */
+  notifyDeviceSynced(deviceId: string, syncRoundId: string) {
     if (this.closed) return;
+    const state = this.syncStates.get(deviceId);
+    if (!state || state.syncRoundId !== syncRoundId || !state.cliDone || state.synced) return;
+    state.synced = true;
+    state.syncTurnSnapshots.clear();
+    // Notify online listeners (e.g. workbench reconciliation & deferred turn-error replay) BEFORE
+    // publishing any idle session list delta that can trigger queue pumping (S1.04).
+    for (const listener of [...this.deviceOnlineListeners]) {
+      try { listener(deviceId); } catch { /* a broken listener must not stop the others */ }
+    }
+    this.emitDeviceDelta(deviceId);
+    this.refreshSummary();
+  }
+
+  deviceOnline(deviceId: string, cap: CliAgentsCapability | null, syncOptions?: DeviceOnlineSyncOptions) {
+    if (this.closed) return;
+    this.rollbackUnsyncedTurns(deviceId);
+    this.syncStates.delete(deviceId);
+    this.reconciledUnknownOps.delete(deviceId);
     if (!cap) { this.deviceOffline(deviceId); return; }
     for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) {
       this.liveNexbotSessions.delete(key);
@@ -535,6 +777,33 @@ export class CliAgentHub {
     this.caps.set(deviceId, cap);
     this.lastCaps.set(deviceId, cap);
     this.seqs.delete(deviceId);
+    if (syncOptions) {
+      const state: DeviceCliSyncState = {
+        syncRoundId: syncOptions.syncRoundId,
+        cursor: null,
+        batchId: null,
+        batchOpIds: new Set(),
+        batchRepliedIds: new Set(),
+        batchInvalidIds: new Set(),
+        batchRetryCount: 0,
+        syncTurnSnapshots: new Map(),
+        hasMore: false,
+        reconcileDone: false,
+        cliDone: false,
+        synced: false,
+        sentTurnLedger: false,
+        onCliDone: syncOptions.onCliDone,
+      };
+      this.syncStates.set(deviceId, state);
+      this.sendNextResyncPage(deviceId, cap, state);
+      for (const key of this.watchers.keys()) {
+        const parsed = parseCliKey(key);
+        if (parsed?.deviceId === deviceId) this.watchOp("watch", key);
+      }
+      this.emitDeviceDelta(deviceId);
+      this.refreshSummary();
+      return;
+    }
     const reconcileOps = this.store
       .all("SELECT id FROM cli_agent_ops WHERE device_id=? AND status='unknown' ORDER BY created_at DESC LIMIT 50", deviceId)
       .map((row) => String(row.id));
@@ -554,6 +823,9 @@ export class CliAgentHub {
 
   deviceOffline(deviceId: string) {
     if (this.closed) return;
+    this.rollbackUnsyncedTurns(deviceId);
+    this.syncStates.delete(deviceId);
+    this.reconciledUnknownOps.delete(deviceId);
     this.store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE ended_at IS NULL AND
       session_key IN (SELECT key FROM cli_agent_sessions WHERE device_id=?)`, now(), deviceId);
     const wasOnline = this.caps.delete(deviceId);
@@ -602,6 +874,20 @@ export class CliAgentHub {
       this.emitDeviceDelta(deviceId);
       this.refreshSummary();
     }
+  }
+
+  /** Closes pending approval cards belonging to a superseded device credential without erasing sessions or future cards (S2.35). */
+  deviceCredentialSuperseded(deviceId: string): number {
+    if (this.closed) return 0;
+    let closed = 0;
+    for (const row of this.store.all(
+      "SELECT id,session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending'",
+      deviceId.length + 1,
+      deviceId + ":",
+    )) {
+      if (this.closeRequest(String(row.id), String(row.session_key), "resolved", "gone")) closed += 1;
+    }
+    return closed;
   }
 
   deviceRevoked(deviceId: string) {
@@ -720,6 +1006,12 @@ export class CliAgentHub {
         break;
       case "cli.auth":
         this.onAuthMessage(deviceId, message.flow);
+        break;
+      case "cli.reconcile.page.done":
+        this.onReconcilePageDone(deviceId, message);
+        break;
+      case "cli.sync.done":
+        this.onCliSyncDone(deviceId, message);
         break;
     }
   }
@@ -1089,14 +1381,25 @@ export class CliAgentHub {
 
   private onTeamCallMessage(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.team.call" }>) {
     const gen = this.linkGens.get(deviceId);
+    const requestId =
+      typeof message.requestId === "string" && message.requestId.trim()
+        ? message.requestId.trim().slice(0, 128)
+        : undefined;
     const handler = this.teamCallHandler;
     if (!handler) {
       try {
-        this.link.sendCli(deviceId, { type: "cli.team.result", callId: message.callId, ok: false, error: "协作调度器未就绪" });
+        this.link.sendCli(deviceId, {
+          type: "cli.team.result",
+          callId: message.callId,
+          ok: false,
+          error: "协作调度器未就绪",
+          data: { retryable: true },
+          ...(requestId ? { requestId } : {}),
+        });
       } catch { /* device link dropped */ }
       return;
     }
-    void handler(deviceId, message.ref, message.command, message.args)
+    void handler(deviceId, message.ref, message.command, message.args, requestId)
       .catch((error): Awaited<ReturnType<TeamCallHandler>> => ({
         ok: false,
         error: error instanceof Error ? error.message.slice(0, CLI_LIMITS.message) : "协作命令处理失败",
@@ -1107,9 +1410,11 @@ export class CliAgentHub {
           type: "cli.team.result",
           callId: message.callId,
           ok: result.ok,
-          ...(result.uncertain ? { uncertain: true } : {}),
           ...(result.text !== undefined ? { text: result.text } : {}),
           ...(result.data !== undefined ? { data: result.data } : {}),
+          ...(result.status !== undefined ? { status: result.status } : {}),
+          ...(result.uncertain !== undefined ? { uncertain: result.uncertain } : {}),
+          ...(result.requestId ?? requestId ? { requestId: result.requestId ?? requestId } : {}),
           ...(!result.ok ? { error: (result.error || "协作命令失败").slice(0, CLI_LIMITS.message) } : {}),
         };
         try {
@@ -1493,6 +1798,11 @@ export class CliAgentHub {
     const last = this.lastTurns.get(key);
     // The device may repeat a turn after a resync; listeners see it once.
     if (last && last.turn === event.turn && last.endedAt === event.endedAt) return;
+    // Record pre-sync dedup snapshot so a mid-sync disconnect rolls back unconsumed turn events (S1.04).
+    const syncState = this.syncStates.get(deviceId);
+    if (syncState && !syncState.synced && !syncState.syncTurnSnapshots.has(key)) {
+      syncState.syncTurnSnapshots.set(key, last);
+    }
     this.lastTurns.set(key, event);
     for (const listener of [...this.turnListeners]) {
       try { listener(event); } catch { /* a broken listener must not stop the others */ }
@@ -2030,10 +2340,24 @@ export class CliAgentHub {
     }
   }
 
-  private unconfirmedCodexInput(op: CliOp, key: unknown, result: CliOpResult[CliOp]): boolean {
+  private unconfirmedCodexInput(op: CliOp, key: unknown, result: CliOpResult[CliOp], argsJson?: unknown): boolean {
     if ((op !== "send" && op !== "steer") || typeof key !== "string" || parseCliKey(key)?.engine !== "codex") return false;
     if (!("delivery" in result) || result.delivery !== "unconfirmed" || ("nativeQueued" in result && result.nativeQueued)) return false;
-    return this.sendVia.get(key) === "terminal" || this.sessionRow(key)?.live_in === "nexbot";
+    // Check dispatch-time persisted route metadata ONLY when deciding if a non-terminal delivery may settle.
+    // NEVER infer non-terminal settlement from the current live session's route (a legacy op row lacking
+    // `args_json.sendVia` must stay `unknown` even if a shared daemon or desktop inbox later took over the thread, S1.08).
+    let recordedSendVia: string | undefined;
+    let recordedLiveIn: string | undefined;
+    if (typeof argsJson === "string" && argsJson) {
+      try {
+        const parsed = JSON.parse(argsJson) as { sendVia?: unknown; liveIn?: unknown };
+        if (typeof parsed.sendVia === "string" && parsed.sendVia) recordedSendVia = parsed.sendVia;
+        if (typeof parsed.liveIn === "string" && parsed.liveIn) recordedLiveIn = parsed.liveIn;
+      } catch { /* ignore malformed args_json */ }
+    }
+    if (recordedSendVia === "terminal" || recordedLiveIn === "nexbot") return true;
+    if (recordedSendVia === "daemon" || recordedSendVia === "host" || recordedSendVia === "inbox") return false;
+    return true;
   }
 
   private onReply(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.reply" }>) {
@@ -2046,7 +2370,7 @@ export class CliAgentHub {
         if (!result) {
           this.markOp(pending.opId, "unknown", "invalid_result");
           pending.reject(new CliOpError("unknown", "device answer was malformed"));
-        } else if (this.unconfirmedCodexInput(pending.op, pending.sessionKey, result)) {
+        } else if (this.unconfirmedCodexInput(pending.op, pending.sessionKey, result, pending.argsJson)) {
           this.markOp(pending.opId, "unknown", "unknown");
           pending.reject(new CliOpError("unknown"));
         } else {
@@ -2064,44 +2388,80 @@ export class CliAgentHub {
         }
       } else {
         const code = message.error?.code ?? "unknown";
-        const uncertain = code === "unknown" && (pending.op === "start" || pending.op === "send" || pending.op === "steer" || pending.op === "compact");
+        // Preserve `unknown` for ALL mutating ops (including `continue`, `fork`, `archive`, etc., S1.08).
+        const uncertain = code === "unknown" && CLI_OP_MUTATING.has(pending.op);
         this.markOp(pending.opId, uncertain ? "unknown" : "failed", code);
         pending.reject(new CliOpError(code, message.error?.message));
       }
       return;
     }
+    // Only account for batch reconciliation replies AFTER validating the op result or explicit uncertain status (S1.08).
+    const activeSync = this.syncStates.get(deviceId);
+    const markBatchReplied = () => {
+      if (activeSync?.batchOpIds.has(message.opId)) {
+        activeSync.batchInvalidIds.delete(message.opId);
+        activeSync.batchRepliedIds.add(message.opId);
+      }
+    };
     // A late answer to an op Core already gave up on settles the record and notifies reconciliation listeners.
     const row = this.store.get("SELECT op, status, session_key, args_json FROM cli_agent_ops WHERE id=? AND device_id=?", message.opId, deviceId);
-    if (row?.status !== "unknown") return;
+    if (!row) return;
+    if (row.status !== "unknown") {
+      // Already legitimately settled (e.g. flushed before resync page); count as accounted for this batch.
+      markBatchReplied();
+      return;
+    }
     const op = String(row.op) as CliOp;
     if (message.ok) {
       const parsed = parseCliOpResult(op, message.result ?? {}) ?? undefined;
-      if (!parsed && (op === "start" || op === "continue" || op === "send" || op === "steer" || op === "compact")) {
+      if (!parsed) {
+        // Malformed success payload: keep `unknown/invalid_result`, do NOT count as a valid reply,
+        // and track in `batchInvalidIds` for bounded retry / degradation on `onReconcilePageDone` (S1.08).
         this.markOp(message.opId, "unknown", "invalid_result");
+        if (activeSync?.batchOpIds.has(message.opId)) {
+          activeSync.batchInvalidIds.add(message.opId);
+        }
         return;
       }
-      if (parsed && this.unconfirmedCodexInput(op, row.session_key, parsed)) return;
-      const sessionKey = (op === "start" || op === "continue") && parsed && "ref" in parsed && typeof parsed.ref === "string"
+      if (this.unconfirmedCodexInput(op, row.session_key, parsed, row.args_json)) {
+        // Contract-valid unconfirmed Codex terminal input receipt: preserve `status='unknown'` write fence
+        // and uncertain outbox (no replay, no opSettled), while recording as reconciled-unknown and accounting
+        // for the batch so sync completes cleanly and a later confirmed reply can still settle it (S1.08).
+        this.recordReconciledUnknownOps(deviceId, [{ opId: message.opId, status: "unknown", reason: "interrupted_local_record" }]);
+        markBatchReplied();
+        return;
+      }
+      const sessionKey = (op === "start" || op === "continue") && "ref" in parsed && typeof parsed.ref === "string"
         ? cliKey(deviceId, parsed.ref)
         : null;
       this.markOp(message.opId, "succeeded", undefined, sessionKey);
+      markBatchReplied();
       if (sessionKey && (op === "start" || op === "continue")) {
         const previousKey = typeof row.session_key === "string" ? row.session_key : null;
         const mode = this.permissionFromArgs(row.args_json)
           ?? (op === "continue" && previousKey && previousKey !== sessionKey ? this.sessionPermissions.get(previousKey) : undefined);
         if (mode) this.recordSessionPermission(sessionKey, mode);
       }
-      this.emitOpSettled({ opId: message.opId, deviceId, op, ok: true, ...(parsed ? { result: parsed } : {}), sessionKey });
+      this.emitOpSettled({ opId: message.opId, deviceId, op, ok: true, result: parsed, sessionKey });
     } else {
       const code = message.error?.code ?? "unknown";
-      if (code === "unknown" && (op === "start" || op === "send" || op === "steer" || op === "compact")) return;
+      // Preserve `unknown` for ALL mutating ops (including interrupted `continue` after restart, S1.08).
+      if (code === "unknown" && CLI_OP_MUTATING.has(op)) {
+        this.recordReconciledUnknownOps(deviceId, [{ opId: message.opId, status: "unknown", reason: "interrupted_local_record" }]);
+        markBatchReplied();
+        return;
+      }
       this.markOp(message.opId, "failed", code);
+      markBatchReplied();
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: false, errorCode: code });
     }
   }
 
   private markOp(opId: string, status: "succeeded" | "failed" | "unknown", errorCode?: string, sessionKey?: CliSessionKey | null) {
     if (status === "failed") this.store.run("DELETE FROM cli_agent_pastes WHERE op_id=? AND item_id IS NULL", opId);
+    if (status !== "unknown") {
+      for (const bucket of this.reconciledUnknownOps.values()) bucket.delete(opId);
+    }
     if (sessionKey) {
       this.store.run("UPDATE cli_agent_ops SET status=?,error_code=?,session_key=COALESCE(?,session_key),finished_at=? WHERE id=?", status, errorCode ?? null, sessionKey, now(), opId);
     } else {
@@ -2285,6 +2645,11 @@ export class CliAgentHub {
     }
     const mutating = CLI_OP_MUTATING.has(op);
     if (this.closed || !this.caps.has(deviceId)) return { opId: "", promise: Promise.reject(new CliOpError("device_offline")) };
+    // While syncProtocol=2 is reconciling unknown ops and initial sessions, block new dispatches
+    // while keeping cancel, approval, and watch channels open (R07 / F04).
+    if (this.isDeviceSyncing(deviceId) && !CLI_SYNC_ALLOWED_OPS.has(op)) {
+      return { opId: "", promise: Promise.reject(new CliOpError("busy", "设备正在同步状态，请稍后重试")) };
+    }
     const parsed = parseCliOpArgs(op, args) as CliOpArgs[K] | null;
     if (!parsed) return { opId: "", promise: Promise.reject(new CliOpError("invalid")) };
     // An executor can reconnect during context preparation. Older ones silently drop unknown send fields.
@@ -2310,11 +2675,21 @@ export class CliAgentHub {
     const timeout = op === "harness_upgrade" && !this.hasFeature(deviceId, "harnessUpgrade5m")
       ? Math.min(configuredTimeout, CLI_LIMITS.deadlineMs)
       : configuredTimeout;
+    let opArgsJson: string | undefined;
     if (mutating) {
       // Message text stays out of the record: the transcript is the place for it.
+      // Persist non-sensitive dispatch-time delivery route for `send`/`steer` so late reconciliation
+      // still recognizes unconfirmed managed Codex terminal inputs even after terminal exit/removal (S1.08).
+      const dispatchSendVia = sessionKey ? this.sendVia.get(sessionKey) : undefined;
+      const dispatchLiveIn = sessionKey ? this.sessionRow(sessionKey)?.live_in : undefined;
       const recorded = op === "compact" ? { ref: (parsed as CliOpArgs["compact"]).ref }
         : op === "send" || op === "steer"
-        ? { ref: (parsed as CliOpArgs["send"]).ref, length: (parsed as CliOpArgs["send"]).text.length }
+        ? {
+            ref: (parsed as CliOpArgs["send"]).ref,
+            length: (parsed as CliOpArgs["send"]).text.length,
+            ...(dispatchSendVia ? { sendVia: dispatchSendVia } : {}),
+            ...(typeof dispatchLiveIn === "string" && dispatchLiveIn ? { liveIn: dispatchLiveIn } : {}),
+          }
         : op === "answer"
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
           : op === "auth_submit"
@@ -2322,8 +2697,9 @@ export class CliAgentHub {
             : op === "start" && (parsed as CliOpArgs["start"]).handoffContext !== undefined
               ? { ...(parsed as CliOpArgs["start"]), handoffContext: `<${(parsed as CliOpArgs["start"]).handoffContext!.length} chars>` }
               : parsed;
+      opArgsJson = JSON.stringify(recorded);
       this.store.insert("cli_agent_ops", {
-        id: opId, device_id: deviceId, session_key: sessionKey, op, args_json: JSON.stringify(recorded),
+        id: opId, device_id: deviceId, session_key: sessionKey, op, args_json: opArgsJson,
         status: "sent", error_code: null, created_by: actor, created_at: now(), finished_at: null,
       });
     }
@@ -2338,7 +2714,7 @@ export class CliAgentHub {
     const opPermissions = op === "start" || op === "continue" ? this.permissionFromArgs(parsed) : undefined;
     const promise = new Promise<CliOpResult[K]>((resolve, reject) => {
       const pending: Pending = {
-        opId, deviceId, op, sessionKey, lock, ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
+        opId, deviceId, op, sessionKey, lock, ...(opArgsJson ? { argsJson: opArgsJson } : {}), ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
         timer: setTimeout(() => this.settleUnknown(pending, "unknown", "device did not answer"), timeout + this.tuning.graceMs),
       };
       pending.timer.unref?.();
@@ -3503,6 +3879,8 @@ export class CliAgentHub {
     const parsed = parseCliKey(key);
     if (!parsed) { sink.error("invalid", req); return; }
     if (!this.caps.has(parsed.deviceId)) { sink.error("device_offline", req); return; }
+    // Allow read-only observation during sync, but gate writable terminal streams until synced (S1.05).
+    if (!observe && this.isDeviceSyncing(parsed.deviceId)) { sink.error("busy", req); return; }
     let owned = 0;
     for (const entry of this.byBrowser.values()) if (entry.sink === sink) owned++;
     if (owned >= MAX_STREAMS_PER_SINK) { sink.error("busy", req); return; }
@@ -3537,6 +3915,7 @@ export class CliAgentHub {
     const entry = this.owned(sink, sid);
     if (!entry || !entry.opened) return;
     if (entry.observe) { sink.error("read_only", undefined, `sid ${sid}`); return; }
+    if (this.isDeviceSyncing(entry.deviceId)) { sink.error("busy", undefined, `sid ${sid}`); return; }
     if (payload.length > FRAME_PAYLOAD_MAX) return;
     try { this.link.sendCliBinary(entry.deviceId, encodeTermFrame(TERM_INPUT, entry.deviceSid, payload)); } catch { this.linkFailed(entry); }
   }
@@ -3544,6 +3923,7 @@ export class CliAgentHub {
   streamResize(sink: StreamSink, sid: number, cols: number, rows: number) {
     const entry = this.owned(sink, sid);
     if (!entry || !entry.opened || entry.observe) return;
+    if (this.isDeviceSyncing(entry.deviceId)) { sink.error("busy", undefined, `sid ${sid}`); return; }
     try { this.link.sendCli(entry.deviceId, { type: "cli.term.resize", sid: entry.deviceSid, cols, rows }); } catch { this.linkFailed(entry); }
   }
 

@@ -48,6 +48,10 @@ struct SettingsDevicesPane: View {
                         permissionBanner
                     }
 
+                    if device.canManageLaunchAgent {
+                        launchAgentRow
+                    }
+
                     if !devices.isEmpty {
                         DevicesUnifiedList(
                             devices: devices,
@@ -153,6 +157,44 @@ struct SettingsDevicesPane: View {
         .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
+    // MARK: macOS Login Autostart (Stage 3 / R12: canonical default profile only, concise copy)
+
+    private var launchAgentRow: some View {
+        let status = device.launchAgentStatus
+        return HStack(spacing: 10) {
+            Text("登录时启动后台")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.foreground)
+            Text(status.label)
+                .font(.system(size: 12))
+                .foregroundStyle(status == .requiresApproval ? Theme.approval : Theme.muted)
+            Spacer()
+            switch status {
+            case .enabled:
+                MBButton(title: "关闭") {
+                    actionError = nil
+                    do { try device.disableLaunchAgent() } catch { actionError = mbFallbackMessage(error) }
+                }
+            case .requiresApproval:
+                MBButton(title: "打开登录项设置") { device.openLoginItemsSettings() }
+                MBButton(title: "关闭") {
+                    actionError = nil
+                    do { try device.disableLaunchAgent() } catch { actionError = mbFallbackMessage(error) }
+                }
+            case .notRegistered:
+                MBButton(title: "开启") {
+                    actionError = nil
+                    do { try device.enableLaunchAgent() } catch { actionError = mbFallbackMessage(error) }
+                }
+            case .notFound:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
     // MARK: Unknown calls
 
     private func localUnknownCard(_ call: UnknownCall) -> some View {
@@ -233,6 +275,7 @@ struct SettingsDevicesPane: View {
     private func poll() async {
         while !Task.isCancelled {
             device.refreshPermissions()
+            device.refreshLaunchAgentStatus()
             do { try await workspace.loadSessions(); listError = false; syncDevices() }
             catch { listError = true }
             loaded = true

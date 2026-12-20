@@ -111,6 +111,9 @@ export interface ZcodeRuntimeOptions {
   ended: (id: string, turn: number, reason: CliTurnReason, error?: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
   onStreamDone?: (id: string, info: { model?: string }) => void;
+  /** Crash-recovery provenance hooks for owned ZCode child processes (S2.07). */
+  onProcessSpawned?: (pid: number) => void;
+  onProcessExited?: (pid: number) => void;
 }
 
 interface ModelMeta {
@@ -691,6 +694,7 @@ export class ZcodeRuntime {
         () => this.onDisconnected(proc),
       );
       this.processes.add(proc);
+      if (proc.pid) this.options.onProcessSpawned?.(proc.pid);
       this.server = proc;
       return proc;
     })().finally(() => {
@@ -711,8 +715,12 @@ export class ZcodeRuntime {
     }
     void Promise.resolve()
       .then(() => proc.close())
-      .catch(() => {})
-      .finally(() => {
+      .then(() => {
+        this.processes.delete(proc);
+        // Only mark the persisted runtime launch ended when `proc.close()` actually succeeded (S2.07).
+        if (proc.pid) this.options.onProcessExited?.(proc.pid);
+      })
+      .catch(() => {
         this.processes.delete(proc);
       });
   }

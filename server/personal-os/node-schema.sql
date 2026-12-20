@@ -58,7 +58,7 @@ CREATE TABLE node_calls (
   CHECK (status NOT IN ('succeeded','failed') OR (result_json IS NOT NULL AND result_hash IS NOT NULL)),
   CHECK (result_acknowledged_at IS NULL OR result_hash IS NOT NULL)
 ) STRICT;
-CREATE UNIQUE INDEX node_one_inflight ON node_calls(binding_id) WHERE status IN ('received','running','unknown');
+CREATE UNIQUE INDEX node_one_inflight ON node_calls(binding_id) WHERE status IN ('received','running');
 CREATE TRIGGER node_call_input_immutable
 BEFORE UPDATE OF arguments_json, canonical_envelope, argument_hash, digest_version, capability, local_grant_id, local_policy_version ON node_calls
 WHEN NEW.arguments_json IS NOT OLD.arguments_json OR NEW.argument_hash IS NOT OLD.argument_hash

@@ -2,7 +2,7 @@ import { isSwitchSignal } from "../../../shared/public-errors";
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
-import { api, desktop } from "../api";
+import { api, desktop, getSessionAuthVersion, reportSuspectedAuthFailure } from "../api";
 import { cliRequestTimeoutMs } from "../../../shared/cli-request-timeouts.mjs";
 export { cliRequestTimeoutMs };
 import {
@@ -170,6 +170,7 @@ export function cliErrorText(error: unknown, fallback = "操作失败"): string 
 /** A caller can cancel any request. The deadline covers response headers and the entire body. */
 async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
+  const reqVersion = getSessionAuthVersion();
   const controller = new AbortController();
   const cancel = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", cancel, { once: true });
@@ -211,7 +212,7 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
   }
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
+    if (response.status === 401) reportSuspectedAuthFailure(reqVersion);
     if (response.status === 402) window.dispatchEvent(new CustomEvent("nex-subscription-required", { detail: record }));
     const code = isCliErrorCode(record.code) ? record.code : undefined;
     const control = code === "busy" && typeof record.error === "string" && isSwitchSignal(record.error);

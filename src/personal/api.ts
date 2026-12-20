@@ -200,12 +200,24 @@ type Bridge = {
   setCliAgentsEnabled?(enabled: boolean): Promise<LocalDeviceState>;
   setComputerEnabled?(enabled: boolean): Promise<LocalDeviceState>;
   reconcileDevice?(id: string, version: number): Promise<LocalDeviceState>;
-  stopDevice?(): Promise<void>;
+  stopDevice?(): Promise<{
+    skipped?: boolean;
+    loggedOut?: boolean;
+    reason?: string;
+    loginGeneration?: number;
+    tokenVersion?: number;
+  } | void>;
   mode?: "client";
   listModels?(settings: { provider: string; endpoint: string; apiKey: string }): Promise<{ models: string[]; hasMore: boolean }>;
-  disconnect?(): Promise<void>;
+  disconnect?(): Promise<{ skipped?: boolean; loggedOut?: boolean; reason?: string } | void>;
   rememberLogin?(session: { token: string; coreId: string; sessionId: string; expiresAt: number }): Promise<void>;
-  forgetLogin?(): Promise<void>;
+  forgetLogin?(): Promise<{ kept?: boolean; reason?: string } | void>;
+  checkSessionAuth?(context?: { loginGeneration?: number; tokenVersion?: number }): Promise<{
+    action: "use_newer_token" | "valid" | "invalidated" | "network_error";
+    session?: { loginGeneration: number; tokenVersion: number; state?: string };
+    reason?: string;
+  }>;
+  onSessionChanged?(callback: (snapshot: { loginGeneration: number; tokenVersion: number; state?: string }) => void): (() => void) | void;
   openExternal(url: string): Promise<void>;
   coreOrigin?(): Promise<string>;
   focusWindow?(): Promise<void>;
@@ -227,26 +239,74 @@ type Bridge = {
   localMediaUrl?(path: string): Promise<{ ok: boolean; url?: string; error?: string }>;
 };
 export const desktop = typeof window === "undefined" ? undefined : (window as unknown as { nex?: Bridge }).nex;
+export interface SessionAuthVersion {
+  loginGeneration: number;
+  tokenVersion: number;
+}
+let currentSessionVersion: SessionAuthVersion = { loginGeneration: 0, tokenVersion: 0 };
+export function getSessionAuthVersion(): SessionAuthVersion {
+  return { ...currentSessionVersion };
+}
+/** Atomic lexicographic version update — never merges generation and tokenVersion independently (S2.09). */
+export function updateSessionAuthVersion(next: SessionAuthVersion): boolean {
+  if (
+    next.loginGeneration > currentSessionVersion.loginGeneration ||
+    (next.loginGeneration === currentSessionVersion.loginGeneration &&
+      next.tokenVersion > currentSessionVersion.tokenVersion)
+  ) {
+    currentSessionVersion = { loginGeneration: next.loginGeneration, tokenVersion: next.tokenVersion };
+    return true;
+  }
+  return false;
+}
+export function resetSessionAuthVersion(): void {
+  currentSessionVersion = { loginGeneration: 0, tokenVersion: 0 };
+}
+export function isSessionVersionNewer(current: SessionAuthVersion, reported: SessionAuthVersion): boolean {
+  return (
+    current.loginGeneration > reported.loginGeneration ||
+    (current.loginGeneration === reported.loginGeneration && current.tokenVersion > reported.tokenVersion)
+  );
+}
+/**
+ * Reports a suspected auth failure captured at `reqVersion` (S2.09 / S2.34).
+ * When the desktop Daemon authority (`desktop?.checkSessionAuth`) or desktop floating bridge (`desktop?.floating`)
+ * is present, emits `nex-auth-check-needed` carrying `reqVersion` so `LoginGate` verifies with the Daemon BEFORE
+ * any workspace/SSE teardown; otherwise preserves the fallback browser/Android event (`nex-session-check` or `nex-session-expired`).
+ */
+export function reportSuspectedAuthFailure(
+  reqVersion: SessionAuthVersion = getSessionAuthVersion(),
+  fallbackEvent: "nex-session-check" | "nex-session-expired" = "nex-session-check",
+): void {
+  if (typeof window === "undefined") return;
+  if (desktop?.checkSessionAuth || desktop?.floating) {
+    window.dispatchEvent(new CustomEvent<SessionAuthVersion>("nex-auth-check-needed", { detail: { ...reqVersion } }));
+  } else {
+    window.dispatchEvent(new Event(fallbackEvent));
+  }
+}
 /** NexAgent runs in plain browsers, the Windows client (its UI keeps the Core origin and session, so the stream connects directly) and the Android app (native socket relay). */
 export const agentModeAvailable = !desktop || desktop.mode === "client" || desktop.platform === "android";
 export async function listModels(settings: { provider: string; endpoint: string; apiKey: string }): Promise<{ models: string[]; hasMore: boolean }> {
+  const reqVersion = getSessionAuthVersion();
   const response = await safeFetch("/api/models/list", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings) });
   if (response.status === 404 && desktop?.listModels && settings.apiKey.trim()) return desktop.listModels(settings);
   if (response.status === 404) throw new Error(desktop?.listModels ? "当前版本暂不能用已保存的 Key 查询模型。请在上方重新填写 Key 后获取，无需先保存。" : "当前服务暂不支持获取模型列表，请手动填写模型 ID");
   const result = await readJson<{ models: string[]; hasMore: boolean; error?: string }>(response);
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
+    if (response.status === 401) reportSuspectedAuthFailure(reqVersion);
     throw new Error(response.status === 400 ? userErrorText(result?.error, "获取模型列表失败，请检查服务地址和 Key") : responseErrorText(response.status, result));
   }
   if (!result) throw new Error(httpErrorText(502));
   return result;
 }
 export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, method: "POST" | "PUT" = "POST"): Promise<T> {
+  const reqVersion = getSessionAuthVersion();
   const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal });
   // a proxy answers a restart or an outage with an HTML page: never parse that as the reply
   const result = await readJson<T & { error?: string; code?: string }>(response);
   if (!response.ok) {
-    if (!url.startsWith("auth/") && response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
+    if (!url.startsWith("auth/") && response.status === 401) reportSuspectedAuthFailure(reqVersion);
     throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status, ...(typeof result?.code === "string" ? { code: result.code } : {}) });
   }
   if (result === null) throw new Error(httpErrorText(502));

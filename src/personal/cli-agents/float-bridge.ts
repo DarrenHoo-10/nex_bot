@@ -20,5 +20,5 @@ export interface FloatBridge {
   end(): void;
   menu(): void;
   main(): void;
-  expired(): void;
+  expired(version?: { loginGeneration?: number; tokenVersion?: number }): void;
 }

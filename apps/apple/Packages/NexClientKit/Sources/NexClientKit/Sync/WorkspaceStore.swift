@@ -26,6 +26,14 @@ public struct SessionEnd: Sendable, Equatable {
     public var deleteCredential: Bool
 }
 
+/// Authoritative verdict returned by the background Daemon when GUI hits 401 / SSE `revoked` / CLI 4401 (R05).
+public enum SessionAuthResolution: Sendable, Equatable {
+    case useNewerToken(StoredCredential)
+    case valid
+    case invalidated(reason: String)
+    case networkError
+}
+
 /// Owns the `/api/state` snapshot, the sync identity, the SSE lifecycle and the per-bot ``ConversationStore``s.
 @MainActor @Observable
 public final class WorkspaceStore {
@@ -400,6 +408,14 @@ public final class WorkspaceStore {
     }
     @ObservationIgnored private var streamEpoch = 0
     @ObservationIgnored private var tokenGeneration = 0
+    /// Monotonic `(loginGeneration, tokenVersion)` currently bound to `client` (R05).
+    public private(set) var sessionVersion = SessionVersion(loginGeneration: 0, tokenVersion: 0)
+    /// True on macOS desktop when the background Daemon is the SOLE `/api/auth/refresh` refresher (R05).
+    /// Remains false on iOS and no-executor builds so their existing refresher keeps running.
+    @ObservationIgnored public var externalSessionAuthority = false
+    /// Consulted before ending the session when `externalSessionAuthority == true` (R05).
+    @ObservationIgnored public var onAuthCheckRequired: (@MainActor (SessionVersion) async -> SessionAuthResolution)?
+    @ObservationIgnored private var authCheckTask: Task<SessionAuthResolution, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var sessionExpiry: Double?
     @ObservationIgnored private var refreshCeiling: Double?
@@ -606,10 +622,82 @@ public final class WorkspaceStore {
         return expiresAt > ms && expiresAt - ms <= refreshLead
     }
 
+    /// Applies a fresher session token pushed by the external Daemon authority, strictly monotonically
+    /// by `(loginGeneration, tokenVersion)` AND strictly matching `(origin, coreId, sessionId)` (R05 / S2.21).
+    /// Returns `false` on cross-origin / cross-Core / cross-session identity changes so `AppModel` tears down
+    /// caches and constructs a fresh `CoreClient` instead of sending the new token to the old Core!
+    @discardableResult
+    public func applyExternalSession(_ credential: StoredCredential) -> Bool {
+        guard client.origin.string == credential.origin else { return false }
+        if let existingCore = sessionCoreID, !existingCore.isEmpty, existingCore != credential.coreId {
+            return false
+        }
+        if let existingSid = cacheSessionID, !existingSid.isEmpty, existingSid != credential.sessionId {
+            return false
+        }
+        let nextVer = credential.version
+        if nextVer < sessionVersion { return false }
+        sessionCoreID = credential.coreId
+        if cacheSessionID == nil || cacheSessionID?.isEmpty == true {
+            cacheSessionID = credential.sessionId
+        }
+        sessionVersion = nextVer
+        sessionExpiry = credential.expiresAt
+        if credential.token != client.token {
+            tokenGeneration += 1
+            client.statsCache.reset()
+            client = client.withToken(credential.token)
+            if started && !ended { openStream() }
+        }
+        return true
+    }
+
+    /// Verifies an auth error (401 / SSE `revoked` / CLI 4401) against the external Daemon authority before
+    /// ever clearing credentials or ending the session (R05). Never replays writes.
+    public func verifyAuthWithAuthority(forVersion version: SessionVersion) async -> SessionAuthResolution {
+        if ended { return .invalidated(reason: Self.expiredMessage) }
+        if sessionVersion > version { return .valid }
+        if let existing = authCheckTask {
+            return await existing.value
+        }
+        let check = onAuthCheckRequired
+        let task = Task<SessionAuthResolution, Never> { @MainActor [weak self] in
+            guard let self else { return .invalidated(reason: Self.expiredMessage) }
+            defer { self.authCheckTask = nil }
+            guard let check else {
+                self.endSession(SessionEnd(message: Self.expiredMessage, deleteCredential: true))
+                return .invalidated(reason: Self.expiredMessage)
+            }
+            let resolution = await check(version)
+            guard !self.ended && !Task.isCancelled else { return .invalidated(reason: Self.expiredMessage) }
+            switch resolution {
+            case .useNewerToken(let cred):
+                _ = self.applyExternalSession(cred)
+                return .useNewerToken(cred)
+            case .valid:
+                return .valid
+            case .networkError:
+                self.offline()
+                return .networkError
+            case .invalidated(let reason):
+                // Re-check monotonicity in case a newer token arrived concurrently during IPC check.
+                if self.sessionVersion > version {
+                    return .valid
+                }
+                self.endSession(SessionEnd(message: reason.isEmpty ? Self.expiredMessage : reason, deleteCredential: true))
+                return .invalidated(reason: reason)
+            }
+        }
+        authCheckTask = task
+        return await task.value
+    }
+
     /// Refreshes the session token when it is close to expiry; never runs two refreshes at once. 401 ends the session as
     /// usual. 409 (another rotation won), 429, network and malformed answers keep the current token and retry on the next tick.
     /// A success swaps ``client``'s token, calls the persist hook and restarts the event stream without clearing content.
     public func refreshSessionIfNeeded() async {
+        // When the background Daemon owns token rotation, GUI MUST NOT call `/api/auth/refresh` (R05).
+        guard !externalSessionAuthority else { return }
         if let task = refreshTask { await task.value; return }
         guard !ended, let expiry = sessionExpiry, Self.shouldRefresh(now: now(), expiresAt: expiry) else { return }
         if let ceiling = refreshCeiling, expiry <= ceiling { return }
@@ -650,14 +738,23 @@ public final class WorkspaceStore {
         if let status = try? await client.authStatus(), status.authenticated { account = status }
     }
 
-    /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
+    /// Closes the stream, timers, and any pending auth check and discards in-flight responses. Cached content is kept.
     public func stop() {
         started = false; serial += 1
         midnightTask?.cancel(); midnightTask = nil
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
         botsSaveTask?.cancel(); botPrefetchTask?.cancel()
+        authCheckTask?.cancel(); authCheckTask = nil
         streamTask = nil; timerTask = nil; debounceTask = nil
         botsSaveTask = nil; botPrefetchTask = nil
+    }
+
+    /// Permanently invalidates this workspace during account switch or teardown so late auth checks can NEVER fire `onSessionEnded` (S2.21).
+    public func invalidateForTeardown() {
+        ended = true
+        onSessionEnded = nil
+        onAuthCheckRequired = nil
+        stop()
     }
 
     // MARK: Refresh
@@ -727,7 +824,21 @@ public final class WorkspaceStore {
                         if !topicCatchUpRequired { topicCatchUpRequired = true; topicRecovery += 1 }
                     } else if !needsLiveCatchUp { needsLiveCatchUp = true; scheduleRefresh() }
                 }
-            case "revoked": endSession(SessionEnd(message: Self.expiredMessage, deleteCredential: true))
+            case "revoked":
+                if externalSessionAuthority {
+                    let captured = sessionVersion
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let res = await self.verifyAuthWithAuthority(forVersion: captured)
+                        if case .useNewerToken = res, self.started, !self.ended {
+                            self.scheduleRefresh(after: 0)
+                        } else if case .valid = res, self.started, !self.ended {
+                            self.openStream()
+                        }
+                    }
+                } else {
+                    endSession(SessionEnd(message: Self.expiredMessage, deleteCredential: true))
+                }
             default: break
             }
         case .disconnected: lastFrame = nil; offline()
@@ -821,8 +932,16 @@ public final class WorkspaceStore {
     @discardableResult
     func report(_ error: Error) -> CoreError {
         let e = CoreError.wrap(error)
-        // While a refresh is in flight a 401 may just mean the old token was rotated; the refresh result decides.
-        if e.endsSession && !(e.status == 401 && refreshTask != nil) { endSession(SessionEnd(message: Self.expiredMessage, deleteCredential: e.invalidatesCredential)) }
+        if e.endsSession {
+            if externalSessionAuthority {
+                let captured = sessionVersion
+                Task { @MainActor [weak self] in
+                    _ = await self?.verifyAuthWithAuthority(forVersion: captured)
+                }
+            } else if !(e.status == 401 && refreshTask != nil) {
+                endSession(SessionEnd(message: Self.expiredMessage, deleteCredential: e.invalidatesCredential))
+            }
+        }
         return e
     }
 
@@ -838,11 +957,24 @@ public final class WorkspaceStore {
     @discardableResult
     private func reload() async -> Bool {
         let generation = tokenGeneration
+        let capturedVersion = sessionVersion
         do { try await performReload(); return true }
         catch {
             let e = CoreError.wrap(error)
             if e.isCancellation { return true }
             if e.status == 401 {
+                if externalSessionAuthority {
+                    let resolution = await verifyAuthWithAuthority(forVersion: capturedVersion)
+                    switch resolution {
+                    case .useNewerToken, .valid:
+                        if !ended { scheduleRefresh(after: 0); return true }
+                        return false
+                    case .networkError:
+                        return false
+                    case .invalidated:
+                        return false
+                    }
+                }
                 // A request signed with a token that was rotated meanwhile is not a lost session.
                 if let task = refreshTask { await task.value }
                 if generation != tokenGeneration, !ended { scheduleRefresh(after: 0); return true }

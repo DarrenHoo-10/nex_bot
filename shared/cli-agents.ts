@@ -1661,6 +1661,15 @@ export interface CliQueueView {
 // ---------------------------------------------------------------------------
 // Device -> Core (DCP)
 
+export const CLI_RECONCILE_UNKNOWN_REASONS = ["missing_local_record", "interrupted_local_record", "in_flight"] as const;
+export type CliReconcileUnknownReason = (typeof CLI_RECONCILE_UNKNOWN_REASONS)[number];
+
+export interface CliReconcileUnknown {
+  opId: string;
+  status: "unknown";
+  reason: CliReconcileUnknownReason;
+}
+
 export type DeviceCliMessage =
   | { type: "cli.turns"; ref: CliSessionRef; turns: TurnDigest[]; deviceNow: number }
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
@@ -1670,17 +1679,19 @@ export type DeviceCliMessage =
   | ({ type: "cli.request" } & CliRequestWire)
   | { type: "cli.request.resolved"; id: string; by: CliRequestResolvedBy }
   | { type: "cli.reply"; opId: string; ok: boolean; result?: Record<string, unknown>; error?: CliError }
+  | { type: "cli.reconcile.page.done"; syncRoundId: string; batchId: string; missingOps?: CliReconcileUnknown[] }
+  | { type: "cli.sync.done"; syncRoundId: string; missingOps?: CliReconcileUnknown[] }
   | { type: "cli.term.opened"; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "cli.term.size"; sid: number; cols: number; rows: number }
   | { type: "cli.term.closed"; sid: number; reason: string; exitCode?: number }
   | { type: "cli.term.error"; sid: number; code: CliErrorCode }
-  | { type: "cli.team.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.team.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   /** A native harness can list targets and open sessions, never impersonate an existing session. */
-  | { type: "cli.team.call"; callId: string; ref: null; command: CliOpenCommand; args: Record<string, unknown> }
-  | { type: "cli.secret.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.memory.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.kb.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.team.call"; callId: string; requestId?: string; ref: null; command: CliOpenCommand; args: Record<string, unknown> }
+  | { type: "cli.secret.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.todo.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.memory.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.kb.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.accounts"; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView };
 
@@ -1691,8 +1702,8 @@ export type CoreCliMessage =
   | { type: "cli.term.resize"; sid: number; cols: number; rows: number }
   | { type: "cli.term.credit"; sid: number; bytes: number }
   | { type: "cli.term.close"; sid: number }
-  | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[] }
-  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; uncertain?: boolean }
+  | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[]; syncRoundId?: string; batchId?: string; hasMore?: boolean }
+  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; status?: "unknown"; uncertain?: boolean; requestId?: string }
   | { type: "cli.team.config"; config: CliTeamDeviceConfig }
   | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
   | { type: "cli.todo.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
@@ -1858,6 +1869,13 @@ function present(o: Rec, key: string): boolean {
 
 function optStr(o: Rec, key: string, max: number, min = 0): string | undefined {
   return present(o, key) ? str(o[key], max, min) : undefined;
+}
+
+/** Validates an optional idempotency `requestId` on CLI call/result frames; drops invalid or oversized values. */
+function optRequestId(o: Rec): string | undefined {
+  if (!present(o, "requestId") || typeof o.requestId !== "string") return undefined;
+  const trimmed = o.requestId.trim();
+  return trimmed.length >= 1 && trimmed.length <= CLI_LIMITS.requestId ? trimmed : undefined;
 }
 
 function optInt(o: Rec, key: string, min: number, max: number): number | undefined {
@@ -3048,48 +3066,90 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         return { type: "cli.term.error", sid: sid(o.sid), code: oneOf(o.code, CLI_ERROR_CODES) };
       case "cli.team.call": {
         const callId = str(o.callId, CLI_LIMITS.opId, 1);
+        const requestId = optRequestId(o);
         const args = plainJson(rec(o.args), 0) as Record<string, unknown>;
         if (o.ref === null && isCliOpenCommand(o.command) && isAbsoluteCwd(args.sourceCwd)) {
-          return { type: "cli.team.call", callId, ref: null, command: o.command, args };
+          return pick({ type: "cli.team.call" as const, callId, requestId, ref: null, command: o.command, args });
         }
-        return { type: "cli.team.call", callId, ref: ref(o.ref), command: str(o.command, 64, 1), args };
+        return pick({ type: "cli.team.call" as const, callId, requestId, ref: ref(o.ref), command: str(o.command, 64, 1), args });
       }
       case "cli.secret.call":
-        return {
-          type: "cli.secret.call",
+        return pick({
+          type: "cli.secret.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.todo.call":
-        return {
-          type: "cli.todo.call",
+        return pick({
+          type: "cli.todo.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.memory.call":
-        return {
-          type: "cli.memory.call",
+        return pick({
+          type: "cli.memory.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.kb.call":
-        return {
-          type: "cli.kb.call",
+        return pick({
+          type: "cli.kb.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.accounts":
         return { type: "cli.accounts", accounts: parseCliAccountViews(o.accounts) ?? fail() };
       case "cli.auth":
         return { type: "cli.auth", flow: parseCliAuthFlowView(o.flow) ?? fail() };
+      case "cli.reconcile.page.done": {
+        const missingOps = present(o, "missingOps")
+          ? arr(o.missingOps, 50).map((entry): CliReconcileUnknown => {
+              const item = rec(entry);
+              if (item.status !== "unknown") fail();
+              return {
+                opId: str(item.opId, CLI_LIMITS.opId, 1),
+                status: "unknown",
+                reason: oneOf(item.reason, CLI_RECONCILE_UNKNOWN_REASONS),
+              };
+            })
+          : undefined;
+        return pick({
+          type: "cli.reconcile.page.done" as const,
+          syncRoundId: str(o.syncRoundId, CLI_LIMITS.opId, 1),
+          batchId: str(o.batchId, CLI_LIMITS.opId, 1),
+          missingOps,
+        });
+      }
+      case "cli.sync.done": {
+        const missingOps = present(o, "missingOps")
+          ? arr(o.missingOps, 50).map((entry): CliReconcileUnknown => {
+              const item = rec(entry);
+              if (item.status !== "unknown") fail();
+              return {
+                opId: str(item.opId, CLI_LIMITS.opId, 1),
+                status: "unknown",
+                reason: oneOf(item.reason, CLI_RECONCILE_UNKNOWN_REASONS),
+              };
+            })
+          : undefined;
+        return pick({
+          type: "cli.sync.done" as const,
+          syncRoundId: str(o.syncRoundId, CLI_LIMITS.opId, 1),
+          missingOps,
+        });
+      }
       default:
         return fail();
     }
@@ -3133,18 +3193,25 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           reconcileOps: present(o, "reconcileOps")
             ? arr(o.reconcileOps, 50).map((entry) => str(entry, CLI_LIMITS.opId, 1))
             : undefined,
+          syncRoundId: optStr(o, "syncRoundId", CLI_LIMITS.opId, 1),
+          batchId: optStr(o, "batchId", CLI_LIMITS.opId, 1),
+          hasMore: optBool(o, "hasMore"),
         });
       case "cli.team.result": {
         const ok = bool(o.ok);
         const text = optStr(o, "text", ITEM_TEXT_MAX);
         const data = present(o, "data") ? (plainJson(rec(o.data), 0) as Record<string, unknown>) : undefined;
         const error = optStr(o, "error", CLI_LIMITS.message);
+        const status = o.status === "unknown" ? ("unknown" as const) : undefined;
+        const requestId = optRequestId(o);
         if (!ok && !error) fail();
         return pick({
           type: "cli.team.result" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
           ok,
+          status,
           uncertain: optBool(o, "uncertain"),
+          requestId,
           text,
           data,
           error,

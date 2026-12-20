@@ -1547,6 +1547,12 @@ export async function createPersonalApp(options: AppOptions) {
         return;
       }
       if(url.pathname === "/api/feishu/accounts" && request.method === "GET") {json(response,200,await feishuAccounts?.("list",{}) ?? []);return;}
+      if (url.pathname === "/api/devices/binding" && request.method === "GET") {
+        const deviceId = text(url.searchParams.get("id"), 100);
+        const binding = gateway.bindingStatus(deviceId);
+        json(response, 200, binding ?? { deviceId, status: "not_found", credentialId: null, sessionId: null });
+        return;
+      }
       if (url.pathname === "/api/state") {
         const requested = url.searchParams.get("view");
         const view = requested === "summary" || requested === "workspace" ? requested : "full";
@@ -2065,7 +2071,30 @@ export async function createPersonalApp(options: AppOptions) {
         response.setHeader("Cache-Control", "no-store");
         json(response, 200, gateway.phoneTicket(String(session.id))); return;
       }
-      if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/devices/binding") {
+        const deviceId = text(data.id, 100);
+        const hasToken = Object.prototype.hasOwnProperty.call(data, "deviceToken") && typeof data.deviceToken === "string";
+        const binding = gateway.bindingStatus(deviceId, hasToken ? { deviceToken: String(data.deviceToken) } : undefined);
+        json(
+          response,
+          200,
+          binding ?? { deviceId, status: "not_found", credentialId: null, sessionId: null, ...(hasToken ? { tokenMatchesActive: false } : {}) },
+        );
+        return;
+      }
+      if (url.pathname === "/api/devices/revoke") {
+        const deviceId = text(data.id, 100);
+        const hasExpectedCred = Object.prototype.hasOwnProperty.call(data, "expectedCredentialId") && data.expectedCredentialId !== undefined;
+        const hasDeviceToken = Object.prototype.hasOwnProperty.call(data, "deviceToken") && data.deviceToken !== undefined;
+        const selfRevoke = data.selfRevoke === true;
+        const revokeResult = gateway.revoke(deviceId, {
+          ...(hasExpectedCred ? { expectedCredentialId: typeof data.expectedCredentialId === "string" ? data.expectedCredentialId : "" } : {}),
+          ...(hasDeviceToken ? { expectedDeviceToken: typeof data.deviceToken === "string" ? data.deviceToken : "" } : {}),
+          ...(selfRevoke ? { selfRevoke: true } : {}),
+        });
+        json(response, 200, { ok: true, revoked: revokeResult.revoked, ...(revokeResult.reason ? { reason: revokeResult.reason } : {}) });
+        return;
+      }
       if (url.pathname === "/api/devices/rename") {
         const deviceId = optionalText(data.deviceId, 100);
         const sessionId = optionalText(data.sessionId, 100);

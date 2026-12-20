@@ -702,6 +702,27 @@ describe("parseDeviceCliMessage", () => {
     for (const message of messages) expect(parseDeviceCliMessage(message), message.type).toEqual(message);
   });
 
+  it("preserves valid requestId and filters invalid requestId on all 5 device call types", () => {
+    const maxId = "r".repeat(CLI_LIMITS.requestId);
+    const validCalls = [
+      { type: "cli.team.call", callId: "c1", requestId: "req-team-1", ref, command: "start", args: { title: "t" } },
+      { type: "cli.team.call", callId: "c2", requestId: maxId, ref: null, command: "open", args: { sourceCwd: "C:/repo", agent: "codex" } },
+      { type: "cli.secret.call", callId: "c3", requestId: "req-sec-1", ref, command: "request", args: { scene: "api" } },
+      { type: "cli.todo.call", callId: "c4", requestId: "req-todo-1", ref, command: "list", args: {} },
+      { type: "cli.memory.call", callId: "c5", requestId: "req-mem-1", ref, command: "search", args: { query: "q" } },
+      { type: "cli.kb.call", callId: "c6", requestId: "req-kb-1", ref, command: "search", args: { query: "q" } },
+    ] as const;
+    for (const msg of validCalls) {
+      expect(parseDeviceCliMessage(msg), msg.type).toEqual(msg);
+      expect(parseDeviceCliMessage({ ...msg, requestId: `  ${msg.requestId}  ` }), `${msg.type}:trim`).toEqual(msg);
+      for (const badReqId of ["", "   ", "x".repeat(CLI_LIMITS.requestId + 1), 123, null, { id: "x" }]) {
+        const parsed = parseDeviceCliMessage({ ...msg, requestId: badReqId });
+        expect(parsed, `${msg.type}:${JSON.stringify(badReqId)}`).not.toBeNull();
+        expect(parsed).not.toHaveProperty("requestId");
+      }
+    }
+  });
+
   it("rejects invalid input", () => {
     for (const bad of [
       null,
@@ -870,6 +891,40 @@ describe("parseCoreCliMessage", () => {
       },
     ];
     for (const message of messages) expect(parseCoreCliMessage(message), message.type).toEqual(message);
+  });
+
+  it("preserves valid status and requestId on cli.team.result and filters invalid values", () => {
+    const unknownResult = {
+      type: "cli.team.result",
+      callId: "c-unk",
+      ok: false,
+      status: "unknown",
+      uncertain: true,
+      requestId: "req-team-unk-1",
+      error: "状态未确认",
+    } as const;
+    expect(parseCoreCliMessage(unknownResult)).toEqual(unknownResult);
+    expect(parseCoreCliMessage({ ...unknownResult, requestId: "  req-team-unk-1  " })).toEqual(unknownResult);
+
+    const okWithReqId = {
+      type: "cli.team.result",
+      callId: "c-ok",
+      ok: true,
+      requestId: "r".repeat(CLI_LIMITS.requestId),
+      text: "done",
+    } as const;
+    expect(parseCoreCliMessage(okWithReqId)).toEqual(okWithReqId);
+
+    for (const badStatus of ["ok", "error", "pending", "", 123, null]) {
+      const parsed = parseCoreCliMessage({ type: "cli.team.result", callId: "c-s", ok: true, status: badStatus, text: "ok" });
+      expect(parsed).toEqual({ type: "cli.team.result", callId: "c-s", ok: true, text: "ok" });
+      expect(parsed).not.toHaveProperty("status");
+    }
+    for (const badReqId of ["", "   ", "x".repeat(CLI_LIMITS.requestId + 1), 42, null, ["r"]]) {
+      const parsed = parseCoreCliMessage({ type: "cli.team.result", callId: "c-r", ok: true, requestId: badReqId, text: "ok" });
+      expect(parsed).toEqual({ type: "cli.team.result", callId: "c-r", ok: true, text: "ok" });
+      expect(parsed).not.toHaveProperty("requestId");
+    }
   });
 
   it("rejects invalid input", () => {

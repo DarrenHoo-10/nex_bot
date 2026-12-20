@@ -486,9 +486,20 @@ export async function validateCwd(cwd: string, options: PlatformOptions = {}): P
 }
 
 /** Labels stored on the herdr-core terminal so Agent mode can recognise its own
- * terminals after a restart (events.subscribe filters on `nexbot`). */
-export function terminalLabels(engine: CliEngine, nativeId: string): Record<string, string> {
-  return { nexbot: "1", "nexbot.engine": engine, "nexbot.native": nativeId };
+ * terminals after a restart (events.subscribe filters on `nexbot`).
+ * When `ownership` is supplied, embeds full scope & launch provenance labels (P0-01 / R04). */
+export function terminalLabels(
+  engine: CliEngine,
+  nativeId: string,
+  ownership?: { scopeKey?: string; launchId?: string },
+): Record<string, string> {
+  return {
+    nexbot: "1",
+    "nexbot.engine": engine,
+    "nexbot.native": nativeId,
+    ...(ownership?.scopeKey ? { "nexbot.scope": ownership.scopeKey } : {}),
+    ...(ownership?.launchId ? { "nexbot.launchId": ownership.launchId } : {}),
+  };
 }
 
 /** A readable, unique-enough terminal name. */
@@ -536,7 +547,18 @@ export interface PlannedLaunch {
 
 /** Everything `terminal.run` needs for one Agent mode terminal. */
 export async function planLaunch(
-  input: { engine: CliEngine; mode: LaunchMode; nativeId?: string; forkFrom?: string; key?: string; cwd: string; executable?: string; hooks?: HookLaunch } & CliLaunchOptions,
+  input: {
+    engine: CliEngine;
+    mode: LaunchMode;
+    nativeId?: string;
+    forkFrom?: string;
+    key?: string;
+    cwd: string;
+    executable?: string;
+    hooks?: HookLaunch;
+    scopeKey?: string;
+    launchId?: string;
+  } & CliLaunchOptions,
   options: PlatformOptions & { homedir?: string; wrapCmd?: boolean } = {},
 ): Promise<PlannedLaunch> {
   const cwd = await validateCwd(input.cwd, options);
@@ -585,6 +607,10 @@ export async function planLaunch(
       ...(hooks ? { NEXBOT_HOOK_NODE: hooks.node, NEXBOT_HOOK_PIPE: hooks.pipe, NEXBOT_HOOK_TOKEN: hooks.token } : {}),
     },
     name: terminalName(input.engine, input.key ?? input.nativeId ?? ""),
-    labels: terminalLabels(input.engine, nativeId),
+    labels: terminalLabels(
+      input.engine,
+      nativeId,
+      input.scopeKey || input.launchId ? { scopeKey: input.scopeKey, launchId: input.launchId } : undefined,
+    ),
   };
 }
