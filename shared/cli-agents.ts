@@ -714,6 +714,7 @@ export interface CliRequestWire {
 
 /** What Core sends to browsers. */
 export interface CliRequestView {
+  reviewReason?: string;
   mobileTitle?: string;
   mobilePreview?: string;
   id: string;
@@ -1105,7 +1106,7 @@ export function isCliEffort(engine: CliEngine, value: unknown): value is string 
  *   Antigravity `default`).
  * - "edits": file edits go ahead, other actions ask (Claude `acceptEdits`, Antigravity `auto_edit`).
  * - "plan": Claude plans without changing anything (`plan`).
- * - "auto": Claude's own reviewer approves routine actions (`auto`).
+ * - "auto": legacy Claude setting, normalized to ask on launch.
  * - "readonly": Codex reads but does not write (`read-only` sandbox).
  * A new session (start) defaults to "full", a continued one keeps the CLI's own settings. */
 export type CliPermissionMode = "full" | "ask" | "edits" | "plan" | "auto" | "readonly";
@@ -1116,7 +1117,7 @@ export const CLI_BASIC_PERMISSION_MODES: readonly CliPermissionMode[] = ["full",
 /** A CLI's permission modes in the order a menu shows them, the most cautious first. */
 export function cliPermissionModes(engine: CliEngine, features: readonly string[] = ["permissions", "permissionModes"]): CliPermissionMode[] {
   if (!features.includes("permissions")) return [];
-  const all: CliPermissionMode[] = engine === "claude" ? ["plan", "ask", "edits", "auto", "full"]
+  const all: CliPermissionMode[] = engine === "claude" ? ["plan", "ask", "edits", "full"]
     : engine === "codex" ? ["readonly", "ask", "full"]
       : engine === "zcode" ? ["plan", "ask", "edits", "full"]
         : engine === "agy" ? ["ask", "edits", "full"] : ["ask", "full"];
@@ -2322,6 +2323,7 @@ function requestView(value: unknown): CliRequestView {
     kind: fields.kind,
     tool: fields.tool,
     summary: fields.summary,
+    reviewReason: optStr(o, "reviewReason", 500),
     mobileTitle: optStr(o, "mobileTitle", 120),
     mobilePreview: optStr(o, "mobilePreview", 280),
     detail: fields.detail,

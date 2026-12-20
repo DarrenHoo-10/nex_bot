@@ -145,19 +145,11 @@ export const CLI_NETWORK_PROXY_LABEL: Record<CliNetworkProxyMode, string> = { sy
 
 export const MAX_TEAM_SCRIPT_CHARS = 16_000;
 
-/** Empty follows Claude Code; cloud and gateway IDs can include a region, provider path or @version. */
-export function parseClaudeAutoModeModel(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const id = value.trim();
-  return !id || /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$/.test(id) ? id : null;
-}
-
 export interface CliTeamSettings {
   dispatchMode: CliTeamDispatchMode;
   maxWorkers: number;
   allowNexInAsk: boolean;
   networkProxy: CliNetworkProxyMode;
-  claudeAutoModeModel: string;
   enabledEngines: CliEngine[];
   installedEngines: CliEngine[];
   defaultPermissions: Partial<Record<CliEngine, CliPermissionMode | "default">>;
@@ -177,7 +169,6 @@ export interface CliTeamDeviceConfig {
   allowNexInAsk: boolean;
   /** Absent from older Cores: treated as "system". */
   networkProxy?: CliNetworkProxyMode;
-  claudeAutoModeModel?: string;
   /** Lead session refs currently owning an active or paused collaboration run on this device. */
   activeLeadRefs?: CliSessionRef[];
   /** Collaboration runs on this device that are still active or paused. Absent from older Cores:
@@ -199,7 +190,6 @@ export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
   maxWorkers: 5,
   allowNexInAsk: true,
   networkProxy: "system",
-  claudeAutoModeModel: "",
   enabledEngines: ["claude", "codex", "agy"],
   installedEngines: ["claude", "codex", "agy"],
   defaultPermissions: { claude: "default", codex: "default", agy: "default" },
@@ -1178,7 +1168,7 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
   for (const engine of ENGINES) {
     const raw = permsInput?.[engine];
     if (raw === "default" || (typeof raw === "string" && (PERMISSION_MODES as readonly string[]).includes(raw))) {
-      defaultPermissions[engine] = raw as CliPermissionMode | "default";
+      defaultPermissions[engine] = raw === "auto" ? "ask" : raw as CliPermissionMode | "default";
     }
   }
   const script = typeof row.script === "string"
@@ -1190,7 +1180,6 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
     maxWorkers,
     allowNexInAsk,
     networkProxy,
-    claudeAutoModeModel: parseClaudeAutoModeModel(row.claudeAutoModeModel) ?? "",
     enabledEngines,
     installedEngines,
     defaultPermissions,
@@ -1238,10 +1227,8 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
   const networkProxy = typeof row.networkProxy === "string" && (CLI_NETWORK_PROXY_MODES as readonly string[]).includes(row.networkProxy)
     ? row.networkProxy as CliNetworkProxyMode
     : undefined;
-  const claudeAutoModeModel = parseClaudeAutoModeModel(row.claudeAutoModeModel);
   return {
     dispatchMode: row.dispatchMode as CliTeamDispatchMode,
-    ...(claudeAutoModeModel ? { claudeAutoModeModel } : {}),
     allowNexInAsk: row.allowNexInAsk,
     ...(networkProxy ? { networkProxy } : {}),
     ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),

@@ -112,7 +112,7 @@ private struct SearchField: View {
 /// (`modelVisibility.models`); when nil the provider catalog from `source` is used. The current `value` is always listed.
 struct ModelPickerSheet: View {
     let title: String
-    let value: String
+    let value: String?
     var emptyLabel: String?
     var models: [String]?
     var source: ModelSource?
@@ -130,7 +130,8 @@ struct ModelPickerSheet: View {
     }
 
     private var options: [String] {
-        var out: [String] = value.isEmpty ? [] : [value]
+        var out: [String] = []
+        if let value, !value.isEmpty { out.append(value) }
         out += models ?? loader.catalog?.models ?? []
         return out
     }
@@ -156,7 +157,7 @@ struct ModelPickerSheet: View {
                 .accessibilityElement(children: .contain).accessibilityLabel("可用模型")
                 if loader.loading { status("正在获取模型…", progress: true) }
                 if let error = loader.error { status(error, danger: true) }
-                if models == nil, loader.catalog?.hasMore == true { status("服务仍有未返回的模型，可输入完整 ID。") }
+                if allowCustom, models == nil, loader.catalog?.hasMore == true { status("服务仍有未返回的模型，可输入完整 ID。") }
                 if source != nil, models == nil {
                     Button { reload(force: true) } label: {
                         Text(loader.error != nil ? "重试" : "刷新列表").font(.subheadline).foregroundStyle(Theme.brand)
@@ -218,7 +219,7 @@ struct ModelPickerSheet: View {
 struct ModelPickerField: View {
     let label: String
     var title: String?
-    let value: String
+    let value: String?
     var emptyLabel: String?
     var models: [String]?
     var source: ModelSource?
@@ -229,7 +230,8 @@ struct ModelPickerField: View {
     let onChange: (String) -> Void
 
     private var displayValue: String {
-        value.isEmpty ? (emptyLabel ?? "选择模型") : (names[value] ?? value)
+        guard let value else { return "选择模型" }
+        return value.isEmpty ? (emptyLabel ?? "选择模型") : (names[value] ?? value)
     }
 
     var body: some View {
@@ -238,7 +240,7 @@ struct ModelPickerField: View {
             Button { isOpen = true } label: {
                 HStack(spacing: 8) {
                     Text(displayValue).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(value.isEmpty && emptyLabel == nil ? Theme.muted : Theme.foreground)
+                        .foregroundStyle(value == nil || (value == "" && emptyLabel == nil) ? Theme.muted : Theme.foreground)
                     Spacer(minLength: 8)
                     Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(Theme.muted)
                 }

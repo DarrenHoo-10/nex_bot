@@ -112,6 +112,18 @@ export function fetchSummarySettings(signal: AbortSignal) {
   return call<{available:boolean}>("/summary-settings",undefined,"GET",signal);
 }
 
+export function fetchAutoApproval(signal?: AbortSignal) {
+  return call<import("../../../shared/auto-approval").ApprovalConfig>("/auto-approval", undefined, "GET", signal);
+}
+
+export function saveAutoApproval({ enabled, selection, script, version }: import("../../../shared/auto-approval").ApprovalSettings) {
+  return call<import("../../../shared/auto-approval").ApprovalConfig>("/auto-approval", { enabled, selection, script, version }, "PUT");
+}
+
+export function fetchApprovalHistory(signal?: AbortSignal) {
+  return call<import("../../../shared/auto-approval").ApprovalReview[]>("/auto-approval/history", undefined, "GET", signal);
+}
+
 export interface CliNextStepSettings {
   enabled: boolean;
 }

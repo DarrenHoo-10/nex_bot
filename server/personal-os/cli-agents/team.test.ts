@@ -648,21 +648,17 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     return { f, dev, leadRef, leadKey } as const;
   }
 
-  it("persists and pushes the Claude classifier independently of other settings", async () => {
+  it("never forwards a legacy Claude classifier or the owner's approval script to executors", async () => {
     const { f, dev } = await launchFixture();
     const route = "cli-agents/team-settings";
-    const put = (settings: Record<string, unknown>) => f.call(route, { settings }, "PUT");
+    expect((await f.call("cli-agents/auto-approval", { enabled: false, version: 0, selection: null, script: "private approval rules" }, "PUT")).status).toBe(200);
+    await f.call(route, { settings: { networkProxy: "off", claudeAutoModeModel: "legacy" } }, "PUT");
     const latest = () => dev.msgs.filter(m => m.type === "cli.team.config").at(-1);
-    const id = "gateway/claude-sonnet-4-6";
-    expect((await f.get(route)).data.settings.claudeAutoModeModel).toBe("");
-    expect((await put({ claudeAutoModeModel: ` ${id} ` })).status).toBe(200);
-    await until(() => latest()?.config.claudeAutoModeModel === id);
-    expect(parseCoreCliMessage(latest())).toMatchObject({ config: { claudeAutoModeModel: id } });
-    await put({ networkProxy: "off" });
-    expect((await put({ claudeAutoModeModel: "bad\nmodel" })).status).toBe(400);
-    expect((await f.get(route)).data.settings).toMatchObject({ claudeAutoModeModel: id, networkProxy: "off" });
-    expect((await put({ claudeAutoModeModel: "" })).data.settings.claudeAutoModeModel).toBe("");
-    await until(() => latest()?.config.networkProxy === "off" && !latest()?.config.claudeAutoModeModel);
+    await until(() => latest()?.config.networkProxy === "off");
+    expect(parseCoreCliMessage(latest())).toMatchObject({ config: { networkProxy: "off" } });
+    expect(JSON.stringify(dev.msgs)).not.toContain("private approval rules");
+    expect(latest()?.config).not.toHaveProperty("claudeAutoModeModel");
+    expect(latest()?.config).not.toHaveProperty("script");
   });
 
   it("opens standalone sessions from managed and native projects without creating a team", async () => {

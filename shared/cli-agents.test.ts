@@ -1305,7 +1305,7 @@ describe("records and permission modes", () => {
   });
 
   it("offers each CLI its own permission modes, and an older executor only full access and asking", () => {
-    expect(cliPermissionModes("claude")).toEqual(["plan", "ask", "edits", "auto", "full"]);
+    expect(cliPermissionModes("claude")).toEqual(["plan", "ask", "edits", "full"]);
     expect(cliPermissionModes("codex")).toEqual(["readonly", "ask", "full"]);
     expect(cliPermissionModes("agy")).toEqual(["ask", "edits", "full"]);
     expect(cliPermissionModes("zcode")).toEqual(["plan", "ask", "edits", "full"]);

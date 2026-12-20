@@ -71,7 +71,7 @@ export interface PermissionChoice {mode:CliPermissionMode;pending:boolean}
 const permissionKey=(key:string)=>"nexagent.permission."+key;
 export function getPermission(key:string):PermissionChoice|null{
   try{const value=JSON.parse(localStorage.getItem(permissionKey(key))||"null") as {mode?:unknown;pending?:unknown}|null;
-    const mode=CLI_PERMISSION_MODES.find(entry=>entry===value?.mode);
+    const mode=value?.mode==="auto"?"ask":CLI_PERMISSION_MODES.find(entry=>entry===value?.mode);
     return mode?{mode,pending:value?.pending===true}:null;
   }catch{return null}
 }
@@ -87,7 +87,7 @@ export function getNewSessionPermissions():Partial<Record<CliEngine,CliPermissio
     for(const engine of CLI_ENGINES){
       // Antigravity starts each new session form with full access, including after an old default was saved.
       if(engine==="agy")continue;
-      const mode=CLI_PERMISSION_MODES.find(entry=>entry===raw[engine]);
+      const mode=engine==="claude"&&raw[engine]==="auto"?"ask":CLI_PERMISSION_MODES.find(entry=>entry===raw[engine]);
       if(mode&&cliPermissionModes(engine).includes(mode))out[engine]=mode;
     }
     return out;

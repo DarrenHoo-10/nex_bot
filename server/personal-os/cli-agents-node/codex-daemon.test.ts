@@ -658,6 +658,7 @@ describe("approvals", () => {
     server.push({ id: "p2", method: "item/permissions/requestApproval", params: { threadId: THREAD, turnId: "t", itemId: "j", cwd: "/work", permissions } });
     const [first, second] = requests(emitted);
     expect(first.tool).toBe("permissions");
+    expect(JSON.parse(first.detail!)).toEqual({ scope: "turn", permissions, cwd: "/work", reason: "net" });
     expect(second.summary).toBe("/work");
     daemons.answer({ id: first.id, decision: "allow" });
     expect(server.received.at(-1)).toEqual({ id: "p1", result: { permissions, scope: "turn" } });

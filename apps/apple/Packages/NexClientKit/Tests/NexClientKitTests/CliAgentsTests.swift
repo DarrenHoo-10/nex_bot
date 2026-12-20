@@ -25,13 +25,15 @@ func cliRequest(_ id: String = "r1", key: String = "d1:claude:s1", kind: CliRequ
 }
 
 final class CliAgentsTests: XCTestCase {
-    func testClaudeAutoModeModelDefaultsAndExplicitReset() throws {
-        XCTAssertEqual(try decode(CliTeamSettings.self, [String: String]()).claudeAutoModeModel, "")
-        for id in ["gateway/claude-sonnet-4-6", ""] {
-            let data = try JSONEncoder().encode(CliTeamSettingsPatch(claudeAutoModeModel: id))
-            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: data), ["claudeAutoModeModel": id])
-            XCTAssertEqual(try JSONDecoder().decode(CliTeamSettings.self, from: data).claudeAutoModeModel, id)
-        }
+    func testAutoApprovalUsesWorkspaceRulesAndProviderSelection() throws {
+        let defaults = try decode(AutoApprovalSettings.self, ["enabled": false, "selection": NSNull(), "available": true,
+                                                               "script": "", "defaultScript": "default", "version": 0] as [String: Any])
+        XCTAssertNil(defaults.selection)
+        XCTAssertEqual(defaults.rules, "default")
+        let custom = try decode(AutoApprovalSettings.self, ["enabled": true, "available": true, "version": 2,
+            "selection": ["connectionId": "primary", "model": "custom"], "script": "only read", "defaultScript": "default"] as [String: Any])
+        XCTAssertEqual(custom.selection?.model, "custom")
+        XCTAssertEqual(custom.rules, "only read")
     }
 
     func testSentPasteRangesRoundTripAndSplitBeforeAnnotations() throws {
@@ -1005,7 +1007,7 @@ final class CliAgentsTests: XCTestCase {
 
     func testEachCliOffersItsOwnPermissionModes() {
         let all = ["permissions", "permissionModes"]
-        XCTAssertEqual(CliPermissions.modes(engine: .claude, features: all), [.plan, .ask, .edits, .auto, .full])
+        XCTAssertEqual(CliPermissions.modes(engine: .claude, features: all), [.plan, .ask, .edits, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .codex, features: all), [.readonly, .ask, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .zcode, features: all), [.plan, .ask, .edits, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .agy, features: all), [.ask, .edits, .full])

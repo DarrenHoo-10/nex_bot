@@ -397,6 +397,8 @@ export class CliAgentHub {
   private readonly requestHiders = new Set<(request: CliRequestView) => boolean>();
   /** Listeners called synchronously after a new device request is persisted, before pushing to clients. */
   private readonly requestCreatedListeners = new Set<(request: CliRequestView) => void>();
+  /** A claimed request must never also wake a dispatching Bot or a team lead. */
+  reviewPermission?: (request: CliRequestView) => boolean;
   /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
   notificationText?: (value: string, question?: boolean) => string;
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
@@ -1521,7 +1523,7 @@ export class CliAgentHub {
       summary_json: this.store.encrypt(JSON.stringify({ summary: message.summary })), options_json: extra,
       status: "pending", decided_by: null, decision_json: null, created_at: at, expires_at: expiresAt,
     });
-    if (this.requestCreatedListeners.size > 0) {
+    if (this.reviewPermission || this.requestCreatedListeners.size > 0) {
       const created: CliRequestView = {
         id: message.id, key: asKey(key), kind: message.kind, tool: message.tool, summary: message.summary,
         ...(message.detail !== undefined ? { detail: message.detail } : {}),
@@ -1530,7 +1532,12 @@ export class CliAgentHub {
         ...(message.always === true && message.kind === "permission" ? { always: true } : {}),
         createdAt: at, expiresAt,
       };
-      for (const listener of [...this.requestCreatedListeners]) {
+      let claimed = false;
+      if (created.kind === "permission" && this.reviewPermission) {
+        try { claimed = message.secret !== undefined || this.reviewPermission(created); }
+        catch { claimed = true; /* leave the card to the owner, never a second reviewer */ }
+      }
+      if (!claimed) for (const listener of [...this.requestCreatedListeners]) {
         try { listener(created); } catch { /* ignore a broken hook */ }
       }
     }
@@ -1574,8 +1581,11 @@ export class CliAgentHub {
   private requestView(row: Row): CliRequestView {
     const summary = (JSON.parse(this.store.decrypt(String(row.summary_json))) as { summary: string }).summary;
     const extra = row.options_json === null ? {} : (JSON.parse(this.store.decrypt(String(row.options_json))) as { options?: string[]; questions?: CliRequestQuestion[]; detail?: string; always?: boolean });
+    const engine = row.kind === "permission" && parseCliKey(String(row.session_key))?.engine;
+    const reviewReason = engine && this.store.approvalHint(engine, String(row.id));
     return {
       id: String(row.id), key: asKey(String(row.session_key)), kind: row.kind as CliRequestView["kind"], tool: String(row.tool), summary,
+      ...(reviewReason ? { reviewReason } : {}),
       ...(typeof extra.detail === "string" ? { detail: extra.detail } : {}),
       ...(extra.options ? { options: extra.options } : {}), ...(extra.questions ? { questions: extra.questions } : {}),
       ...(extra.always === true ? { always: true } : {}),
@@ -2441,13 +2451,13 @@ export class CliAgentHub {
       ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
     };
     if (Object.keys(options).length && caps && !hasCliFeature(caps, "launchOptions")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    if (launch.permissions === "auto") launch = { ...launch, permissions: "ask" };
     const basic = launch.permissions !== undefined && CLI_BASIC_PERMISSION_MODES.includes(launch.permissions);
     if (launch.permissions !== undefined) {
       if (!caps || (hasCliFeature(caps, "permissions") && (basic || hasCliFeature(caps, "permissionModes")))) {
         options.permissions = launch.permissions;
-      } else if (hasCliFeature(caps, "accounts")) {
-        // An accounts-capable device that lacks the requested permission capability must refuse
-        // instead of silently dropping a tightened mode (e.g. `ask`/`readonly`) back to default `full`.
+      } else if (launch.permissions === "ask" || hasCliFeature(caps, "accounts")) {
+        // Dropping `ask`, including migrated Claude `auto`, can launch with the executor's default `full`.
         throw new CliOpError("invalid", "目标设备不支持所选权限模式");
       }
     }
@@ -2994,7 +3004,7 @@ export class CliAgentHub {
     }
     if (!args || typeof args !== "object") return undefined;
     const mode = (args as { permissions?: unknown }).permissions;
-    return CLI_PERMISSION_MODES.find((entry) => entry === mode);
+    return mode === "auto" ? "ask" : CLI_PERMISSION_MODES.find((entry) => entry === mode);
   }
 
   private hydrateSessionPermissions() {

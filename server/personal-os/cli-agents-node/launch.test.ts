@@ -55,7 +55,7 @@ describe("cliArgs", () => {
     expect(permissionFlags("claude", "ask")).toEqual(["--permission-mode", "default"]);
     expect(permissionFlags("claude", "edits")).toEqual(["--permission-mode", "acceptEdits"]);
     expect(permissionFlags("claude", "plan")).toEqual(["--permission-mode", "plan"]);
-    expect(permissionFlags("claude", "auto")).toEqual(["--permission-mode", "auto"]);
+    expect(permissionFlags("claude", "auto")).toEqual(["--permission-mode", "default"]);
     expect(permissionFlags("codex", "readonly")).toEqual(["-c", "sandbox_mode=read-only", "-c", "approval_policy=on-request"]);
     expect(permissionFlags("codex", "ask")).toEqual(["-c", "sandbox_mode=workspace-write", "-c", "approval_policy=on-request"]);
     // nothing chosen keeps the CLI's own settings; a mode the CLI does not have is refused

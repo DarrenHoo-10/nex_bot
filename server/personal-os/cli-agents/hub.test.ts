@@ -1759,7 +1759,7 @@ describe("search, launch options and attachments", () => {
     expect(device.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj", model: "auto/claude-opus-5-5[1m]" });
   });
 
-  it("sends the permission mode only to an executor that takes it, and drops it for an older one", async () => {
+  it("normalizes legacy automatic mode to ask and never drops ask on older executors", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "perm", { cap: { ...FULL, features: [...FULL.features, "permissions"] } });
     const old = await connectDevice(f, "perm-old", { cap: FULL });
@@ -1773,8 +1773,12 @@ describe("search, launch options and attachments", () => {
     // nothing chosen: the executor applies its own default (full for a new session)
     expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj" })).status).toBe(200);
     expect(device.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj" });
-    expect((await f.call("cli-agents/start", { deviceId: old.id, engine: "claude", cwd: "C:/proj", permissions: "ask" })).status).toBe(200);
-    expect(old.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj" });
+    expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", permissions: "auto" })).status).toBe(200);
+    expect(device.ops("start").at(-1)!.args.permissions).toBe("ask");
+    for (const permissions of ["ask", "auto"]) {
+      expect((await f.call("cli-agents/start", { deviceId: old.id, engine: "claude", cwd: "C:/proj", permissions })).status).toBe(400);
+    }
+    expect(old.ops("start")).toHaveLength(0);
     expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", permissions: "root" })).status).toBe(400);
   });
 

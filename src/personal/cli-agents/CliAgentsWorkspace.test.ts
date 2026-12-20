@@ -2643,6 +2643,14 @@ describe("new session", () => {
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
   });
 
+  it("maps a retired Claude reviewer preference to ask instead of granting full access", async () => {
+    localStorage.setItem("nexagent.new-session.permissions", JSON.stringify({ claude: "auto" }));
+    const computer = device({ cliAgents: { ...device().cliAgents!, engines: ["claude"], features: ["dirs", "permissions", "permissionModes"] } });
+    await mount({ devices: [computer], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    expect(page.querySelector('button[aria-label="权限"]')?.textContent).toBe("每次询问");
+  });
+
   it("starts each new Antigravity form with full access and sends an explicit override once", async () => {
     localStorage.setItem("nexagent.new-session.permissions", JSON.stringify({ agy: "ask" }));
     const computer = device({ cliAgents: { ...device().cliAgents!, engines: ["agy"], features: ["dirs", "permissions", "permissionModes"] } });

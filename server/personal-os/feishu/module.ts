@@ -2304,6 +2304,7 @@ export class FeishuModule {
       try {
         const rows = this.store.all("SELECT a.id approval_id,a.argument_hash,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND a.expires_at>? AND NOT EXISTS(SELECT 1 FROM personal_feishu_outbound o WHERE o.source_key='approval:'||a.id) ORDER BY a.created_at", now());
         for (const row of rows) {
+          if (this.store.reviewingApprovals.has(String(row.approval_id))) continue;
           const mapping = this.mappingFor(String(row.task_id));
           if (!mapping) continue;
           const job = this.jobOf(String(row.task_id));

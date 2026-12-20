@@ -3206,16 +3206,13 @@ export class CliAgentBridge {
   }
 
   /** Claude Code applies user settings over process env, so pass launch overrides in --settings too. */
-  private async applyLaunchOverrides(engine: CliEngine, plan: { env: Record<string, string> }): Promise<Record<string, string>> {
-    const { networkProxy, claudeAutoModeModel } = this.teamConfig;
+  private async applyLaunchOverrides(plan: { env: Record<string, string> }): Promise<Record<string, string>> {
+    const { networkProxy } = this.teamConfig;
     const proxy = networkProxy === "off" ? {} : await (this.options.systemProxy ?? systemProxyEnvironment)(
       this.platform, this.options.env ?? process.env,
     ).catch(() => ({}));
     plan.env = { ...plan.env, ...proxy };
-    if (engine !== "claude" || !claudeAutoModeModel) return proxy;
-    const classifier = { CLAUDE_CODE_AUTO_MODE_MODEL: claudeAutoModeModel };
-    assignEnvVars(plan.env, classifier, this.platform);
-    return { ...proxy, ...classifier };
+    return proxy;
   }
 
   private async writeClaudeLaunchSettings(engine: CliEngine, plan: { argv: string[] }, overrides: Record<string, string>): Promise<void> {
@@ -3692,7 +3689,7 @@ export class CliAgentBridge {
     if (resolvedAccount) {
       this.applyAccountEnv(plan, args.engine, resolvedAccount);
     }
-    const overrides = await this.applyLaunchOverrides(args.engine, plan);
+    const overrides = await this.applyLaunchOverrides(plan);
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
       const teamEnv = await this.teamSessionEnv(ref);
@@ -3831,7 +3828,7 @@ export class CliAgentBridge {
     if (resolvedContinueAccount) {
       this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount);
     }
-    const overrides = await this.applyLaunchOverrides(parsed.engine, plan);
+    const overrides = await this.applyLaunchOverrides(plan);
     const observerBase = resolvedContinueAccount
       ? this.accounts.buildIsolatedEnv(resolvedContinueAccount, this.options.env ?? process.env)
       : (this.options.env ?? process.env);

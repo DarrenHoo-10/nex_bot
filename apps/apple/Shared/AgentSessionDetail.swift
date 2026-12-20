@@ -7499,7 +7499,8 @@ struct AgentRequestCard: View {
 
     private var permissionIsland: some View {
         let diffs = CliToolEdits.permissionDiffs(tool: request.tool, detail: request.detail)
-        let showSummaryDetail = request.summary.count > 64
+        let summary = request.tool == "permissions" ? (request.detail ?? request.summary) : request.summary
+        let showSummaryDetail = summary.count > 64
         let bodyContent = VStack(alignment: .leading, spacing: 10) {
             if !isModal {
                 HStack(spacing: 4) {
@@ -7514,9 +7515,9 @@ struct AgentRequestCard: View {
                         DiffBlockView(file: file)
                     }
                 }
-            } else if !request.summary.isEmpty {
+            } else if !summary.isEmpty {
                 HStack(alignment: .center, spacing: 8) {
-                    Text(request.summary)
+                    Text(summary)
                         .font(.system(size: 12.5, design: .monospaced))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(3)
@@ -7531,7 +7532,7 @@ struct AgentRequestCard: View {
                                 requestID: request.id,
                                 questionIndex: nil,
                                 title: "\(request.tool) 完整内容",
-                                text: request.summary,
+                                text: summary,
                                 description: nil,
                                 mono: true,
                                 pickLabel: nil
@@ -7546,6 +7547,9 @@ struct AgentRequestCard: View {
                         .disabled(busy != nil)
                     }
                 }
+            }
+            if let reason = request.reviewReason {
+                Text("转人工：\(reason)").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
         }

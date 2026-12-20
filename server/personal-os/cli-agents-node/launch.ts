@@ -403,6 +403,7 @@ function launchFlags(engine: CliEngine, options: CliLaunchOptions): string[] {
 export function permissionFlags(engine: CliEngine, mode: CliLaunchOptions["permissions"]): string[] {
   const strategy = launchStrategyFor(engine);
   if (mode === undefined || !strategy?.permissionFlags) return [];
+  if (engine === "claude" && mode === "auto") mode = "ask";
   if (!cliPermissionModes(engine).includes(mode)) throw new LaunchError("invalid_argument", `${engine} has no permission mode ${JSON.stringify(mode)}`);
   return strategy.permissionFlags(mode);
 }

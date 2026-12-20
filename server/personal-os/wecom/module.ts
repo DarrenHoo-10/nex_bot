@@ -415,6 +415,7 @@ export class WecomModule {
       }
       for (const row of this.store.all(approvalQuery + ` WHERE a.status='pending' AND a.expires_at>? AND NOT EXISTS
         (SELECT 1 FROM personal_wecom_outbound WHERE source_key='approval:'||a.id AND (state!='retry' OR retry_at>?))`, now(), now())) {
+        if (this.store.reviewingApprovals.has(String(row.id))) continue;
         const source = this.origin(String(row.task_id));
         const app = source && this.destination(source);
         if (!source || !app) continue;
