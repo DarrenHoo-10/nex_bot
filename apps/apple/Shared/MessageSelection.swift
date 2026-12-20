@@ -308,11 +308,16 @@ private struct MessageSelectionRow<Actions: View>: ViewModifier {
             target.contentShape(Rectangle())
                 .contextMenu {
                     actions()
-                    Button("多选", systemImage: "checkmark.circle") { selection = [id] }
                 }
         } else {
+            #if os(macOS)
             target.contentShape(Rectangle())
-                .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in selection = [id] })
+                .contextMenu {
+                    Button("选择消息", systemImage: "checkmark.circle") { selection = [id] }
+                }
+            #else
+            target
+            #endif
         }
     }
 }
@@ -335,6 +340,20 @@ extension View {
         modifier(MessageSelectionRow(id: id, selection: selection, actions: actions))
     }
     #endif
+}
+
+struct OptionalChatSelectable: ViewModifier {
+    let enabled: Bool
+    let id: String
+    @Binding var selection: Set<String>?
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.chatSelectable(id, selection: $selection)
+        } else {
+            content
+        }
+    }
 }
 
 private struct TranscriptPDF: FileDocument {

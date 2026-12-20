@@ -57,7 +57,7 @@ export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   stats: "用量统计",
   about: "关于",
 };
-export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
+export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, secretFocusItemId, secretFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; secretFocusItemId?: string | null; secretFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
   const pageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -100,7 +100,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category}/>
         <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>密钥</h2></div>
-          <SecretsSettings active={category === "secrets"} setDialog={setDialog} closeDialog={closeDialog}/>
+          <SecretsSettings active={category === "secrets"} focusItemId={secretFocusItemId} focusNonce={secretFocusNonce} setDialog={setDialog} closeDialog={closeDialog}/>
         </section>
         <section id={`${sectionId}-connectors`} hidden={category !== "connectors"} aria-label="连接器" className="preferences-panel">
           <ConnectorsPage state={state} refresh={refresh}/>

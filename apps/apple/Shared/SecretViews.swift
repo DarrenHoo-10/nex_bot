@@ -177,11 +177,20 @@ struct SecretCardPanel: View {
     var inSheet: Bool = false
     var onChanged: (() -> Void)? = nil
     var onBurned: (() -> Void)? = nil
+    var onOpenVault: ((String?) -> Void)? = nil
+    var onInputFocusChange: ((Bool) -> Void)? = nil
 
     var body: some View {
         switch card.kind {
         case .fill:
-            SecretFillCardView(card: card, client: client, compact: compact, onChanged: onChanged)
+            SecretFillCardView(
+                card: card,
+                client: client,
+                compact: compact,
+                onChanged: onChanged,
+                onOpenVault: onOpenVault,
+                onInputFocusChange: onInputFocusChange
+            )
         case .reveal:
             SecretRevealCardView(
                 card: card,
@@ -203,26 +212,43 @@ struct SecretFillCardView: View {
     let client: CoreClient
     var compact: Bool = false
     var onChanged: (() -> Void)? = nil
+    var onOpenVault: ((String?) -> Void)? = nil
+    var onInputFocusChange: ((Bool) -> Void)? = nil
 
     @State private var status: SecretRequestStatus
+    @State private var savedItemID: String?
     @State private var values: [String: String]
     @State private var visibleKeys: Set<String> = []
     @State private var fieldErrors: [String: String] = [:]
     @State private var errorMessage: String?
     @State private var submitting = false
+    @FocusState private var focusedFieldKey: String?
+    @State private var multilineFocused = false
 
-    init(card: SecretCardView, client: CoreClient, compact: Bool = false, onChanged: (() -> Void)? = nil) {
+    init(
+        card: SecretCardView,
+        client: CoreClient,
+        compact: Bool = false,
+        onChanged: (() -> Void)? = nil,
+        onOpenVault: ((String?) -> Void)? = nil,
+        onInputFocusChange: ((Bool) -> Void)? = nil
+    ) {
         self.card = card
         self.client = client
         self.compact = compact
         self.onChanged = onChanged
+        self.onOpenVault = onOpenVault
+        self.onInputFocusChange = onInputFocusChange
         _status = State(initialValue: card.status)
+        _savedItemID = State(initialValue: card.itemId)
         var initial: [String: String] = [:]
         for field in card.form.fields {
             initial[field.key] = card.update ? "" : (field.default ?? "")
         }
         _values = State(initialValue: initial)
     }
+
+    private var hasInputFocus: Bool { focusedFieldKey != nil || multilineFocused }
 
     private var collapsedStatusText: String? {
         switch status {
@@ -237,7 +263,14 @@ struct SecretFillCardView: View {
     var body: some View {
         Group {
             if let doneText = collapsedStatusText {
-                collapsedRow(doneText)
+                if status == .provided, let onOpenVault {
+                    Button { onOpenVault(savedItemID ?? card.itemId) } label: {
+                        collapsedRow(doneText, showChevron: true)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    collapsedRow(doneText, showChevron: false)
+                }
             } else {
                 formCard
             }
@@ -245,13 +278,25 @@ struct SecretFillCardView: View {
         .onChange(of: card.status) { _, newStatus in
             status = newStatus
             if newStatus != .pending {
+                focusedFieldKey = nil
+                multilineFocused = false
+                onInputFocusChange?(false)
                 clearSensitiveState()
             }
         }
-        .onDisappear { clearSensitiveState() }
+        .onChange(of: card.itemId) { _, newItemID in
+            if let newItemID { savedItemID = newItemID }
+        }
+        .onChange(of: hasInputFocus) { _, focused in
+            onInputFocusChange?(focused)
+        }
+        .onDisappear {
+            onInputFocusChange?(false)
+            clearSensitiveState()
+        }
     }
 
-    private func collapsedRow(_ label: String) -> some View {
+    private func collapsedRow(_ label: String, showChevron: Bool) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "key.fill")
                 .font(.system(size: 11, weight: .semibold))
@@ -263,11 +308,17 @@ struct SecretFillCardView: View {
             Text("· \(label)")
                 .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
+            if showChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var formCard: some View {
@@ -347,8 +398,10 @@ struct SecretFillCardView: View {
                     Group {
                         if isShown {
                             TextField(placeholder, text: binding)
+                                .focused($focusedFieldKey, equals: field.key)
                         } else {
                             SecureField(placeholder, text: binding)
+                                .focused($focusedFieldKey, equals: field.key)
                         }
                     }
                     .textFieldStyle(.plain)
@@ -376,11 +429,13 @@ struct SecretFillCardView: View {
                     placeholder: placeholder.isEmpty ? "多行密钥内容" : placeholder,
                     fieldLabel: field.label,
                     isShown: isShown,
-                    onToggleShown: { toggleVisibility(field.key) }
+                    onToggleShown: { toggleVisibility(field.key) },
+                    onFocusChange: { multilineFocused = $0 }
                 )
 
             case .text, .email, .url:
                 TextField(placeholder, text: binding)
+                    .focused($focusedFieldKey, equals: field.key)
                     .textFieldStyle(.plain)
                     .font(Theme.font(13))
                     #if os(iOS)
@@ -433,8 +488,12 @@ struct SecretFillCardView: View {
         submitting = true
         Task {
             do {
-                _ = try await client.submitSecretRequest(requestId: card.requestId, values: payload)
+                let submitted = try await client.submitSecretRequest(requestId: card.requestId, values: payload)
+                focusedFieldKey = nil
+                multilineFocused = false
+                onInputFocusChange?(false)
                 clearSensitiveState()
+                savedItemID = submitted.itemId
                 status = .provided
                 onChanged?()
             } catch {
@@ -456,6 +515,9 @@ struct SecretFillCardView: View {
         Task {
             do {
                 try await client.dismissSecretRequest(requestId: card.requestId)
+                focusedFieldKey = nil
+                multilineFocused = false
+                onInputFocusChange?(false)
                 clearSensitiveState()
                 status = .dismissed
                 onChanged?()
@@ -901,6 +963,8 @@ struct SecretRevealCardView: View {
 struct SecretsManagementView: View {
     let workspace: WorkspaceStore
     var active: Bool = true
+    var focusItemID: String? = nil
+    var focusNonce: Int = 0
 
     @State private var query = ""
     @State private var items: [SecretItemSummary] = []
@@ -909,6 +973,7 @@ struct SecretsManagementView: View {
     @State private var errorMessage: String?
     @State private var showDeleted = false
     @State private var expandedID: String?
+    @State private var handledFocusNonce = 0
     @State private var eventsByID: [String: [SecretEventView]] = [:]
     @State private var revealedCard: SecretCardView?
     @State private var revealingID: String?
@@ -1031,10 +1096,17 @@ struct SecretsManagementView: View {
         }
         .onChange(of: active, initial: true) { _, isActive in
             if isActive {
-                Task { await load(query) }
+                let targetQuery = (focusNonce > 0 && focusNonce != handledFocusNonce && focusItemID != nil) ? "" : query
+                if query != targetQuery { query = targetQuery }
+                Task { await load(targetQuery) }
             } else {
                 revealedCard = nil
             }
+        }
+        .onChange(of: focusNonce) { _, nextNonce in
+            guard active, nextNonce > 0, nextNonce != handledFocusNonce, focusItemID != nil else { return }
+            if !query.isEmpty { query = "" }
+            Task { await load("") }
         }
         .onDisappear {
             copyFeedbackTask?.cancel()
@@ -1201,6 +1273,16 @@ struct SecretsManagementView: View {
             let result = try await workspace.listSecrets(query: search)
             items = result.items
             deleted = result.deleted
+            if focusNonce > 0, focusNonce != handledFocusNonce, let targetID = focusItemID,
+               let target = result.items.first(where: { $0.id == targetID }) {
+                handledFocusNonce = focusNonce
+                expandedID = target.id
+                Task {
+                    if let detail = try? await workspace.getSecret(id: target.id) {
+                        eventsByID[target.id] = detail.events
+                    }
+                }
+            }
         } catch {
             errorMessage = CoreError.wrap(error).message
         }
@@ -1519,11 +1601,16 @@ private struct SecretMultilineEditor: View {
     let fieldLabel: String
     let isShown: Bool
     let onToggleShown: () -> Void
+    var onFocusChange: ((Bool) -> Void)? = nil
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $text)
+                    .focused($isFocused)
+                    .onChange(of: isFocused) { _, focused in onFocusChange?(focused) }
+                    .onDisappear { onFocusChange?(false) }
                     .font(.system(size: 12.5, design: .monospaced))
                     .scrollContentBackground(.hidden)
                     #if os(iOS)

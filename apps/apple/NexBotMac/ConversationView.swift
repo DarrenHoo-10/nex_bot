@@ -538,7 +538,7 @@ private struct MessageList: View {
                                                     .padding(-4).allowsHitTesting(false)
                                             }
                                         }
-                                        .chatSelectable(message.id, selection: $messageSelection)
+                                        .modifier(OptionalChatSelectable(enabled: message.secretCard == nil, id: message.id, selection: $messageSelection))
                                         .padding(.top, joined ? 4 : 14)
                                 }
                                 .id(item.id)
@@ -1172,9 +1172,12 @@ private struct MessageRow: View {
         } else if let secretCard = message.secretCard {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {
-                    SecretCardPanel(card: secretCard, client: workspace.client) {
-                        Task { await workspace.refresh() }
-                    }
+                    SecretCardPanel(
+                        card: secretCard,
+                        client: workspace.client,
+                        onChanged: { Task { await workspace.refresh() } },
+                        onOpenVault: { ui.openSecretsVault($0) }
+                    )
                     meta
                 }
             }

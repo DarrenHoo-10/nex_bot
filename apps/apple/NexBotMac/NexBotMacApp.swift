@@ -71,6 +71,9 @@ final class UIState {
     /// Optional YYYY-MM-DD date deep-link for Settings -> 用量统计.
     var statsFocusDate: String?
     var statsFocusNonce = 0
+    /// Optional secret item deep-link for Settings -> 密钥.
+    var secretFocusItemID: String?
+    var secretFocusNonce = 0
     /// Optional `document:<id>` / `memory:<id>` deep-link when opening the knowledge library from a reply reference card.
     var libraryItemID: String?
     /// Active in-place topic / external group conversation per Bot, shared between `ConversationView` and `InspectorWorkTab`.
@@ -111,6 +114,11 @@ final class UIState {
         statsFocusDate = date
         statsFocusNonce += 1
         openSettings(.stats)
+    }
+    func openSecretsVault(_ itemID: String? = nil) {
+        secretFocusItemID = itemID
+        secretFocusNonce += 1
+        openSettings(.secrets)
     }
     /// Shows the inspector at a tab (工作 after clicking a preview).
     func openInspector(_ tab: InspectorTab) { inspectorVisible = true; inspectorTab = tab }

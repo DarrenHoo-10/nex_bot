@@ -39,7 +39,7 @@ struct SettingsView: View {
                             .id(ui.settingsTick)
                         }
                         pane(.connectors) { SettingsConnectorsPane(workspace: ws) }
-                        pane(.secrets) { scroll { SecretsManagementView(workspace: ws, active: category == .secrets) } }
+                        pane(.secrets) { scroll { SecretsManagementView(workspace: ws, active: category == .secrets, focusItemID: ui.secretFocusItemID, focusNonce: ui.secretFocusNonce) } }
                         pane(.devices) { SettingsDevicesPane(workspace: ws) }
                         pane(.about) { scroll { AboutSettingsPane(workspace: ws) } }
                     }
