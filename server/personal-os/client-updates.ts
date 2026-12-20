@@ -26,6 +26,8 @@ const tagPattern = /^[A-Za-z0-9._-]+$/;
 /** OSS refuses to serve .apk/.ipa from its default domain (ApkDownloadForbidden), so Core relays these. The Linux
  * node is relayed as well: its install script only ever talks to Core. */
 export const relayedPlatforms: ReadonlySet<UpdatePlatform> = new Set(["android", "ios", ...linuxNodePlatforms]);
+/** Public download links for these platforms redirect through Core so signed OSS URLs never expire in open pages. */
+export const redirectedPlatforms: ReadonlySet<typeof updatePlatforms[number]> = new Set(["windows", "mac"]);
 const installerTypes: Record<string, string> = { android: "application/vnd.android.package-archive", ios: "application/octet-stream", "linux-x64": "application/gzip", "linux-arm64": "application/gzip" };
 const checkPlatforms: readonly string[] = [...updatePlatforms, ...linuxNodePlatforms];
 
@@ -143,14 +145,27 @@ export class ClientUpdateSource {
     if (!entry || !newerVersion(entry.version, version)) return { platform: target, current: version, available: false };
     return { platform: target, current: version, available: true, version: entry.version, file: entry.file, size: entry.size, sha256: entry.sha256, url: this.url(target, entry, origin), notes: entry.notes, tag: entry.tag, publishedAt: entry.publishedAt };
   }
+  /** The entry offered on the public download page (prefers Windows Setup over Portable). */
+  private publicEntry(manifest: ReleaseManifest, platform: typeof updatePlatforms[number]) {
+    return platform === "windows" ? manifest.platforms["windows-setup"] ?? manifest.platforms.windows : manifest.platforms[platform];
+  }
+  /** A freshly signed mirror URL for a public download redirect. Undefined when the platform is not mirrored. */
+  async downloadRedirect(platform: string) {
+    if (!this.mirror || !redirectedPlatforms.has(platform as typeof updatePlatforms[number])) return undefined;
+    const manifest = await this.manifest();
+    const entry = manifest && this.publicEntry(manifest, platform as typeof updatePlatforms[number]);
+    return entry ? this.mirror.signedUrl(entry.key) : undefined;
+  }
   /** The newest mirrored installer per platform, for the public download page. */
   async downloads(origin?: string) {
     const manifest = await this.manifest();
     if (!manifest) return undefined;
-    const result: Partial<Record<typeof updatePlatforms[number], AppleDistribution &{ name: string; url: string; size: number; version: string; tag: string; publishedAt: string; sha256: string }>> = {};
+    const result: Partial<Record<typeof updatePlatforms[number], AppleDistribution & { name: string; url: string; size: number; version: string; tag: string; publishedAt: string; sha256: string }>> = {};
     for (const platform of updatePlatforms) {
-      const entry = platform === "windows" ? manifest.platforms["windows-setup"] ?? manifest.platforms.windows : manifest.platforms[platform];
-      if (entry) result[platform] = { name: entry.file, url: this.url(platform, entry, origin), size: entry.size, version: entry.version, tag: entry.tag, publishedAt: entry.publishedAt, sha256: entry.sha256,
+      const entry = this.publicEntry(manifest, platform);
+      if (!entry) continue;
+      const url = origin && redirectedPlatforms.has(platform) ? `${origin}/api/client/installer/${platform}/latest` : this.url(platform, entry, origin);
+      result[platform] = { name: entry.file, url, size: entry.size, version: entry.version, tag: entry.tag, publishedAt: entry.publishedAt, sha256: entry.sha256,
         ...(entry.notarized ? { notarized: true } : {}),
         ...(entry.testFlightUrl ? { testFlightUrl: entry.testFlightUrl } : {}),
         ...(entry.appStoreUrl ? { appStoreUrl: entry.appStoreUrl } : {}),

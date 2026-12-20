@@ -1029,6 +1029,14 @@ export async function createPersonalApp(options: AppOptions) {
       if (!pair) { json(response, 404, { error: "配对码无效或已过期，请在 NexBot「设备」里重新生成" }); return; }
       json(response, 200, { ...pair, coreId: clients.coreId() }); return;
     }
+    const downloadRedirect = /^\/api\/client\/installer\/(windows|mac)\/latest$/.exec(url.pathname);
+    if (downloadRedirect && (request.method === "GET" || request.method === "HEAD")) {
+      const location = await updates.downloadRedirect(downloadRedirect[1]);
+      if (!location) { json(response, 404, { error: "安装包不存在" }); return; }
+      response.writeHead(302, { Location: location, "Cache-Control": "no-store" });
+      response.end();
+      return;
+    }
     const installer = /^\/api\/client\/installer\/(android|ios|linux-x64|linux-arm64)\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
     if (installer && request.method === "GET") {
       let found: Awaited<ReturnType<typeof updates.installer>>;

@@ -156,7 +156,13 @@ describe("client update routes", () => {
     expect((await fetch(`${app.origin}/api/client/installer/android/nexbot-0.2.8-debug.apk`)).status).toBe(404);
     expect((await fetch(`${app.origin}/api/client/installer/windows/NexBot-0.9.9-x64-Client-Portable.exe`)).status).not.toBe(200);
     const downloads = await (await fetch(`${app.origin}/api/client/downloads`)).json() as { windows?: unknown };
-    expect(downloads.windows).toMatchObject({ version: "0.9.9", url: `https://mirror.test/${manifest.platforms.windows.key}?signed` });
+    expect(downloads.windows).toMatchObject({ version: "0.9.9", url: `${app.origin}/api/client/installer/windows/latest` });
+    const redirect = await fetch(`${app.origin}/api/client/installer/windows/latest`, { redirect: "manual" });
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe(`https://mirror.test/${manifest.platforms.windows.key}?signed`);
+    expect(redirect.headers.get("cache-control")).toBe("no-store");
+    expect((await fetch(`${app.origin}/api/client/installer/windows/latest`, { method: "HEAD", redirect: "manual" })).status).toBe(302);
+    expect((await fetch(`${app.origin}/api/client/installer/mac/latest`, { redirect: "manual" })).status).toBe(404);
   });
 });
 

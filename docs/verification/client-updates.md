@@ -18,7 +18,11 @@ minutes, keeping the last good copy through an outage, and accepts only
 well-formed entries under `nexbot/releases/`. `GET /api/client/update?platform=
 windows|android|mac|ios&version=x.y.z` needs no login and answers with the
 newer version, size, SHA-256 and a one-hour signed OSS URL. The public
-`/api/client/downloads` prefers the mirror over GitHub links.
+`/api/client/downloads` prefers the mirror over GitHub links. For `windows` and
+`mac`, it hands out `/api/client/installer/<windows|mac>/latest`, which returns
+a `302` (`Cache-Control: no-store`) to a freshly signed one-hour OSS URL so open
+pages and copied links never expire. `/api/client/update` keeps returning a
+direct signed URL because the Windows and Mac updaters reject redirects.
 
 OSS refuses to serve `.apk` and `.ipa` from its default domain
 (`ApkDownloadForbidden`), so Android and iOS get a Core URL instead:
