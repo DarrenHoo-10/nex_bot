@@ -1247,14 +1247,31 @@ struct AgentSessionList: View {
     }
     #endif
 
-    /// Splits a recent-activity outline into live branches (`进行中`) and remaining branches (`最近`),
-    /// preserving collapsed branches whose descendants are still active.
+    /// Splits a recent-activity outline into live branches (`进行中`, waiting first then fixed order)
+    /// and remaining branches (`最近`, recency order), preserving collapsed branches whose descendants are still active.
     private func splitRecentOutline(
         _ outline: [CliSessionOutline],
         sessions: [CliSessionKey: CliSession],
         pending: [CliSessionKey: Int],
         countedKeys: Set<CliSessionKey>
     ) -> PhoneSplitOutline? {
+        func isWaiting(_ key: CliSessionKey) -> Bool {
+            guard let s = sessions[key] else { return false }
+            let asked = pending[key] ?? 0
+            if asked > 0 { return true }
+            let shown = CliSessions.asked(s, pending: asked)
+            if CliSessions.tone(shown) == .waiting { return true }
+            if countedKeys.contains(key) { return true }
+            if let binding = model.teamIndex.workerBySession[key],
+               binding.isActiveRun && binding.worker.status == .waiting {
+                return true
+            }
+            if let run = model.teamIndex.activeRunByLead[key], run.status.isLive,
+               model.teamIndex.activeWorkingWorkers(for: key, sessionsByKey: sessions, pending: pending).waiting > 0 {
+                return true
+            }
+            return false
+        }
         func isLive(_ key: CliSessionKey) -> Bool {
             guard let s = sessions[key] else { return false }
             let asked = pending[key] ?? 0
@@ -1278,37 +1295,32 @@ struct AgentSessionList: View {
                 childrenByParent[p, default: []].append(session.key)
             }
         }
-        func hasLiveDescendant(_ rootKey: CliSessionKey) -> Bool {
-            var stack: [CliSessionKey] = [rootKey]
+        func branchMatches(_ branch: ArraySlice<CliSessionOutline>, predicate: (CliSessionKey) -> Bool) -> Bool {
+            var stack = branch.map(\.id)
             var seen: Set<CliSessionKey> = []
             while let key = stack.popLast() {
                 guard seen.insert(key).inserted else { continue }
+                if predicate(key) { return true }
                 for kid in childrenByParent[key] ?? [] {
-                    if isLive(kid) { return true }
                     stack.append(kid)
                 }
             }
             return false
         }
-        var pinned: [CliSessionOutline] = []
-        var rest: [CliSessionOutline] = []
-        var pinnedRoots = 0
-        var restRoots = 0
-        var i = 0
-        while i < outline.count {
-            var end = i + 1
-            while end < outline.count && outline[end].depth > 0 { end += 1 }
-            let branch = outline[i..<end]
-            if branch.contains(where: { isLive($0.id) }) || (branch.first.map { hasLiveDescendant($0.id) } == true) {
-                pinned.append(contentsOf: branch)
-                pinnedRoots += 1
-            } else {
-                rest.append(contentsOf: branch)
-                restRoots += 1
+        guard let split = CliSessionOutline.splitLive(
+            outline,
+            isLive: { branchMatches($0, predicate: isLive) },
+            isWaiting: { branchMatches($0, predicate: isWaiting) },
+            precedes: { a, b in
+                if let sa = sessions[a], let sb = sessions[b] {
+                    return CliSessions.fixedOrderPrecedes(sa, sb)
+                }
+                return a.utf16.lexicographicallyPrecedes(b.utf16)
             }
-            i = end
+        ) else {
+            return nil
         }
-        return pinnedRoots > 0 ? PhoneSplitOutline(pinned: pinned, rest: rest, pinnedRoots: pinnedRoots, restRoots: restRoots) : nil
+        return PhoneSplitOutline(pinned: split.pinned, rest: split.rest, pinnedRoots: split.pinnedRoots, restRoots: split.restRoots)
     }
 
     /// Ancestors that have at least one descendant needing user attention or errored.

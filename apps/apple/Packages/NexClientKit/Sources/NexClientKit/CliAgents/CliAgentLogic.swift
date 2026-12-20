@@ -301,18 +301,22 @@ public enum CliSessions {
         }
     }
 
-    /// Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+    /// Fixed order predicate: user `sortOrder ?? createdAt` descending, `createdAt` descending,
+    /// then UTF-16 code-unit order on `key` to match Web identically. Never falls back to mutable `lastActivityAt`.
+    public static func fixedOrderPrecedes(_ a: CliSession, _ b: CliSession) -> Bool {
+        let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
+        let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
+        if sa != sb { return sa > sb }
+        let ca = a.createdAt ?? 0
+        let cb = b.createdAt ?? 0
+        if ca != cb { return ca > cb }
+        return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
+    }
+
+    /// Fixed sibling order for Recent view children and live pinned roots: never falls back to mutable `lastActivityAt`,
     /// breaking ties by UTF-16 code-unit order on `key` to match Web identically.
     public static func orderRecentChildren(_ sessions: [CliSession]) -> [CliSession] {
-        sessions.sorted { a, b in
-            let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
-            let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
-            if sa != sb { return sa > sb }
-            let ca = a.createdAt ?? 0
-            let cb = b.createdAt ?? 0
-            if ca != cb { return ca > cb }
-            return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
-        }
+        sessions.sorted(by: fixedOrderPrecedes)
     }
 
     /// Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`.

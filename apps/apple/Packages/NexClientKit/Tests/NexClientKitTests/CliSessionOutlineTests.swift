@@ -116,4 +116,29 @@ final class CliSessionOutlineTests: XCTestCase {
         )
         XCTAssertEqual(rows.map(\.id), ["lead", "waitingOlder", "idleNewer"])
     }
+
+    func testSplitLiveFixesPinnedOrderWaitingFirstAndIgnoresLastActivityAt() {
+        let runOlder = CliSession(key: "d1:claude:r-old", deviceId: "d1", nativeId: "r-old", cwd: "/w", state: .running, lastActivityAt: 9000, createdAt: 100)
+        let runNewer = CliSession(key: "d1:claude:r-new", deviceId: "d1", nativeId: "r-new", cwd: "/w", state: .running, lastActivityAt: 2000, createdAt: 300)
+        let waitOlder = CliSession(key: "d1:claude:w-old", deviceId: "d1", nativeId: "w-old", cwd: "/w", state: .waiting, lastActivityAt: 1000, createdAt: 50)
+        let idleRecent = CliSession(key: "d1:claude:i-rec", deviceId: "d1", nativeId: "i-rec", cwd: "/w", state: .idle, lastActivityAt: 8000, createdAt: 10)
+        let idleEarlier = CliSession(key: "d1:claude:i-old", deviceId: "d1", nativeId: "i-old", cwd: "/w", state: .idle, lastActivityAt: 3000, createdAt: 500)
+        let sessions = Dictionary([runOlder, runNewer, waitOlder, idleRecent, idleEarlier].map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        let ranked = [runOlder, idleRecent, idleEarlier, runNewer, waitOlder].map(\.key)
+        let outline = CliSessionOutline.rows(ranked: ranked, eligible: Set(sessions.keys), parent: { _ in nil }, closed: { _ in false })
+
+        let split = CliSessionOutline.splitLive(
+            outline,
+            isLive: { branch in branch.contains { sessions[$0.id]?.state == .running || sessions[$0.id]?.state == .waiting } },
+            isWaiting: { branch in branch.contains { sessions[$0.id]?.state == .waiting } },
+            precedes: { a, b in CliSessions.fixedOrderPrecedes(sessions[a]!, sessions[b]!) }
+        )
+
+        XCTAssertEqual(split?.pinnedRoots, 3)
+        XCTAssertEqual(split?.restRoots, 2)
+        // Waiting first, then running by createdAt descending (ignoring runOlder's higher lastActivityAt).
+        XCTAssertEqual(split?.pinned.map(\.id), ["d1:claude:w-old", "d1:claude:r-new", "d1:claude:r-old"])
+        // Remaining idle sessions keep recency order from outline.
+        XCTAssertEqual(split?.rest.map(\.id), ["d1:claude:i-rec", "d1:claude:i-old"])
+    }
 }

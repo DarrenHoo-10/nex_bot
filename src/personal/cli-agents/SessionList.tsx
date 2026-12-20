@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { createPortal } from "react-dom";
 import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
@@ -991,25 +991,28 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     if(childParentKeys.has(key)||openedChildren.has(key))return openedChildren.has(key);
     return !closed.has(key);
   },[childParentKeys,openedChildren,closed]);
-  const childWaitingKeys=useMemo(()=>{
-    const out=new Set<CliSessionKey>();
-    for(const s of allListedSessions){
-      const asked=pending?.get(s.key)||0;
-      const shown=askedSession(s,asked);
-      const binding=workerBinding(s.key);
-      const view=attention?.byKey.get(s.key);
-      const activeRun=teams?.activeRunByLead.get(s.key);
-      const leadWaiting=Boolean(activeRun && isRunLive(activeRun.status) && activeWorkingWorkers(activeRun,listedByKey,pending).waiting > 0);
-      const needs=asked>0 || sessionTone(shown)==="waiting" || (binding?.isActiveRun && binding.worker.status==="waiting") || Boolean(view?.counted) || leadWaiting;
-      if(!needs)continue;
-      const seen=new Set<CliSessionKey>([s.key]);
-      for(let p=allParents.get(s.key);p&&!seen.has(p);p=allParents.get(p)){
+  const { childWaitingKeys, branchWaitingKeys } = useMemo(() => {
+    const childWaiting = new Set<CliSessionKey>();
+    const branchWaiting = new Set<CliSessionKey>();
+    for (const s of allListedSessions) {
+      const asked = pending?.get(s.key) || 0;
+      const shown = askedSession(s, asked);
+      const binding = workerBinding(s.key);
+      const view = attention?.byKey.get(s.key);
+      const activeRun = teams?.activeRunByLead.get(s.key);
+      const leadWaiting = Boolean(activeRun && isRunLive(activeRun.status) && activeWorkingWorkers(activeRun, listedByKey, pending).waiting > 0);
+      const needs = asked > 0 || sessionTone(shown) === "waiting" || (binding?.isActiveRun && binding.worker.status === "waiting") || Boolean(view?.counted) || leadWaiting;
+      if (!needs) continue;
+      branchWaiting.add(s.key);
+      const seen = new Set<CliSessionKey>([s.key]);
+      for (let p = allParents.get(s.key); p && !seen.has(p); p = allParents.get(p)) {
         seen.add(p);
-        out.add(p);
+        childWaiting.add(p);
+        branchWaiting.add(p);
       }
     }
-    return out;
-  },[allListedSessions,allParents,pending,workerBinding,attention,teams,listedByKey]);
+    return { childWaitingKeys: childWaiting, branchWaitingKeys: branchWaiting };
+  }, [allListedSessions, allParents, pending, workerBinding, attention, teams, listedByKey]);
   const filterPills=useMemo(()=>(searchOpen && !archived && attention ? ATTENTION_FILTERS
     .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
     .filter(item => item.count || item.id === activeFilter?.id) : []),[searchOpen,archived,attention,allListedSessions,activeFilter?.id]);
@@ -1077,8 +1080,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed,pendingOrders,isChildBranchOpen]);
   const splitOutline=useMemo(()=>{
     if(!outline||filter||archived)return null;
-    const pinned:typeof outline=[], rest:typeof outline=[];
-    let pinnedRoots=0, restRoots=0;
+    const pinnedBranches: Array<{ root: CliSessionView; waiting: boolean; entries: typeof outline }> = [];
+    const rest:typeof outline=[];
+    let restRoots=0;
     const isLive=(s:CliSessionView)=>{
       if(attention?.byKey.get(s.key)?.counted || workerLiveNow(s,workerBinding(s.key)))return true;
       const activeRun=teams?.activeRunByLead.get(s.key);
@@ -1116,12 +1120,22 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       let end=i+1;
       while(end<outline.length&&outline[end]!.depth>0)end++;
       const branch=outline.slice(i,end);
-      if(branch.some(entry=>isLive(entry.session))||hasLiveDescendant(branch[0]!.session.key)){pinned.push(...branch);pinnedRoots++}
+      const root=branch[0]!.session;
+      if(branch.some(entry=>isLive(entry.session))||hasLiveDescendant(root.key)){
+        pinnedBranches.push({ root, waiting: branchWaitingKeys.has(root.key), entries: branch });
+      }
       else{rest.push(...branch);restRoots++}
       i=end;
     }
+    if(pinnedBranches.length>1){
+      pinnedBranches.sort((a,b)=>
+        Number(b.waiting)-Number(a.waiting) || compareFixedSessionOrder(a.root,b.root,pendingOrders),
+      );
+    }
+    const pinned=pinnedBranches.flatMap(branch=>branch.entries);
+    const pinnedRoots=pinnedBranches.length;
     return pinnedRoots>0?{pinned,rest,pinnedRoots,restRoots}:null;
-  },[outline,filter,archived,allListedSessions,allParents,attention,workerLiveNow,workerBinding,teams,listedByKey,pending]);
+  },[outline,filter,archived,allListedSessions,allParents,attention,workerLiveNow,workerBinding,teams,listedByKey,pending,branchWaitingKeys,pendingOrders]);
   sectionSigRef.current = `${byTime ? (splitOutline ? `split:${splitOutline.pinnedRoots}:${splitOutline.restRoots}` : "flat") : "dir"}:${Number(showDeviceBar)}:${Number(searchOpen)}:${filterPills.length}`;
   // Keep latest session lookup & callbacks fresh for memoized SessionRow handlers.
   const allSessionsByKey = useMemo(() => new Map(allListedSessions.map(s => [s.key, s] as const)), [allListedSessions]);

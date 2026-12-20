@@ -570,9 +570,9 @@ describe("time view", () => {
 
   it("keeps active collaboration runs (including sessionless starting workers) in 进行中 while excluding historical runs", async () => {
     localStorage.removeItem("nexagent.timeSort");
-    const lead = session({ nativeId: "lead", title: "协作主任务", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(10) });
-    const worker = session({ nativeId: "w1", title: "工人一", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(9) });
-    const startingLead = session({ nativeId: "lead2", title: "刚派活主任务", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(8) });
+    const lead = session({ nativeId: "lead", title: "协作主任务", cwd: String.raw`D:\work\alpha`, state: "idle", createdAt: recent(10), lastActivityAt: recent(10) });
+    const worker = session({ nativeId: "w1", title: "工人一", cwd: String.raw`D:\work\alpha`, state: "idle", createdAt: recent(10), lastActivityAt: recent(9) });
+    const startingLead = session({ nativeId: "lead2", title: "刚派活主任务", cwd: String.raw`D:\work\beta`, state: "idle", createdAt: recent(8), lastActivityAt: recent(8) });
     const oldLead = session({ nativeId: "old", title: "历史主任务", cwd: String.raw`D:\work\gamma`, state: "idle", lastActivityAt: recent(1) });
     const oldWorker = session({ nativeId: "ow1", title: "历史工人", cwd: String.raw`D:\work\gamma`, state: "idle", lastActivityAt: recent(1) });
     const runs: CliTeamRunView[] = [
@@ -659,6 +659,28 @@ describe("time view", () => {
     const activeLeadRow = container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
     await click(activeLeadRow!.querySelector("button.na-child-count"));
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 1"]);
+  });
+
+  it("fixes 进行中 root order (waiting first, then fixed order ignoring lastActivityAt) while keeping 最近 ordered by activity", async () => {
+    localStorage.removeItem("nexagent.timeSort");
+    const runOlder = session({ nativeId: "r-old", title: "先创建运行中", cwd: String.raw`D:\work\alpha`, state: "running", createdAt: recent(30), lastActivityAt: recent(1) });
+    const runNewer = session({ nativeId: "r-new", title: "后创建运行中", cwd: String.raw`D:\work\beta`, state: "running", createdAt: recent(10), lastActivityAt: recent(5) });
+    const waitOlder = session({ nativeId: "w-old", title: "等待处理", cwd: String.raw`D:\work\gamma`, state: "waiting", createdAt: recent(40), lastActivityAt: recent(20) });
+    const idleNew = session({ nativeId: "i-new", title: "最近活跃空闲", cwd: String.raw`D:\work\delta`, state: "idle", createdAt: recent(60), lastActivityAt: recent(2) });
+    const idleOld = session({ nativeId: "i-old", title: "较早活跃空闲", cwd: String.raw`D:\work\epsilon`, state: "idle", createdAt: recent(5), lastActivityAt: recent(15) });
+    await mount([runOlder, runNewer, waitOlder, idleNew, idleOld]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 3", "最近 · 2"]);
+    expect(titles()).toEqual(["等待处理", "后创建运行中", "先创建运行中", "最近活跃空闲", "较早活跃空闲"]);
+
+    // Updating lastActivityAt on running sessions must not reorder 进行中.
+    await mount([
+      { ...runOlder, lastActivityAt: now + 5_000 },
+      { ...runNewer, lastActivityAt: recent(8) },
+      waitOlder,
+      idleNew,
+      idleOld,
+    ]);
+    expect(titles()).toEqual(["等待处理", "后创建运行中", "先创建运行中", "最近活跃空闲", "较早活跃空闲"]);
   });
 
   it("reuses DOM nodes, preserves focus, and repositions an open SessionPeek when a session moves from 进行中 to 最近", async () => {
