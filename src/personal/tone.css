@@ -168,7 +168,13 @@
 }
 .rk-workspace .message.user .markdown a:not(.file-chip) { color: inherit; }
 .rk-workspace .message.user .markdown code { background: color-mix(in srgb, var(--chat-user-foreground) 16%, transparent); }
-.rk-workspace .message.system .bubble { background: transparent; }
+.rk-workspace .message.system:not(.error) .bubble {
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
 .rk-workspace .message.assistant:has(.markdown > .html-preview:only-child) .bubble { background: transparent; }
 .rk-workspace .message-meta,
 .rk-workspace .message-meta time { font-size: 12px; }

@@ -313,8 +313,8 @@
   }
 
   .rk-workspace .primary {
-    background: var(--brand);
-    color: #ffffff;
+    background: var(--primary);
+    color: var(--primary-foreground);
     border: 1px solid transparent;
     border-radius: var(--radius-md);
     padding: 9px 16px;
@@ -323,11 +323,11 @@
     box-shadow: 0 1px 2px rgba(30, 64, 175, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.20);
   }
   .rk-workspace .primary:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
     opacity: 1;
   }
   .rk-workspace .primary:active:not(:disabled) {
-    background: var(--brand-active);
+    background: var(--primary);
   }
 
   .rk-workspace .danger {
@@ -1690,9 +1690,9 @@
   .rk-workspace .preferences-page button.primary,
   .rk-workspace .preferences-actions button.primary,
   .rk-workspace .provider-model-editor-actions button.primary {
-    background: var(--brand);
+    background: var(--primary);
     border-color: transparent;
-    color: #ffffff;
+    color: var(--primary-foreground);
     border-radius: var(--radius-md);
     font-weight: 550;
     box-shadow: 0 1px 2px rgba(30, 64, 175, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.18);
@@ -1700,8 +1700,9 @@
   .rk-workspace .preferences-page button.primary:hover:not(:disabled),
   .rk-workspace .preferences-actions button.primary:hover:not(:disabled),
   .rk-workspace .provider-model-editor-actions button.primary:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
     border-color: transparent;
+    color: var(--primary-foreground);
   }
   .rk-workspace .preferences-page button.danger,
   .rk-workspace .preferences-page .actions > button.danger {
@@ -2538,15 +2539,16 @@
   }
   .create-bot-dialog .actions button.primary {
     border: 1px solid transparent;
-    background: var(--brand);
-    color: #ffffff;
+    background: var(--primary);
+    color: var(--primary-foreground);
     box-shadow: 0 1px 2px rgba(30, 64, 175, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.20);
   }
   .create-bot-dialog .actions button.primary:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
+    color: var(--primary-foreground);
   }
   .create-bot-dialog .actions button.primary:active:not(:disabled) {
-    background: var(--brand-active);
+    background: var(--primary);
   }
   .create-bot-picker {
     display: flex;
@@ -2704,12 +2706,13 @@
     border-radius: var(--radius-md);
   }
   .todo-app .todo-send {
-    background: var(--brand);
-    color: #ffffff;
+    background: var(--primary);
+    color: var(--primary-foreground);
     box-shadow: 0 2px 8px rgba(45, 96, 229, 0.26);
   }
   .todo-app .todo-send:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
+    color: var(--primary-foreground);
   }
   .todo-app .todo-secondary,
   .todo-app .calendar-arrow,
@@ -2879,6 +2882,20 @@
       padding: 0 12px 0 10px;
       font-size: 12px;
     }
+  }
+  @media (max-width: 767px), (pointer: coarse) {
+    .rk-workspace > main[data-inline-input="1"] .composer-dock {
+      display: none;
+    }
+    .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-composer-dock,
+    .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-scroll-pill {
+      display: none;
+    }
+  }
+  html[data-platform="android"] .rk-workspace > main[data-inline-input="1"] .composer-dock,
+  html[data-platform="android"] .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-composer-dock,
+  html[data-platform="android"] .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-scroll-pill {
+    display: none;
   }
 
   /* ==========================================================================

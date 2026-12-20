@@ -472,7 +472,7 @@ export async function createPersonalApp(options: AppOptions) {
           continue;
         }
         try {
-          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id));
+          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id), null);
           if (delivered) vault.markWakeupDelivered(requestId);
           else vault.markWakeupDead(requestId);
         } catch {

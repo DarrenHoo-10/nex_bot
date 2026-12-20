@@ -52,31 +52,21 @@ export function messageActionTarget(id: string, open: boolean, toggle: (id: stri
 export function SelectableMessage({ id, selection, toggle, children, disabled }: {
   id: string; selection: Set<string> | null; toggle: (id: string) => void; children: ReactNode; disabled?: boolean;
 }) {
-  const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null);
   const held = useRef(false);
-  const touchText = useRef(false);
-  const cancel = () => { if (press.current) clearTimeout(press.current.timer); press.current = null; };
-  useEffect(() => cancel, []);
+  const lastPointerType = useRef("");
   const selecting = !!selection && !disabled;
   return <div className={selecting ? "selectable-message selecting" : "selectable-message"}
     onPointerDown={event => {
-      cancel(); held.current = false;
-      // Let the browser start a range, even when the pointer rests before
-      // dragging. A touch contextmenu can arrive before selectionchange.
-      const text = event.target instanceof Element && !!event.target.closest(".message .markdown");
-      touchText.current = text && event.pointerType === "touch";
-      if (disabled || selection || text || event.button !== 0 || !event.isPrimary) return;
-      press.current = { x: event.clientX, y: event.clientY, timer: setTimeout(() => {
-        held.current = true; toggle(id); window.getSelection()?.removeAllRanges(); cancel();
-      }, 500) };
+      held.current = false;
+      lastPointerType.current = event.pointerType;
     }}
-    onPointerMove={event => {
-      if (press.current && Math.hypot(event.clientX - press.current.x, event.clientY - press.current.y) > 10) cancel();
-    }}
-    onPointerCancel={cancel} onPointerLeave={cancel} onPointerUp={cancel}
     onContextMenu={event => {
-      cancel();
-      if (disabled || event.defaultPrevented || touchText.current) return;
+      if (disabled || event.defaultPrevented) return;
+      const nativePointerType = "pointerType" in event.nativeEvent ? (event.nativeEvent as PointerEvent).pointerType : "";
+      const pointerType = nativePointerType || lastPointerType.current;
+      // Only allow desktop mouse right-click; never trigger selection/edit mode from touch long-press or form inputs.
+      if (pointerType !== "mouse") return;
+      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]')) return;
       const range = window.getSelection();
       if (range && !range.isCollapsed && range.containsNode(event.currentTarget, true)) return;
       event.preventDefault();

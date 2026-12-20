@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, Eye, EyeOff, KeyRound, X } from "lucide-react";
+import { Check, ChevronRight, Copy, Eye, EyeOff, KeyRound, X } from "lucide-react";
 import type { SecretCardView, SecretField } from "../../../shared/secrets";
+
+export const OPEN_SECRETS_VAULT_EVENT = "nex-open-secrets-vault";
 import { SECRET_REVEAL_DISPLAY_MS } from "../../../shared/secrets";
 import {
   copySensitive,
@@ -117,6 +119,7 @@ export function SecretMaskedTextarea({
         type="button"
         className="secret-eye-btn"
         aria-label={shown ? `隐藏${label}` : `显示${label}`}
+        onMouseDown={(e) => e.preventDefault()}
         onClick={onToggleShown}
       >
         {shown ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -128,13 +131,16 @@ export function SecretMaskedTextarea({
 export function SecretFillCard({
   card,
   onChanged,
+  onOpenVault,
   compact = false,
 }: {
   card: SecretCardView;
   onChanged?: () => void;
+  onOpenVault?: (itemId?: string | null) => void;
   compact?: boolean;
 }) {
   const [status, setStatus] = useState(card.status);
+  const [savedItemId, setSavedItemId] = useState<string | null>(card.itemId ?? null);
   const [values, setValues] = useState<Record<string, string>>(() => initialFillValues(card));
   const [visible, setVisible] = useState<Record<string, boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -143,11 +149,12 @@ export function SecretFillCard({
 
   useEffect(() => {
     setStatus(card.status);
+    setSavedItemId(card.itemId ?? null);
     if (card.status !== "pending") {
       setValues({});
       setVisible({});
     }
-  }, [card.requestId, card.status]);
+  }, [card.requestId, card.status, card.itemId]);
 
   useEffect(() => {
     return () => {
@@ -164,8 +171,34 @@ export function SecretFillCard({
     return null;
   };
 
+  const handleOpenVault = () => {
+    const targetId = savedItemId ?? card.itemId ?? null;
+    if (onOpenVault) {
+      onOpenVault(targetId);
+    } else if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(OPEN_SECRETS_VAULT_EVENT, { detail: { itemId: targetId } }));
+    }
+  };
+
   const doneLabel = collapsedStatusLabel(status);
   if (doneLabel) {
+    if (status === "provided") {
+      return (
+        <button
+          type="button"
+          className={`secret-card secret-card-collapsed is-clickable ${compact ? "is-compact" : ""}`}
+          data-secret-status={status}
+          title="前往密码箱查看"
+          onClick={handleOpenVault}
+        >
+          <KeyRound size={14} className="secret-card-icon" aria-hidden="true" />
+          <span className="secret-card-scene">{card.scene}</span>
+          <span className="secret-card-sep" aria-hidden="true">·</span>
+          <span className="secret-card-status">{doneLabel}</span>
+          <ChevronRight size={14} className="secret-card-chevron" aria-hidden="true" />
+        </button>
+      );
+    }
     return (
       <div className={`secret-card secret-card-collapsed ${compact ? "is-compact" : ""}`} data-secret-status={status}>
         <KeyRound size={14} className="secret-card-icon" aria-hidden="true" />
@@ -193,10 +226,11 @@ export function SecretFillCard({
 
     setSubmitting(true);
     try {
-      await submitSecretRequest(card.requestId, payload);
+      const submitted = await submitSecretRequest(card.requestId, payload);
       setValues({});
       setVisible({});
       setFieldErrors({});
+      setSavedItemId(submitted.itemId || card.itemId || null);
       setStatus("provided");
       onChanged?.();
     } catch (cause) {
@@ -281,6 +315,7 @@ export function SecretFillCard({
               type="button"
               className="secret-eye-btn"
               aria-label={isShown ? `隐藏${field.label}` : `显示${field.label}`}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => setVisible((prev) => ({ ...prev, [field.key]: !prev[field.key] }))}
             >
               {isShown ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -638,14 +673,16 @@ export function SecretRevealCard({
 export function SecretCard({
   card,
   onChanged,
+  onOpenVault,
   compact = false,
 }: {
   card: SecretCardView;
   onChanged?: () => void;
+  onOpenVault?: (itemId?: string | null) => void;
   compact?: boolean;
 }) {
   if (card.kind === "reveal") {
     return <SecretRevealCard card={card} onChanged={onChanged} compact={compact} />;
   }
-  return <SecretFillCard card={card} onChanged={onChanged} compact={compact} />;
+  return <SecretFillCard card={card} onChanged={onChanged} onOpenVault={onOpenVault} compact={compact} />;
 }
