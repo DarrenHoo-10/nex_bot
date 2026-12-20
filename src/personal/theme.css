@@ -5542,6 +5542,7 @@
     gap: 6px;
   }
   .na-stage .cli-app .na-ctx-card:not(:has(.na-ctx-quota-box)) .na-tube-col { grid-row: auto; }
+  .na-stage .cli-app .na-context-detail.na-ctx-card:has(.na-ctx-quota-box) { grid-template-rows: auto 1fr; }
   .na-stage .cli-app .na-ctx-quota-head {
     display: flex;
     align-items: center;
@@ -5557,10 +5558,11 @@
     font-variant-numeric: tabular-nums;
     color: var(--na-muted);
   }
-  @container (max-width: 265px) {
+  @container (max-width: 220px) {
     .na-stage .cli-app .na-ctx-quota-time span { display: none; }
   }
   .na-stage .cli-app .na-ctx-quota-head .na-quota-refresh {
+    position: relative;
     display: grid;
     place-items: center;
     width: 28px;
@@ -5716,14 +5718,10 @@
     background: var(--na-line-strong);
   }
   @media (pointer: coarse) {
-    .na-stage .cli-app .na-ctx-qbar-row.has-reset {
-      min-height: 44px;
-      align-content: center;
-    }
-    .na-stage .cli-app .na-ctx-quota-head .na-quota-refresh {
-      width: 44px;
-      min-height: 44px;
-      margin-block: -5px;
+    .na-stage .cli-app .na-ctx-quota-head .na-quota-refresh::after {
+      content: "";
+      position: absolute;
+      inset: -8px;
     }
   }
   .na-stage .cli-app .na-ctx-qbar-label {
@@ -5785,6 +5783,7 @@
     .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"]:has(.na-ctx-quota-box) { width: 700px; }
     .na-stage .cli-app .na-context-detail.na-ctx-card:has(.na-ctx-quota-box) {
       grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1.25fr);
+      grid-template-rows: auto;
       align-items: start;
     }
     .na-stage .cli-app .na-tube-col { grid-row: auto; }
@@ -5814,17 +5813,16 @@
     }
   }
   @media (max-width: 460px) {
+    .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"] {
+      padding: 12px;
+    }
     .na-stage .cli-app .na-context-detail.na-ctx-card {
       grid-template-columns: 96px minmax(0, 1fr);
-      gap: 10px;
+      gap: 10px 12px;
     }
     .na-stage .cli-app .na-tube-col {
-      grid-row: auto;
-      align-self: start;
       padding-inline: 6px;
     }
-    .na-stage .cli-app .na-ctx-quota-box { grid-column: 1 / -1; }
-    .na-stage .cli-app .na-ctx-quota-head .na-quota-refresh { width: 44px; height: 44px; margin-block: -5px; }
   }
   @media (prefers-reduced-motion: reduce) {
     :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running] .na-pet,

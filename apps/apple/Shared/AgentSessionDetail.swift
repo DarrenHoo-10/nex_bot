@@ -3173,12 +3173,13 @@ struct AgentSessionDetail: View {
                         contextCompactRequestNonce &+= 1
                     } : nil,
                     compactDisabled: compactDisabled,
+                    compactLayout: cardWidth < 400,
                     onClose: {
                         withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
                     }
                 )
                 .frame(width: cardWidth)
-                .frame(maxHeight: maxCardHeight)
+                // Decorate the measured card, not the available space above it.
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -3186,6 +3187,7 @@ struct AgentSessionDetail: View {
                         .allowsHitTesting(false)
                 )
                 .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+                .frame(maxHeight: maxCardHeight, alignment: .bottom)
                 .padding(.bottom, bottomInset)
                 .padding(.trailing, horizontalInset)
                 .padding(.top, topInset)
