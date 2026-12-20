@@ -2256,14 +2256,18 @@ struct AgentNewSessionPage: View {
                         .accessibilityValue(modelPickerNote)
                     }
                     #else
-                    // model beside the add button, as on Web, Windows and Android; phones show the name only
+                    // model and effort beside the add button, as on Web, Windows, Android and Mac
                     let regular = horizontalSizeClass == .regular
                     Button { picker = .model } label: {
                         HStack(spacing: 4) {
                             Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
                                 .foregroundStyle(canChoose ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.45))
-                            if canChoose && regular && !effortLevels.isEmpty && !selectedEffort.isEmpty {
-                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            if canChoose && !effortLevels.isEmpty && !selectedEffort.isEmpty {
+                                Text(CliLaunches.effortLabel(selectedEffort))
+                                    .font(Theme.font(12.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(1)
                             }
                             if canChoose {
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()

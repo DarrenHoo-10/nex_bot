@@ -356,6 +356,14 @@ struct ComposerView: View {
                 .font(Theme.font(13, weight: .medium))
                 .lineLimit(1)
                 .truncationMode(.tail)
+            if !model.isEmpty {
+                Text(effort)
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
             Image(systemName: "chevron.down")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(Theme.muted)

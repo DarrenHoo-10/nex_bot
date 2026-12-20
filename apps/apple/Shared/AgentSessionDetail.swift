@@ -10449,15 +10449,19 @@ private struct AgentComposer: View {
         HStack(spacing: 4) {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
-            // Web shows the effort beside the model on wide screens and only the name on phones.
-            if !modelPickerDisabled && interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
-                Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+            // Keep the selected effort visible on iPhone and iPad, matching Mac and Web.
+            if !modelPickerDisabled && interactive && canChangeEffort && !selectedEffort.isEmpty {
+                Text(CliLaunches.effortLabel(selectedEffort))
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
             if !AgentSessionLayout.isPhone && interactive && (canSetOnResume || canSetOnSend || sessionAccounts.count > 1) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
         }
-        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
+        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 180, alignment: .leading)
         .padding(.horizontal, 8)
         .frame(height: 34)
         .background(showingModels ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
