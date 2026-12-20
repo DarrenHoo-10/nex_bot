@@ -113,6 +113,7 @@ targetTemplates:
       - path: AvatarRenderingTests.swift
       - path: RoutineRenderingTests.swift
       - path: AgentRenderingTests.swift
+      - path: MarkdownTableLayoutTests.swift
     dependencies:
       - package: NexClientKit
       - package: NexMarkdown

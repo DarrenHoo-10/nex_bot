@@ -140,4 +140,62 @@ final class ChatDocumentTests: XCTestCase {
         guard case .table(let empty) = try XCTUnwrap(ChatDocument("A | B\n--- | ---").blocks.first) else { return XCTFail("Expected header") }
         XCTAssertTrue(empty.rows.isEmpty)
     }
+
+    func testStreamingTablesWithFollowingHeadingsParagraphsAndConsecutiveTables() throws {
+        let source = """
+        | 章节 | 核心内容 | 对应图表 | 备注说明 |
+        | --- | --- | --- | --- |
+        | 3 NER与规则协同机制 | 双路识别、业务校验、位置仲裁、编码后处理 | 表1、图3 | 重点说明 |
+        | 4 实验与分析 | 六组实验及应用价值验证 | 表2~4、图4 | 含对比基线 |
+        | 5 结束语 | 主要结论、适用范围与后续工作 | — | 总结展望 |
+
+        ## 二、四张表怎么设计
+
+        ### 表1 站线候选仲裁规则
+
+        **目的：让读者理解协同机制。**
+
+        | 候选关系 | 判定依据 | 处置 |
+        | --- | --- | --- |
+        | 无冲突 | 名称或位置证据成立 | 补入 |
+        | 有冲突 | 满足替换条件 | 替换 |
+
+        三列，单栏。
+
+        | 数据集 | 规模 | 用途 |
+        | --- | --- | --- |
+        | 训练集 | 12,000 | 模型训练 |
+
+        | 指标 | 基线 | 协同方案 |
+        | --- | --- | --- |
+        | F1 | 89.2 | 94.6 |
+        """
+
+        var stream = ChatDocumentStream()
+        var prefix = ""
+        for scalar in source.unicodeScalars {
+            prefix.unicodeScalars.append(scalar)
+            XCTAssertEqual(stream.update(prefix), ChatDocument(prefix), String(reflecting: prefix))
+        }
+
+        let finalDoc = stream.update(source)
+        XCTAssertEqual(finalDoc, ChatDocument(source))
+        XCTAssertEqual(finalDoc.blocks.count, 8)
+        guard case .table(let firstTable) = finalDoc.blocks[0],
+              case .heading(let level2, _) = finalDoc.blocks[1],
+              case .heading(let level3, _) = finalDoc.blocks[2],
+              case .paragraph = finalDoc.blocks[3],
+              case .table(let secondTable) = finalDoc.blocks[4],
+              case .paragraph = finalDoc.blocks[5],
+              case .table(let thirdTable) = finalDoc.blocks[6],
+              case .table(let fourthTable) = finalDoc.blocks[7] else {
+            return XCTFail("Unexpected block sequence: \(finalDoc.blocks)")
+        }
+        XCTAssertEqual(firstTable.rows.count, 3)
+        XCTAssertEqual(level2, 2)
+        XCTAssertEqual(level3, 3)
+        XCTAssertEqual(secondTable.rows.count, 2)
+        XCTAssertEqual(thirdTable.rows.count, 1)
+        XCTAssertEqual(fourthTable.rows.count, 1)
+    }
 }

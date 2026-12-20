@@ -4771,6 +4771,7 @@ private struct AgentTranscript: View {
     @State private var findFocusTick = 0
     @State private var findSelectedID: String?
     @State private var findNavTick = 0
+    @State private var macViewportWidth: CGFloat = 0
     #endif
     #if os(macOS)
     private static let turnSpacing: CGFloat = 18
@@ -5081,6 +5082,7 @@ private struct AgentTranscript: View {
         let working: String?
         let livePreview: String?
         let lastItemCount: Int?
+        let lastSettled: Bool
     }
 
     @ViewBuilder
@@ -5123,7 +5125,8 @@ private struct AgentTranscript: View {
             proxy: proxy
         )
         .onChange(of: FollowChange(rowID: displayList.last?.id, messageID: messageID, working: working,
-                                   livePreview: livePreview, lastItemCount: lastItemCount)) {
+                                   livePreview: livePreview, lastItemCount: lastItemCount,
+                                   lastSettled: lastAssistantItem.map { translatable.contains($0.id) } ?? false)) {
             follow.refreshIfNeeded(proxy)
         }
         .onChange(of: messageID) { previous, _ in
@@ -5189,8 +5192,11 @@ private struct AgentTranscript: View {
             // During a push, a short transcript can receive both the initial bottom
             // offset and bottom alignment. Give it one viewport to align within.
             GeometryReader { viewport in
+                let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
+                let columnWidth = floor(min(820, viewport.size.width - Self.padH - trailing))
                 ScrollView {
                     stack
+                        .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
                         .frame(minHeight: viewport.size.height, alignment: .bottom)
                         .contentShape(Rectangle())
                 }
@@ -5203,7 +5209,17 @@ private struct AgentTranscript: View {
                 )
             }
             #else
-            ScrollView { stack }
+            let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
+            let columnWidth = macViewportWidth > 0 ? floor(min(820, macViewportWidth - Self.padH - trailing)) : 0
+            ScrollView {
+                stack
+                    .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
+            }
+                .onGeometryChange(for: CGFloat.self) { floor($0.size.width) } action: { width in
+                    if width > 120, abs(width - macViewportWidth) >= 2 {
+                        macViewportWidth = width
+                    }
+                }
                 .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
                 .onTapGesture { selectedMessageID = nil }
                 .onKeyPress(.escape) {
