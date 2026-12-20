@@ -1221,6 +1221,18 @@ CREATE TABLE personal_connector_deliveries (
         this.insert("schema_migrations", { version: 118, checksum: hash(apnsPreferenceSchema), applied_at: now() });
       }
     });
+    const mobileSeenSchema = "ALTER TABLE cli_session_attention ADD COLUMN mobile_seen_at INTEGER NOT NULL DEFAULT 0;";
+    const mobileSeenReady = Boolean(this.get("SELECT 1 FROM pragma_table_info('cli_session_attention') WHERE name='mobile_seen_at'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=119") || !mobileSeenReady) this.transaction(() => {
+      if (!mobileSeenReady) {
+        applyCliAdditions(mobileSeenSchema);
+        // Existing seen sessions must not replay stale mobile notifications after upgrade.
+        this.run("UPDATE cli_session_attention SET mobile_seen_at = seen_at");
+      }
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=119")) {
+        this.insert("schema_migrations", { version: 119, checksum: hash(mobileSeenSchema), applied_at: now() });
+      }
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

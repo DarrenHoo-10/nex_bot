@@ -72,6 +72,13 @@ public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
     }
 }
 
+/// Why a client marked a CLI session as seen.
+public enum CliSeenSource: String, Encodable, Sendable, Equatable {
+    case explicit
+    case desktopAuto = "desktop-auto"
+    case mobile
+}
+
 /// One session entry in the `attention` WebSocket snapshot.
 public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var key: CliSessionKey
@@ -84,8 +91,11 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var since: Int
     /// A focused pane can mark this result read before its badge is shown.
     public var pendingResult: Bool
+    /// A focused mobile pane can cancel a pending mobile completion during the 20s grace after desktop auto-seen.
+    public var mobilePendingResult: Bool
     public var dispatch: CliAttentionDispatch?
     public var mobileTitle: String?
+    public var mobileSubtitle: String?
     public var mobilePreview: String?
     /// Last turn's error text, only kept when `phase == .error`.
     public var error: String?
@@ -97,6 +107,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         counted: Bool,
         since: Int,
         pendingResult: Bool = false,
+        mobilePendingResult: Bool = false,
         dispatch: CliAttentionDispatch? = nil,
         error: String? = nil
     ) {
@@ -106,11 +117,14 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.counted = counted
         self.since = since
         self.pendingResult = pendingResult
+        self.mobilePendingResult = mobilePendingResult
         self.dispatch = dispatch
         self.error = phase == .error ? error : nil
     }
 
-    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, pendingResult, dispatch, error, mobileTitle, mobilePreview }
+    enum CodingKeys: String, CodingKey {
+        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, mobileTitle, mobileSubtitle, mobilePreview
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -131,8 +145,10 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.counted = counted
         self.since = since
         self.pendingResult = (try? c.decode(Bool.self, forKey: .pendingResult)) ?? false
+        self.mobilePendingResult = (try? c.decode(Bool.self, forKey: .mobilePendingResult)) ?? false
         self.dispatch = try? c.decodeIfPresent(CliAttentionDispatch.self, forKey: .dispatch)
         self.mobileTitle = try? c.decodeIfPresent(String.self, forKey: .mobileTitle)
+        self.mobileSubtitle = try? c.decodeIfPresent(String.self, forKey: .mobileSubtitle)
         self.mobilePreview = try? c.decodeIfPresent(String.self, forKey: .mobilePreview)
         let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
         self.error = phase == .error ? rawError : nil
@@ -221,8 +237,9 @@ public struct CliAttentionSeenTracker: Sendable, Equatable {
 
     public init() {}
 
-    public mutating func begin(_ view: CliAttentionView) -> CliAttentionSeenKey? {
-        guard view.pendingResult || view.phase.isUnreadResult || view.phase == .error else { return nil }
+    public mutating func begin(_ view: CliAttentionView, source: CliSeenSource = .explicit) -> CliAttentionSeenKey? {
+        let pending = view.pendingResult || (source == .mobile && view.mobilePendingResult)
+        guard pending || view.phase.isUnreadResult || view.phase == .error else { return nil }
         let token = CliAttentionSeenKey(key: view.key, since: view.since)
         guard recorded.insert(token).inserted else { return nil }
         return token
@@ -362,9 +379,12 @@ public enum CliAttention {
 }
 
 extension CoreClient {
-    public func markSeen(key: CliSessionKey) async throws {
-        struct Body: Encodable { let key: CliSessionKey }
-        try await post(Self.cliBase + "/seen", body: Body(key: key))
+    public func markSeen(key: CliSessionKey, source: CliSeenSource? = nil) async throws {
+        struct Body: Encodable {
+            let key: CliSessionKey
+            let source: CliSeenSource?
+        }
+        try await post(Self.cliBase + "/seen", body: Body(key: key, source: source))
     }
 
     public func markAllSeen() async throws {

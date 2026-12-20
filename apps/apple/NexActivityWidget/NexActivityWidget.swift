@@ -1,5 +1,4 @@
 import ActivityKit
-import CoreText
 import ImageIO
 import SwiftUI
 import WidgetKit
@@ -41,23 +40,6 @@ private final class WidgetBundleToken {}
 private enum PlushActivityArtwork {
     enum EyeHalf: String { case left, right }
     private static var cache: [String: CGImage] = [:]
-    private static var fontAvailable: [String: Bool] = [:]
-
-    static func isSpriteFontAvailable(_ name: String) -> Bool {
-        if let cached = fontAvailable[name] { return cached }
-        let bundle = Bundle(for: WidgetBundleToken.self)
-        if let url = bundle.url(forResource: name, withExtension: "ttf")
-            ?? bundle.url(forResource: name, withExtension: "ttf", subdirectory: "Fonts") {
-            // Safeguard registration in extension process alongside UIAppFonts in Info.plist.
-            var error: Unmanaged<CFError>?
-            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
-            error?.release()
-        }
-        let font = CTFontCreateWithName(name as CFString, 24, nil)
-        let ok = (CTFontCopyPostScriptName(font) as String) == name
-        fontAvailable[name] = ok
-        return ok
-    }
 
     static func image(_ name: String, maxPoints: CGFloat) -> CGImage? {
         // Cap decoded pixels to @3x of the presentation size so ActivityKit never rejects oversized bitmaps.
@@ -134,22 +116,14 @@ private struct PlushActivityFace: View {
 
     private var allowMotion: Bool { !isLuminanceReduced && !reduceMotion }
 
-    private var spriteFontName: String? {
+    private var bodyPose: (tilt: Double, saturation: Double, opacity: Double) {
         switch mood {
-        case .working: "NexPlushWorking"
-        case .waiting: "NexPlushWaiting"
-        default: nil
-        }
-    }
-
-    private var bodyPose: (tilt: Double, scale: CGFloat, saturation: Double, opacity: Double) {
-        switch mood {
-        case .idle: (0, 1.0, 1.0, 1.0)
-        case .working: (-2.5, 1.0, 1.0, 1.0)
-        case .waiting: (-7.5, 1.04, 1.0, 1.0)
-        case .result: (4.5, 1.04, 1.0, 1.0)
-        case .error: (6.5, 0.98, 1.0, 1.0)
-        case .stale: (0, 0.95, 0.22, 0.72)
+        case .idle: (0, 1.0, 1.0)
+        case .working: (-2.5, 1.0, 1.0)
+        case .waiting: (-7.5, 1.0, 1.0)
+        case .result: (4.0, 1.0, 1.0)
+        case .error: (6.5, 1.0, 1.0)
+        case .stale: (0, 0.22, 0.72)
         }
     }
 
@@ -157,19 +131,8 @@ private struct PlushActivityFace: View {
         let p = bodyPose
         let eyeW = size * Self.eyeWidth
         let eyeH = eyeW * Self.eyeAspect
-        let activeSpriteFont: String? = if allowMotion,
-                                           let name = spriteFontName,
-                                           PlushActivityArtwork.isSpriteFontAvailable(name) {
-            name
-        } else {
-            nil
-        }
         Group {
-            if let fontName = activeSpriteFont {
-                animatedSprite(fontName: fontName)
-                    .id(fontName)
-                    .transition(.opacity.combined(with: .scale(scale: 0.90)))
-            } else if let bodyImage = PlushActivityArtwork.image("blue", maxPoints: size) {
+            if let bodyImage = PlushActivityArtwork.image("blue", maxPoints: size) {
                 ZStack {
                     Image(decorative: bodyImage, scale: 3)
                         .resizable()
@@ -179,15 +142,12 @@ private struct PlushActivityFace: View {
                 }
                 .frame(width: size, height: size)
                 .rotationEffect(.degrees(p.tilt))
-                .scaleEffect(p.scale)
                 .saturation(p.saturation)
                 .opacity(p.opacity)
-                .transition(.opacity.combined(with: .scale(scale: 0.90)))
             } else {
                 Circle()
                     .fill(ActivityPalette.brand)
                     .frame(width: size * 0.86, height: size * 0.86)
-                    .scaleEffect(p.scale)
                     .saturation(p.saturation)
                     .opacity(p.opacity)
             }
@@ -196,27 +156,6 @@ private struct PlushActivityFace: View {
         .animation(allowMotion ? .spring(duration: 0.45, bounce: 0.34) : nil, value: mood)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("NexBot")
-    }
-
-    /// 1 FPS autonomous head-tilt & blink loop driven by WidgetKit's native `Text(timerInterval:)`
-    /// paired with our bundled Apple `sbix` color sprite font (OpenType `calt` collapses leading digits
-    /// to zero width; trailing clip guarantees only the ones-place second frame is ever shown).
-    private func animatedSprite(fontName: String) -> some View {
-        let minuteStart = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60)
-        let range = minuteStart...minuteStart.addingTimeInterval(12 * 3600)
-        return Color.clear
-            .frame(width: size, height: size)
-            .overlay(alignment: .trailing) {
-                Text(timerInterval: range, countsDown: false, showsHours: true)
-                    .font(.custom(fontName, size: size))
-                    .environment(\.locale, Locale(identifier: "en_US_POSIX"))
-                    .environment(\.layoutDirection, .leftToRight)
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: true)
-                    .accessibilityHidden(true)
-            }
-            .clipped()
     }
 
     @ViewBuilder

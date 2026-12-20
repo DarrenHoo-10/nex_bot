@@ -90,7 +90,7 @@ final class CliAttentionTests: XCTestCase {
             ],
         ]
 
-        guard case .attention(let sessions, let needsYou, let unread)? = try parse(payload) else {
+        guard case .attention(let sessions, let needsYou, let unread, _)? = try parse(payload) else {
             return XCTFail("expected .attention message")
         }
         XCTAssertEqual(needsYou, 2)
@@ -136,7 +136,7 @@ final class CliAttentionTests: XCTestCase {
                 ["key": "d1:claude:ok", "phase": "done", "rank": 20, "counted": false, "since": 2, "error": "ignored"],
             ],
         ]
-        guard case .attention(let sessions, _, _)? = try parse(withBadItem) else {
+        guard case .attention(let sessions, _, _, _)? = try parse(withBadItem) else {
             return XCTFail("expected .attention")
         }
         XCTAssertEqual(sessions.count, 1)
@@ -159,7 +159,7 @@ final class CliAttentionTests: XCTestCase {
                 ["key": decide.key, "phase": "decide", "rank": 11, "counted": true, "since": 100],
             ],
         ]
-        guard case .attention(let views, let needsYou, let unread)? = try parse(payload) else {
+        guard case .attention(let views, let needsYou, let unread, _)? = try parse(payload) else {
             return XCTFail("expected .attention")
         }
         XCTAssertEqual(views.map(\.phase), [.done, .asked, .decide])
@@ -300,7 +300,7 @@ final class CliAttentionTests: XCTestCase {
                 ["key": "d1:claude:s2", "phase": "idle", "rank": 40, "counted": false, "since": 42],
             ],
         ])
-        guard case .attention(let sessions, _, _)? = message, sessions.count == 2 else { return XCTFail("missing snapshot") }
+        guard case .attention(let sessions, _, _, _)? = message, sessions.count == 2 else { return XCTFail("missing snapshot") }
         var tracker = CliAttentionSeenTracker()
         XCTAssertNil(CliAttention.badge(for: sessions[0]))
         XCTAssertEqual(tracker.begin(sessions[0]), CliAttentionSeenKey(key: "d1:claude:s1", since: 42))
@@ -470,5 +470,54 @@ final class CliAttentionTests: XCTestCase {
         XCTAssertNotNil(t3)
         await t3?.value
         XCTAssertEqual(core.recorded("/api/cli-agents/seen").count, 3)
+    }
+
+    func testMobilePendingResultAndMobileCompletionsParseAndRespectSeenSource() async throws {
+        let message = try parse([
+            "type": "attention",
+            "needsYou": 0,
+            "unread": 0,
+            "sessions": [
+                ["key": "d1:claude:race", "phase": "idle", "rank": 40, "counted": false, "since": 100, "mobilePendingResult": true],
+            ],
+            "mobileCompletions": [
+                ["key": "d1:claude:done", "phase": "done", "rank": 20, "counted": false, "since": 200, "mobileTitle": "主会话", "mobileSubtitle": "Studio Mac", "mobilePreview": "已完成"],
+                ["key": "d1:claude:err", "phase": "error", "rank": 0, "counted": true, "since": 210, "mobileTitle": "部署任务", "mobilePreview": "构建失败", "error": "构建失败"],
+            ],
+        ])
+        guard case .attention(let sessions, let needsYou, let unread, let mobileCompletions)? = message else {
+            return XCTFail("expected .attention")
+        }
+        XCTAssertEqual(needsYou, 0)
+        XCTAssertEqual(unread, 0)
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertTrue(sessions[0].mobilePendingResult)
+        XCTAssertFalse(sessions[0].pendingResult)
+        XCTAssertEqual(mobileCompletions.count, 2)
+        XCTAssertEqual(mobileCompletions[0].key, "d1:claude:done")
+        XCTAssertEqual(mobileCompletions[0].mobileSubtitle, "Studio Mac")
+        XCTAssertEqual(mobileCompletions[0].mobilePreview, "已完成")
+        XCTAssertEqual(mobileCompletions[1].key, "d1:claude:err")
+        XCTAssertEqual(mobileCompletions[1].phase, .error)
+        XCTAssertNil(mobileCompletions[1].mobileSubtitle)
+        XCTAssertEqual(mobileCompletions[1].mobilePreview, "构建失败")
+
+        var desktopTracker = CliAttentionSeenTracker()
+        XCTAssertNil(desktopTracker.begin(sessions[0], source: .desktopAuto), "desktop must ignore mobilePendingResult")
+        var mobileTracker = CliAttentionSeenTracker()
+        XCTAssertEqual(
+            mobileTracker.begin(sessions[0], source: .mobile),
+            CliAttentionSeenKey(key: "d1:claude:race", since: 100)
+        )
+
+        let core = StubCore()
+        core.handle { _ in .json(["ok": true]) }
+        let client = core.client()
+        try await client.markSeen(key: "d1:claude:race", source: .desktopAuto)
+        try await client.markSeen(key: "d1:claude:race", source: .mobile)
+        let seen = core.recorded("/api/cli-agents/seen")
+        XCTAssertEqual(seen.count, 2)
+        XCTAssertEqual(seen[0].json["source"] as? String, "desktop-auto")
+        XCTAssertEqual(seen[1].json["source"] as? String, "mobile")
     }
 }

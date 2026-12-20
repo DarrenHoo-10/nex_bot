@@ -69,6 +69,7 @@ interface ConnectionListBatch {
   urgentListKeys: Set<CliSessionKey>;
   urgentListMeta: boolean;
   attention?: CliAttentionSnapshot;
+  pendingMobileCompletions: Map<CliSessionKey, CliAttentionSnapshot["sessions"][number]>;
   urgentAttention: boolean;
   attentionStale: boolean;
   attentionDroppedOnRemove: boolean;
@@ -132,8 +133,9 @@ function attentionEntryFingerprint(entry: CliAttentionSnapshot["sessions"][numbe
     entry.counted,
     entry.since,
     entry.pendingResult === true,
+    entry.mobilePendingResult === true,
     entry.error ?? "",
-    entry.mobileTitle, entry.mobilePreview,
+    entry.mobileTitle, entry.mobileSubtitle, entry.mobilePreview,
     entry.dispatch?.id ?? "",
   ]);
 }
@@ -183,11 +185,13 @@ function isUrgentAttentionEntry(entry: CliAttentionSnapshot["sessions"][number])
     || entry.phase === "asked"
     || entry.phase === "done"
     || entry.pendingResult === true
+    || entry.mobilePendingResult === true
     || Boolean(entry.error);
 }
 
 function isUrgentAttentionChange(batch: ConnectionListBatch, snapshot: CliAttentionSnapshot): boolean {
   if (!batch.lastAttentionCounts) return true;
+  if (snapshot.mobileCompletions?.length) return true;
   if (snapshot.needsYou !== batch.lastAttentionCounts.needsYou || snapshot.unread !== batch.lastAttentionCounts.unread) {
     return true;
   }
@@ -237,6 +241,7 @@ function createListBatch(
     summarySettingsChanged: false,
     urgentListKeys: new Set(),
     urgentListMeta: false,
+    pendingMobileCompletions: new Map(),
     urgentAttention: false,
     attentionStale: false,
     attentionDroppedOnRemove: false,
@@ -507,7 +512,13 @@ export class CliAgentStream {
     if (message.type === "items") {
       message = { ...message, items: message.items.map(publicCliItem) };
     } else if (message.type === "attention") {
-      message = { ...message, sessions: message.sessions.map(row => row.error ? { ...row, error: publicModelFailure(row.error) } : row) };
+      message = {
+        ...message,
+        sessions: message.sessions.map(row => row.error ? { ...row, error: publicModelFailure(row.error) } : row),
+        ...(message.mobileCompletions ? {
+          mobileCompletions: message.mobileCompletions.map(row => row.error ? { ...row, error: publicModelFailure(row.error) } : row),
+        } : {}),
+      };
     } else if (message.type === "error" && message.message) {
       message = { ...message, message: publicModelFailure(message.message) };
     }
@@ -580,6 +591,7 @@ export class CliAgentStream {
       || batch.devices !== undefined
       || batch.summarySettingsChanged
       || batch.attention !== undefined
+      || batch.pendingMobileCompletions.size > 0
       || batch.attentionStale
       || batch.teamRuns !== undefined
       || batch.teamById.size > 0;
@@ -620,6 +632,7 @@ export class CliAgentStream {
         batch.urgentListKeys.delete(key);
         batch.removes.add(key);
         batch.removedKeysSinceAttention.add(key);
+        batch.pendingMobileCompletions.delete(key);
       }
       batch.urgentListMeta = true;
       if (batch.attention !== undefined) {
@@ -660,9 +673,14 @@ export class CliAgentStream {
     }
     const batch = connection.listBatch;
     if (!batch) return;
+    if (snapshot.mobileCompletions?.length) {
+      for (const entry of snapshot.mobileCompletions) {
+        batch.pendingMobileCompletions.set(entry.key, entry);
+      }
+    }
     batch.attention = snapshot;
     batch.attentionStale = false;
-    if (isUrgentAttentionChange(batch, snapshot)) {
+    if (batch.pendingMobileCompletions.size > 0 || isUrgentAttentionChange(batch, snapshot)) {
       batch.urgentAttention = true;
       this.scheduleUrgentDrain(connection, batch);
     } else {
@@ -786,25 +804,42 @@ export class CliAgentStream {
       batch.attentionStale = false;
       batch.attentionDroppedOnRemove = false;
       batch.removedKeysSinceAttention.clear();
-      if ((touchedKnown || droppedPending) && this.options.attention) {
+      if ((touchedKnown || droppedPending || batch.pendingMobileCompletions.size > 0) && this.options.attention) {
         batch.attention = undefined;
         batch.urgentAttention = false;
-        const fresh = this.options.attention.snapshot();
+        const freshBase = this.options.attention.snapshot();
+        const mergedMobile = new Map<CliSessionKey, CliAttentionSnapshot["sessions"][number]>(batch.pendingMobileCompletions);
+        batch.pendingMobileCompletions.clear();
+        for (const entry of freshBase.mobileCompletions ?? []) mergedMobile.set(entry.key, entry);
+        for (const key of removesToSend) mergedMobile.delete(key);
+        const fresh: CliAttentionSnapshot = mergedMobile.size > 0
+          ? { ...freshBase, mobileCompletions: [...mergedMobile.values()].sort((a, b) => a.rank - b.rank || b.since - a.since || a.key.localeCompare(b.key)) }
+          : freshBase;
         const freshJson = JSON.stringify(fresh);
         if (freshJson !== batch.lastSentAttentionJson) {
           this.send(connection, { type: "attention", ...fresh });
           recordAttentionBaseline(batch, fresh, freshJson);
         }
       }
-    } else if (batch.attention && (fullWindow || batch.urgentAttention)) {
-      const snap = batch.attention;
+    } else if ((batch.attention || batch.pendingMobileCompletions.size > 0) && (fullWindow || batch.urgentAttention)) {
+      const snapBase = batch.attention ?? this.options.attention?.snapshot();
       batch.attention = undefined;
       batch.urgentAttention = false;
       batch.attentionStale = false;
-      const snapJson = JSON.stringify(snap);
-      if (snapJson !== batch.lastSentAttentionJson) {
-        this.send(connection, { type: "attention", ...snap });
-        recordAttentionBaseline(batch, snap, snapJson);
+      if (snapBase) {
+        const mergedMobile = new Map<CliSessionKey, CliAttentionSnapshot["sessions"][number]>(batch.pendingMobileCompletions);
+        batch.pendingMobileCompletions.clear();
+        for (const entry of snapBase.mobileCompletions ?? []) mergedMobile.set(entry.key, entry);
+        const snap: CliAttentionSnapshot = mergedMobile.size > 0
+          ? { ...snapBase, mobileCompletions: [...mergedMobile.values()].sort((a, b) => a.rank - b.rank || b.since - a.since || a.key.localeCompare(b.key)) }
+          : snapBase;
+        const snapJson = JSON.stringify(snap);
+        if (snapJson !== batch.lastSentAttentionJson) {
+          this.send(connection, { type: "attention", ...snap });
+          recordAttentionBaseline(batch, snap, snapJson);
+        }
+      } else {
+        batch.pendingMobileCompletions.clear();
       }
     }
 

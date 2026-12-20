@@ -1,5 +1,5 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
-import { mobileSessionTitle, requestPreview, type NotificationTextOptions } from "../notification-preview.ts";
+import { mobileDeviceSubtitle, mobileSessionTitle, requestPreview, type NotificationTextOptions } from "../notification-preview.ts";
 import { markMobileRoots } from "./mobile-notify.ts";
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
 import { canQueueCodexAnswer } from "../codex-delivery.ts";
@@ -1949,6 +1949,39 @@ export class CliAgentHub {
     return out;
   }
 
+  /** Resolves sanitized device display names as lock-screen subtitles; omits unknown or unsafe names. */
+  mobileSubtitles(keys: readonly string[], deviceIds?: ReadonlyMap<string, string>): Map<string, string> {
+    const clean = this.notificationText;
+    const out = new Map<string, string>();
+    if (!keys.length || !clean) return out;
+    const unique = [...new Set(keys)];
+    const keyDevice = new Map<string, string>();
+    for (const key of unique) {
+      const devId = deviceIds?.get(key) ?? parseCliKey(key)?.deviceId;
+      if (devId) keyDevice.set(key, devId);
+    }
+    const uniqueDevices = [...new Set(keyDevice.values())];
+    if (!uniqueDevices.length) return out;
+    const names = new Map<string, string>();
+    for (const row of this.store.all(
+      `SELECT id, name FROM devices
+       WHERE workspace_id=? AND owner_user_id=? AND status!='revoked'
+         AND id IN (SELECT value FROM json_each(?))`,
+      this.store.workspace,
+      this.store.owner,
+      JSON.stringify(uniqueDevices),
+    )) {
+      const devId = String(row.id);
+      const safe = mobileDeviceSubtitle(row.name, clean, devId);
+      if (safe) names.set(devId, safe);
+    }
+    for (const [key, devId] of keyDevice) {
+      const subtitle = names.get(devId);
+      if (subtitle) out.set(key, subtitle);
+    }
+    return out;
+  }
+
   /** Pending requests, oldest first; one session's when `key` is given.
    * Requests held for lead-session or Bot review are hidden unless `includeHidden` is set. */
   requests(key?: string, options?: { includeHidden?: boolean }): CliRequestView[] {
@@ -1964,8 +1997,11 @@ export class CliAgentHub {
     const clean = this.notificationText;
     if (cards.length && clean && !options?.includeHidden) {
       const titles = this.mobileTitles(cards.map(card => card.key));
+      const subtitles = this.mobileSubtitles(cards.map(card => card.key));
       for (const card of cards) {
         card.mobileTitle = titles.get(card.key) ?? "Agent 会话";
+        const subtitle = subtitles.get(card.key);
+        if (subtitle) card.mobileSubtitle = subtitle;
         card.mobilePreview = requestPreview(card, clean);
       }
     }

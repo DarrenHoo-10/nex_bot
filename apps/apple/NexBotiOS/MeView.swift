@@ -217,9 +217,11 @@ struct MessageNotificationsControl: View {
     @Environment(\.openURL) private var openURL
     private var push: RemoteNotifications { RemoteNotifications.shared }
 
+    private var readiness: MobilePushReadiness { push.readiness }
+
     private var subtitle: String {
-        if push.showsPermissionDenied {
-            return "系统通知已关闭，请在系统设置中开启"
+        if let status = readiness.statusText {
+            return status
         }
         if push.isLegacyCustomScope {
             return push.customScopeSummary
@@ -255,33 +257,47 @@ struct MessageNotificationsControl: View {
                             .foregroundStyle(Theme.foreground)
                         Text(subtitle)
                             .font(.caption)
-                            .foregroundStyle(push.showsPermissionDenied ? Theme.danger : Theme.muted)
+                            .foregroundStyle(readiness.isWarning ? Theme.danger : Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
             .tint(Theme.brand)
 
-            if push.showsPermissionDenied {
-                HStack {
+            if readiness.action != .none || push.isLegacyCustomScope {
+                HStack(spacing: 14) {
                     if showIcon { Spacer().frame(width: 44) }
-                    Button("前往系统设置") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            openURL(url)
+                    switch readiness.action {
+                    case .openSettings:
+                        Button("前往系统设置") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(url)
+                            }
                         }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.brand)
+                    case .requestPermission:
+                        Button("开启权限") {
+                            Task { await push.setMasterEnabled(true) }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.brand)
+                    case .retry:
+                        Button("重试") {
+                            push.retryRegistration()
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.brand)
+                    case .none:
+                        EmptyView()
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.brand)
-                    Spacer(minLength: 0)
-                }
-            } else if push.isLegacyCustomScope {
-                HStack {
-                    if showIcon { Spacer().frame(width: 44) }
-                    Button("切换到全部通知") {
-                        Task { await push.switchToAllNotifications() }
+                    if push.isLegacyCustomScope && !push.showsPermissionDenied {
+                        Button("切换到全部通知") {
+                            Task { await push.switchToAllNotifications() }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.brand)
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.brand)
                     Spacer(minLength: 0)
                 }
             }
