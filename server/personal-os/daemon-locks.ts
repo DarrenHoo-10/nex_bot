@@ -385,6 +385,37 @@ export function isStopDesired(ledger: DesiredStateLedger): boolean {
   );
 }
 
+export const UNSCOPED_STOP_LEDGER_REASON =
+  "stop ledger lacks target scopeKey; refused cross-account cleanup sweep";
+
+/**
+ * True ONLY for the permanent self-deadlock produced when an offline `stopped_by_user`
+ * intent was recorded with `scopeKey === null` (before the daemon recorded an active scope)
+ * and a prior `--cleanup-only` pass refused cross-account sweeping with no pending cleanup
+ * targets or session-clear targets.
+ *
+ * Security invariants preserved:
+ * - Never matches `logged_out` or `revoked` stops.
+ * - Never matches scoped stops (`scopeKey !== null`), corrupt bindings, missing `node/`
+ *   directories, or symlink rejections.
+ * - Never matches any real `pendingCleanup`, `clearSessionTarget`, or non-unscoped
+ *   `unverifiedTargets` (`herdr_terminal`, `agy`, `zcode`, `device_exec`, etc.).
+ */
+export function isUnscopedUserStopDeadlock(ledger: DesiredStateLedger): boolean {
+  return (
+    ledger.desiredState === "stopping" &&
+    ledger.targetStopState === "stopped_by_user" &&
+    ledger.scopeKey === null &&
+    ledger.pendingCleanup.length === 0 &&
+    !ledger.clearSessionTarget &&
+    ledger.cleanupOutcome === "partial_unknown" &&
+    ledger.unverifiedTargets.length > 0 &&
+    ledger.unverifiedTargets.every(
+      (item) => item.kind === "scope_unverifiable" && item.reason === UNSCOPED_STOP_LEDGER_REASON,
+    )
+  );
+}
+
 function sanitizeCleanupTarget(raw: unknown): OwnedCleanupTarget | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -1335,7 +1366,9 @@ export class ProfileLockManager {
           return { resumed: false, reason: abortReason, ledger: current };
         }
       }
-      if (needsCleanupOnly(current)) {
+      const resumableUnscopedDeadlock =
+        input.interactiveUserAction && input.autoRelaunch !== true && isUnscopedUserStopDeadlock(current);
+      if (needsCleanupOnly(current) && !resumableUnscopedDeadlock) {
         return { resumed: false, reason: "cleanup_pending" as const, ledger: current };
       }
       if ((input.autoRelaunch === true || !input.interactiveUserAction) && isStopDesired(current)) {

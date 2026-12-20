@@ -489,6 +489,8 @@ export interface DeviceNodeRuntimeOptions {
   fixtureMode?: boolean;
   /** Normalized profile name; non-default profiles isolate collector data-root and stream-metrics. */
   profileName?: string;
+  /** Optional client machine identifier sent in `hello` so Core can backfill pre-migration `machine_id`. */
+  machineId?: string;
   /** Desktop native keep-awake / wake / lock-state helper (off by default for Core built-in, Linux, and fixtures). */
   powerHelper?: PowerHelperOptions | false;
   /** Connection probe, wake coalescing, and reconnect backoff options. */
@@ -614,6 +616,7 @@ export class DeviceNode {
   private readonly onDisconnectRetry?: (reason: string) => void;
   private readonly onSystemWakeCallback?: (reason: string) => void;
   private readonly onScopeBound?: (scope: { origin: string; workspaceCoreId: string; deviceId: string; scopeKey: string }) => void;
+  private readonly machineId?: string;
   private connectionGeneration = 0;
   private boundGeneration = 0;
   private activeSyncProtocol = 1;
@@ -1157,6 +1160,7 @@ export class DeviceNode {
             ...(computerPreview ? { computerPreviewVersion: COMPUTER_PREVIEW_PROTOCOL_VERSION } : {}),
           }
         : {}),
+      ...(this.machineId ? { machineId: this.machineId } : {}),
       identity: ident,
       platform: ident.platform,
     }));
@@ -1618,6 +1622,7 @@ export class DeviceNode {
     this.onDisconnectRetry = runtimeOptions.onDisconnectRetry;
     this.onSystemWakeCallback = runtimeOptions.onSystemWake;
     this.onScopeBound = runtimeOptions.onScopeBound;
+    this.machineId = typeof runtimeOptions.machineId === "string" && runtimeOptions.machineId.trim() ? runtimeOptions.machineId.trim() : undefined;
     const home = agent?.homedir ?? os.homedir();
     const telemetry = resolveTelemetryPaths({
       nodeDir: dir,

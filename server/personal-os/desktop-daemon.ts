@@ -46,8 +46,10 @@ import {
 import {
   assertProfileRootSafe,
   isStopDesired,
+  isUnscopedUserStopDeadlock,
   needsCleanupOnly,
   ProfileLockManager,
+  UNSCOPED_STOP_LEDGER_REASON,
   type ClearSessionTarget,
   type DesiredStateLedger,
   type LockEnvironment,
@@ -97,6 +99,7 @@ export {
   inspectInstallProfilesForHandoff,
   isDpapiEnvelope,
   isStopDesired,
+  isUnscopedUserStopDeadlock,
   migrateWindowsProfileToDpapi,
   needsCleanupOnly,
   parseHandoffJournal,
@@ -107,6 +110,7 @@ export {
   resolveWindowsPipeName,
   RUNTIME_MANIFEST_FILENAME,
   stageRuntimeAtomically,
+  UNSCOPED_STOP_LEDGER_REASON,
   unwrapDpapiEnvelope,
   verifyRuntimeDirectory,
   wrapDpapiEnvelope,
@@ -910,8 +914,37 @@ export class NexBotDesktopDaemon {
     const verifiedNodeCallIds = new Set<string>();
     const verifiedNodeCallKeys = new Set<string>();
     const matchedBindingIds = new Set<string>();
-    const targetScopeKey = ledger.scopeKey;
+    let targetScopeKey = ledger.scopeKey;
     const nodeDirs = this.discoverNodeDirectories();
+    if (!targetScopeKey) {
+      const hintOrigin =
+        ledger.stopCondition?.origin ??
+        (ledger.clearSessionTarget?.mode === "matching" ? ledger.clearSessionTarget.origin : undefined);
+      const hintSessionId =
+        ledger.stopCondition?.sessionId ??
+        (ledger.clearSessionTarget?.mode === "matching" ? ledger.clearSessionTarget.sessionId : undefined);
+      if (hintSessionId && nodeDirs.every((entry) => !entry.symlinkRejected && !entry.unreadableBinding)) {
+        const matches = nodeDirs.filter(
+          (entry) =>
+            entry.sessionId === hintSessionId &&
+            (!hintOrigin || entry.origin === hintOrigin) &&
+            Boolean(entry.origin && entry.workspaceCoreId && entry.deviceId),
+        );
+        if (matches.length === 1) {
+          const match = matches[0]!;
+          targetScopeKey = deriveScopeKey(
+            {
+              osUser: currentOsUser(),
+              profileDir: match.nodeDir,
+              origin: match.origin!,
+              workspaceCoreId: match.workspaceCoreId!,
+              deviceId: match.deviceId!,
+            },
+            this.platform,
+          ).scopeKey;
+        }
+      }
+    }
     let matchedTargetDirCount = 0;
     let verifiedTargetDirCount = 0;
 
@@ -945,11 +978,17 @@ export class NexBotDesktopDaemon {
     if (!targetScopeKey) {
       // Without a target scopeKey, refuse to sweep arbitrary workspace dirs (could belong to another account, S2.02)!
       for (const entry of nodeDirs) {
-        if (entry.hasLocalState || entry.symlinkRejected) {
+        if (entry.symlinkRejected) {
           unverified.push({
             kind: "scope_unverifiable",
             id: entry.nodeDir,
-            reason: "stop ledger lacks target scopeKey; refused cross-account cleanup sweep",
+            reason: "symlink rejected in devices directory",
+          });
+        } else if (entry.hasLocalState) {
+          unverified.push({
+            kind: "scope_unverifiable",
+            id: entry.nodeDir,
+            reason: UNSCOPED_STOP_LEDGER_REASON,
           });
         }
       }
@@ -2028,6 +2067,7 @@ export class NexBotDesktopDaemon {
     origin: string | null;
     workspaceCoreId: string | null;
     deviceId: string | null;
+    sessionId: string | null;
     unreadableBinding: boolean;
     hasLocalState: boolean;
     symlinkRejected: boolean;
@@ -2039,6 +2079,7 @@ export class NexBotDesktopDaemon {
       origin: string | null;
       workspaceCoreId: string | null;
       deviceId: string | null;
+      sessionId: string | null;
       unreadableBinding: boolean;
       hasLocalState: boolean;
       symlinkRejected: boolean;
@@ -2055,6 +2096,7 @@ export class NexBotDesktopDaemon {
         origin: null,
         workspaceCoreId: null,
         deviceId: null,
+        sessionId: null,
         unreadableBinding: true,
         hasLocalState: true,
         symlinkRejected: false,
@@ -2069,6 +2111,7 @@ export class NexBotDesktopDaemon {
         origin: null,
         workspaceCoreId: null,
         deviceId: null,
+        sessionId: null,
         unreadableBinding: true,
         hasLocalState: true,
         symlinkRejected: devicesStat.isSymbolicLink(),
@@ -2086,6 +2129,7 @@ export class NexBotDesktopDaemon {
         origin: null,
         workspaceCoreId: null,
         deviceId: null,
+        sessionId: null,
         unreadableBinding: true,
         hasLocalState: true,
         symlinkRejected: false,
@@ -2104,6 +2148,7 @@ export class NexBotDesktopDaemon {
           origin: null,
           workspaceCoreId: null,
           deviceId: null,
+          sessionId: null,
           unreadableBinding: true,
           hasLocalState: true,
           symlinkRejected: true,
@@ -2122,6 +2167,7 @@ export class NexBotDesktopDaemon {
           origin: null,
           workspaceCoreId: null,
           deviceId: null,
+          sessionId: null,
           unreadableBinding: true,
           hasLocalState: true,
           symlinkRejected: true,
@@ -2167,6 +2213,7 @@ export class NexBotDesktopDaemon {
         origin,
         workspaceCoreId,
         deviceId,
+        sessionId: binding?.sessionId ?? null,
         unreadableBinding,
         hasLocalState,
         symlinkRejected: false,
@@ -3552,6 +3599,7 @@ export class NexBotDesktopDaemon {
         },
         fixtureMode: this.options.fixtureMode === true,
         ...(this.options.profileName ? { profileName: this.options.profileName } : {}),
+        ...(this.options.machineId ? { machineId: this.options.machineId } : {}),
         powerHelper: this.options.fixtureMode ? false : { enabled: true },
         canAcceptNewWork: () => this.canAcceptNewWork(),
         canContinueActiveTurn: () => this.isDrainingOnly(),
@@ -3728,6 +3776,7 @@ export class NexBotDesktopDaemon {
         },
         fixtureMode: this.options.fixtureMode === true,
         ...(this.options.profileName ? { profileName: this.options.profileName } : {}),
+        ...(this.options.machineId ? { machineId: this.options.machineId } : {}),
         powerHelper: this.options.fixtureMode ? false : { enabled: true },
         canAcceptNewWork: () => this.canAcceptNewWork(),
         canContinueActiveTurn: () => this.isDrainingOnly(),

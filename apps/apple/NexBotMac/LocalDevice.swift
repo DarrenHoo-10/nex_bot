@@ -2093,7 +2093,7 @@ final class LocalDeviceController {
             // Capture caller's commandSeq & session version STRICTLY BEFORE attach/spawn so concurrent stops/rotations are never clobbered (S2.16).
             let capturedVersion = lastAuthoritativeVersion
             let ledgerBefore = ProfileControlLedger(profileDir: profileDir)
-            let capturedSeq: Int
+            var capturedSeq: Int
             if let cached = lastCommandSeq {
                 capturedSeq = cached
             } else {
@@ -2106,12 +2106,25 @@ final class LocalDeviceController {
                 _ = await tryAttachExistingDaemon(notifyModel: true)
             }
             if ipc?.isConnected != true {
-                let currentState = try ledgerBefore.readDesiredStateStrict()
+                var currentState = try ledgerBefore.readDesiredStateStrict()
                 if autoRelaunch && currentState.isStopDesired {
                     // One-shot `--auto-relaunch` MUST NEVER revive a `stopped_by_user` profile (S2.24 / R03).
                     state.connected = false
                     state.status = "后台已停止"
                     return
+                }
+                if interactive && !autoRelaunch && currentState.isUnscopedUserStopDeadlock {
+                    let lockBefore = try ledgerBefore.inspectRuntimeLockStrict()
+                    if !lockBefore.active,
+                       let recoveredSeq = try await ledgerBefore.clearUnscopedUserStopDeadlockAsync(
+                           expectedCommandSeq: currentState.commandSeq
+                       ) {
+                        if capturedSeq == currentState.commandSeq {
+                            capturedSeq = recoveredSeq
+                        }
+                        lastCommandSeq = recoveredSeq
+                        currentState = try ledgerBefore.readDesiredStateStrict()
+                    }
                 }
                 // S3.25 / S3.31 / S3.33 / S3.55: Normal GUI connect/auto-reconnect participates in `handoff.lock` + durable
                 // reserve-before-spawn protocol so unknown outcomes leave a persistent block and NEVER race updates!
@@ -2163,11 +2176,29 @@ final class LocalDeviceController {
 
                 var spawnOutcome = try await runGuiSpawn(needsCleanupOnly: currentState.needsCleanupOnly)
                 if case .cleanupOnlyCompleted = spawnOutcome {
-                    let afterCleanup = try ledgerBefore.readDesiredStateStrict()
+                    var afterCleanup = try ledgerBefore.readDesiredStateStrict()
                     if afterCleanup.needsCleanupOnly {
-                        state.connected = false
-                        state.status = "后台清场尚未完成"
-                        return
+                        if interactive && !autoRelaunch && afterCleanup.isUnscopedUserStopDeadlock {
+                            let lockAfter = try ledgerBefore.inspectRuntimeLockStrict()
+                            if !lockAfter.active,
+                               let recoveredSeq = try await ledgerBefore.clearUnscopedUserStopDeadlockAsync(
+                                   expectedCommandSeq: afterCleanup.commandSeq
+                               ) {
+                                if capturedSeq == afterCleanup.commandSeq {
+                                    capturedSeq = recoveredSeq
+                                }
+                                lastCommandSeq = recoveredSeq
+                                afterCleanup = try ledgerBefore.readDesiredStateStrict()
+                            } else {
+                                state.connected = false
+                                state.status = "后台清场尚未完成"
+                                return
+                            }
+                        } else {
+                            state.connected = false
+                            state.status = "后台清场尚未完成"
+                            return
+                        }
                     }
                     if !interactive && afterCleanup.isStopDesired {
                         state.connected = false
@@ -3583,12 +3614,34 @@ private struct ProfileControlLedger: Sendable {
             reason = try c.decodeIfPresent(String.self, forKey: .reason)
         }
 
+        static let unscopedStopLedgerReason = "stop ledger lacks target scopeKey; refused cross-account cleanup sweep"
+
         var isStopDesired: Bool {
             desiredState == "stopping" || desiredState == "stopped_by_user" || desiredState == "logged_out" || desiredState == "revoked"
         }
 
         var needsCleanupOnly: Bool {
             desiredState == "stopping" || (isStopDesired && cleanupCompletedSeq < commandSeq)
+        }
+
+        var isUnscopedUserStopDeadlock: Bool {
+            desiredState == "stopping" &&
+            targetStopState == "stopped_by_user" &&
+            scopeKey == nil &&
+            pendingCleanup.isEmpty &&
+            clearSessionTarget == nil &&
+            cleanupOutcome == "partial_unknown" &&
+            !unverifiedTargets.isEmpty &&
+            unverifiedTargets.allSatisfy { item in
+                guard case .object(let dict) = item,
+                      let kindVal = dict["kind"],
+                      let reasonVal = dict["reason"],
+                      case .string(let kind) = kindVal,
+                      case .string(let reason) = reasonVal else {
+                    return false
+                }
+                return kind == "scope_unverifiable" && reason == Self.unscopedStopLedgerReason
+            }
         }
     }
 
@@ -4090,37 +4143,74 @@ private struct ProfileControlLedger: Sendable {
             state.updatedAt = Date().timeIntervalSince1970 * 1000
             state.updatedByPid = Int(ProcessInfo.processInfo.processIdentifier)
             state.reason = String(reason.prefix(256))
-            try Self.assertNotSymlink(desiredStateURL)
-            let encoded = try JSONEncoder().encode(state)
-            let tmp = daemonDir.appendingPathComponent("desired-state.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(8)).tmp")
-            let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-            guard fd >= 0 else {
-                throw CoreError(kind: .unsupported, message: "无法创建临时状态文件")
-            }
-            defer { Darwin.close(fd) }
-            let wroteAll = encoded.withUnsafeBytes { raw -> Bool in
-                guard let base = raw.baseAddress else { return true }
-                var offset = 0
-                while offset < encoded.count {
-                    let n = Darwin.write(fd, base.advanced(by: offset), encoded.count - offset)
-                    if n <= 0 { return false }
-                    offset += n
-                }
-                var nl: UInt8 = 0x0A
-                _ = Darwin.write(fd, &nl, 1)
-                return fsync(fd) == 0
-            }
-            guard wroteAll else {
-                unlink(tmp.path)
-                throw CoreError(kind: .unsupported, message: "写入后台状态账本失败")
-            }
-            // Strictly check atomic `rename()` return value — NEVER swallow failure (S2.10)!
-            if rename(tmp.path, desiredStateURL.path) != 0 {
-                let err = errno
-                unlink(tmp.path)
-                throw CoreError(kind: .unsupported, message: "原子提交后台状态账本失败 (\(err))")
-            }
+            try writeDesiredStateAtomicSync(state)
             return state.commandSeq
+        }
+    }
+
+    /// Clears ONLY the permanent unscoped offline `stopped_by_user` deadlock (`scopeKey == nil`,
+    /// no pending cleanup or session-clear targets) on an explicit interactive user launch.
+    func clearUnscopedUserStopDeadlockAsync(expectedCommandSeq: Int) async throws -> Int? {
+        try await Task.detached(priority: .userInitiated) {
+            try self.clearUnscopedUserStopDeadlockSync(expectedCommandSeq: expectedCommandSeq)
+        }.value
+    }
+
+    private func clearUnscopedUserStopDeadlockSync(expectedCommandSeq: Int) throws -> Int? {
+        try FileManager.default.createDirectory(at: daemonDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return try withControlLock {
+            var state = try readDesiredStateStrict()
+            guard state.commandSeq == expectedCommandSeq && state.isUnscopedUserStopDeadlock else {
+                return nil
+            }
+            state.commandSeq += 1
+            state.desiredState = "active"
+            state.targetStopState = nil
+            state.pendingCleanup = []
+            state.cleanupCompletedSeq = state.commandSeq
+            state.cleanupOutcome = "none"
+            state.unverifiedTargets = []
+            state.clearSessionTarget = nil
+            state.stopCondition = nil
+            state.cancelRestore = nil
+            state.updatedAt = Date().timeIntervalSince1970 * 1000
+            state.updatedByPid = Int(ProcessInfo.processInfo.processIdentifier)
+            state.reason = "interactive_resume_unscoped_stop_deadlock"
+            try writeDesiredStateAtomicSync(state)
+            return state.commandSeq
+        }
+    }
+
+    private func writeDesiredStateAtomicSync(_ state: DesiredState) throws {
+        try Self.assertNotSymlink(desiredStateURL)
+        let encoded = try JSONEncoder().encode(state)
+        let tmp = daemonDir.appendingPathComponent("desired-state.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(8)).tmp")
+        let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard fd >= 0 else {
+            throw CoreError(kind: .unsupported, message: "无法创建临时状态文件")
+        }
+        defer { Darwin.close(fd) }
+        let wroteAll = encoded.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < encoded.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), encoded.count - offset)
+                if n <= 0 { return false }
+                offset += n
+            }
+            var nl: UInt8 = 0x0A
+            _ = Darwin.write(fd, &nl, 1)
+            return fsync(fd) == 0
+        }
+        guard wroteAll else {
+            unlink(tmp.path)
+            throw CoreError(kind: .unsupported, message: "写入后台状态账本失败")
+        }
+        // Strictly check atomic `rename()` return value — NEVER swallow failure (S2.10)!
+        if rename(tmp.path, desiredStateURL.path) != 0 {
+            let err = errno
+            unlink(tmp.path)
+            throw CoreError(kind: .unsupported, message: "原子提交后台状态账本失败 (\(err))")
         }
     }
 

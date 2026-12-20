@@ -198,7 +198,7 @@ export class ClientDaemonController {
   applySessionSnapshot(next: Record<string, unknown>): boolean;
   ensureWindowsMigration(): Promise<void>;
   hasActiveBackgroundDaemon(): Promise<boolean>;
-  ensureConnected(options?: { spawnIfNeeded?: boolean; autoRelaunch?: boolean }): Promise<unknown>;
+  ensureConnected(options?: { spawnIfNeeded?: boolean; autoRelaunch?: boolean; interactive?: boolean }): Promise<unknown>;
   verifyDaemonPeer(peer: Record<string, unknown>): boolean;
   syncProtectedIdentities(): Promise<void>;
   setSession(

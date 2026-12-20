@@ -259,7 +259,7 @@ export class DeviceGateway {
   }
   rename(deviceId: string, rawName: unknown): string {
     const row = this.store.get(
-      "SELECT d.id,d.session_id,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
+      "SELECT d.id,d.session_id,d.machine_id,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
       deviceId,
       this.store.workspace,
       this.store.owner,
@@ -283,6 +283,18 @@ export class DeviceGateway {
       if (typeof row.session_id === "string" && row.session_id) {
         this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", next, row.session_id);
       }
+      if (typeof row.machine_id === "string" && row.machine_id) {
+        this.store.run(
+          `UPDATE client_sessions SET name=?
+           WHERE client_instance_hash=?
+             AND session_id IN (SELECT id FROM user_sessions WHERE workspace_id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?)`,
+          next,
+          row.machine_id,
+          this.store.workspace,
+          this.store.owner,
+          now(),
+        );
+      }
     });
     return next;
   }
@@ -290,15 +302,31 @@ export class DeviceGateway {
   onlineDeviceSessionIds(): ReadonlySet<string> {
     const out = new Set<string>();
     const rows = this.store.all(
-      "SELECT id,session_id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND session_id IS NOT NULL",
+      "SELECT id,session_id,machine_id,platform FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked'",
       this.store.workspace,
       this.store.owner,
     );
+    const activeMachineIds: string[] = [];
     for (const row of rows) {
       const socket = this.sockets.get(String(row.id));
-      if (socket?.readyState === WebSocket.OPEN && typeof row.session_id === "string" && row.session_id) {
-        out.add(row.session_id);
+      if (socket?.readyState !== WebSocket.OPEN) continue;
+      if (typeof row.session_id === "string" && row.session_id) out.add(row.session_id);
+      if (String(row.platform) !== "android" && typeof row.machine_id === "string" && row.machine_id) {
+        activeMachineIds.push(row.machine_id);
       }
+    }
+    if (activeMachineIds.length) {
+      const placeholders = activeMachineIds.map(() => "?").join(",");
+      const matched = this.store.all(
+        `SELECT c.session_id FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+         WHERE s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?
+           AND c.client_instance_hash IN (${placeholders})`,
+        this.store.workspace,
+        this.store.owner,
+        now(),
+        ...activeMachineIds,
+      );
+      for (const row of matched) out.add(String(row.session_id));
     }
     return out;
   }
@@ -309,12 +337,21 @@ export class DeviceGateway {
   ): ManagedDeviceView[] {
     const currentNow = now();
     const sessionById = new Map<string, Row>();
-    for (const row of sessions) sessionById.set(String(row.session_id), row);
+    const sessionsByInstanceHash = new Map<string, Row[]>();
+    for (const row of sessions) {
+      sessionById.set(String(row.session_id), row);
+      const instHash = typeof row.client_instance_hash === "string" && row.client_instance_hash ? row.client_instance_hash : undefined;
+      if (instHash) {
+        const bucket = sessionsByInstanceHash.get(instHash);
+        if (bucket) bucket.push(row);
+        else sessionsByInstanceHash.set(instHash, [row]);
+      }
+    }
     const claimedSessions = new Set<string>();
     const entries: Array<{ item: ManagedDeviceView; createdAt: number }> = [];
 
     const rows = this.store.all(
-      "SELECT d.id,d.name,d.platform,d.session_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at ASC,d.id ASC",
+      "SELECT d.id,d.name,d.platform,d.session_id,d.machine_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at ASC,d.id ASC",
       this.store.workspace,
       this.store.owner,
     );
@@ -330,7 +367,8 @@ export class DeviceGateway {
     for (const row of rows) {
       const deviceId = String(row.id);
       const linkedSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : undefined;
-      const linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
+      let linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
+      let effectiveSessionId = linkedSession ? linkedSessionId : undefined;
       let scope: { identity?: Record<string, unknown> } = {};
       if (typeof row.scope_json === "string" && row.scope_json) {
         try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
@@ -342,7 +380,31 @@ export class DeviceGateway {
       const online = socket?.readyState === WebSocket.OPEN && (!phone || this.connectionSupported.get(socket)?.has("device.phone") === true);
       // A signed-in phone still counts as a client when access has been withdrawn locally.
       if (phone && (!online || !linkedSession)) continue;
-      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
+      const machineId = !phone && typeof row.machine_id === "string" && row.machine_id ? row.machine_id : undefined;
+      if (!phone && !linkedSession && machineId) {
+        const candidates = (sessionsByInstanceHash.get(machineId) ?? []).filter(
+          (candidate) => !claimedSessions.has(String(candidate.session_id)),
+        );
+        const preferred = candidates.find((candidate) => String(candidate.session_id) === currentSessionId) ?? candidates[0];
+        if (preferred) {
+          const candLastSeen = typeof preferred.last_seen_at === "number" ? preferred.last_seen_at : undefined;
+          const candOnline = candLastSeen !== undefined && currentNow - candLastSeen < 90_000;
+          // Only merge via machine_id when the computer is online or the session is also offline,
+          // so an offline computer daemon never hides a still-online GUI client.
+          if (online || !candOnline) {
+            linkedSession = preferred;
+            effectiveSessionId = String(preferred.session_id);
+          }
+        }
+      }
+      if (effectiveSessionId && linkedSession) {
+        claimedSessions.add(effectiveSessionId);
+        if (!phone && online && machineId) {
+          for (const candidate of sessionsByInstanceHash.get(machineId) ?? []) {
+            claimedSessions.add(String(candidate.session_id));
+          }
+        }
+      }
       const metrics = this.telemetry.get(deviceId);
       const workload = workloads.get(deviceId);
       const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
@@ -354,19 +416,20 @@ export class DeviceGateway {
       ].filter((v) => v > 0);
       const hostname = typeof scope.identity?.hostname === "string" && scope.identity.hostname ? scope.identity.hostname : undefined;
       const displayName = String(row.name || linkedSession?.name || hostname || "未命名设备");
+      const outputSessionId = effectiveSessionId ?? linkedSessionId;
       entries.push({
         createdAt,
         item: {
           id: deviceId,
           kind: phone ? "client" : "computer",
           deviceId,
-          ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
+          ...(outputSessionId ? { sessionId: outputSessionId } : {}),
           name: displayName,
           platform,
           osLabel: phone ? "Android" : formatOsLabel(platform, scope.identity),
           ...(hostname ? { hostname } : {}),
           online,
-          isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
+          isCurrent: Boolean(outputSessionId && outputSessionId === currentSessionId),
           ...(deviceId === this.hostDeviceId ? { isHost: true } : {}),
           ...(lastSeenCandidates.length ? { lastSeenAt: Math.max(...lastSeenCandidates) } : {}),
           activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
@@ -567,12 +630,96 @@ export class DeviceGateway {
    * When `deviceToken` is provided (for legacy bindings lacking `credentialId`), verifies the token against the
    * active credential hash with constant-time equality and only exposes `credentialId` when it matches.
    */
+  private tryRelinkDeviceSession(
+    row: Row,
+    callerSessionId: string | undefined,
+    verifiedOwnership: boolean,
+  ): string | null {
+    const existingSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : null;
+    const deviceId = String(row.id);
+    if (
+      !callerSessionId ||
+      String(row.status) !== "bound" ||
+      String(row.platform) === "android" ||
+      deviceId === this.hostDeviceId
+    ) {
+      return existingSessionId;
+    }
+    const caller = this.store.get(
+      `SELECT c.session_id, c.name, c.client_instance_hash
+       FROM client_sessions c
+       JOIN user_sessions s ON s.id = c.session_id
+       WHERE c.session_id=? AND s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?`,
+      callerSessionId,
+      this.store.workspace,
+      this.store.owner,
+      now(),
+    );
+    if (!caller) return existingSessionId;
+    const deviceMachineId = typeof row.machine_id === "string" && row.machine_id ? row.machine_id : null;
+    const callerHash = typeof caller.client_instance_hash === "string" && caller.client_instance_hash ? caller.client_instance_hash : null;
+    const alreadyLinked = existingSessionId === callerSessionId;
+    if (alreadyLinked && (deviceMachineId || !callerHash)) return existingSessionId;
+
+    let canRelink = verifiedOwnership || Boolean(deviceMachineId && callerHash && deviceMachineId === callerHash);
+    if (!canRelink && !deviceMachineId && callerHash) {
+      const existingActive = existingSessionId
+        ? Boolean(
+            this.store.get(
+              `SELECT 1 FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+               WHERE c.session_id=? AND s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?`,
+              existingSessionId,
+              this.store.workspace,
+              this.store.owner,
+              now(),
+            ),
+          )
+        : false;
+      const hashOwner = this.store.get(
+        "SELECT id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND machine_id=? LIMIT 1",
+        this.store.workspace,
+        this.store.owner,
+        callerHash,
+      );
+      const callerPlatform = inferClientPlatform(String(caller.name || ""));
+      if (!existingActive && !hashOwner && callerPlatform === String(row.platform)) {
+        canRelink = true;
+      }
+    }
+    if (!canRelink) return existingSessionId;
+
+    const deviceName = typeof row.name === "string" && row.name.trim() ? row.name.trim().slice(0, 80) : "";
+    this.store.transaction(() => {
+      if (!alreadyLinked) {
+        this.store.run("UPDATE devices SET session_id=? WHERE id=?", callerSessionId, deviceId);
+      }
+      if (!deviceMachineId && callerHash) {
+        try {
+          this.store.run(
+            `UPDATE devices SET machine_id=?
+             WHERE id=? AND machine_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM devices WHERE workspace_id=? AND owner_user_id=? AND machine_id=?)`,
+            callerHash,
+            deviceId,
+            this.store.workspace,
+            this.store.owner,
+            callerHash,
+          );
+        } catch { /* another row claimed this machine_id concurrently */ }
+      }
+      if (deviceName) {
+        this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", deviceName, callerSessionId);
+      }
+    });
+    return callerSessionId;
+  }
+
   bindingStatus(
     deviceId: string,
-    options?: { deviceToken?: string },
+    options?: { deviceToken?: string; callerSessionId?: string },
   ): { deviceId: string; status: string; credentialId: string | null; sessionId: string | null; tokenMatchesActive?: boolean } | null {
     const row = this.store.get(
-      `SELECT d.id, d.status, d.session_id,
+      `SELECT d.id, d.name, d.platform, d.status, d.session_id, d.machine_id,
               (SELECT dc.id FROM device_credentials dc WHERE dc.device_id=d.id AND dc.status='active' LIMIT 1) AS credential_id,
               (SELECT dc.access_hash FROM device_credentials dc WHERE dc.device_id=d.id AND dc.status='active' LIMIT 1) AS access_hash
        FROM devices d
@@ -592,20 +739,24 @@ export class DeviceGateway {
         const activeBuf = Buffer.from(activeHash, "utf8");
         matched = givenBuf.length === activeBuf.length && timingSafeEqual(givenBuf, activeBuf);
       }
+      const sessionId = matched
+        ? this.tryRelinkDeviceSession(row, options.callerSessionId, true)
+        : (typeof row.session_id === "string" && row.session_id ? row.session_id : null);
       return {
         deviceId: String(row.id),
         status: String(row.status),
         // Never leak or hand out a newer pairing's credentialId to a caller whose deviceToken was superseded (S2.15).
         credentialId: matched ? activeCredId : null,
-        sessionId: typeof row.session_id === "string" && row.session_id ? row.session_id : null,
+        sessionId,
         tokenMatchesActive: matched,
       };
     }
+    const sessionId = this.tryRelinkDeviceSession(row, options?.callerSessionId, false);
     return {
       deviceId: String(row.id),
       status: String(row.status),
       credentialId: activeCredId,
-      sessionId: typeof row.session_id === "string" && row.session_id ? row.session_id : null,
+      sessionId,
     };
   }
   private phoneSessionActive(deviceId: string) {
@@ -937,16 +1088,25 @@ export class DeviceGateway {
           const scope = { root: "shared", info: identity.supported.includes("device.info"), read: !phone, exec: !phone && event.exec !== false, computer: !phone && event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity, ...(phone ? { phone: true } : {}) };
           const capabilities = phone ? identity.supported : [...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])];
           this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify(capabilities), now(), phone ? "android" : ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
-          // Backfill machine_id onto pre-migration bound computers from their active client_instance_hash.
+          // Backfill machine_id onto pre-migration bound computers from hello.machineId or active client_instance_hash,
+          // and heal stale session_id links when a newer session exists for the same machine_id.
           // Phone grants expire with the login and must never be reused across sessions.
           if (!phone && deviceId !== this.hostDeviceId) {
-            const linked = this.store.get(
-              `SELECT c.client_instance_hash FROM devices d
-               JOIN client_sessions c ON c.session_id = d.session_id
-               WHERE d.id=? AND d.machine_id IS NULL AND c.client_instance_hash IS NOT NULL`,
-              deviceId,
-            );
-            const instanceHash = typeof linked?.client_instance_hash === "string" && linked.client_instance_hash ? linked.client_instance_hash : undefined;
+            const explicitHelloMachine =
+              typeof event.machineId === "string" && event.machineId.length === 64 && /^[a-f0-9]+$/.test(event.machineId)
+                ? event.machineId
+                : normalizeMachineId(event.machineId);
+            const linked = !explicitHelloMachine
+              ? this.store.get(
+                  `SELECT c.client_instance_hash FROM devices d
+                   JOIN client_sessions c ON c.session_id = d.session_id
+                   WHERE d.id=? AND d.machine_id IS NULL AND c.client_instance_hash IS NOT NULL`,
+                  deviceId,
+                )
+              : undefined;
+            const instanceHash =
+              explicitHelloMachine ??
+              (typeof linked?.client_instance_hash === "string" && linked.client_instance_hash ? linked.client_instance_hash : undefined);
             if (instanceHash) {
               try {
                 this.store.run(
@@ -960,6 +1120,48 @@ export class DeviceGateway {
                   instanceHash,
                 );
               } catch { /* another row claimed this machine_id concurrently */ }
+            }
+            const devRow = this.store.get(
+              "SELECT name,session_id,machine_id FROM devices WHERE id=?",
+              deviceId,
+            );
+            const resolvedMachineId = typeof devRow?.machine_id === "string" && devRow.machine_id ? devRow.machine_id : undefined;
+            if (resolvedMachineId) {
+              const currentSid = typeof devRow?.session_id === "string" && devRow.session_id ? devRow.session_id : undefined;
+              const currentActive = currentSid
+                ? Boolean(
+                    this.store.get(
+                      `SELECT 1 FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+                       WHERE c.session_id=? AND s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?`,
+                      currentSid,
+                      this.store.workspace,
+                      this.store.owner,
+                      now(),
+                    ),
+                  )
+                : false;
+              if (!currentActive) {
+                const activeMatch = this.store.get(
+                  `SELECT c.session_id FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+                   WHERE s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?
+                     AND c.client_instance_hash=?
+                   ORDER BY s.created_at DESC LIMIT 1`,
+                  this.store.workspace,
+                  this.store.owner,
+                  now(),
+                  resolvedMachineId,
+                );
+                if (activeMatch && typeof activeMatch.session_id === "string") {
+                  const newSid = activeMatch.session_id;
+                  const devName = typeof devRow?.name === "string" && devRow.name.trim() ? devRow.name.trim().slice(0, 80) : "";
+                  this.store.transaction(() => {
+                    this.store.run("UPDATE devices SET session_id=? WHERE id=?", newSid, deviceId);
+                    if (devName) {
+                      this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", devName, newSid);
+                    }
+                  });
+                }
+              }
             }
           }
           this.store.run("INSERT INTO device_local_grants(device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES(?,'shared',?,?,?,?, 'active',?) ON CONFLICT(device_id,local_grant_id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,status='active',reported_at=excluded.reported_at", deviceId, this.store.workspace, this.store.owner, version, JSON.stringify(scope), now());

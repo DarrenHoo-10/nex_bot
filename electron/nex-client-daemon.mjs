@@ -1226,6 +1226,7 @@ export class ClientDaemonController {
     this.migrated = false;
     this.detached = false;
     this.reconnecting = null;
+    this.lastUnscopedDeadlockRecovery = null;
   }
 
   computeEndpoint() {
@@ -1357,10 +1358,42 @@ export class ClientDaemonController {
   }
 
   /**
+   * Clears a permanent unscoped offline-stop deadlock (`scopeKey === null`,
+   * `targetStopState === "stopped_by_user"`, no pending cleanup or session-clear targets)
+   * on an explicit interactive launch when no daemon holds `runtime.lock`.
+   */
+  async tryClearUnscopedUserStopDeadlock(ledger) {
+    if (
+      typeof this.mod.isUnscopedUserStopDeadlock !== "function" ||
+      !this.mod.isUnscopedUserStopDeadlock(ledger)
+    ) {
+      return null;
+    }
+    const lockInfo = await this.locks.inspectRuntimeLock();
+    if (lockInfo.active) return null;
+    const resumed = await this.locks
+      .submitResumeActive({
+        loginGeneration: ledger.loginGeneration,
+        tokenVersion: ledger.tokenVersion ?? 0,
+        interactiveUserAction: true,
+        autoRelaunch: false,
+        expectedCommandSeq: ledger.commandSeq,
+        reason: "interactive_resume_unscoped_stop_deadlock",
+      })
+      .catch(() => null);
+    if (!resumed?.resumed) return null;
+    this.lastUnscopedDeadlockRecovery = {
+      fromSeq: ledger.commandSeq,
+      toSeq: resumed.ledger.commandSeq,
+    };
+    return resumed.ledger;
+  }
+
+  /**
    * Connects to an already-running Daemon (or spawns one if allowed), using subscribe-before-snapshot
    * ordering so no `sessionChanged` rotation event between connect and snapshot is ever missed (R05).
    */
-  async ensureConnected({ spawnIfNeeded = true, autoRelaunch = this.autoRelaunch } = {}) {
+  async ensureConnected({ spawnIfNeeded = true, autoRelaunch = this.autoRelaunch, interactive = !autoRelaunch } = {}) {
     if (this.detached) return null;
     if (this.client?.isConnected) return this.client;
     if (this.reconnecting) return this.reconnecting;
@@ -1422,6 +1455,12 @@ export class ClientDaemonController {
         return null;
       }
 
+      let recoveredUnscopedDeadlock = false;
+      if (interactive && !autoRelaunch) {
+        const recovered = await this.tryClearUnscopedUserStopDeadlock(ledgerRes.ledger);
+        if (recovered) recoveredUnscopedDeadlock = true;
+      }
+
       this.spawnDaemonDetached({ autoRelaunch });
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline && !this.detached) {
@@ -1429,7 +1468,19 @@ export class ClientDaemonController {
         try {
           return await tryAttach();
         } catch {
-          // wait for daemon IPC startup
+          if (!recoveredUnscopedDeadlock && interactive && !autoRelaunch) {
+            const postRes =
+              typeof this.locks.tryReadDesiredState === "function"
+                ? this.locks.tryReadDesiredState()
+                : { ok: true, ledger: this.locks.readDesiredState() };
+            if (postRes.ok) {
+              const recovered = await this.tryClearUnscopedUserStopDeadlock(postRes.ledger);
+              if (recovered) {
+                recoveredUnscopedDeadlock = true;
+                this.spawnDaemonDetached({ autoRelaunch: false });
+              }
+            }
+          }
         }
       }
       return null;
@@ -1477,14 +1528,22 @@ export class ClientDaemonController {
     // Capture caller identity/version/commandSeq BEFORE `ensureConnected` so concurrent rotations or stops are never clobbered (S2.16).
     const capturedGen = typeof loginGeneration === "number" ? loginGeneration : this.lastSession.loginGeneration;
     const capturedVer = typeof tokenVersion === "number" ? tokenVersion : this.lastSession.tokenVersion;
-    const capturedSeq =
+    let capturedSeq =
       typeof expectedCommandSeq === "number" ? expectedCommandSeq : this.readCurrentCommandSeq();
     if (interactive) {
       // Clear any one-shot startup autoRelaunch flag once the user interactively logs in (S2.24).
       this.autoRelaunch = false;
     }
-    const cli = await this.ensureConnected({ spawnIfNeeded: interactive || !autoRelaunch, autoRelaunch });
+    const cli = await this.ensureConnected({ spawnIfNeeded: interactive || !autoRelaunch, autoRelaunch, interactive });
     if (!cli) throw new Error("后台服务未就绪");
+    if (
+      interactive &&
+      !autoRelaunch &&
+      this.lastUnscopedDeadlockRecovery &&
+      this.lastUnscopedDeadlockRecovery.fromSeq === capturedSeq
+    ) {
+      capturedSeq = this.lastUnscopedDeadlockRecovery.toSeq;
+    }
     const res = await cli.call(
       "set_session",
       {
@@ -1539,13 +1598,21 @@ export class ClientDaemonController {
 
   /** Asks the authoritative Daemon to verify and resume its own persisted `daemon/session.bin` after manual reopen (S2.17). */
   async resumeActive({ interactive = true, autoRelaunch = false, expectedCommandSeq } = {}) {
-    const capturedSeq =
+    let capturedSeq =
       typeof expectedCommandSeq === "number" ? expectedCommandSeq : this.readCurrentCommandSeq();
     if (interactive) {
       this.autoRelaunch = false;
     }
-    const cli = await this.ensureConnected({ spawnIfNeeded: interactive || !autoRelaunch, autoRelaunch });
+    const cli = await this.ensureConnected({ spawnIfNeeded: interactive || !autoRelaunch, autoRelaunch, interactive });
     if (!cli) throw new Error("后台服务未就绪");
+    if (
+      interactive &&
+      !autoRelaunch &&
+      this.lastUnscopedDeadlockRecovery &&
+      this.lastUnscopedDeadlockRecovery.fromSeq === capturedSeq
+    ) {
+      capturedSeq = this.lastUnscopedDeadlockRecovery.toSeq;
+    }
     const res = await cli.call(
       "resume_active",
       {

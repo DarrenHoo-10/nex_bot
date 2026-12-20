@@ -669,14 +669,44 @@ export class CoreIdentity {
         "SELECT s.id,s.upstream_session_ref FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id WHERE c.client_instance_hash=? AND s.workspace_id=? AND s.user_id=? AND s.external_identity_id=? AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>?",
         secret.instanceHash, this.store.workspace, this.store.owner, externalId!, now(),
       ) : [];
+      const previousIds = previous.map((row) => String(row.id));
       for (const session of previous) {
         this.store.run("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE id=?", now(), session.id);
         this.queueRevocation(session, upstream.cookie);
         this.store.audit("identity.logout", "session", String(session.id), { reason: "replaced" });
       }
+      const matchingDevice = secret.instanceHash
+        ? (this.store.get(
+            "SELECT id,name,machine_id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND platform!='android' AND machine_id=? LIMIT 1",
+            this.store.workspace, this.store.owner, secret.instanceHash,
+          ) ?? (previousIds.length
+            ? this.store.get(
+                `SELECT id,name,machine_id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND platform!='android' AND session_id IN (${previousIds.map(() => "?").join(",")}) ORDER BY (status='bound') DESC, COALESCE(last_seen_at, created_at) DESC LIMIT 1`,
+                this.store.workspace, this.store.owner, ...previousIds,
+              )
+            : undefined))
+        : undefined;
+      const sessionDisplayName =
+        typeof matchingDevice?.name === "string" && matchingDevice.name.trim()
+          ? matchingDevice.name.trim().slice(0, 80)
+          : secret.name;
       this.store.insert("secrets", { id: ref, ciphertext: this.store.encrypt(JSON.stringify(upstream)) });
       this.store.insert("user_sessions", { id: sessionId!, workspace_id: this.store.workspace, user_id: this.store.owner, token_hash: hash(token), protocol: "native-v1", external_identity_id: externalId!, upstream_session_ref: ref, revocation_mode: "native_status", status_checked_at: now(), created_at: now(), expires_at: expiresAt });
-      this.store.insert("client_sessions", { session_id: sessionId!, name: secret.name, last_seen_at: now(), client_instance_hash: secret.instanceHash ?? null });
+      this.store.insert("client_sessions", { session_id: sessionId!, name: sessionDisplayName, last_seen_at: now(), client_instance_hash: secret.instanceHash ?? null });
+      if (matchingDevice) {
+        const deviceId = String(matchingDevice.id);
+        this.store.run("UPDATE devices SET session_id=? WHERE id=?", sessionId!, deviceId);
+        if (!matchingDevice.machine_id && secret.instanceHash) {
+          try {
+            this.store.run(
+              `UPDATE devices SET machine_id=?
+               WHERE id=? AND machine_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM devices WHERE workspace_id=? AND owner_user_id=? AND machine_id=?)`,
+              secret.instanceHash, deviceId, this.store.workspace, this.store.owner, secret.instanceHash,
+            );
+          } catch { /* another row claimed this machine_id concurrently */ }
+        }
+      }
       const evicted = this.clients.evictExcessSessions(sessionId!);
       for (const session of evicted) {
         if (session.upstream_session_ref) this.queueRevocation(session, upstream.cookie);

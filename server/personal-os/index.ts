@@ -1253,8 +1253,9 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/clients" && request.method === "GET") {
         const list = clients.list();
+        const sessions = list.map(({ client_instance_hash: _instanceHash, ...rest }) => rest);
         json(response, 200, {
-          sessions: list,
+          sessions,
           currentSessionId: session.id,
           maxSessions: MAX_ACTIVE_CLIENT_SESSIONS,
           devices: gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads()),
@@ -1567,7 +1568,7 @@ export async function createPersonalApp(options: AppOptions) {
       if(url.pathname === "/api/feishu/accounts" && request.method === "GET") {json(response,200,await feishuAccounts?.("list",{}) ?? []);return;}
       if (url.pathname === "/api/devices/binding" && request.method === "GET") {
         const deviceId = text(url.searchParams.get("id"), 100);
-        const binding = gateway.bindingStatus(deviceId);
+        const binding = gateway.bindingStatus(deviceId, { callerSessionId: String(session.id) });
         json(response, 200, binding ?? { deviceId, status: "not_found", credentialId: null, sessionId: null });
         return;
       }
@@ -2098,7 +2099,10 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/devices/binding") {
         const deviceId = text(data.id, 100);
         const hasToken = Object.prototype.hasOwnProperty.call(data, "deviceToken") && typeof data.deviceToken === "string";
-        const binding = gateway.bindingStatus(deviceId, hasToken ? { deviceToken: String(data.deviceToken) } : undefined);
+        const binding = gateway.bindingStatus(deviceId, {
+          ...(hasToken ? { deviceToken: String(data.deviceToken) } : {}),
+          callerSessionId: String(session.id),
+        });
         json(
           response,
           200,

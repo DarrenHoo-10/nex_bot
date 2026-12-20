@@ -26,8 +26,10 @@ import { DeviceGateway } from "./devices.ts";
 import {
   DaemonLockError,
   isStopDesired,
+  isUnscopedUserStopDeadlock,
   needsCleanupOnly,
   ProfileLockManager,
+  UNSCOPED_STOP_LEDGER_REASON,
   type LockEnvironment,
 } from "./daemon-locks.ts";
 import {
@@ -7562,5 +7564,203 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(normCreateNodeCalls).toBe(0);
     expect(existsSync(normEndpoint)).toBe(false);
     expect((await locksNorm.inspectRuntimeLock()).active).toBe(false);
+  });
+
+  it("recovers unscoped stopped_by_user cleanup deadlock only on interactive resume while keeping autoRelaunch and logged_out fail-closed", async () => {
+    const profileDir = makeTempDir("nex-unscoped-deadlock-");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+
+    for (const [slug, coreId, devId] of [
+      ["ws-1", "core-ws-1", "dev-1"],
+      ["ws-2", "core-ws-2", "dev-2"],
+    ] as const) {
+      const wsDir = path.join(profileDir, "devices", slug);
+      const nodeDir = path.join(wsDir, "node");
+      mkdirSync(nodeDir, { recursive: true });
+      writeFileSync(path.join(nodeDir, "cli-agents.db"), "local-state");
+      writeFileSync(
+        path.join(wsDir, "binding.bin"),
+        safeStorage.encryptString(
+          JSON.stringify({
+            deviceId: devId,
+            token: `tok-${devId}`,
+            origin: "https://core.example.com",
+            workspaceCoreId: coreId,
+            credentialId: `cred-${devId}`,
+          }),
+        ),
+      );
+    }
+
+    const locks = new ProfileLockManager(profileDir);
+    await locks.submitStopIntent({
+      targetState: "stopped_by_user",
+      reason: "gui_stop_all_ipc_offline",
+    });
+
+    const cleanupDaemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: makeTestIpcEndpoint(profileDir, "unscoped-deadlock"),
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      cleanupOnly: true,
+      createNode: () => makeTestDeviceNode(),
+    });
+    cleanups.push(() => cleanupDaemon.releaseAndClose());
+
+    const res = await cleanupDaemon.start();
+    expect(res.mode).toBe("cleanup_only");
+    expect(res.verified).toBe(false);
+    expect(res.ledger.cleanupOutcome).toBe("partial_unknown");
+    expect(res.ledger.unverifiedTargets).toHaveLength(2);
+    expect(
+      res.ledger.unverifiedTargets.every(
+        (u) => u.kind === "scope_unverifiable" && u.reason === UNSCOPED_STOP_LEDGER_REASON,
+      ),
+    ).toBe(true);
+    expect(isUnscopedUserStopDeadlock(res.ledger)).toBe(true);
+
+    // Non-interactive and --auto-relaunch MUST remain blocked (R03).
+    const autoRes = await locks.submitResumeActive({
+      loginGeneration: 0,
+      tokenVersion: 0,
+      interactiveUserAction: false,
+      autoRelaunch: true,
+      expectedCommandSeq: res.ledger.commandSeq,
+    });
+    expect(autoRes.resumed).toBe(false);
+    expect(autoRes.reason).toBe("cleanup_pending");
+
+    const interactiveAutoRes = await locks.submitResumeActive({
+      loginGeneration: 0,
+      tokenVersion: 0,
+      interactiveUserAction: true,
+      autoRelaunch: true,
+      expectedCommandSeq: res.ledger.commandSeq,
+    });
+    expect(interactiveAutoRes.resumed).toBe(false);
+    expect(interactiveAutoRes.reason).toBe("cleanup_pending");
+
+    // Stale expectedCommandSeq still fails closed (S2.16).
+    const staleSeqRes = await locks.submitResumeActive({
+      loginGeneration: 0,
+      tokenVersion: 0,
+      interactiveUserAction: true,
+      autoRelaunch: false,
+      expectedCommandSeq: res.ledger.commandSeq - 1,
+    });
+    expect(staleSeqRes.resumed).toBe(false);
+    expect(staleSeqRes.reason).toBe("stop_preempted");
+
+    // Predicate strictly rejects logged_out, revoked, scoped ledgers, pendingCleanup, clearSessionTarget, and symlink rejections.
+    expect(isUnscopedUserStopDeadlock({ ...res.ledger, targetStopState: "logged_out" })).toBe(false);
+    expect(isUnscopedUserStopDeadlock({ ...res.ledger, targetStopState: "revoked" })).toBe(false);
+    expect(isUnscopedUserStopDeadlock({ ...res.ledger, scopeKey: "scope-known" })).toBe(false);
+    expect(isUnscopedUserStopDeadlock({ ...res.ledger, clearSessionTarget: { mode: "all" } })).toBe(false);
+    expect(
+      isUnscopedUserStopDeadlock({
+        ...res.ledger,
+        unverifiedTargets: [{ kind: "scope_unverifiable", id: "x", reason: "symlink rejected in devices directory" }],
+      }),
+    ).toBe(false);
+
+    // Explicit interactive non-autoRelaunch launch recovers cleanly without artificially bumping tokenVersion.
+    const resumed = await locks.submitResumeActive({
+      loginGeneration: 0,
+      tokenVersion: 0,
+      interactiveUserAction: true,
+      autoRelaunch: false,
+      expectedCommandSeq: res.ledger.commandSeq,
+      reason: "interactive_resume_unscoped_stop_deadlock",
+    });
+    expect(resumed.resumed).toBe(true);
+    expect(resumed.ledger.desiredState).toBe("active");
+    expect(resumed.ledger.commandSeq).toBe(res.ledger.commandSeq + 1);
+    expect(resumed.ledger.cleanupCompletedSeq).toBe(resumed.ledger.commandSeq);
+    expect(resumed.ledger.tokenVersion).toBe(0);
+    expect(resumed.ledger.unverifiedTargets).toEqual([]);
+    expect(needsCleanupOnly(resumed.ledger)).toBe(false);
+  });
+
+  it("derives targetScopeKey from a uniquely matching verified binding sessionId when stop ledger lacks scopeKey", async () => {
+    const profileDir = makeTempDir("nex-unscoped-session-fallback-");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+
+    for (const [slug, coreId, devId, sessionId] of [
+      ["ws-a", "core-ws-a", "dev-a", "sess-a"],
+      ["ws-b", "core-ws-b", "dev-b", "sess-b"],
+    ] as const) {
+      const wsDir = path.join(profileDir, "devices", slug);
+      const nodeDir = path.join(wsDir, "node");
+      mkdirSync(nodeDir, { recursive: true });
+      writeFileSync(path.join(nodeDir, "cli-agents.db"), "local-state");
+      writeFileSync(
+        path.join(wsDir, "binding.bin"),
+        safeStorage.encryptString(
+          JSON.stringify({
+            deviceId: devId,
+            token: `tok-${devId}`,
+            origin: "https://core.example.com",
+            workspaceCoreId: coreId,
+            sessionId,
+            credentialId: `cred-${devId}`,
+          }),
+        ),
+      );
+    }
+
+    const locks = new ProfileLockManager(profileDir);
+    await locks.submitStopIntent({
+      targetState: "stopped_by_user",
+      stopCondition: {
+        origin: "https://core.example.com",
+        coreId: "core-ws-a",
+        sessionId: "sess-a",
+        loginGeneration: 1,
+        tokenVersion: 1,
+      },
+      reason: "offline_stop_before_scope_recorded",
+    });
+
+    const observedScopes: Array<{ origin: string; workspaceCoreId: string; deviceId?: string }> = [];
+    const daemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: makeTestIpcEndpoint(profileDir, "session-fallback"),
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      cleanupOnly: true,
+      createNode: () => makeTestDeviceNode(),
+      createCleanupBridge: () =>
+        ({
+          setScope: (origin: string, workspaceCoreId: string, extra?: { deviceId?: string }) => {
+            observedScopes.push({ origin, workspaceCoreId, deviceId: extra?.deviceId });
+          },
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
+    });
+    cleanups.push(() => daemon.releaseAndClose());
+
+    const started = await daemon.start();
+    expect(started.mode).toBe("cleanup_only");
+    expect(started.verified).toBe(true);
+    expect(started.ledger.desiredState).toBe("stopped_by_user");
+    expect(started.ledger.cleanupOutcome).toBe("verified");
+    expect(needsCleanupOnly(started.ledger)).toBe(false);
+    // ONLY account A was cleaned; account B was untouched (S2.02).
+    expect(observedScopes).toEqual([
+      { origin: "https://core.example.com", workspaceCoreId: "core-ws-a", deviceId: "dev-a" },
+    ]);
   });
 });

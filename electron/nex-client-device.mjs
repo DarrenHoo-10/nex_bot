@@ -192,6 +192,7 @@ export class ClientDevice {
       ...(computer ? { computer } : {}),
       ...(this.fixtureMode ? { fixtureMode: true } : {}),
       ...(this.profileName ? { profileName: this.profileName } : {}),
+      ...(this.machineId ? { machineId: this.machineId } : {}),
       ...(this.powerHelper !== undefined ? { powerHelper: this.powerHelper } : {}),
       ...(this.connectionOptions ? { connection: this.connectionOptions } : {}),
     });
