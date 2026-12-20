@@ -199,9 +199,11 @@ struct ModelSettingsSections<Providers: View>: View {
             #if os(macOS)
             MBCard(padding: 18) { MemorySettingsSection(workspace: workspace, active: active && route == .memory) }
             MBCard { RetrievalSection(workspace: workspace, active: active && route == .memory) }
+            MBCard { LibraryPreferencesSection(workspace: workspace, active: active && route == .memory) }
             #else
             MemorySettingsSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
             RetrievalSection(workspace: workspace, active: active && route == .memory)
+            LibraryPreferencesSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
             #endif
         }
     }

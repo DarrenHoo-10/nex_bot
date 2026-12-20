@@ -258,10 +258,14 @@ struct ContactsList: View {
                 .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                 .buttonStyle(.plain)
             } else {
-                macBotPill(title: "待办", symbol: "checklist", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                macBotPill(title: "待办", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                    Image(systemName: "checklist").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                } action: {
                     ui.page = .todos
                 }
-                macBotPill(title: "知识库", symbol: "books.vertical", count: 0, attention: false, active: ui.page == .library) {
+                macBotPill(title: "知识库", count: 0, attention: false, active: ui.page == .library) {
+                    FeltLibraryMark(size: 23)
+                } action: {
                     ui.page = .library
                 }
                 Spacer(minLength: 4)
@@ -279,10 +283,17 @@ struct ContactsList: View {
         .padding(.vertical, 2)
     }
 
-    private func macBotPill(title: String, symbol: String, count: Int, attention: Bool, active: Bool, action: @escaping () -> Void) -> some View {
+    private func macBotPill<Icon: View>(
+        title: String,
+        count: Int,
+        attention: Bool,
+        active: Bool,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                icon()
                 Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
                 if count > 0 {
                     Text(count > 99 ? "99+" : "\(count)")
