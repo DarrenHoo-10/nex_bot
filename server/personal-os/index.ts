@@ -1366,6 +1366,14 @@ export async function createPersonalApp(options: AppOptions) {
           );
           changed(); json(response, 200, deleted); return;
         }
+        if (request.method === "POST" && sub === "forget") {
+          const forgotten = runtime.memory.unified.forget(
+            text(data.id, 100),
+            typeof data.expectedVersion === "number" ? data.expectedVersion : undefined,
+            "owner",
+          );
+          changed(); json(response, 200, forgotten); return;
+        }
         if (request.method === "POST" && sub === "embed") {
           json(response, 200, await runtime.memory.unified.embedPending(typeof data.limit === "number" ? data.limit : 64)); return;
         }

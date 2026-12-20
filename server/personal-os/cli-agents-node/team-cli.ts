@@ -117,6 +117,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_memory_create",
   "nex_memory_update",
   "nex_memory_delete",
+  "nex_memory_forget",
   "nex_memory_list",
   "nex_memory_show",
   "nex_memory_status",
@@ -148,7 +149,7 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
 const NEX_TODO_INSTRUCTION =
   "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
   "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。" +
-  "读写项目与工作区记忆用 `nex memory recall|create|update|delete|list|show|status`（或 `nex_memory_*`）；" +
+  "读写项目与工作区记忆用 `nex memory recall|create|update|delete|forget|list|show|status`（或 `nex_memory_*`）。当前用户明确纠正记忆时，用 update --supersede 保留取代关系；delete 和 forget 都要等用户确认卡通过；" +
   "维护多页互链知识库用 `nex kb list|toc|read|search|create-book|create|update|delete|links`（或 `nex_kb_*`，大块知识请按 LLM Wiki 思路拆成多页并用 `[[页标识]]` 互链；删除操作会弹审批确认）。";
 
 /** Static session prompt injected on managed Claude / AGY / Codex lead sessions:
@@ -690,7 +691,7 @@ function usage() {
     "审查汇报:   nex report --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
-    "记忆命令:   memory recall | create | update | delete | list | show | status | embed",
+    "记忆命令:   memory recall | create | update | delete | forget | list | show | status | embed",
     "知识库命令: kb list | toc | read | search | create-book | create | update | delete | links",
     "Linux 命令: linux command（接入 Linux 服务器的一次性安装命令）",
     "运行 \`nex guide\` 查看完整协作、密钥、记忆与知识库说明。",
@@ -712,6 +713,7 @@ function memoryUsage() {
     "  create --text <内容> | --file <路径> [--title <标题>] [--project <仓库|auto|workspace>] [--kind <类型>] [--tags <a,b>] [--sync-embed] [--json]",
     "  update <id> [--text <内容> | --file <路径>] [--title <标题>] [--supersede] [--version <v>] [--sync-embed] [--json]",
     "  delete <id> [--version <v>] [--json]  (删除将弹 NexBot 审批卡)",
+    "  forget <id> [--version <v>] [--json]  (彻底遗忘正文、历史版本和取代链，将弹 NexBot 审批卡)",
     "  list [--project <仓库|auto|all>] [--kind <类型>] [--status <active|superseded|deleted|all>] [--limit <n>] [--json]",
     "  show <id> [--json]",
     "  status [--json] | embed [--limit <n>] [--json]",
@@ -1954,6 +1956,14 @@ const TOOLS = [
     },
   },
   {
+    name: "nex_memory_forget", kind: "memory", command: "forget", description: "彻底遗忘一条记忆、历史版本和取代链（会向用户发送 NexBot 审批确认卡）。",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, expectedVersion: { type: "integer" } },
+      required: ["id"],
+    },
+  },
+  {
     name: "nex_memory_list", kind: "memory", command: "list", description: "按项目、类型或状态列出 NexBot 记忆。",
     inputSchema: {
       type: "object",
@@ -2217,7 +2227,7 @@ async function invokeTool(tool, rawArgs) {
   }
   const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : tool.kind === "memory" ? "memory" : tool.kind === "kb" ? "kb" : "team";
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  const timeoutMs = (kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && tool.command === "delete") ? 560_000 : TIMEOUT_MS;
+  const timeoutMs = (kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (tool.command === "delete" || tool.command === "forget")) ? 560_000 : TIMEOUT_MS;
   const requestId = randomUUID();
   const payload = { v: 1, kind, token, requestId, command: tool.command, args };
   const deadline = Date.now() + timeoutMs;

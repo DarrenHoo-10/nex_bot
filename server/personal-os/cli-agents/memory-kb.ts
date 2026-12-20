@@ -5,7 +5,7 @@
 // Permission policy (owner decision, 2026-12-16):
 // - Read, create, update, create-book, links, embed: allowed directly (backed by
 //   version history, audit records, secret checks, and soft-delete rollback).
-// - Delete (`nex memory delete`, `nex kb delete`): MUST prompt for explicit owner
+// - Delete and forget (`nex memory delete|forget`, `nex kb delete`): MUST prompt for explicit owner
 //   confirmation via a NexBot approval card (`ConfirmWaiter`) before soft-deleting.
 import { cliKey, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../../shared/memory-library.ts";
@@ -498,6 +498,33 @@ export class CliMemoryKbService {
           }
           const deleted = this.memory.unified.delete(memId, expectedVersion ?? preview.version, actor, { excludeBotScope: true });
           return { ok: true, text: `已删除记忆 ${deleted.id}（${deleted.title}）`, data: deleted };
+        }
+
+        case "forget": {
+          const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
+          if (!memId) return { ok: false, error: "用法: nex memory forget <id> [--version <v>]" };
+          const preview = this.memory.unified.get(memId, { excludeBotScope: true });
+          if (preview.status === "deleted") return { ok: false, error: "该记忆已彻底遗忘" };
+          const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
+          if (expectedVersion !== undefined && expectedVersion !== preview.version) {
+            return { ok: false, error: `记忆版本已变化（当前 v${preview.version}）` };
+          }
+          const connGen = this.hub.linkGen(deviceId);
+          const sessionGen = this.hub.sessionLiveGen(deviceId, ref);
+          const excerpt = preview.content.replace(/\s+/g, " ").trim().slice(0, 140);
+          const approved = await this.requestDeleteConfirmation(
+            deviceId,
+            sessionKey,
+            MEMORY_CONFIRM_TOOL,
+            `彻底遗忘记忆「${preview.title}」`,
+            `将清理 ${preview.projectKey ?? "workspace"} 中的记忆 ${preview.id}（v${preview.version}，类型 ${preview.kind}）及其历史版本和取代链：${excerpt}${preview.content.length > 140 ? "…" : ""}`,
+          );
+          if (!approved) return { ok: false, error: "用户拒绝或清理审批超时，未执行彻底遗忘" };
+          if (!this.hub.isCallContextLive(deviceId, ref, connGen, sessionGen)) {
+            return { ok: false, error: "会话或设备连接已中断，已取消彻底遗忘" };
+          }
+          const forgotten = this.memory.unified.forget(memId, expectedVersion ?? preview.version, actor, { excludeBotScope: true });
+          return { ok: true, text: `已彻底遗忘记忆 ${forgotten.id}（${forgotten.title}，共清理 ${forgotten.count} 条记录）`, data: forgotten };
         }
 
         case "embed": {
