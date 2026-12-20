@@ -1191,8 +1191,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     return () => window.removeEventListener("nex-android-back", back);
   }, [active, showingSettings, peek, pastePreview, sideChats, sidebarList, mobileView, leavePane]);
 
-  if (!active) return null;
-
   const hasGroups = devices.length > 0 || launcher.launches.length > 0 || sessions.some((session) => !pendingRemoval.has(session.key));
   const reading = !loaded && !hasGroups && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
@@ -1250,6 +1248,9 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
     return rows.slice(0, 24);
   }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+
+  if (!active) return null;
+
   const compactList = (
     <div className="rail-session-list" role="list" aria-label="最近会话">
       {compactRailSessions.map((session) => {
