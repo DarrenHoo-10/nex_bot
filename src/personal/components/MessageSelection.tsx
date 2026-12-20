@@ -39,7 +39,7 @@ export function messageActionTarget(id: string, open: boolean, toggle: (id: stri
     "aria-keyshortcuts": "Enter Space",
     onClick(event: MouseEvent<HTMLElement>) {
       if (event.defaultPrevented || event.button !== 0 || event.detail > 1 || window.getSelection()?.isCollapsed === false) return;
-      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, select, summary, [role="button"], [role="link"], [contenteditable], audio, video, img, .message-tools, .html-preview')) return;
+      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, select, summary, [role="button"], [role="link"], [contenteditable], audio, video, img, .message-tools, .html-preview, .na-note-editor, .na-ann-badge, .na-sent-annotations')) return;
       toggle(id);
     },
     onKeyDown(event: KeyboardEvent<HTMLElement>) {

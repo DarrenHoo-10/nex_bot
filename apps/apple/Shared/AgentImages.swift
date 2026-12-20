@@ -870,7 +870,17 @@ struct AgentImageMessage: View {
     }
 }
 
-private struct AgentSentAnnotationRow: View {
+struct ChatSentAnnotationsPill: View {
+    let annotations: [CliSentAnnotation]
+
+    var body: some View {
+        AgentSentDetailsPill(symbol: "text.bubble", label: "\(annotations.count) 条注释", count: annotations.count) { index in
+            AgentSentAnnotationRow(ann: annotations[index])
+        }
+    }
+}
+
+struct AgentSentAnnotationRow: View {
     let ann: CliSentAnnotation
 
     var body: some View {
@@ -921,7 +931,7 @@ private struct AgentSentPasteRow: View {
     }
 }
 
-private struct AgentSentDetailsPill<Row: View>: View {
+struct AgentSentDetailsPill<Row: View>: View {
     let symbol: String
     let label: String
     let count: Int

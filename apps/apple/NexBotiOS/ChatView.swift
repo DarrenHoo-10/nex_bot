@@ -1,6 +1,12 @@
 import SwiftUI
 import NexClientKit
 
+/// Persists queued inline annotations per assistant while switching chats on iOS.
+@MainActor
+private enum IOSChatNoteDrafts {
+    static var notes: [String: [CliNote]] = [:]
+}
+
 struct ChatView: View {
     let workspace: WorkspaceStore
     let botID: String
@@ -10,6 +16,7 @@ struct ChatView: View {
     @Environment(Navigation.self) private var nav
     @State private var errorText: String?
     @State private var quote: QuoteDraft?
+    @State private var notes: [CliNote] = []
     @State private var modelChooserOpen = false
     @State private var modelForm = ModelForm(config: nil)
     @State private var composerMenu: ComposerMenu?
@@ -487,7 +494,7 @@ struct ChatView: View {
             } else {
                 let scrollPillVisible = (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent",
-                             quote: $quote, menu: $composerMenu, composerFocused: $composerFocused,
+                             quote: $quote, notes: $notes, menu: $composerMenu, composerFocused: $composerFocused,
                              hideCompanions: scrollPillVisible || !isTopChat || computerPreviewTarget != nil)
             }
         }
@@ -513,12 +520,19 @@ struct ChatView: View {
             }
             .id(target.id)
         }
-        .onChange(of: botID) {
+        .onAppear {
+            notes = IOSChatNoteDrafts.notes[botID] ?? []
+        }
+        .onChange(of: botID) { _, next in
             messageSelection = nil
             quote = nil
+            notes = IOSChatNoteDrafts.notes[next] ?? []
             dismissedPromptIDs = []
             sheetError = nil
             closeChatOverlays()
+        }
+        .onChange(of: notes) { _, value in
+            IOSChatNoteDrafts.notes[botID] = value.isEmpty ? nil : value
         }
         .onChange(of: isTopChat) { _, visible in
             if !visible {
@@ -693,10 +707,7 @@ struct ChatView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) { jumpToBottomButton(conv, proxy: proxy) }
-        .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil) { id, text in
-            guard let message = conv.messages.first(where: { $0.id == id }) else { return }
-            conv.replyJob = nil
-            quote = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
+        .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil, notes: $notes) {
             composerFocused = true
         })
     }

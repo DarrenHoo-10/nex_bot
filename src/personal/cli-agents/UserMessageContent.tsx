@@ -31,7 +31,7 @@ function UserQuoteCard({ text }: { text: string }) {
   );
 }
 
-function SentDetailsPill({ annotations, pastes, onEdit }: {
+export function SentDetailsPill({ annotations, pastes, onEdit }: {
   annotations: readonly CliSentAnnotation[]; pastes?: never; onEdit?: never;
 } | {
   pastes: string[]; annotations?: never; onEdit?(): void;
@@ -69,7 +69,7 @@ function SentDetailsPill({ annotations, pastes, onEdit }: {
     const el = wrapRef.current;
     if (el) {
       const rect = el.getBoundingClientRect();
-      const scrollHost = el.closest(".cli-transcript");
+      const scrollHost = el.closest(".cli-transcript, .transcript");
       const topLimit = scrollHost ? scrollHost.getBoundingClientRect().top : 0;
       setPlacement(rect.top - topLimit < 220 ? "bottom" : "top");
     }

@@ -20,7 +20,7 @@ import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText
 import type { ChatPreviewTarget } from "./components/FileContent";
 import { isChatFilePath } from "../../shared/chat-file-formats";
 import { canPreviewFile, parseFileRef, type FileRef } from "../../shared/cli-files";
-import { isCliKey, type CliSessionKey } from "../../shared/cli-agents";
+import { isCliKey, parseSentAnnotations, type CliSessionKey } from "../../shared/cli-agents";
 import { syncAndroidCliNotifyPreference } from "./cli-agents/notifications";
 import { fileAwareUrlTransform, remarkFileRefs, remarkWindowsPaths } from "./markdown-file-refs";
 import { HtmlPreview } from "./components/HtmlPreview";
@@ -88,7 +88,10 @@ import { monoTool, StepMark, ThinkingRow, toolIcon } from "./components/ToolStep
 import { AgentScreen } from "./components/AgentScreen";
 import { AskCards, type AskActions } from "./components/AskCards";
 import type { TaskAsk } from "../../shared/task-asks";
-import { SelectionBar } from "./components/SelectionBar";
+import { AnnotatedMessage } from "./cli-agents/AnnotatedMessage";
+import { SentDetailsPill } from "./cli-agents/UserMessageContent";
+import type { Note } from "./cli-agents/WorkbenchReview";
+import { ComposerNotesControl, formatNotesForSend } from "./components/ComposerNotes";
 import { CodeBlock, DiffBlock } from "./ui/code-block";
 import { looksLikePatch, parsePatch } from "./ui/text-diff";
 import { MessageReferences, type ReferenceActions } from "./components/MessageReferences";
@@ -722,6 +725,15 @@ export function AgentDesktop() {
   const pasteDrafts = useRef(new Map<string, PastedTextCard[]>());
   const [pasteCards, setPasteCards] = useState<PastedTextCard[]>([]);
   const [pastePreview, setPastePreview] = useState<PastedTextCard | null>(null);
+  const noteDrafts = useRef(new Map<string, Note[]>());
+  const [notes, setNotes] = useState<Note[]>([]);
+  const updateNotes = useCallback((next: Note[]) => {
+    const target = destination.current;
+    bumpDraftRevision(target);
+    if (next.length) noteDrafts.current.set(target, next);
+    else noteDrafts.current.delete(target);
+    setNotes(next);
+  }, []);
   const setPastes = (target: string, next: PastedTextCard[]) => {
     bumpDraftRevision(target);
     if (next.length) pasteDrafts.current.set(target, next);
@@ -1930,6 +1942,7 @@ export function AgentDesktop() {
       setDraft(drafts.current.get(draftKey) ?? "");
       setPasteCards(pasteDrafts.current.get(draftKey) ?? []);
       setPastePreview(null);
+      setNotes(noteDrafts.current.get(draftKey) ?? []);
       setAttachments(attachmentDrafts.current.get(draftKey) ?? []);
       setPending(pendingDrafts.current.get(draftKey) ?? []);
       setDraftPreview(undefined);
@@ -2078,18 +2091,18 @@ export function AgentDesktop() {
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
   const send = (event: FormEvent) => {
-    event.preventDefault(); const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
+    event.preventDefault(); const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), savedNotes = notes, bodyWithNotes = [raw, ...formatNotesForSend(savedNotes)].filter(Boolean).join("\n\n"), target = botId; if ((!bodyWithNotes && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
     if (replyJob) {
-      sendJobReply(raw, currentDraft, pasteCards, target, draftKey, replyJob);
+      sendJobReply(bodyWithNotes, currentDraft, pasteCards, savedNotes, target, draftKey, replyJob);
       if (keepFocus) composerRef.current?.focus({ preventScroll: true });
       return;
     }
     const originKey = draftKey;
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => !isExternalGroupTopic(t) && t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? quotePrefix(quote) : "";
-    const content = prefix + raw, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, editInput, content, attachmentIds]);
+    const content = prefix + bodyWithNotes, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, editInput, content, attachmentIds]);
     const existingRetry = retries.current.get(originKey);
     const retryEntry = existingRetry && existingRetry.botId === target && existingRetry.text === requestKey
       ? existingRetry
@@ -2106,8 +2119,9 @@ export function AgentDesktop() {
     drafts.current.delete(originKey);
     editDrafts.current.delete(originKey);
     pasteDrafts.current.delete(originKey);
+    noteDrafts.current.delete(originKey);
     const clearedRevision = bumpDraftRevision(originKey);
-    if (destination.current === originKey) { setDraft(""); setEditInput(undefined); setPasteCards([]); setPastePreview(null); setQuote(undefined); }
+    if (destination.current === originKey) { setDraft(""); setEditInput(undefined); setPasteCards([]); setPastePreview(null); setNotes([]); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
     const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
@@ -2168,10 +2182,12 @@ export function AgentDesktop() {
           if (savedDraft) drafts.current.set(originKey, savedDraft);
           if (savedEdit && !editRejected) editDrafts.current.set(originKey, savedEdit);
           if (savedPastes.length) pasteDrafts.current.set(originKey, savedPastes);
+          if (savedNotes.length) noteDrafts.current.set(originKey, savedNotes);
           if (destination.current === originKey) {
             setDraft(savedDraft);
             if (savedEdit && !editRejected) setEditInput(savedEdit);
             setPasteCards(savedPastes);
+            setNotes(savedNotes);
             setQuote((current) => current ?? savedQuote);
           }
         }
@@ -2184,6 +2200,7 @@ export function AgentDesktop() {
     raw: string,
     savedDraft: string,
     savedPastes: PastedTextCard[],
+    savedNotes: Note[],
     target: string,
     originKey: string,
     job: { id: string; title: string },
@@ -2202,9 +2219,10 @@ export function AgentDesktop() {
     setShowScrollPill(false);
     drafts.current.delete(originKey);
     pasteDrafts.current.delete(originKey);
+    noteDrafts.current.delete(originKey);
     replyJobDrafts.current.delete(originKey);
     const clearedRevision = bumpDraftRevision(originKey);
-    if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setReplyJob(undefined); }
+    if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setNotes([]); setReplyJob(undefined); }
     setMessages((shown) => shown.some((row) => row.id === `optimistic:${clientId}`) ? shown : [...shown, { ...optimisticOutgoing(clientId, raw), job_id: job.id, job_title: job.title }]);
     setSendPinNonce((n) => n + 1);
     void run(async () => {
@@ -2214,10 +2232,12 @@ export function AgentDesktop() {
         if (draftRevision(originKey) === clearedRevision) {
           if (savedDraft) drafts.current.set(originKey, savedDraft);
           if (savedPastes.length) pasteDrafts.current.set(originKey, savedPastes);
+          if (savedNotes.length) noteDrafts.current.set(originKey, savedNotes);
           replyJobDrafts.current.set(originKey, job);
           if (destination.current === originKey) {
             setDraft(savedDraft);
             setPasteCards(savedPastes);
+            setNotes(savedNotes);
             setReplyJob(job);
           }
         }
@@ -2633,10 +2653,6 @@ export function AgentDesktop() {
     setQuote({ author, text, isSelection: excerpt !== undefined });
     composerRef.current?.focus();
   }, []);
-  const quoteSelection = useCallback((text: string, messageId: string) => {
-    const message = messagesRef.current.find((row) => str(row.id) === messageId);
-    if (message) handleQuoteMessage(message, text);
-  }, [handleQuoteMessage]);
   const openCliSession = useCallback((key: CliSessionKey) => {
     if (!agentSection) return;
     setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
@@ -2681,11 +2697,11 @@ export function AgentDesktop() {
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
         {planRow}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { bumpDraftRevision(draftKey); replyJobDrafts.current.delete(draftKey); setReplyJob(undefined); editDrafts.current.set(draftKey, str(m.id)); setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions, notes, updateNotes]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -2939,7 +2955,6 @@ export function AgentDesktop() {
           />
         ) : null}
         <ImageGalleryContext.Provider value={chatGalleryController}>
-        {!messageSelection && <SelectionBar key={draftKey} root={scroll} onQuote={quoteSelection}/>}
         <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll}>
           <div className="transcript-inner" ref={transcriptInner}>
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
@@ -3052,6 +3067,12 @@ export function AgentDesktop() {
                 onExpand={expandPasteCard}
                 onRemove={removePasteCard}
               />
+              <ComposerNotesControl
+                notes={notes}
+                disabled={busy}
+                onChange={updateNotes}
+                onFocusComposer={() => composerRef.current?.focus({ preventScroll: true })}
+              />
             </>}
             afterField={<ComposerControls onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
@@ -3063,10 +3084,10 @@ export function AgentDesktop() {
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
               <AgentSendAction
                 store={draftStore}
-                showStop={tasks.length > 0 && !pasteCards.length && !attachments.length && !pending.length}
+                showStop={tasks.length > 0 && !pasteCards.length && !attachments.length && !pending.length && !notes.length}
                 stopDisabled={busy || !connected || tasks.every((task) => task.status === "cancelling")}
                 sendDisabled={dictating || busy || modelSelection.saving || uploading || !modelReady || !bot}
-                hasPayload={pasteCards.length > 0 || attachments.length > 0}
+                hasPayload={pasteCards.length > 0 || attachments.length > 0 || notes.length > 0}
                 onStop={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}
               />
             </ComposerControls>}
@@ -3291,9 +3312,10 @@ function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key:
     {detail ? <p className="cli-dispatch-detail">{detail}</p> : null}
   </div>;
 }
-const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, references, askAnswer = null, askActions }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; references?: ReferenceActions }) {
+const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
+  const parsedAnn = useMemo(() => (m.role === "user" && parsed.text ? parseSentAnnotations(parsed.text) : { text: parsed.text, annotations: [] }), [m.role, parsed.text]);
   const toggleStep = (step: ToolStep) => {
     if (step.tool_name === "device.read" && step.summary) { onPreviewFile({ path: step.summary }); return; }
     if (stepDetail?.id === step.id) { setStepDetail(undefined); return; }
@@ -3304,13 +3326,16 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
   };
   const direction = str(m.a2a_direction), peer = bots.find((b) => b.id === (m.a2a_peer_id ?? m.sender_bot_id));
   const jobId = str(m.job_id), job = jobId ? jobs.get(jobId) : undefined;
+  const msgId = str(m.id);
+  const isOptimistic = msgId.startsWith("optimistic:");
+  const annotationsDisabled = disableAnnotations || isOptimistic || !msgId;
   const cards = todoNavigation && (m.todos ?? (m.todo ? [m.todo] : [])).map(link =>
     <TodoCard key={link.id} link={link} bots={bots} {...todoNavigation}/>);
   const secretCard = m.secret;
-  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
   if (jobId && str(m.source_key).startsWith("job-start:")) return <><JobMarker message={m} job={job} open={jobActions.open}/>{cards}</>;
   if (str(m.cli_session_key) && str(m.source_key).startsWith("cli-dispatch")) return <><CliDispatchMarker message={m} open={onOpenCliSession}/>{cards}</>;
-  if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <RichText value={value} onPreviewFile={onPreviewFile}/>} onDeleteImage={(image) => onDeleteImage(str(m.id), image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={value} onPreviewFile={onPreviewFile}/></AnnotatedMessage>} onDeleteImage={(image) => onDeleteImage(msgId, image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
   if (direction === "sent" || direction === "returned" || direction === "received") return <><A2AMarker direction={direction} peer={peer} bots={bots} timestamp={m.created_at} select={select}/>{cards}</>;
   if (direction === "replied" && m.role === "assistant") return <article className="message assistant a2a-reply"><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><div className="message-author"><strong>{bot?.name ?? "Agent"}</strong></div><FoldedReply content={str(m.content)} recipient={peer?.name ? str(peer.name) : "Agent"}/>{cards}<time>{formatTime(m.created_at)}</time></div></article>;
   const canAct = m.role === "user" || m.role === "assistant" || m.role === "peer";
@@ -3322,11 +3347,12 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
   const progressDurationMs = earliestStep > 0 && messageAt > earliestStep ? messageAt - earliestStep : undefined;
   const images = optimisticImages?.length ? [...optimisticImages, ...parsed.images] : parsed.images;
   const screenStep = steps.reduce<ToolStep | undefined>((latest, step) => step.screen ? step : latest, undefined);
-  const { text, files } = parsed;
+  const { files } = parsed;
+  const text = parsedAnn.annotations.length ? parsedAnn.text : parsed.text;
   const assistant = m.role === "assistant", document = assistant && !!text && replyLayout(text).document;
-  return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={str(m.id)}>
+  return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={msgId}>
     {assistant ? groupEnd ? <Avatar bot={bot} allBots={bots} size={26}/> : <span className="message-gutter" aria-hidden="true"/> : null}
-    <div className="message-body" {...(canAct && messageActionTarget(str(m.id), showActions, toggleActions))}>
+    <div className="message-body" {...(canAct && messageActionTarget(msgId, showActions, toggleActions))}>
       {m.role === "user" && jobId ? <div className="job-reply-label">回复后台任务：{job?.title ?? str(m.job_title)}</div> : null}
       {m.role === "peer" ? <div className="message-author"><Avatar bot={peer} allBots={bots} size={22}/>{peer?.name ?? "Agent"} · {m.kind === "request" ? "发来任务" : "返回结果"}</div> : null}
       {m.stream_progress || steps.length > 0 ? <MoreContent durationMs={progressDurationMs} onDetach={onDetach}>{() => <>
@@ -3335,13 +3361,14 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
       </>}</MoreContent> : null}
       {screenStep ? <AgentScreen step={screenStep} live={steps.some((step) => step.status === "executing" || step.status === "running")}/> : null}
       {m.kind === "error" && m.role !== "user" ? <FailureNotice text={str(m.content)}/> : <>
-      {document ? <DocumentCard markdown={text} onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
-        {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
+      {document ? <DocumentCard markdown={text} onExpand={onDetach}><AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={text} onPreviewFile={onPreviewFile}/></AnnotatedMessage></DocumentCard> : (text || files?.length) ? <div className="bubble">
+        {text && <AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={text} onPreviewFile={onPreviewFile}/></AnnotatedMessage>}
         {!!files?.length && <div className="message-files">
-          {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={str(m.id).startsWith("optimistic:")}/>)}
+          {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={isOptimistic}/>)}
         </div>}
       </div> : null}
-      <MessageImages images={images} messageKey={str(m.id)} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
+      <MessageImages images={images} messageKey={msgId} onDelete={isOptimistic ? undefined : (image) => onDeleteImage(msgId, image)}/>
+      {parsedAnn.annotations.length > 0 ? <div className="na-sent-pills"><SentDetailsPill annotations={parsedAnn.annotations}/></div> : null}
       </>}
       {assistant && m.references?.total && references ? <MessageReferences references={m.references} actions={references}/> : null}
       {assistant && m.asks?.length && askActions ? <AskCards asks={m.asks} answer={askAnswer} actions={askActions} busy={busy}/> : null}

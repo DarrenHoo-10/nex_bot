@@ -105,10 +105,9 @@
 }
 
 /* ---------- Selection bars (§11, after beautifului.dev's Selection Actions) ----------
-   NexBot: components/SelectionBar.tsx. NexAgent: the note menu of AnnotatedMessage. */
+   Shared by NexBot and NexAgent via the note menu of AnnotatedMessage. */
 @keyframes selection-bar-in { from { opacity: 0; translate: 0 -4px; scale: 0.98; } }
-.selection-bar,
-.na-stage .na-note-editor {
+.na-note-editor {
   position: fixed;
   z-index: 1000;
   display: flex;
@@ -123,8 +122,8 @@
   animation: selection-bar-in 160ms var(--ease-out) both;
 }
 .na-stage .na-note-editor { background: var(--na-paper); box-shadow: var(--na-shadow-float); color: var(--na-ink); }
-.na-stage .na-note-editor .na-note-menu { display: flex; align-items: center; gap: 2px; }
-:is(.selection-bar, .na-stage .na-note-editor .na-note-menu) > button {
+.na-note-editor .na-note-menu { display: flex; align-items: center; gap: 2px; }
+.na-note-editor .na-note-menu > button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -141,21 +140,21 @@
   cursor: pointer;
   transition: background-color 120ms var(--ease-out);
 }
-:is(.selection-bar, .na-stage .na-note-editor .na-note-menu) > button:hover:not(:disabled) { background: var(--wash); }
-:is(.selection-bar, .na-stage .na-note-editor .na-note-menu) > button > svg { color: color-mix(in srgb, currentColor 65%, transparent); }
-.na-stage .na-note-editor .na-note-menu small { padding: 0 8px; color: var(--destructive); font-size: 12px; }
+.na-note-editor .na-note-menu > button:hover:not(:disabled) { background: var(--wash); }
+.na-note-editor .na-note-menu > button > svg { color: color-mix(in srgb, currentColor 65%, transparent); }
+.na-note-editor .na-note-menu small { padding: 0 8px; color: var(--destructive); font-size: 12px; }
 /* writing a note: one field and its send key */
-.na-stage .na-note-editor[data-mode="write"] { padding: 4px 4px 4px 12px; border-radius: 14px; }
-.na-stage .na-note-editor .na-note-pill { display: flex; flex: 1; align-items: center; gap: 4px; min-width: 0; }
-.na-stage .na-note-editor .na-note-input { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; background: transparent; color: var(--na-ink); font: inherit; font-size: 13.5px; outline: none; box-shadow: none; }
-.na-stage .na-note-editor :is(.na-save-note, .na-delete-note) { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 9px; cursor: pointer; }
-.na-stage .na-note-editor .na-save-note { background: var(--na-accent-solid); color: var(--na-send-fg); }
-.na-stage .na-note-editor .na-save-note:disabled { background: var(--na-inset); color: var(--na-muted); cursor: default; }
-.na-stage .na-note-editor .na-delete-note { background: transparent; color: var(--na-muted); }
-.na-stage .na-note-editor .na-delete-note:hover { background: color-mix(in srgb, var(--destructive) 10%, transparent); color: var(--destructive); }
+.na-note-editor[data-mode="write"] { padding: 4px 4px 4px 12px; border-radius: 14px; }
+.na-note-editor .na-note-pill { display: flex; flex: 1; align-items: center; gap: 4px; min-width: 0; }
+.na-note-editor .na-note-input { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; background: transparent; color: var(--na-ink, var(--foreground)); font: inherit; font-size: 13.5px; outline: none; box-shadow: none; }
+.na-note-editor :is(.na-save-note, .na-delete-note) { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 9px; cursor: pointer; }
+.na-note-editor .na-save-note { background: var(--na-accent-solid, var(--primary)); color: var(--na-send-fg, var(--primary-foreground)); }
+.na-note-editor .na-save-note:disabled { background: var(--na-inset, var(--secondary)); color: var(--na-muted, var(--muted-foreground)); cursor: default; }
+.na-note-editor .na-delete-note { background: transparent; color: var(--na-muted, var(--muted-foreground)); }
+.na-note-editor .na-delete-note:hover { background: color-mix(in srgb, var(--destructive) 10%, transparent); color: var(--destructive); }
 
 @media (prefers-reduced-motion: reduce) {
-  .selection-bar, .na-stage .na-note-editor { animation: none; }
+  .na-note-editor { animation: none; }
 }
 
 /* ---------- Agent screen: the latest screen a computer / phone step returned (§11.8) ---------- */

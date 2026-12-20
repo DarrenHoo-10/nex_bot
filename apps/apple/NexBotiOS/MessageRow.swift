@@ -158,14 +158,16 @@ struct MessageRow: View {
 
     private var userColumn: some View {
         let split = parsed
+        let parsedAnn = CliTranscript.parseSentAnnotations(split.body)
+        let bodyText = parsedAnn.annotations.isEmpty ? split.body : parsedAnn.text
         let media = split.links.filter(\.isMedia), files = split.links.filter { !$0.isMedia }
         let conversation = workspace.conversation(for: message.botID)
         return VStack(alignment: .trailing, spacing: 6) {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(.caption).foregroundStyle(Theme.muted)
             }
-            if !split.body.isEmpty {
-                ChatMarkdown(source: split.body, hug: true)
+            if !bodyText.isEmpty {
+                ChatMarkdown(source: bodyText, hug: true)
                     .environment(\.agentAnnotationMessageID, message.id)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .foregroundStyle(Theme.onUserBubble)
@@ -177,6 +179,9 @@ struct MessageRow: View {
             }
             if !files.isEmpty {
                 AttachmentCards(links: files, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
+            }
+            if !parsedAnn.annotations.isEmpty {
+                ChatSentAnnotationsPill(annotations: parsedAnn.annotations)
             }
         }
     }

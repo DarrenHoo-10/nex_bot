@@ -65,7 +65,7 @@
 }
 
 /* ---------- Menus rise from the composer ---------- */
-.rk-workspace :is(.composer-popover, .at-menu),
+.rk-workspace :is(.composer-popover, .at-menu, .composer .na-compose-pop),
 .na-stage .cli-app .na-compose-pop {
   transform-origin: bottom left;
   animation: tone-pop-up 200ms var(--ease-spring) both;

@@ -25,14 +25,21 @@ struct Composer: View {
     private var botName: String { bot?.name ?? "Agent" }
     private var quote: QuoteDraft? { agentUI.quotes[botID] }
     private var pastedCards: [PastedTextCard] { agentUI.pastedTextCards[botID] ?? [] }
+    private var notes: [CliNote] { agentUI.notes[botID] ?? [] }
+    private var notesBinding: Binding<[CliNote]> {
+        Binding(
+            get: { agentUI.notes[botID] ?? [] },
+            set: { agentUI.notes[botID] = $0.isEmpty ? nil : $0 }
+        )
+    }
     private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
-        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !pastedCards.isEmpty)
+        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && (!pastedCards.isEmpty || !notes.isEmpty))
         return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil
     }
     private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
     private var showStop: Bool {
-        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && pastedCards.isEmpty
+        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && pastedCards.isEmpty && notes.isEmpty
     }
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
@@ -98,6 +105,13 @@ struct Composer: View {
             if !conversation.attachments.isEmpty {
                 AttachmentChips(conversation: conversation, onOpenImage: onOpenImage, onOpenVideo: onOpenVideo)
                     .padding(.horizontal, 4).padding(.top, 2)
+            }
+            if !notes.isEmpty {
+                HStack(spacing: 6) {
+                    ChatComposerNotesChip(notes: notesBinding, disabled: conversation.isSending) { focused = true }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10).padding(.top, 4)
             }
             DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                 VStack(spacing: 0) {
@@ -407,13 +421,15 @@ struct Composer: View {
         guard canSend else { return }
         let quoted = conversation.replyJob == nil ? quote : nil
         let submittedCards = pastedCards
+        let submittedNotes = notes
         let submittedDraft = conversation.draft
         submitting = true
         Task {
             defer { submitting = false }
-            if quoted != nil || !submittedCards.isEmpty {
+            if quoted != nil || !submittedCards.isEmpty || !submittedNotes.isEmpty {
                 let body = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
-                let text = (quoted?.prefix ?? "") + body
+                let withNotes = CliNote.formatForSend(submittedNotes, body: body)
+                let text = (quoted?.prefix ?? "") + withNotes
                 let preserveWS = !submittedCards.isEmpty
                 if await conversation.send(text: text, preserveWhitespace: preserveWS) {
                     if conversation.draft == submittedDraft { conversation.draft = "" }
@@ -423,6 +439,12 @@ struct Composer: View {
                         if let previewId = agentUI.pastedTextPreview?.cardID, sentIds.contains(previewId) {
                             agentUI.pastedTextPreview = nil
                         }
+                    }
+                    if !submittedNotes.isEmpty {
+                        let sentNoteIds = Set(submittedNotes.map(\.id))
+                        agentUI.notes[botID]?.removeAll { sentNoteIds.contains($0.id) }
+                        if agentUI.notes[botID]?.isEmpty == true { agentUI.notes[botID] = nil }
+                        for id in sentNoteIds { AgentNoteAnchorCache.shared.remove(id) }
                     }
                     if quoted != nil { agentUI.quotes[botID] = nil }
                 }
