@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Bell, Globe, KeyRound, Laptop, Monitor, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
 import type { CliAccountView } from "../../shared/cli-agents";
 import { inferClientPlatform, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
 import { userErrorText } from "../lib/http-errors";
 import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
-import { disableNotifications, enableNotifications, isAndroidCliNotifyEnabled } from "./cli-agents/notifications";
+import {
+  isAndroidCliNotifyEnabled,
+  setAndroidNotificationsEnabled,
+  supportsUnifiedAndroidNotifications,
+  type AndroidNotificationState,
+} from "./cli-agents/notifications";
 import { fetchAccounts } from "./cli-agents/api";
 import { DeviceManageDialog, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
 
@@ -266,6 +271,10 @@ export function Devices({
   const [local, setLocal] = useState<LocalDeviceState>();
   const [mainAlerts, setMainAlerts] = useState(isAndroidCliNotifyEnabled);
   const [permission, setPermission] = useState<boolean>();
+  const [unifiedAlerts, setUnifiedAlerts] = useState(false);
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyError, setNotifyError] = useState("");
+  const notifySeqRef = useRef(0);
   const [phone, setPhone] = useState<{ status: string; count: number; review: boolean }>();
   const [devices, setDevices] = useState<ManagedDeviceView[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -278,7 +287,26 @@ export function Devices({
   const [renameDraft, setRenameDraft] = useState("");
   const [renameSaving, setRenameSaving] = useState(false);
 
+  const applyNotificationState = useCallback((latest: AndroidNotificationState, seq: number) => {
+    if (seq < notifySeqRef.current) return;
+    setUnifiedAlerts(supportsUnifiedAndroidNotifications(latest));
+    setMainAlerts(latest.enabled);
+    setPermission(latest.permission);
+  }, []);
+
+  const refreshNotificationState = useCallback(async () => {
+    if (desktop?.platform !== "android" || !desktop.notificationState) return;
+    const seq = notifySeqRef.current;
+    try {
+      const latest = await desktop.notificationState();
+      if (latest) applyNotificationState(latest, seq);
+    } catch {
+      if (seq >= notifySeqRef.current) setUnifiedAlerts(false);
+    }
+  }, [applyNotificationState]);
+
   const fetchDevices = useCallback(async () => {
+    const notifySeq = notifySeqRef.current;
     const results = await Promise.allSettled([
       api<ClientsResponse>("clients"),
       desktop?.deviceState?.() ?? Promise.resolve(undefined),
@@ -286,7 +314,11 @@ export function Devices({
       desktop?.notificationState?.() ?? Promise.resolve(undefined),
     ]);
     const [clients, device, phoneState, notifications] = results;
-    if (notifications.status === "fulfilled") setPermission(notifications.value?.permission);
+    if (notifications.status === "fulfilled" && notifications.value) {
+      applyNotificationState(notifications.value, notifySeq);
+    } else if (notifications.status === "rejected" && notifySeq >= notifySeqRef.current) {
+      setUnifiedAlerts(false);
+    }
     if (phoneState.status === "fulfilled") setPhone(phoneState.value);
     const nowMs = Date.now();
     const localState = device.status === "fulfilled" ? device.value : undefined;
@@ -305,7 +337,7 @@ export function Devices({
     } else {
       setError("设备列表加载失败");
     }
-  }, [status?.sessionId]);
+  }, [applyNotificationState, status?.sessionId]);
 
   useEffect(() => {
     if (!active) return;
@@ -315,13 +347,27 @@ export function Devices({
         if (alive) setError("设备列表加载失败");
       });
     };
+    void refreshNotificationState();
     load();
     const timer = setInterval(load, 2000);
+    const onResume = () => {
+      if (!alive) return;
+      void refreshNotificationState();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onResume();
+    };
+    window.addEventListener("focus", onResume);
+    window.addEventListener("pageshow", onResume);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       clearInterval(timer);
+      window.removeEventListener("focus", onResume);
+      window.removeEventListener("pageshow", onResume);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [active, fetchDevices]);
+  }, [active, fetchDevices, refreshNotificationState]);
 
   const effectiveDevices = devices
     .filter((device) => device.online)
@@ -458,14 +504,66 @@ export function Devices({
         <div className="nb-dev-phone-access">
           <Bell size={18} aria-hidden="true" />
           <div>
-            <strong>主会话通知</strong>
-            <small role="status">{!mainAlerts ? "已关闭" : permission === false ? "系统通知已关闭" : "已开启"}</small>
+            <strong>{unifiedAlerts ? "消息通知" : "主会话通知"}</strong>
+            {unifiedAlerts && <small>Bot 与 Agent 主会话，结束后通知</small>}
+            <small role="status">
+              {!mainAlerts
+                ? "已关闭"
+                : permission === false
+                  ? (unifiedAlerts ? "系统通知已关闭，请在系统设置中开启" : "系统通知已关闭")
+                  : "已开启"}
+            </small>
+            {notifyError && <small role="alert" className="nb-dev-notify-error">{notifyError}</small>}
           </div>
-          <button type="button" role="switch" aria-label="主会话通知" aria-checked={mainAlerts} onClick={async () => {
-            if (mainAlerts) disableNotifications();
-            else await enableNotifications();
-            setMainAlerts(isAndroidCliNotifyEnabled());
-          }}>{mainAlerts ? "关闭" : "开启"}</button>
+          <div className="nb-dev-phone-actions">
+            {unifiedAlerts && mainAlerts && permission === false && desktop.openNotificationSettings && (
+              <button
+                type="button"
+                disabled={notifyBusy}
+                onClick={async () => {
+                  setNotifyError("");
+                  try {
+                    await desktop!.openNotificationSettings!();
+                  } catch (e) {
+                    setNotifyError(userErrorText(e, "无法打开系统通知设置"));
+                  }
+                }}
+              >
+                前往设置
+              </button>
+            )}
+            <button
+              type="button"
+              role="switch"
+              aria-label={unifiedAlerts ? "消息通知" : "主会话通知"}
+              aria-checked={mainAlerts}
+              disabled={notifyBusy}
+              onClick={async () => {
+                if (notifyBusy) return;
+                const next = !mainAlerts;
+                const seq = ++notifySeqRef.current;
+                setNotifyBusy(true);
+                setNotifyError("");
+                try {
+                  await setAndroidNotificationsEnabled(next);
+                  const latest = await desktop?.notificationState?.().catch(() => undefined);
+                  if (latest) {
+                    applyNotificationState(latest, seq);
+                  } else if (seq >= notifySeqRef.current) {
+                    setMainAlerts(next);
+                  }
+                } catch (e) {
+                  setNotifyError(userErrorText(e, "通知设置更新失败，请重试"));
+                  const latest = await desktop?.notificationState?.().catch(() => undefined);
+                  if (latest) applyNotificationState(latest, seq);
+                } finally {
+                  setNotifyBusy(false);
+                }
+              }}
+            >
+              {mainAlerts ? "关闭" : "开启"}
+            </button>
+          </div>
         </div>
       )}
       {desktop?.platform === "android" && desktop.phoneSettings && (

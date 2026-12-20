@@ -945,6 +945,8 @@ export class AgentModule {
             row.notification_seq = message?.seq ?? 0;
             row.notification_preview = preview?.body ?? null;
             row.notification_urgent = preview?.urgent ? 1 : 0;
+            row.notification_report = preview?.report ? 1 : 0;
+            row.notification_report_title = preview?.report ? preview.title : null;
           }
         }
         return row;

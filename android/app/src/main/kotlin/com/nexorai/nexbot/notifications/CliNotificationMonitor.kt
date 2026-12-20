@@ -366,7 +366,8 @@ internal class CliNotificationTracker(
 
 /**
  * The WebView closes its sockets on pause. Keep a list-only subscription for
- * the lifetime of Repository's live stream, including its background grace.
+ * the lifetime of the signed-in Repository session so background completions
+ * continue to reach the system notification tray after the main stream pauses.
  * Each connection has an independent baseline and owns its pending callbacks.
  */
 internal class CliNotificationMonitor(
@@ -381,10 +382,9 @@ internal class CliNotificationMonitor(
     fun start() {
         if (observer != null) return
         observer = scope.launch {
-            combine(repository.state, repository.liveStreamActive, repository.cliNotificationsEnabled,
-                repository.sessionStreamEpoch) { state, live, enabled, epoch ->
+            combine(repository.state, repository.cliNotificationsEnabled, repository.sessionStreamEpoch) { state, enabled, epoch ->
                 val conn = state.connection
-                if (!live || !enabled || conn == null || state.phase != Repository.Phase.Ready) null
+                if (!enabled || conn == null || state.phase != Repository.Phase.Ready) null
                 else notificationAccountDigest(conn.origin, conn.publicCoreId, conn.sessionId)?.let { Target(it, epoch) }
             }.distinctUntilChanged().collectLatest { target ->
                 if (target == null) return@collectLatest
@@ -429,7 +429,7 @@ internal class CliNotificationMonitor(
                 if (events.isEmpty()) return
                 owner.launch {
                     if (done.isCompleted || !repository.cliNotificationsEnabled.value ||
-                        !repository.liveStreamActive.value || !repository.isSameAccountDigest(digest)) return@launch
+                        !repository.isSameAccountDigest(digest)) return@launch
                     for (event in events) {
                         if (!repository.isCliSessionSuppressedInForeground(event.sessionKey)) {
                             notifier.cliSession(event.sessionKey, event.title, event.body, digest, event.eventId, event.passive)

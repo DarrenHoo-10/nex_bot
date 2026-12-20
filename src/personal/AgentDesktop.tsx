@@ -30,7 +30,7 @@ import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES, chatArchiveMime, chatA
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelRight, Sparkles, Square, X } from "lucide-react";
 import { agentModeAvailable, api, desktop, getSessionAuthVersion, modelName, modelStatusBanner, openJob, reportSuspectedAuthFailure, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
@@ -814,7 +814,13 @@ export function AgentDesktop() {
   const [streaming, setStreaming] = useState<Array<{ taskId: string; text: string }>>([]);
   const [sendPinNonce, setSendPinNonce] = useState(0);
   const draftStore = useMemo(createDraftStore, []), setDraft = draftStore.set;
-  const [search, setSearch] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  // null closes directory search. An empty string keeps the focused field open.
+  const [search, setSearch] = useState<string | null>(null);
+  const directorySearchOpen = search !== null;
+  useEffect(() => {
+    if (!wide && !sidebarOpen) setSearch(null);
+  }, [wide, sidebarOpen]);
+  const [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [sendingBotId, setSendingBotId] = useState<string>();
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
@@ -965,6 +971,7 @@ export function AgentDesktop() {
       if (page === "todo" && todoBackRef.current?.()) return;
       if (page === "settings" && !wide && settingsDetailOpen && !settingsDirectOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
+      if (!wide && sidebarOpen && directorySearchOpen) { setSearch(null); return; }
       if (page === "me") { void desktop?.minimize?.(); return; }
       if (page !== "agent") {
         if (!wide && sidebarOpen) {
@@ -1020,7 +1027,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-cli-session", selectCliSession);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen]);
+  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen]);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
     syncAndroidCliNotifyPreference();
@@ -2793,7 +2800,10 @@ export function AgentDesktop() {
   const selectTab = (tab: WorkspaceTab) => {
     if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
     else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
-    else setMeSheetOpen((open) => !open);
+    else {
+      setPage("me");
+      setMeSheetOpen((open) => !open);
+    }
   };
   const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
   // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
@@ -2871,9 +2881,10 @@ export function AgentDesktop() {
           <MePage userName={userDisplayName} connected={connected} onlineDevices={state.onlineDevices.length} theme={themePreference} onSettings={(category) => openSettings(category)} onTheme={chooseTheme} onLogout={signOut}/>
         </> : <>
       <header>
-        <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
+        <div className="header-side"><button type="button" className="icon-button mobile-menu" aria-label="返回助手列表" onClick={() => setSidebarOpen(true)}><ChevronLeft size={22} aria-hidden="true"/></button></div>
         {page === "agent" && displayBot
-          ? <AssistantSwitcher key={botId} assistants={bot ? state.bots : [...state.bots, displayBot]} activeId={botId} onSelect={select}>
+          ? <AssistantSwitcher key={botId} assistants={bot ? state.bots : [...state.bots, displayBot]} activeId={botId} onSelect={select}
+              phone={!wide}>
               <Avatar bot={displayBot} allBots={state.bots} size={30} state={avatarState} animate/>
               <strong>{displayBot.name}</strong>
             </AssistantSwitcher>

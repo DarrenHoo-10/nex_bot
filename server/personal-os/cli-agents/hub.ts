@@ -1,5 +1,5 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
-import { mobileSessionTitle, requestPreview } from "../notification-preview.ts";
+import { mobileSessionTitle, requestPreview, type NotificationTextOptions } from "../notification-preview.ts";
 import { markMobileRoots } from "./mobile-notify.ts";
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
 import { canQueueCodexAnswer } from "../codex-delivery.ts";
@@ -449,7 +449,7 @@ export class CliAgentHub {
   /** A claimed request must never also wake a dispatching Bot or a team lead. */
   reviewPermission?: (request: CliRequestView) => boolean;
   /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
-  notificationText?: (value: string, question?: boolean) => string;
+  notificationText?: (value: string, question?: boolean, options?: NotificationTextOptions) => string;
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
   onSendObserver: ((actor: string, key: CliSessionKey) => void) | null = null;
@@ -1921,6 +1921,34 @@ export class CliAgentHub {
     return false;
   }
 
+  /** Resolves sanitized mobile lock-screen titles, preferring active workbench titles over raw session titles. */
+  mobileTitles(keys: readonly string[], fallbackTitles?: ReadonlyMap<string, string>): Map<string, string> {
+    const clean = this.notificationText;
+    const out = new Map<string, string>();
+    if (!keys.length || !clean) return out;
+    const unique = [...new Set(keys)];
+    const payload = JSON.stringify(unique);
+    const workbench = new Map<string, string>();
+    for (const row of this.store.all(
+      `SELECT session_key, title FROM cli_agent_workbench
+       WHERE session_key IN (SELECT value FROM json_each(?))
+         AND deleted_at IS NULL AND trim(title) <> ''
+       ORDER BY updated_at DESC, rowid DESC`,
+      payload,
+    )) {
+      const key = String(row.session_key);
+      if (!workbench.has(key)) workbench.set(key, String(row.title));
+    }
+    const sessionTitles = fallbackTitles ?? new Map(this.store.all(
+      "SELECT key, title FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))",
+      payload,
+    ).map(row => [String(row.key), String(row.title ?? "")]));
+    for (const key of unique) {
+      out.set(key, mobileSessionTitle(workbench.get(key) ?? sessionTitles.get(key) ?? "", clean));
+    }
+    return out;
+  }
+
   /** Pending requests, oldest first; one session's when `key` is given.
    * Requests held for lead-session or Bot review are hidden unless `includeHidden` is set. */
   requests(key?: string, options?: { includeHidden?: boolean }): CliRequestView[] {
@@ -1935,10 +1963,7 @@ export class CliAgentHub {
     const cards = !secretViews.length ? dbViews : [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     const clean = this.notificationText;
     if (cards.length && clean && !options?.includeHidden) {
-      const titles = new Map(this.store.all(
-        "SELECT key, title FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))",
-        JSON.stringify(cards.map(card => card.key)),
-      ).map(row => [String(row.key), mobileSessionTitle(String(row.title), clean)]));
+      const titles = this.mobileTitles(cards.map(card => card.key));
       for (const card of cards) {
         card.mobileTitle = titles.get(card.key) ?? "Agent 会话";
         card.mobilePreview = requestPreview(card, clean);

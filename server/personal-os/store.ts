@@ -1148,15 +1148,15 @@ CREATE TABLE personal_connector_deliveries (
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=114")) this.transaction(() => {
       const schema = `
-        CREATE TABLE auto_approval_settings (
+        CREATE TABLE IF NOT EXISTS auto_approval_settings (
           id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
           connection_id TEXT, model TEXT, script TEXT NOT NULL, version INTEGER NOT NULL
         ) STRICT;
-        CREATE TABLE auto_approval_log (
+        CREATE TABLE IF NOT EXISTS auto_approval_log (
           id INTEGER PRIMARY KEY, source TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL,
           body TEXT NOT NULL, UNIQUE(source,request_id)
         ) STRICT;
-        CREATE TABLE auto_approval_usage (
+        CREATE TABLE IF NOT EXISTS auto_approval_usage (
           id TEXT PRIMARY KEY, purpose TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
           reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
           cache_read INTEGER, cache_write INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER
@@ -1206,6 +1206,20 @@ CREATE TABLE personal_connector_deliveries (
         }
       }
       this.insert("schema_migrations", { version: 117, checksum: hash(schema), applied_at: now() });
+    });
+    const apnsPreferenceSchema = `ALTER TABLE apns_devices ADD COLUMN alerts_enabled INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE apns_devices ADD COLUMN reply_all_bots INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE apns_devices ADD COLUMN muted_bot_ids TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE apns_devices ADD COLUMN activity_cli_enabled INTEGER NOT NULL DEFAULT 0;`;
+    const apnsPreferenceColumns = ["alerts_enabled", "reply_all_bots", "muted_bot_ids", "activity_cli_enabled"];
+    const apnsPreferencesReady = apnsPreferenceColumns.every(column =>
+      this.get("SELECT 1 FROM pragma_table_info(?) WHERE name=?", "apns_devices", column));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=118") || !apnsPreferencesReady) this.transaction(() => {
+      applyCliAdditions(apnsPreferenceSchema);
+      this.run("UPDATE apns_devices SET activity_cli_enabled = cli_enabled");
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=118")) {
+        this.insert("schema_migrations", { version: 118, checksum: hash(apnsPreferenceSchema), applied_at: now() });
+      }
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

@@ -327,6 +327,7 @@ export function useTranscriptScroll({
         suppressAutoPinUntilRef.current = now + 120;
       }
       if (atBottom && (movedDown || (distance <= 1 && !movedUp && now > suppressAutoPinUntilRef.current))) {
+        userIntentUpUntilRef.current = 0;
         setFollowing(true);
       }
     }
@@ -416,7 +417,13 @@ export function useTranscriptScroll({
       const scrollHeight = scroller.scrollHeight;
       const prevClientHeight = lastClientHeightRef.current;
       const prevScrollHeight = lastScrollHeightRef.current;
-      if (clientHeight === prevClientHeight && scrollHeight === prevScrollHeight) return;
+      if (clientHeight === prevClientHeight && scrollHeight === prevScrollHeight) {
+        const distance = Math.max(0, scrollHeight - scroller.scrollTop - clientHeight);
+        if (followingRef.current && !anchorRef.current && distance > 0.5 && performance.now() > userIntentUpUntilRef.current) {
+          scrollToTail("auto");
+        }
+        return;
+      }
       lastClientHeightRef.current = clientHeight;
       lastScrollHeightRef.current = scrollHeight;
       if (clientHeight === 0 && scrollHeight === 0) return;

@@ -52,6 +52,17 @@
   color: var(--muted-foreground);
 }
 
+.nb-dev-phone-access small.nb-dev-notify-error {
+  color: var(--destructive);
+}
+
+.nb-dev-phone-access > .nb-dev-phone-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
 .nb-devices-summary {
   display: flex;
   flex-wrap: wrap;

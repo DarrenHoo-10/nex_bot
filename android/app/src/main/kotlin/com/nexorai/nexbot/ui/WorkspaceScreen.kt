@@ -1198,8 +1198,18 @@ internal class AndroidWorkspace(
                         val result = JSONObject()
                             .put("enabled", repository.cliNotificationsEnabled.value)
                             .put("permission", repository.areSystemNotificationsEnabled())
+                            .put("explicit", repository.isNotificationPreferenceExplicit())
                         reply(generation, id, JSONObject().put("value", result), port)
                         return@launch
+                    }
+                    "openNotificationSettings" -> {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        val opened = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                            || openAppPermissionSettings()
+                        check(opened) { "无法打开系统通知设置" }
                     }
                     "coreOrigin" -> { reply(generation, id, JSONObject().put("value", coreOrigin), port); return@launch }
                     "ensureMicrophone" -> { ensureMicrophone(generation, port, id); return@launch }

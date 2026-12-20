@@ -40,6 +40,10 @@ interface ConnectionStore {
         return savedPending
     }
 
+    fun loadNotificationPreference(scopeKey: String): Boolean? = null
+
+    fun saveNotificationPreference(scopeKey: String, enabled: Boolean) = Unit
+
     fun load(): StoredConnection?
 
     fun save(connection: StoredConnection)
@@ -87,6 +91,15 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
         return editor.commit()
     }
 
+    override fun loadNotificationPreference(scopeKey: String): Boolean? {
+        val key = NOTIFY_PREF_PREFIX + scopeKey
+        return if (prefs.contains(key)) prefs.getBoolean(key, true) else null
+    }
+
+    override fun saveNotificationPreference(scopeKey: String, enabled: Boolean) {
+        prefs.edit().putBoolean(NOTIFY_PREF_PREFIX + scopeKey, enabled).apply()
+    }
+
     override fun load(): StoredConnection? {
         val sealed = prefs.getString(KEY, null) ?: return null
         val plain = box.open(sealed) ?: run {
@@ -114,5 +127,6 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
         const val INSTANCE_KEY = "client_instance_id"
         const val STORAGE_EPOCH_KEY = "web_storage_epoch"
         const val PENDING_CLEANUP_KEY = "pending_cleanup_namespaces"
+        const val NOTIFY_PREF_PREFIX = "notify_pref_"
     }
 }

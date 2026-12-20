@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import NexClientKit
 
 /// The "我的" root tab screen on iOS: account summary card, Settings entry, appearance selector, and logout.
@@ -137,22 +138,8 @@ struct MeView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 12)
             Divider().overlay(Theme.hairline).padding(.leading, 58)
-            Toggle(isOn: Binding(
-                get: { agents.notificationsOn },
-                set: { next in
-                    Task {
-                        if !next { agents.setNotifications(false) }
-                        else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
-                    }
-                }
-            )) {
-                HStack(spacing: 12) {
-                    rowIcon("bell", danger: false)
-                    Text("主会话通知").font(.body).foregroundStyle(Theme.foreground)
-                }
-            }
-            .tint(Theme.nexAgentAccent)
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            MessageNotificationsControl(showIcon: true)
+                .padding(.horizontal, 12).padding(.vertical, 8)
             Divider().overlay(Theme.hairline).padding(.leading, 58)
             Toggle(isOn: $liveActivity) {
                 HStack(spacing: 12) {
@@ -221,5 +208,83 @@ struct MeView: View {
             .contentShape(Rectangle())
         }
         .iosTonePress(.row)
+    }
+}
+
+/// Unified message-notification switch shared by「我的」and「设置 → 通用」so both entries never conflict.
+struct MessageNotificationsControl: View {
+    var showIcon: Bool = true
+    @Environment(\.openURL) private var openURL
+    private var push: RemoteNotifications { RemoteNotifications.shared }
+
+    private var subtitle: String {
+        if push.showsPermissionDenied {
+            return "系统通知已关闭，请在系统设置中开启"
+        }
+        if push.isLegacyCustomScope {
+            return push.customScopeSummary
+        }
+        if push.masterEnabled && push.mutedBotCount > 0 {
+            return "Bot 与 Agent 主会话，结束后通知 · 已静音 \(push.mutedBotCount) 个 Bot"
+        }
+        return "Bot 与 Agent 主会话，结束后通知"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(
+                get: { push.isEffectivelyEnabled },
+                set: { next in
+                    Task { await push.setMasterEnabled(next) }
+                }
+            )) {
+                HStack(spacing: 12) {
+                    if showIcon {
+                        Image(systemName: "bell")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.foreground)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                Theme.inset,
+                                in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+                            )
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("消息通知")
+                            .font(.body)
+                            .foregroundStyle(Theme.foreground)
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(push.showsPermissionDenied ? Theme.danger : Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .tint(Theme.brand)
+
+            if push.showsPermissionDenied {
+                HStack {
+                    if showIcon { Spacer().frame(width: 44) }
+                    Button("前往系统设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        }
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.brand)
+                    Spacer(minLength: 0)
+                }
+            } else if push.isLegacyCustomScope {
+                HStack {
+                    if showIcon { Spacer().frame(width: 44) }
+                    Button("切换到全部通知") {
+                        Task { await push.switchToAllNotifications() }
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.brand)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
     }
 }

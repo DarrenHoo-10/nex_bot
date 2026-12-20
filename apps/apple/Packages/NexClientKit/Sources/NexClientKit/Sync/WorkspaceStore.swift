@@ -85,6 +85,9 @@ public final class WorkspaceStore {
     @ObservationIgnored public var onSessionEnded: (@MainActor (SessionEnd) -> Void)?
     /// Local OS notification hook for new approvals and unread replies on non-active bots.
     @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind) -> Void)?
+    @ObservationIgnored private var notifiedApprovalIDs: Set<String> = []
+    @ObservationIgnored private var notifiedApprovalOrder: [String] = []
+    @ObservationIgnored private var notifiedBotSeqs: [String: Int] = [:]
     @ObservationIgnored private var streamOpenedAt: Date?
 
     @ObservationIgnored private var topicWindows: [String: [AgentMessage]] = [:]
@@ -936,6 +939,7 @@ public final class WorkspaceStore {
         }
         workspaceGeneration &+= 1
         state = nil; sync = nil; pendingGeneration = nil; sessions = []; managedDevices = []
+        notifiedApprovalIDs.removeAll(); notifiedApprovalOrder.removeAll(); notifiedBotSeqs.removeAll()
         cliTranslationState = nil
         cliNextStepState = nil
         cliNextStepReadGeneration &+= 1
@@ -1188,6 +1192,26 @@ public final class WorkspaceStore {
             scheduleBotPrefetch(bots: next.bots, sync: next.sync)
             if let previousState, let onNotify {
                 emitNotifications(previous: previousState, next: next, notify: onNotify)
+            } else {
+                seedNotifications(next)
+            }
+        }
+    }
+
+    private func rememberApprovalID(_ id: String) -> Bool {
+        guard notifiedApprovalIDs.insert(id).inserted else { return false }
+        notifiedApprovalOrder.append(id)
+        if notifiedApprovalOrder.count > 512 {
+            notifiedApprovalIDs.remove(notifiedApprovalOrder.removeFirst())
+        }
+        return true
+    }
+
+    private func seedNotifications(_ snapshot: WorkspaceState) {
+        for approval in snapshot.approvals { _ = rememberApprovalID(approval.id) }
+        for bot in snapshot.bots {
+            if let seq = bot.row.int("notification_seq"), seq > 0 {
+                notifiedBotSeqs[bot.id] = max(notifiedBotSeqs[bot.id] ?? 0, seq)
             }
         }
     }
@@ -1195,6 +1219,7 @@ public final class WorkspaceStore {
     private func emitNotifications(previous: WorkspaceState, next: WorkspaceState, notify: @MainActor (String, String, String, BotNotificationKind) -> Void) {
         let oldApprovals = Set(previous.approvals.map(\.id))
         for approval in next.approvals where !approval.isExternalGroup && !oldApprovals.contains(approval.id) {
+            guard rememberApprovalID(approval.id) else { continue }
             let bot = next.bots.first(where: { $0.id == approval.botID })
             #if os(iOS)
             let action: String
@@ -1221,11 +1246,17 @@ public final class WorkspaceStore {
         }
         let oldBots = Dictionary(previous.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for bot in next.bots {
-            guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
             #if os(iOS)
+            guard bot.unreadCount > 0 else { continue }
+            let prior = oldBots[bot.id]
             guard let reply = bot.mobileReply(after: prior) else { continue }
-            notify(bot.notificationTitle, reply.body, bot.id, reply.kind)
+            if let seq = reply.seq {
+                guard seq > (notifiedBotSeqs[bot.id] ?? 0) else { continue }
+                notifiedBotSeqs[bot.id] = seq
+            }
+            notify(reply.title, reply.body, bot.id, reply.kind)
             #else
+            guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
             let preview = bot.lastMessage.map(AttachmentLink.preview).flatMap { $0.isEmpty ? nil : $0 } ?? "收到新消息"
             notify(bot.name, preview, bot.id, .reply)
             #endif
