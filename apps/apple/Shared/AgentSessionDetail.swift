@@ -9223,7 +9223,11 @@ private struct AgentComposer: View {
                         }
                     )
                     .padding(.horizontal, 10)
+                    #if os(macOS)
+                    .padding(.bottom, -18)
+                    #else
                     .padding(.bottom, -14)
+                    #endif
                     .zIndex(1)
                 }
                 composerCard(running: canStop, stopped: session.state == .stopped, state: state)
