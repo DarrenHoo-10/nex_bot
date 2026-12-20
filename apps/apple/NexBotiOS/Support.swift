@@ -6,7 +6,7 @@ extension WorkspaceStore {
     func appearance(of bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
 
     func companionState(of botID: String) -> CompanionState {
-        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID }, connected: connection != .resyncing)
+        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection != .resyncing)
     }
 
     /// `animated: nil` follows the web sidebar: move only while thinking or working. Detail passes `true`.
@@ -25,9 +25,9 @@ private struct WorkspaceAgentAvatar: View {
     }
 }
 
-/// The signed-in account's display name from Core (`/api/auth/status`).
+/// The signed-in account's display name or custom nickname from Core.
 @MainActor func accountName(_ workspace: WorkspaceStore) -> String {
-    workspace.account?.displayName ?? "NexorAI 账号"
+    resolvedNickname(workspace)
 }
 
 extension View {

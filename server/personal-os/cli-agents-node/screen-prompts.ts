@@ -39,6 +39,8 @@ export interface ScreenOption {
 export interface ScreenPrompt {
   mode: "permission" | "choice";
   trust?: boolean;
+  /** Claude's cache-loss confirmation after `/effort` or `/model` (never a tool permission). */
+  settingConfirm?: boolean;
   title: string;
   /** what the dialog shows between its title and the question */
   body: string[];
@@ -67,6 +69,9 @@ const STARTUP_WARNING_RE = /\b(?:bypass permissions|trust this folder|accessing 
 const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit|no,\s*quit|yes,\s*continue)\b|信任|退出/iu;
 const TRUST_DIALOG_RE = /\b(?:trust|信任)\b.*(?:directory|folder|workspace|contents|files|目录|文件夹)|(?:directory|folder|workspace|目录|文件夹).*\b(?:trust|信任)\b/iu;
 const TRUST_OPTION_RE = /trust this folder|without trusting|信任/iu;
+const SETTING_CONFIRM_QUESTION_RE = /^(?:change effort level|switch model)\?$/iu;
+const SETTING_CONFIRM_DETAIL_RE = /your next response will be slower and use more tokens|this conversation is cached for the current|full history gets re-read/iu;
+const TOOL_OR_COMMAND_LINE_RE = /^(?:[A-Za-z][\w.-]{0,60}\(.*\)|\$\s)/u;
 const CONFIRM_FOOTER_RE = /press enter to (?:continue|confirm)|enter to confirm|enter continue/iu;
 const CONFIRM_SKIP_RE = /^enter\s+confirm\s*·\s*esc\s+skip$/iu;
 const HOOKS_REVIEW_RE = /^hooks need review$/iu;
@@ -163,7 +168,8 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
       if (!parsed) return null;
       found.push({ number: String(i - first + 1), label: parsed.label, selected: parsed.selected });
     }
-    if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label))) return null;
+    if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label)) &&
+        !lines.slice(Math.max(0, first - BODY_LINES), first).some(line => SETTING_CONFIRM_QUESTION_RE.test(line.trim()))) return null;
   }
   const below = lines.slice(last + 1).map((line) => line.trim()).filter(Boolean);
   // Numbered Yes/No text in the previous response must never capture the live composer.
@@ -260,7 +266,13 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   const body = after.length ? after : before.slice(1);
   const allText = [title, ...body, question].join("\n");
   const trust = !reviewHooks && (TRUST_DIALOG_RE.test(allText) || options.some((option) => TRUST_OPTION_RE.test(option.label)));
-  const mode: ScreenPrompt["mode"] = !hasYesNo || trust ? "choice" : "permission";
+  const settingConfirm = !reviewHooks && !trust && !always && hasYesNo && options.length === 2 && cursorIndex >= 0
+    && found.filter(entry => entry.selected).length === 1
+    && /^yes(?:$|, (?:switch|change|continue)\b)/iu.test(allow!.label) && /^no\b/iu.test(deny!.label)
+    && SETTING_CONFIRM_QUESTION_RE.test(question.trim())
+    && !meaningful.some((line) => TOOL_OR_COMMAND_LINE_RE.test(line) || STARTUP_WARNING_RE.test(line) || TRUST_DIALOG_RE.test(line))
+    && SETTING_CONFIRM_DETAIL_RE.test(meaningful.join(" ").replace(/\s+/g, " "));
+  const mode: ScreenPrompt["mode"] = !hasYesNo || trust || settingConfirm ? "choice" : "permission";
   const fingerprint = createHash("sha256")
     .update(JSON.stringify([mode, title, body, question, options.map((option) => option.label)]))
     .digest("hex")
@@ -268,6 +280,7 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   return {
     mode,
     ...(trust ? { trust: true } : {}),
+    ...(settingConfirm ? { settingConfirm: true } : {}),
     title,
     body,
     question,
@@ -324,10 +337,21 @@ export interface ScreenTerminal {
   address: string;
   /** The terminal may restart at the same address with the same startup menu. */
   instance?: string;
+  /** Ownership binding captured at prompt discovery time so `press` never hits a reused terminal (P1.06). */
+  launchId?: string;
+  scopeKey?: string;
+  hcGeneration?: number;
 }
 
 function sameTerminal(a: ScreenTerminal, b: ScreenTerminal): boolean {
-  return a.ref === b.ref && a.address === b.address && a.instance === b.instance;
+  return (
+    a.ref === b.ref &&
+    a.address === b.address &&
+    a.instance === b.instance &&
+    a.launchId === b.launchId &&
+    a.scopeKey === b.scopeKey &&
+    a.hcGeneration === b.hcGeneration
+  );
 }
 
 export interface ScreenPromptsOptions {
@@ -338,7 +362,7 @@ export interface ScreenPromptsOptions {
   /** whether the session may be waiting on a dialog (herdr says blocked, or the CLI's status says waiting) */
   maybeWaiting: (terminal: ScreenTerminal) => Promise<boolean>;
   read: (terminal: ScreenTerminal) => Promise<string>;
-  press: (address: string, keys: string[]) => Promise<void>;
+  press: (address: string, keys: string[], terminal?: ScreenTerminal) => Promise<void>;
   emit: (message: DeviceCliMessage) => boolean;
   linked: () => boolean;
   now?: () => number;
@@ -374,6 +398,8 @@ export class ScreenPrompts {
   /** cooldown after answering via hook/daemon so a stale terminal frame does not raise a duplicate card */
   private readonly cooldown = new Map<CliSessionRef, { until: number; fingerprint?: string }>();
   private scanning = false;
+  /** Monotonic generation incremented on clear() so stale scans or failed presses cannot repopulate state across scopes (R4.04). */
+  private clearGeneration = 0;
 
   constructor(private readonly options: ScreenPromptsOptions) {}
 
@@ -406,15 +432,18 @@ export class ScreenPrompts {
   async scan(): Promise<void> {
     if (this.scanning) return;
     this.scanning = true;
+    const scanGen = this.clearGeneration;
     try {
       const terminals = this.options.terminals();
+      if (this.clearGeneration !== scanGen) return;
       const live = new Set(terminals.map((terminal) => terminal.ref));
       for (const [ref, open] of Array.from(this.open)) if (!live.has(ref)) this.close(open, "gone");
       for (const ref of Array.from(this.seen.keys())) if (!live.has(ref)) this.seen.delete(ref);
       for (const ref of this.cooldown.keys()) if (!live.has(ref)) this.cooldown.delete(ref);
       for (const terminal of terminals) {
+        if (this.clearGeneration !== scanGen) return;
         try {
-          await this.look(terminal);
+          await this.look(terminal, scanGen);
         } catch (error) {
           this.options.log?.(`screen prompt of ${terminal.ref}: ${String(error)}`);
         }
@@ -424,7 +453,8 @@ export class ScreenPrompts {
     }
   }
 
-  private async look(terminal: ScreenTerminal): Promise<void> {
+  private async look(terminal: ScreenTerminal, scanGen: number): Promise<void> {
+    if (this.clearGeneration !== scanGen) return;
     const open = this.open.get(terminal.ref);
     if (open?.answering) return;
     if (this.options.reported(terminal.ref)) {
@@ -434,7 +464,9 @@ export class ScreenPrompts {
       return;
     }
     const waiting = await this.options.maybeWaiting(terminal);
+    if (this.clearGeneration !== scanGen) return;
     const prompt = waiting || open ? parsePromptScreen(await this.options.read(terminal)) : null;
+    if (this.clearGeneration !== scanGen) return;
     if (open !== this.open.get(terminal.ref) || open?.answering) return;
     const cooldown = this.cooldown.get(terminal.ref);
     if (cooldown && (this.now() >= cooldown.until || (cooldown.fingerprint && cooldown.fingerprint !== prompt?.fingerprint))) {
@@ -479,6 +511,7 @@ export class ScreenPrompts {
           ...(prompt.always ? { always: true } : {}),
           expiresAt: now + (this.options.ttlMs ?? SCREEN_TTL_MS),
         };
+    if (this.clearGeneration !== scanGen) return;
     this.open.set(terminal.ref, { id: message.id, terminal, prompt, message });
     if (this.options.linked()) this.options.emit(message);
   }
@@ -502,11 +535,14 @@ export class ScreenPrompts {
 
   /** Presses the dialog's key(s), but only while the same dialog is on the screen. */
   async answer(args: { id: string; decision: "allow" | "deny"; always?: boolean; answers?: Record<string, string> }, deadline = Infinity): Promise<string> {
+    const answerGen = this.clearGeneration;
     const open = [...this.open.values()].find((entry) => entry.id === args.id);
     if (!open || open.answering) throw new ScreenPromptError("not_found", "request is closed");
     const { terminal } = open;
     const current = parsePromptScreen(await this.options.read(terminal));
-    if (this.open.get(terminal.ref) !== open || open.answering) throw new ScreenPromptError("not_found", "request is closed");
+    if (this.clearGeneration !== answerGen || this.open.get(terminal.ref) !== open || open.answering) {
+      throw new ScreenPromptError("not_found", "request is closed");
+    }
     if (!current || current.fingerprint !== open.prompt.fingerprint || this.options.reported(terminal.ref, current) ||
         !this.options.linked() || this.now() >= Math.min(open.message.expiresAt, deadline) ||
         !this.options.terminals().some((live) => sameTerminal(live, terminal))) {
@@ -534,24 +570,52 @@ export class ScreenPrompts {
     // The key RPC can take longer than a scan. Keep the card claimed until it settles.
     open.answering = true;
     try {
-      await this.options.press(terminal.address, keys);
-      if (this.open.get(terminal.ref) === open) {
+      await this.options.press(terminal.address, keys, terminal);
+      if (this.clearGeneration === answerGen && this.open.get(terminal.ref) === open) {
         this.open.delete(terminal.ref);
         this.seen.delete(terminal.ref);
         if (terminal.engine === "codex") {
           this.cooldown.set(terminal.ref, { until: this.now() + ANSWERED_COOLDOWN_MS, fingerprint: current.fingerprint });
         }
       }
+    } catch (error) {
+      // Only keep the card if clear() did not reset scope/generation AND the exact original launch is still live (R4.04).
+      if (this.open.get(terminal.ref) === open) {
+        const stillLive = this.clearGeneration === answerGen && this.options.terminals().some((t) => sameTerminal(t, terminal));
+        if (!stillLive) this.open.delete(terminal.ref);
+      }
+      throw error;
     } finally {
       open.answering = false;
     }
     return "ok";
   }
 
-  /** Forgets everything without telling Core (the bridge is going away). */
-  clear(): void {
+  /** Resolves all open screen-prompt approval cards as `gone` and returns closed request IDs (S2.35). */
+  resolveAllAsGoneIds(): string[] {
+    this.clearGeneration += 1;
+    const ids: string[] = [];
+    for (const open of Array.from(this.open.values())) {
+      this.close(open, "gone");
+      ids.push(open.id);
+    }
     this.open.clear();
     this.seen.clear();
+    this.cooldown.clear();
+    return ids;
+  }
+
+  /** Resolves all open screen-prompt approval cards as `gone` and clears state (R06/F01). */
+  resolveAllAsGone(): number {
+    return this.resolveAllAsGoneIds().length;
+  }
+
+  /** Forgets everything without telling Core (the bridge is going away or switching scope). */
+  clear(): void {
+    this.clearGeneration += 1;
+    this.open.clear();
+    this.seen.clear();
+    this.unsent.length = 0;
     this.cooldown.clear();
   }
 }

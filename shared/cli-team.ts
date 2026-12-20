@@ -3,6 +3,7 @@
 // the same types, strict wire parsers, and pure-`nex` command validator.
 import type { CliContextUsage, CliGitCounts, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { formatCompactTokens } from "./token-count.ts";
+import { parseNexFindingsArg } from "./cli-findings-arg.mjs";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
@@ -170,6 +171,8 @@ export interface CliTeamDeviceConfig {
   networkProxy?: CliNetworkProxyMode;
   /** Lead session refs currently owning an active or paused collaboration run on this device. */
   activeLeadRefs?: CliSessionRef[];
+  /** Worker session refs currently participating in an active or paused collaboration run on this device. */
+  activeWorkerRefs?: CliSessionRef[];
   /** Collaboration runs on this device that are still active or paused. Absent from older Cores:
    * the device then keeps every worker terminal it launched instead of retiring finished ones. */
   activeTeamRuns?: string[];
@@ -845,7 +848,9 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (SHELL_META_RE.test(trimmed) || ESCAPED_QUOTE_RE.test(trimmed)) return null;
 
   const tokens: string[] = [];
+  const rawTokens: string[] = [];
   const unquotedBackslash: boolean[] = [];
+  let tokenStart = 0;
   let current = "";
   let currentHasUnquotedBackslash = false;
   let quote: "'" | '"' | null = null;
@@ -863,10 +868,12 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
     if (/\s/.test(ch)) {
       if (current) {
         tokens.push(current);
+        rawTokens.push(trimmed.slice(tokenStart, i));
         unquotedBackslash.push(currentHasUnquotedBackslash);
         current = "";
         currentHasUnquotedBackslash = false;
       }
+      tokenStart = i + 1;
       continue;
     }
     if (ch === "\\") currentHasUnquotedBackslash = true;
@@ -875,6 +882,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (quote !== null) return null;
   if (current) {
     tokens.push(current);
+    rawTokens.push(trimmed.slice(tokenStart));
     unquotedBackslash.push(currentHasUnquotedBackslash);
   }
   if (tokens.length === 0) return null;
@@ -945,18 +953,24 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   const fileArgs: string[] = [];
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (tok === "--file" || tok === "--findings") {
-      const value = tokens[++i];
+    if (tok === "--file" || tok.startsWith("--file=")) {
+      const value = tok === "--file" ? tokens[++i] : tok.slice("--file=".length);
       if (!value) return null;
       fileArgs.push(value);
-    } else if (tok.startsWith("--file=")) {
-      const value = tok.slice("--file=".length);
+    } else if (tok === "--findings" || tok.startsWith("--findings=")) {
+      if (sub !== "report") return null;
+      const prefix = tok === "--findings" ? "" : "--findings=";
+      const value = prefix ? tok.slice(prefix.length) : tokens[++i];
       if (!value) return null;
-      fileArgs.push(value);
-    } else if (tok.startsWith("--findings=")) {
-      const value = tok.slice("--findings=".length);
-      if (!value) return null;
-      fileArgs.push(value);
+      const parsed = parseNexFindingsArg(value);
+      if (parsed === null) return null;
+      if (typeof parsed === "string") {
+        fileArgs.push(parsed);
+      } else {
+        // Bare brackets can expand as a shell glob instead of reaching the CLI as an array.
+        const raw = rawTokens[i];
+        if (raw !== `${prefix}'${value}'` && raw !== `${prefix}"${value}"`) return null;
+      }
     }
   }
   return { bin, subcommand: sub, tokens, fileArgs };
@@ -1156,7 +1170,7 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
   for (const engine of ENGINES) {
     const raw = permsInput?.[engine];
     if (raw === "default" || (typeof raw === "string" && (PERMISSION_MODES as readonly string[]).includes(raw))) {
-      defaultPermissions[engine] = raw as CliPermissionMode | "default";
+      defaultPermissions[engine] = raw === "auto" ? "ask" : raw as CliPermissionMode | "default";
     }
   }
   const script = typeof row.script === "string"
@@ -1209,6 +1223,9 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
   const activeLeadRefs = Array.isArray(row.activeLeadRefs)
     ? [...new Set(row.activeLeadRefs.slice(0, 100).filter(isRef))]
     : undefined;
+  const activeWorkerRefs = Array.isArray(row.activeWorkerRefs)
+    ? [...new Set(row.activeWorkerRefs.slice(0, 200).filter(isRef))]
+    : undefined;
   const activeTeamRuns = Array.isArray(row.activeTeamRuns)
     ? [...new Set(row.activeTeamRuns.slice(0, 200).filter((id): id is string => typeof id === "string" && RUN_ID_RE.test(id)))]
     : undefined;
@@ -1220,6 +1237,7 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
     allowNexInAsk: row.allowNexInAsk,
     ...(networkProxy ? { networkProxy } : {}),
     ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
+    ...(activeWorkerRefs !== undefined ? { activeWorkerRefs } : {}),
     ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
   };
 }

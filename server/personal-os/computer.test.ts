@@ -1,11 +1,42 @@
 import { describe, expect, it, vi } from "vitest";
 import { Check } from "typebox/value";
 import { PREVIEW_JPEG_QUALITY, PREVIEW_MAX_DIMENSION } from "../../shared/computer-preview.ts";
-import { ComputerExecutor, computerOperations, computerReads, nativeSdkLibraryName, type CapturedFrame, type FrameCaptureParams, type NativeResult } from "./computer.ts";
+import {
+  ComputerExecutor,
+  computerOperations,
+  computerReads,
+  nativeSdkLibraryName,
+  type CapturedFrame,
+  type ComputerExecutorOptions,
+  type DesktopFocusSnapshot,
+  type FrameCaptureParams,
+  type NativeResult,
+  type WindowInspection,
+} from "./computer.ts";
+import { createPlatformDesktopTargetInspector, extractDesktopTargetCoords } from "./desktop-inspect.ts";
 import { computerUseParameters } from "./pi-extensions/computer-use.ts";
 
-function fixture() {
-  const executor = new ComputerExecutor(), calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+function fixture(options: ComputerExecutorOptions = {}) {
+  let desktopTarget: DesktopFocusSnapshot | null = {
+    hitWindow: { pid: 100111, windowId: 42, processCreateTime: "Sun Nov 15 09:00:00 2026" },
+    focusedWindow: { pid: 100111, windowId: 42, processCreateTime: "Sun Nov 15 09:00:00 2026" },
+  };
+  let processInspector: ((pid: number) => WindowInspection | null) | undefined = (pid) => ({
+    pid,
+    processCreateTime: "Sun Nov 15 09:00:00 2026",
+  });
+  let windowOwnerInspector: ((windowId: number) => WindowInspection | null) | undefined = (windowId) => ({
+    pid: windowId === 42 ? 100111 : windowId === 84 ? 100222 : windowId === 99 ? 100333 : windowId === 1 ? 222222 : windowId === 2 ? 333333 : 100111,
+    windowId,
+    processCreateTime: "Sun Nov 15 09:00:00 2026",
+  });
+  const executor = new ComputerExecutor({
+    inspectDesktopTarget: async () => desktopTarget,
+    inspectProcess: async (pid) => processInspector?.(pid) ?? null,
+    inspectWindowOwner: async (windowId) => windowOwnerInspector?.(windowId) ?? null,
+    ...options,
+  });
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let interrupt = false, unknown = false, failObservation = false, bgUnavailable = false;
   let runStepsStructuredOverride: ((args: Record<string, unknown>, snapshotId: string) => Record<string, unknown> | undefined) | undefined;
   let nextSnapshot = 1;
@@ -73,6 +104,9 @@ function fixture() {
     setRunStepsStructured(fn?: (args: Record<string, unknown>, snapshotId: string) => Record<string, unknown> | undefined) {
       runStepsStructuredOverride = fn;
     },
+    setDesktopTarget(v: DesktopFocusSnapshot | null) { desktopTarget = v; },
+    setProcessInspector(fn: ((pid: number) => WindowInspection | null) | undefined) { processInspector = fn; },
+    setWindowOwnerInspector(fn: ((windowId: number) => WindowInspection | null) | undefined) { windowOwnerInspector = fn; },
   };
 }
 
@@ -1105,7 +1139,13 @@ describe("computer use boundary", () => {
 
 describe("computer preview target and capture", () => {
   it("tracks window targets, reuses existing app/title metadata and forwards capturePreviewFrame params", async () => {
-    const executor = new ComputerExecutor({ platform: "darwin" });
+    const executor = new ComputerExecutor({
+      platform: "darwin",
+      inspectDesktopTarget: async () => ({
+        hitWindow: { pid: 100111, windowId: 42 },
+        focusedWindow: { pid: 100111, windowId: 42 },
+      }),
+    });
     const capturedParams: FrameCaptureParams[] = [];
     let toolCalls = 0;
     executor.load = async () => ({
@@ -1486,5 +1526,309 @@ describe("computer preview target and capture", () => {
     await pendingRun;
     expect(fConc.previewTarget).toMatchObject({ callId: "call-newer", pid: winB.pid, windowId: winB.window_id });
     expect(fConc.previewGeneration).toBe(newerGen);
+  });
+
+  it("blocks separate GUI process, bundleId, executable path, and PID reuse via protected identity registry (P0-02)", async () => {
+    const f = fixture({
+      protectedIdentities: [{ pid: 222222, bundleId: "cn.nexorai.nexbot.mac", executablePath: "/Applications/NexBot.app/Contents/MacOS/NexBot" }],
+    });
+    await f.executor.execute("get_window_state", { pid: 222222, window_id: 1 }, 1000);
+    await expect(f.executor.execute("click", { pid: 222222, window_id: 1, x: 5, y: 5 }, 1000)).rejects.toThrow("NexBot");
+
+    // Static bundleId / executablePath fallback protects even unattached NexBot windows
+    await f.executor.execute("get_window_state", { pid: 333333, window_id: 2 }, 1000);
+    f.setProcessInspector((pid) => (pid === 333333 ? { pid, bundleId: "cn.nexorai.nexbot.mac" } : null));
+    await expect(f.executor.execute("click", { pid: 333333, window_id: 2, x: 5, y: 5 }, 1000)).rejects.toThrow("NexBot");
+
+    // launch_app targeting NexBot itself via bundle_id, aumid (incl. fixture AUMID), name, .app path, or file/custom URL is rejected (P1.09)
+    const dynProtected = fixture({
+      protectedIdentities: [{ executablePath: "/opt/custom-protected/my-runner" }],
+    });
+    await expect(
+      dynProtected.executor.execute("launch_app", { urls: ["file:///opt/custom-protected/my-runner"] }, 1000),
+    ).rejects.toThrow("NexBot");
+
+    for (const badLaunch of [
+      { bundle_id: "cn.nexorai.nexbot.mac" },
+      { aumid: "com.nexbot.client" },
+      { aumid: "com.nexbot.client.fixture.abcdef012345" },
+      { name: "NexBot" },
+      { name: "NexBot Client" },
+      { path: "/Applications/NexBot.app" },
+      { urls: ["nexbot://settings"] },
+      { urls: ["file:///Applications/NexBot.app/Contents/MacOS/NexBot"] },
+    ]) {
+      await expect(f.executor.execute("launch_app", badLaunch, 1000)).rejects.toThrow("NexBot");
+    }
+
+    // Re-listing windows after PID reuse MUST invalidate A's stale screenshot, snapshot token & foreground grant (P0.02)!
+    let reuseCreateTime = "Sun Nov 15 09:00:00 2026";
+    f.setProcessInspector((pid) => ({ pid, processCreateTime: reuseCreateTime }));
+    f.setWindowOwnerInspector((windowId) => ({ pid: 100111, windowId, processCreateTime: reuseCreateTime }));
+    const obsA = await f.executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000) as { structured?: { snapshot_id?: string } };
+    const snapA = obsA.structured!.snapshot_id!;
+    // Process B reuses pid 100111 & window_id 42, then list_windows observes B's new createTime
+    reuseCreateTime = "Wed Nov 18 14:00:00 2026";
+    await f.executor.execute("list_windows", {}, 1000);
+    await expect(f.executor.execute("click", { pid: 100111, window_id: 42, x: 5, y: 5 }, 1000)).rejects.toThrow("get_window_state");
+    await expect(f.executor.execute("click", { element_token: `${snapA}:1` }, 1000)).rejects.toThrow("element_token");
+    f.setProcessInspector((pid) => ({ pid, processCreateTime: "Sun Nov 15 09:00:00 2026" }));
+    f.setWindowOwnerInspector((windowId) => ({ pid: 100111, windowId, processCreateTime: "Sun Nov 15 09:00:00 2026" }));
+
+    // Window ownership mismatch (windowId now belongs to another PID) fails closed even on bring_to_front (P0.02)
+    await f.executor.execute("list_windows", {}, 1000);
+    f.setWindowOwnerInspector((windowId) => ({ pid: 999888, windowId, processCreateTime: "Sun Nov 15 09:00:00 2026" }));
+    await expect(f.executor.execute("bring_to_front", { pid: 100111, window_id: 42 }, 1000)).rejects.toThrow("所属进程");
+    f.setWindowOwnerInspector((windowId) => ({ pid: 100111, windowId, processCreateTime: "Sun Nov 15 09:00:00 2026" }));
+
+    // bring_to_front requires observed processCreateTime (no exemption when inspectProcess failed during list_windows, P0.02)
+    f.setProcessInspector(() => null);
+    await f.executor.execute("list_windows", {}, 1000);
+    f.setProcessInspector((pid) => ({ pid, processCreateTime: "Sun Nov 15 09:00:00 2026" }));
+    await expect(f.executor.execute("bring_to_front", { pid: 100111, window_id: 42 }, 1000)).rejects.toThrow("进程创建身份");
+
+    // element_token mismatch against explicit pid/window_id or missing snapshot fails closed (P0.02)
+    await f.executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000);
+    await expect(
+      f.executor.execute("click", { pid: 100111, window_id: 42, element_token: "s99999999:1" }, 1000),
+    ).rejects.toThrow("element_token");
+
+    // Failed live inspectProcess (null) fails closed on window writes (P0.02)
+    f.setProcessInspector(() => null);
+    await expect(f.executor.execute("click", { pid: 100111, window_id: 42, x: 5, y: 5 }, 1000)).rejects.toThrow("进程身份");
+
+    // PID reuse detected between observation and write
+    let createTime = "Sun Nov 15 09:00:00 2026";
+    f.setProcessInspector((pid) => (pid === 100111 ? { pid, processCreateTime: createTime } : null));
+    f.setWindowOwnerInspector((windowId) => ({ pid: 100111, windowId, processCreateTime: createTime }));
+    await f.executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000);
+    createTime = "Mon Nov 16 10:00:00 2026";
+    await expect(f.executor.execute("click", { pid: 100111, window_id: 42, x: 5, y: 5 }, 1000)).rejects.toThrow("PID 已复用");
+  });
+
+  it("rejects desktop-scope and ambiguous mixed run_steps across outer defaults, step.args, and nested objects (R01 / P2.01)", async () => {
+    const f = fixture();
+    await f.executor.execute("get_desktop_state", {}, 1000);
+    await f.executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000);
+    const rejectedBatches: Record<string, unknown>[] = [
+      { scope: "desktop", steps: [{ tool: "click", args: { x: 10, y: 20 } }] },
+      { target: { kind: "desktop" }, steps: [{ tool: "click", args: { x: 10, y: 20 } }] },
+      { pid: 100111, window_id: 42, steps: [{ tool: "click", scope: "desktop", args: { x: 10, y: 20 } }] },
+      { pid: 100111, window_id: 42, steps: [{ tool: "click", args: { target: { kind: "desktop" }, x: 10, y: 20 } }] },
+      { pid: 100111, window_id: 42, steps: [{ click: { scope: "desktop", x: 10, y: 20 } }] },
+      { pid: 100111, window_id: 42, steps: [{ click: { target: { kind: "desktop" }, x: 10, y: 20 } }] },
+      { pid: 100111, window_id: 42, steps: [{ click: { args: { scope: "desktop" }, x: 10, y: 20 } }] },
+    ];
+    for (const batch of rejectedBatches) {
+      await expect(f.executor.execute("run_steps", batch, 1000)).rejects.toThrow("run_steps 不支持全局桌面写入");
+    }
+    // Ambiguous mixed tool + shorthand, multiple shorthand keys, or conflicting top-level vs nested target are rejected (P2.01)
+    await expect(
+      f.executor.execute("run_steps", { pid: 100111, window_id: 42, steps: [{ tool: "click", args: { x: 1, y: 2 }, type_text: { text: "hi" } }] }, 1000),
+    ).rejects.toThrow("不能同时指定");
+    await expect(
+      f.executor.execute("run_steps", { pid: 100111, window_id: 42, steps: [{ click: { x: 1, y: 2 }, type_text: { text: "hi" } }] }, 1000),
+    ).rejects.toThrow("多个子操作键");
+    await expect(
+      f.executor.execute("run_steps", { pid: 100111, window_id: 42, steps: [{ window_id: 42, click: { window_id: 99, x: 1, y: 2 } }] }, 1000),
+    ).rejects.toThrow("参数冲突");
+    expect(f.callNames()).toEqual(["get_desktop_state", "get_window_state"]);
+
+    // Valid shorthand preserves top-level pid, window_id and delivery_mode in the ACTUAL dispatched driver args (P2.01)
+    await f.executor.execute("run_steps", {
+      pid: 100111,
+      window_id: 999,
+      steps: [{ pid: 100111, window_id: 42, delivery_mode: "background", click: { x: 15, y: 25 } }],
+    }, 1000);
+    const dispatched = f.calls.at(-1);
+    expect(dispatched?.name).toBe("run_steps");
+    expect(dispatched?.args.steps).toEqual([
+      { tool: "click", args: { pid: 100111, window_id: 42, delivery_mode: "background", x: 15, y: 25 } },
+    ]);
+  });
+
+  it("extracts operation-specific desktop coordinates and preserves macOS JXA return contract (P1.08)", async () => {
+    expect(extractDesktopTargetCoords("hotkey", { keys: ["ctrl", "c"] })).toEqual({ needHit: false, allowCursor: false });
+    expect(extractDesktopTargetCoords("click", { x: 12, y: 34 })).toEqual({ needHit: true, allowCursor: false, x: 12, y: 34 });
+    expect(extractDesktopTargetCoords("drag", { from_x: 1, from_y: 2, to_x: 9, to_y: 10 })).toEqual({
+      needHit: true, allowCursor: false, x: 1, y: 2, endX: 9, endY: 10,
+    });
+    // macOS JXA script returns JSON and enriches with processCreateTime via inspectProcess
+    let seenJxa = "";
+    const macInspector = createPlatformDesktopTargetInspector({
+      platform: "darwin",
+      run: async (file, args) => {
+        if (file === "osascript") {
+          seenJxa = args[args.length - 1] ?? "";
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              hitWindow: { pid: 100111, windowId: 42, bundleId: "com.example.app" },
+              secondaryHitWindow: null,
+              focusedWindow: { pid: 100111, windowId: 42, bundleId: "com.example.app" },
+            }),
+          };
+        }
+        if (file === "ps") return { code: 0, stdout: "Sun Nov 15 09:00:00 2026 /Applications/Example.app/Contents/MacOS/Example\n" };
+        return { code: 0, stdout: '"CFBundleIdentifier"="com.example.app"\n' };
+      },
+    });
+    const snap = await macInspector({ x: 10, y: 20 }, "click");
+    expect(seenJxa).toContain("return JSON.stringify(");
+    expect(seenJxa).toContain("AXFocusedWindow");
+    expect(snap?.hitWindow).toMatchObject({ pid: 100111, windowId: 42, processCreateTime: "Sun Nov 15 09:00:00 2026" });
+    expect(snap?.focusedWindow).toMatchObject({ pid: 100111, windowId: 42, processCreateTime: "Sun Nov 15 09:00:00 2026" });
+
+    // Unknown keyboard focus rejects keyboard-only desktop writes, and drag destination mismatch rejects drag (P1.08)
+    const f = fixture();
+    await f.executor.execute("get_desktop_state", {}, 1000);
+    f.setDesktopTarget({ hitWindow: null, focusedWindow: null });
+    await expect(f.executor.execute("hotkey", { scope: "desktop", keys: ["ctrl", "c"] }, 1000)).rejects.toThrow("键盘焦点");
+    f.setDesktopTarget({
+      hitWindow: { pid: 100111, windowId: 42, processCreateTime: "Sun Nov 15 09:00:00 2026" },
+      secondaryHitWindow: { pid: 100222, windowId: 99, processCreateTime: "Sun Nov 15 09:00:00 2026" },
+      focusedWindow: { pid: 100111, windowId: 42, processCreateTime: "Sun Nov 15 09:00:00 2026" },
+    });
+    await expect(
+      f.executor.execute("drag", { scope: "desktop", from_x: 1, from_y: 2, to_x: 90, to_y: 90 }, 1000),
+    ).rejects.toThrow("拖拽终点");
+  });
+
+  it("counts pre-dispatch probes against the execution timeout budget and never dispatches writes after deadline (R3.02)", async () => {
+    let inspectCalls = 0;
+    const f = fixture({
+      inspectProcess: async (pid) => {
+        inspectCalls += 1;
+        if (inspectCalls >= 2) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 400);
+            t.unref?.();
+          });
+        }
+        return { pid, processCreateTime: "Sun Nov 15 09:00:00 2026" };
+      },
+    });
+    await f.executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000);
+    const beforeCalls = f.calls.length;
+    await expect(
+      f.executor.execute("click", { pid: 100111, window_id: 42, x: 10, y: 10 }, 50),
+    ).rejects.toThrow("预算已耗尽");
+    expect(f.calls.length).toBe(beforeCalls);
+  });
+
+  it("enforces fail-closed hit/focus/protected/windowId/process verification on single-step desktop writes (R01 / P1.08)", async () => {
+    // Without inspectDesktopTarget, desktop writes fail closed
+    const bare = new ComputerExecutor();
+    bare.load = async () => ({
+      async callTool() { return { text: "ok", images: [], rawJson: "{}", isError: false }; },
+      async listToolsJson() { return '{"tools":[]}'; },
+      async shutdown() {},
+    });
+    await bare.execute("get_desktop_state", {}, 1000);
+    await expect(bare.execute("click", { scope: "desktop", x: 10, y: 10 }, 1000)).rejects.toThrow("实时核验");
+
+    const f = fixture({ protectedIdentities: [{ pid: 555555 }] });
+    await f.executor.execute("get_desktop_state", {}, 1000);
+    // Missing windowId fails closed (P1.08)
+    f.setDesktopTarget({ hitWindow: { pid: 100111 }, focusedWindow: { pid: 100111 } });
+    await expect(f.executor.execute("click", { scope: "desktop", x: 10, y: 10 }, 1000)).rejects.toThrow("窗口号");
+
+    // Null inspectProcess fails closed (P1.08)
+    f.setDesktopTarget({ hitWindow: { pid: 100111, windowId: 42 }, focusedWindow: { pid: 100111, windowId: 42 } });
+    f.setProcessInspector(() => null);
+    await expect(f.executor.execute("click", { scope: "desktop", x: 10, y: 10 }, 1000)).rejects.toThrow("进程身份");
+    f.setProcessInspector((pid) => ({ pid, processCreateTime: "Sun Nov 15 09:00:00 2026" }));
+
+    // Focus mismatch (hit window != focused window)
+    f.setDesktopTarget({ hitWindow: { pid: 100111, windowId: 42 }, focusedWindow: { pid: 100222, windowId: 99 } });
+    await expect(f.executor.execute("click", { scope: "desktop", x: 10, y: 10 }, 1000)).rejects.toThrow("不一致");
+
+    // Protected focused or hit window
+    f.setDesktopTarget({ hitWindow: { pid: 555555, windowId: 7 }, focusedWindow: { pid: 555555, windowId: 7 } });
+    await expect(f.executor.execute("click", { scope: "desktop", x: 10, y: 10 }, 1000)).rejects.toThrow("NexBot");
+
+    // Unknown attribution
+    f.setDesktopTarget({ hitWindow: null, focusedWindow: { pid: 100111, windowId: 42 } });
+    await expect(f.executor.execute("click", { scope: "desktop", x: 10, y: 10 }, 1000)).rejects.toThrow("归属不明");
+    expect(f.callNames()).toEqual(["get_desktop_state"]);
+  });
+
+  it("invalidates all caches including snapshots on desktopEpoch transitions and blocks late pre-lock writebacks (R01 / P1-10)", async () => {
+    const f = fixture();
+    const obs = await f.executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000) as { structured?: { snapshot_id?: string } };
+    const snap = obs.structured!.snapshot_id!;
+    await f.executor.execute("get_desktop_state", {}, 1000);
+    const epochBefore = f.executor.getDesktopEpoch();
+
+    // Screen locks: returns screen_locked immediately without invoking driver
+    f.executor.setLockState("locked");
+    expect(f.executor.getDesktopEpoch()).toBeGreaterThan(epochBefore);
+    const lockedRes = await f.executor.execute("click", { element_token: `${snap}:1` }, 1000);
+    expect(lockedRes).toMatchObject({ isError: true, errorCode: "screen_locked" });
+    expect(f.callNames()).toEqual(["get_window_state", "get_desktop_state"]);
+
+    // Screen unlocks: ALL prior caches including snapshots were cleared, so element_token & desktop are invalid
+    f.executor.setLockState("unlocked");
+    await expect(f.executor.execute("click", { element_token: `${snap}:1` }, 1000)).rejects.toThrow();
+    await expect(f.executor.execute("click", { scope: "desktop", x: 1, y: 1 }, 1000)).rejects.toThrow("get_desktop_state");
+
+    // Unknown lock state (e.g. helper disconnected) refuses writes
+    f.executor.notifyHelperDisconnected();
+    expect(f.executor.getLockState()).toBe("unknown");
+    await expect(f.executor.execute("click", { pid: 100111, window_id: 42, x: 1, y: 1 }, 1000)).rejects.toThrow("锁态");
+    f.executor.setLockState("unlocked");
+
+    // Late-returning pre-lock observation settles original call without repopulating caches
+    let releaseObs!: () => void;
+    const obsGate = new Promise<void>((resolve) => { releaseObs = resolve; });
+    let markObsDispatched!: () => void;
+    const obsDispatched = new Promise<void>((resolve) => { markObsDispatched = resolve; });
+    f.executor.load = async () => ({
+      async callTool(name: string) {
+        if (name === "get_window_state") {
+          markObsDispatched();
+          await obsGate;
+          return { text: "late-obs", images: [], rawJson: "{}", isError: false, structuredJson: JSON.stringify({ snapshot_id: "s99999999" }) };
+        }
+        return { text: "ok", images: [], rawJson: "{}", isError: false };
+      },
+      async listToolsJson() { return '{"tools":[]}'; },
+      async shutdown() {},
+    });
+    const inFlightObs = f.executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 5000);
+    // Explicitly wait until native callTool has been entered before advancing lock state (R4.02)
+    await obsDispatched;
+    f.executor.setLockState("locked");
+    f.executor.setLockState("unlocked");
+    releaseObs();
+    const settled = await inFlightObs as { text?: string; isError?: boolean };
+    expect(settled.text).toBe("late-obs");
+    expect(settled.isError).toBe(false);
+    // Neither observed nor snapshots was repopulated by the cross-epoch response!
+    await expect(f.executor.execute("click", { element_token: "s99999999:1" }, 1000)).rejects.toThrow();
+    await expect(f.executor.execute("click", { pid: 100111, window_id: 42, x: 5, y: 5 }, 1000)).rejects.toThrow("重新观察");
+
+    // Un-dispatched read waiting on load() is rejected if desktopEpoch advances before callTool (P1.10)
+    let releaseLoad!: () => void;
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    let markLoadEntered!: () => void;
+    const loadEntered = new Promise<void>((resolve) => { markLoadEntered = resolve; });
+    let dispatchedRead = false;
+    f.executor.load = async () => {
+      markLoadEntered();
+      await loadGate;
+      return {
+        async callTool() { dispatchedRead = true; return { text: "should-not-run", images: [], rawJson: "{}", isError: false }; },
+        async listToolsJson() { return '{"tools":[]}'; },
+        async shutdown() {},
+      };
+    };
+    const pendingRead = f.executor.execute("get_desktop_state", {}, 5000);
+    await loadEntered;
+    f.executor.setLockState("locked");
+    f.executor.setLockState("unlocked");
+    releaseLoad();
+    await expect(pendingRead).rejects.toThrow("桌面状态已变化");
+    expect(dispatchedRead).toBe(false);
   });
 });

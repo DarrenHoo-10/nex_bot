@@ -18,6 +18,7 @@ export interface ClientDeviceState {
   status?: string;
   connected?: boolean;
   deviceId?: string;
+  credentialId?: string;
   authorized?: boolean;
   root?: string;
   exec?: boolean;

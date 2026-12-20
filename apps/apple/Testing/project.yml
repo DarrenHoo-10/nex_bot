@@ -78,6 +78,9 @@ targetTemplates:
       - path: ../Shared/ImageClipboard.swift
       - path: ../Shared/VideoMediaSupport.swift
       - path: ../Shared/FinanceTopicsView.swift
+      - path: ../Shared/InspectorGroupChatsView.swift
+      - path: ../Shared/ComputerPreviewEntryBar.swift
+      - path: ../Shared/ComputerPreviewPointer.swift
       - path: ../Shared/MessageSelection.swift
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift
@@ -111,6 +114,7 @@ targetTemplates:
       - path: AvatarRenderingTests.swift
       - path: RoutineRenderingTests.swift
       - path: AgentRenderingTests.swift
+      - path: MarkdownTableLayoutTests.swift
     dependencies:
       - package: NexClientKit
       - package: NexMarkdown
@@ -124,6 +128,8 @@ targets:
     sources:
       - path: ../NexBotMac/ApprovalCard.swift
       - path: ../NexBotMac/ChatModelMenu.swift
+      - path: ../NexBotMac/ComputerPreviewMacModel.swift
+      - path: ../NexBotMac/ComputerPreviewMacViewer.swift
       - path: ../NexBotMac/FormParts.swift
       - path: ../NexBotMac/ModelPicker.swift
       - path: ../NexBotMac/ViewSupport.swift
@@ -141,8 +147,6 @@ targets:
       - path: ../NexBotiOS/PhoneTaskList.swift
       - path: ../Shared/PlushTabIcon.swift
       - path: ../NexBotiOS/Support.swift
-      - path: ../Shared/ComputerPreviewEntryBar.swift
-      - path: ../Shared/ComputerPreviewPointer.swift
       - path: ../NexBotiOS/ComputerPreviewModel.swift
       - path: ../NexBotiOS/ComputerPreviewViewer.swift
       - path: ../NexBotiOS/ToneSupport.swift
@@ -159,6 +163,7 @@ targets:
     templates: [tests]
     platform: iOS
     sources:
+      - path: ../Activity/NexActivityAttributes.swift
       - path: ComputerPreviewRenderingTests.swift
     dependencies:
       - target: RenderiOS

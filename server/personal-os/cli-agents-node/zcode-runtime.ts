@@ -53,6 +53,7 @@ import {
 import type { ReaderPage } from "./reader.ts";
 import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
+import { prependPath } from "./team-cli.ts";
 import {
   ZcodeAppServer,
   ZcodeProtocolError,
@@ -102,12 +103,17 @@ export interface ZcodeRuntimeOptions {
   host?: ZcodeHostChannel | null;
   resolveCli?: (engine: CliEngine) => Promise<string | null>;
   resolveLaunch?: () => Promise<ZcodeLaunchSpec | null>;
+  /** One shared app-server: only expose the launcher, never a per-session credential. */
+  nexBin?: () => string;
   origin: () => string;
   changed: () => void;
   emit: (message: DeviceCliMessage) => void;
   ended: (id: string, turn: number, reason: CliTurnReason, error?: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
   onStreamDone?: (id: string, info: { model?: string }) => void;
+  /** Crash-recovery provenance hooks for owned ZCode child processes (S2.07). */
+  onProcessSpawned?: (pid: number) => void;
+  onProcessExited?: (pid: number) => void;
 }
 
 interface ModelMeta {
@@ -672,6 +678,11 @@ export class ZcodeRuntime {
       const homedir = this.options.homedir ?? os.homedir();
       const spawnCwd = await canonicalCwd(homedir);
       const env: NodeJS.ProcessEnv = { ...this.options.env, ...spec.env };
+      if (this.options.nexBin) {
+        const key = this.options.platform === "win32" ? Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH" : "PATH";
+        env[key] = prependPath(this.options.nexBin(), env[key], this.options.platform);
+        for (const name of ["NEX_SESSION", "NEX_PIPE", "NEX_HTTP"]) delete env[name];
+      }
       if (this.explicitDbPath) {
         env.ZCODE_SESSION_DB_PATH = this.explicitDbPath;
       } else if (this.options.homes?.length && !env.ZCODE_SESSION_DB_PATH) {
@@ -683,6 +694,7 @@ export class ZcodeRuntime {
         () => this.onDisconnected(proc),
       );
       this.processes.add(proc);
+      if (proc.pid) this.options.onProcessSpawned?.(proc.pid);
       this.server = proc;
       return proc;
     })().finally(() => {
@@ -703,8 +715,12 @@ export class ZcodeRuntime {
     }
     void Promise.resolve()
       .then(() => proc.close())
-      .catch(() => {})
-      .finally(() => {
+      .then(() => {
+        this.processes.delete(proc);
+        // Only mark the persisted runtime launch ended when `proc.close()` actually succeeded (S2.07).
+        if (proc.pid) this.options.onProcessExited?.(proc.pid);
+      })
+      .catch(() => {
         this.processes.delete(proc);
       });
   }

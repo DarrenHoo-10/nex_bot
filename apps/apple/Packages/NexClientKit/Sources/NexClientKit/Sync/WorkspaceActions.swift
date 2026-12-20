@@ -73,6 +73,12 @@ extension WorkspaceStore {
     public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
         try await act { try await client.updateUserAvatar(avatar) }
     }
+    @discardableResult
+    public func updateUserNickname(_ nickname: String) async throws -> UserProfile {
+        let profile = try await act(refresh: false) { try await client.updateUserNickname(nickname) }
+        applyUserProfile(profile)
+        return profile
+    }
     /// Uploads a custom avatar image (up to 10 MiB) and caches its bytes locally.
     public func uploadBotAvatar(data: Data) async throws -> String {
         let id = try await act(refresh: false) { try await client.uploadBotAvatar(data: data) }
@@ -149,6 +155,7 @@ extension WorkspaceStore {
         }.data
     }
     public func cachedTopicFeed(botID: String, conversationID: String, before: Int? = nil, at: Int? = nil) async throws -> Feed {
+        guard pendingGeneration == nil else { throw CancellationError() }
         guard let expected = sync else {
             return try await client.topicFeed(botID: botID, conversationID: conversationID, before: before, at: at)
         }
@@ -156,12 +163,11 @@ extension WorkspaceStore {
         let key = "topic:" + botID + ":" + conversationID + ":" + (before.map { String($0) } ?? "recent")
         let cached = if let scope { await LocalContentCache.shared.load(Feed.self, scope: scope, key: key) } else { nil as Feed? }
         guard scope == contentCacheScope else { throw CancellationError() }
-        if let cached, cached.sync.sameDurableStore(as: expected) {
-            if before != nil { return cached }
+        if var current = cached, current.sync.sameDurableStore(as: expected) {
             let topicHead = state?.historySeq ?? -1
-            if !topicCatchUpRequired && (cached.sync.cursor == expected.cursor || topicHead == (cached.messages.last?.seq ?? 0)) {
-                var current = cached
-                current.streaming = topicLiveReplies
+            if before != nil || (!topicCatchUpRequired && (current.sync.cursor == expected.cursor || topicHead == (current.messages.last?.seq ?? 0))) {
+                current.sync = expected
+                if before == nil { current.streaming = topicLiveReplies }
                 return current
             }
         }
@@ -617,9 +623,8 @@ extension WorkspaceStore {
 // MARK: - Per-assistant model, visible models and unified memory
 
 extension WorkspaceStore {
-    /// Sets the model one assistant chats with; `model == ""` follows the default model. Echoes the assistant's
-    /// `modelSelectionVersion` plus provider and endpoint of the current connection. Core refuses while the assistant has an
-    /// unfinished task (请等待当前任务结束或停止任务后切换模型) and when the version or connection is stale.
+    /// Sets the assistant's choice for new tasks. An empty model follows the provider default.
+    /// Core checks the connection and model selection version, not whether a task is running.
     public func setAgentModel(botID: String, model: String) async throws {
         guard let b = bot(botID) else { throw CoreError(kind: .unsupported, message: "Agent 不存在") }
         guard let config = state?.config else { throw CoreError(kind: .unsupported, message: "请先配置模型连接") }

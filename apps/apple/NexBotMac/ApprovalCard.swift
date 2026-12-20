@@ -9,6 +9,8 @@ struct ApprovalCard: View {
     let workspace: WorkspaceStore
     let approval: Approval
     var jobTitle: String? = nil
+    /// Caller-scoped keyboard ownership within the currently visible approval list (defaults to main-chat first non-plan approval).
+    var isKeyboardPrimary: Bool? = nil
     @State private var busyChoice: String? = nil
     @State private var error: String?
     @State private var showArguments = false
@@ -53,6 +55,9 @@ struct ApprovalCard: View {
             Text(approval.rememberLabel ?? approval.title)
                 .font(Theme.font(13))
                 .foregroundStyle(Theme.muted)
+            if let reason = approval.reviewReason {
+                Text("转人工：\(reason)").font(Theme.font(13)).foregroundStyle(Theme.muted)
+            }
             Button {
                 withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
                     showArguments.toggle()
@@ -108,6 +113,9 @@ struct ApprovalCard: View {
         .onChange(of: approval.id) { _, _ in
             keyMonitor.install { code in handleKey(code) }
         }
+        .onChange(of: isKeyboardPrimary) { _, _ in
+            keyMonitor.install { code in handleKey(code) }
+        }
         .onDisappear {
             keyMonitor.remove()
         }
@@ -135,7 +143,9 @@ struct ApprovalCard: View {
     /// The monitor has already checked the window, the focus and that this card is the only one listening there.
     private func handleKey(_ code: UInt16) -> Bool {
         guard !busy else { return false }
-        guard workspace.approvals.first(where: { $0.botID == approval.botID && !$0.isPlanProposal })?.id == approval.id else {
+        let primary = isKeyboardPrimary
+            ?? (workspace.approvals.first(where: { $0.botID == approval.botID && !$0.isPlanProposal && !$0.isExternalGroup })?.id == approval.id)
+        guard primary else {
             return false
         }
         if code == 53 {

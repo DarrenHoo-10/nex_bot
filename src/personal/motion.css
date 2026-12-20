@@ -87,7 +87,7 @@
   padding: 0;
   box-shadow: 0 0 0 2px var(--sidebar);
 }
-.app.rk-workspace[data-left="closed"] .workspace-brand.side-switch { flex-direction: column; height: auto; min-height: 0; gap: 8px; padding-top: 10px; margin-bottom: 10px; }
+.app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .workspace-brand.side-switch { flex-direction: column; height: auto; min-height: 0; gap: 8px; padding-top: 10px; margin-bottom: 6px; }
 .rk-workspace .sidebar-search-row { display: flex; align-items: center; gap: 4px; flex: none; margin: 0 0 var(--directory-gap, 6px); }
 .rk-workspace .sidebar-search-row > .sidebar-search { flex: 1; min-width: 0; margin: 0; }
 .rk-workspace .sidebar-create { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }
@@ -114,15 +114,15 @@
   color: var(--foreground);
   text-align: left;
 }
-.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"] { background: var(--wash); }
+.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"], .rk-workspace .workspace-account-name.is-editing { background: var(--wash); }
 .rk-workspace .workspace-account-copy { display: grid; min-width: 0; }
 .rk-workspace .workspace-account-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
 .rk-workspace .workspace-account-copy small { color: var(--muted-foreground); font-size: 12px; }
 .rk-workspace .workspace-account .account-avatar { width: 28px; height: 28px; flex: 0 0 28px; font-size: 12px; font-weight: 600; }
 .rk-workspace .workspace-account-settings { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }
 .rk-workspace .workspace-account-settings[aria-current="page"] { background: var(--wash); color: var(--foreground); }
-.app.rk-workspace[data-left="closed"] .workspace-account { justify-content: center; }
-.app.rk-workspace[data-left="closed"] .workspace-account-name { flex: none; justify-content: center; padding: 6px; }
+.app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .workspace-account { justify-content: center; }
+.app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .workspace-account-name { flex: none; justify-content: center; padding: 6px; }
 
 .acct-menu {
   position: fixed;
@@ -151,6 +151,7 @@
 .acct-menu .acct-head .acct-avatar-btn { padding: 0; border: 0; cursor: pointer; transition: opacity 140ms var(--ease-out); }
 .acct-menu .acct-head .acct-avatar-btn:hover { opacity: 0.85; }
 .acct-menu .acct-head .acct-avatar-btn:focus-visible { outline: 2px solid var(--ring, var(--brand)); outline-offset: 2px; }
+.acct-menu .acct-head .acct-head-copy { min-width: 0; flex: 1; }
 .acct-menu .acct-head strong { display: block; font-weight: 600; }
 .acct-menu .acct-head span { color: var(--muted-foreground); font-size: 13px; }
 .acct-menu > button {

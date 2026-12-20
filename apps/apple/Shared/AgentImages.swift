@@ -658,10 +658,12 @@ extension EnvironmentValues {
 
 struct AgentImageMessage: View {
     let text: String
+    var pasteRanges: [CliPasteRange]? = nil
     var markdown = false
     var streaming = false
     var linkSentFiles = false
     var messageID: String? = nil
+    var embedded = false
     var localImages: [CliImageUpload] = []
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
@@ -809,7 +811,8 @@ struct AgentImageMessage: View {
     }
 
     var body: some View {
-        let (caption, images) = Self.contents(of: text)
+        let split = CliPasteRange.split(text, ranges: pasteRanges)
+        let (caption, images) = Self.contents(of: split.text)
         // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
         Group {
             let videos = images.filter { ChatAttachment.isVideoFileName($0.name) }
@@ -822,24 +825,41 @@ struct AgentImageMessage: View {
             } else {
                 let parsedAnn = CliTranscript.parseSentAnnotations(caption)
                 let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
-                VStack(alignment: .trailing, spacing: 6) {
+                let trailingLayout = !embedded
+                VStack(alignment: trailingLayout ? .trailing : .leading, spacing: 6) {
                     if !bodyText.isEmpty {
-                        AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
-                            .equatable()
-                            .padding(.horizontal, 15).padding(.vertical, 10)
-                            .background(Theme.nexAgentUserBubble, in: userBubble)
-                            .overlay(userBubble.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                        if embedded {
+                            AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles, fontSize: 13.5, lineSpacing: 3)
+                                .equatable()
+                        } else {
+                            AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
+                                .equatable()
+                                .padding(.horizontal, 15).padding(.vertical, 10)
+                                .background(Theme.nexAgentUserBubble, in: userBubble)
+                                .overlay(userBubble.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                        }
                     }
                     if !videos.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
+                        OutlineFlow(spacing: 6, trailing: trailingLayout) {
                             ForEach(videos, id: \.path) { item in
                                 mediaTile(name: item.name, path: item.path, allImages: images)
                             }
                         }
                     }
-                    photoQueueStrip(for: images, trailing: true)
-                    if !parsedAnn.annotations.isEmpty {
-                        AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
+                    photoQueueStrip(for: images, trailing: trailingLayout)
+                    if !split.pastes.isEmpty || !parsedAnn.annotations.isEmpty {
+                        OutlineFlow(spacing: 6, trailing: trailingLayout) {
+                            if !split.pastes.isEmpty {
+                                AgentSentDetailsPill(symbol: "doc.text", label: "\(split.pastes.count) 段粘贴文本", count: split.pastes.count) { index in
+                                    AgentSentPasteRow(text: split.pastes[index])
+                                }
+                            }
+                            if !parsedAnn.annotations.isEmpty {
+                                AgentSentDetailsPill(symbol: "text.bubble", label: "\(parsedAnn.annotations.count) 条注释", count: parsedAnn.annotations.count) { index in
+                                    AgentSentAnnotationRow(ann: parsedAnn.annotations[index])
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -850,8 +870,62 @@ struct AgentImageMessage: View {
     }
 }
 
-private struct AgentSentAnnotationsPill: View {
-    let annotations: [CliSentAnnotation]
+private struct AgentSentAnnotationRow: View {
+    let ann: CliSentAnnotation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("所选文本:")
+                .font(Theme.font(12))
+                .foregroundStyle(Theme.nexAgentMuted)
+            Text(ann.quote)
+                .font(Theme.font(13.5))
+                .foregroundStyle(Theme.nexAgentInk)
+                .lineLimit(4)
+                .textSelection(.enabled)
+            Text("用户评论:")
+                .font(Theme.font(12))
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.top, 8)
+            Text(ann.body)
+                .font(Theme.font(13.5))
+                .foregroundStyle(Theme.nexAgentInk)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private struct AgentSentPasteRow: View {
+    let text: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Text(verbatim: text)
+                .font(Theme.font(13.5))
+                .foregroundStyle(Theme.nexAgentInk)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                copyAgentText(text)
+                copied = true
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copied ? "已复制" : "复制")
+        }
+    }
+}
+
+private struct AgentSentDetailsPill<Row: View>: View {
+    let symbol: String
+    let label: String
+    let count: Int
+    @ViewBuilder let row: (Int) -> Row
     @State private var open = false
 
     var body: some View {
@@ -859,10 +933,10 @@ private struct AgentSentAnnotationsPill: View {
             open.toggle()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "text.bubble")
+                Image(systemName: symbol)
                     .font(.system(size: 13))
                     .foregroundStyle(Theme.nexAgentMuted)
-                Text("\(annotations.count) 条注释")
+                Text(label)
                     .font(Theme.font(13.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
             }
@@ -875,7 +949,7 @@ private struct AgentSentAnnotationsPill: View {
         .buttonStyle(.plain)
         .popover(isPresented: $open, arrowEdge: .bottom) {
             let rows = VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(annotations.enumerated()), id: \.offset) { index, ann in
+                ForEach(0..<count, id: \.self) { index in
                     if index > 0 {
                         Divider().overlay(Theme.nexAgentBorder)
                     }
@@ -884,25 +958,8 @@ private struct AgentSentAnnotationsPill: View {
                             .font(Theme.font(13, weight: .medium).monospacedDigit())
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(minWidth: 18, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("所选文本:")
-                                .font(Theme.font(12))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                            Text(ann.quote)
-                                .font(Theme.font(13.5))
-                                .foregroundStyle(Theme.nexAgentInk)
-                                .lineLimit(4)
-                                .textSelection(.enabled)
-                            Text("用户评论:")
-                                .font(Theme.font(12))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.top, 8)
-                            Text(ann.body)
-                                .font(Theme.font(13.5))
-                                .foregroundStyle(Theme.nexAgentInk)
-                                .textSelection(.enabled)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        row(index)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)
@@ -934,6 +991,8 @@ private struct AgentReplyCaption: View, Equatable {
 private struct AgentUserCaptionView: View, Equatable {
     let caption: String
     let linkSentFiles: Bool
+    var fontSize: CGFloat = 15
+    var lineSpacing: CGFloat? = nil
     #if os(macOS)
     @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
     @Environment(\.agentAnnotationMessageID) private var annotationMessageID
@@ -941,22 +1000,28 @@ private struct AgentUserCaptionView: View, Equatable {
     #endif
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        UTF8StringKey.equals(lhs.caption, rhs.caption) && lhs.linkSentFiles == rhs.linkSentFiles
+        UTF8StringKey.equals(lhs.caption, rhs.caption)
+            && lhs.linkSentFiles == rhs.linkSentFiles
+            && lhs.fontSize == rhs.fontSize
+            && lhs.lineSpacing == rhs.lineSpacing
     }
 
     var body: some View {
         let parts = CliTranscript.parseUserMessageParts(caption)
+        let resolvedLineSpacing = lineSpacing ?? (AgentSessionLayout.isPhone ? 6 : 4)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
             #if os(macOS)
             if let coordinator = selectionCoordinator, let messageID = annotationMessageID {
                 let attributed = AgentAttributedBuilder.sentFileAttributed(
                     caption,
-                    fontSize: 15,
-                    lineSpacing: 4,
+                    fontSize: fontSize,
+                    lineSpacing: resolvedLineSpacing,
                     ink: Theme.nexAgentInk,
                     linkSentFiles: linkSentFiles
                 )
-                let signature = (linkSentFiles ? 1 : 0) | ((colorScheme == .dark ? 1 : 0) << 1)
+                let signature = (linkSentFiles ? 1 : 0)
+                    | ((colorScheme == .dark ? 1 : 0) << 1)
+                    | (Int((fontSize * 10).rounded()) << 2)
                 AgentSelectableText(
                     messageID: messageID,
                     blockID: "user:plain",
@@ -967,15 +1032,15 @@ private struct AgentUserCaptionView: View, Equatable {
                 )
             } else {
                 Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
-                    .font(Theme.font(15))
-                    .lineSpacing(4)
+                    .font(Theme.font(fontSize))
+                    .lineSpacing(resolvedLineSpacing)
                     .foregroundStyle(Theme.nexAgentInk)
                     .textSelection(.enabled)
             }
             #else
             Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
-                .font(Theme.font(15))
-                .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
+                .font(Theme.font(fontSize))
+                .lineSpacing(resolvedLineSpacing)
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
             #endif
@@ -987,7 +1052,7 @@ private struct AgentUserCaptionView: View, Equatable {
                         AgentUserQuoteCard(text: text)
                             .padding(.top, Self.quoteTopPadding(at: index, in: parts))
                     case .text(let segments):
-                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles)
+                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles, fontSize: fontSize, lineSpacing: resolvedLineSpacing)
                     }
                 }
             }
@@ -1055,10 +1120,12 @@ private struct AgentUserQuoteCard: View {
 private struct AgentUserInlineText: View {
     let segments: [CliUserInlineSegment]
     let linkSentFiles: Bool
+    var fontSize: CGFloat = 15
+    var lineSpacing: CGFloat? = nil
 
     var body: some View {
         Text(attributed())
-            .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
+            .lineSpacing(lineSpacing ?? (AgentSessionLayout.isPhone ? 6 : 4))
             .foregroundStyle(Theme.nexAgentInk)
             .textSelection(.enabled)
     }
@@ -1069,7 +1136,7 @@ private struct AgentUserInlineText: View {
             switch segment {
             case .text(let text):
                 var run = ChatLinks.sentFileText(text, enabled: linkSentFiles)
-                run.font = Theme.font(15)
+                run.font = Theme.font(fontSize)
                 result.append(run)
             case .quoteChip:
                 let needsLeadSpace: Bool
@@ -1080,7 +1147,7 @@ private struct AgentUserInlineText: View {
                 }
                 if needsLeadSpace {
                     var lead = AttributedString(" ")
-                    lead.font = Theme.font(15)
+                    lead.font = Theme.font(fontSize)
                     result.append(lead)
                 }
                 var chip = AttributedString(" ❝ 引用 ")
@@ -1096,7 +1163,7 @@ private struct AgentUserInlineText: View {
                 }
                 if needsTrailSpace {
                     var trail = AttributedString(" ")
-                    trail.font = Theme.font(14.5)
+                    trail.font = Theme.font(max(13, fontSize - 0.5))
                     result.append(trail)
                 }
             }

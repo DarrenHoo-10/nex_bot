@@ -373,6 +373,49 @@ describe("queue delivery", () => {
     expect(device.ops("interrupt")).toHaveLength(0);
   });
 
+  it("moves intact pasted blocks with edits to the typed text, but drops changed blocks", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "paste-edit");
+    const key = await sessionOn(f, device, "edit");
+    const card = "示例".repeat(120);
+    const queued = await f.app.cliWorkbench.submit("human", key, {
+      text: `a\n\n${card}`, delivery: "queue", clientMessageId: ids.client(), requestId: ids.request(),
+      pasteRanges: [{ start: 3, length: card.length }],
+    });
+    const edited = f.app.cliWorkbench.editEntry({ entryId: queued.messageId, expectedVersion: queued.version }, `abc\n\n${card}`);
+    expect(edited.pasteRanges).toEqual([{ start: 5, length: card.length }]);
+    const changed = f.app.cliWorkbench.editEntry({ entryId: edited.id, expectedVersion: edited.version }, "abc\n\n新内容");
+    expect(changed.pasteRanges).toBeUndefined();
+  });
+
+  it("keeps paste boundaries through queue delivery, native line endings and transcript reloads", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "paste");
+    const key = await sessionOn(f, device, "paste");
+    const card = "   示例🙂\r\n" + "x".repeat(240);
+    const text = `看下\n\n${card}`;
+    const pasteRanges = [{ start: 4, length: card.length }];
+    const input = { key, text, delivery: "queue", clientMessageId: ids.client(), requestId: ids.request(), pasteRanges };
+    expect((await f.call("cli-agents/send", { ...input, pasteRanges: [{ start: -1, length: 4 }] })).status).toBe(400);
+    expect((await f.call("cli-agents/send", input)).data.queued).toBe(true);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries[0]).toMatchObject({ text, pasteRanges });
+    const hub = f.app.cliHub;
+    const previous = { kind: "user", id: "earlier", text, ts: Date.now() };
+    hub.fromDevice(device.id, { type: "cli.items", ref: "claude:paste", items: [previous] });
+    device.sessions([runningWire("paste", { state: "idle" })]);
+    device.turn("paste", 1);
+    const op = await until(() => device.ops("send")[0]);
+    expect(op.args.text).toBe(text);
+    expect(op.args).not.toHaveProperty("pasteRanges");
+    const item = { kind: "user", id: "native", text: text.replace("\r\n", "\n"), ts: Date.now() };
+    const sameWords = { ...item, id: "later", ts: item.ts + 1 };
+    hub.fromDevice(device.id, { type: "cli.items", ref: "claude:paste", items: [previous, item, sameWords] });
+    const expected = { ...item, pasteRanges: [{ start: 4, length: card.length - 1 }] };
+    expect(hub.cachedPage(key).items).toEqual([previous, expected, sameWords]);
+    device.onOp = () => ({ ok: true, result: { items: [sameWords, item], more: false } });
+    expect((await hub.items("human", key)).items).toEqual([sameWords, expected]);
+  });
+
   it("queues while a turn runs and dispatches in order after each turn ends", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "queue");
@@ -411,6 +454,25 @@ describe("queue delivery", () => {
     device.turn("q1", 2);
     await until(() => device.ops("send").length >= 2, "second dispatch");
     expect(device.ops("send")[1].args.text).toBe("C");
+  });
+
+  it("keeps a Claude change with its queued message, including after edits, and never steers it", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "settings-queue");
+    const key = await sessionOn(f, device, "settings", "running");
+    const claudeSettings = { model: "sonnet", effort: "high" };
+    const request = { key, text: "before", claudeSettings, delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() };
+    const { data } = await f.call("cli-agents/send", request);
+    expect(data.status).toBe("pending");
+    expect((await f.call("cli-agents/send", { ...request, claudeSettings: { effort: "low" } })).status).toBe(409);
+    const edit = f.app.cliWorkbench.editEntry({ entryId: data.messageId, expectedVersion: data.version }, "after");
+    await expect(f.app.cliWorkbench.steerEntry({ entryId: edit.id, expectedVersion: edit.version })).rejects.toMatchObject({ code: "busy" });
+    expect(device.ops("send")).toHaveLength(0);
+    device.sessions([runningWire("settings", { state: "idle" })]);
+    device.turn("settings", 1);
+    const op = await until(() => device.ops("send")[0]);
+    expect(op.args).toMatchObject({ ref: "claude:settings", text: "after", claudeSettings });
+    expect(device.ops("send")).toHaveLength(1);
   });
 
   it("does not deadlock the queued message behind a queued /effort or /model switch even when the device reports started=true", async () => {

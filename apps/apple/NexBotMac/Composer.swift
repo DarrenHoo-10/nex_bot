@@ -1,17 +1,6 @@
 import SwiftUI
 import NexClientKit
 
-/// A message the next send will quote (`引用 {author}`).
-struct QuoteDraft: Equatable {
-    let author: String
-    let text: String
-    /// `> {author}：{text, whitespace collapsed, first 140 characters}` followed by a blank line.
-    var prefix: String {
-        let collapsed = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return "> \(author)：\(String(collapsed.prefix(140)))\n\n"
-    }
-}
-
 /// Return sends, Shift-Return inserts a newline, and typing `@` offers the other agents.
 struct Composer: View {
     let workspace: WorkspaceStore
@@ -41,7 +30,7 @@ struct Composer: View {
         let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !pastedCards.isEmpty)
         return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil
     }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
     private var showStop: Bool {
         !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && pastedCards.isEmpty
     }

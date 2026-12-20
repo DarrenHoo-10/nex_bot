@@ -56,6 +56,8 @@ private struct CliSendBody: Encodable {
     var questionId: String? = nil
     var interruptWaiting: Bool? = nil
     var revisesMessageId: String? = nil
+    var claudeSettings: CliClaudeSettings? = nil
+    var pasteRanges: [CliPasteRange]? = nil
 }
 private struct CliImageResult: Decodable, Sendable { let path: String }
 private struct CliHideBody: Encodable { let key: String; let hidden: Bool }
@@ -73,6 +75,29 @@ public struct CliTranslationSelection: Codable, Sendable, Equatable {
     public init(connectionId: String, model: String) {
         self.connectionId = connectionId; self.model = model
     }
+}
+
+public struct AutoApprovalSettings: Decodable, Sendable {
+    public let enabled: Bool
+    public let selection: CliTranslationSelection?
+    public let available: Bool
+    public let script: String
+    public let defaultScript: String
+    public let version: Int
+    public var rules: String { script.isEmpty ? defaultScript : script }
+}
+
+public struct AutoApprovalRecord: Decodable, Identifiable, Sendable {
+    public let id: Int
+    public let createdAt: Int
+    public let source: String
+    public let tool: String
+    public let summary: String
+    public let model: String
+    public let version: Int
+    public let decision: String
+    public let reason: String
+    public let elapsedMs: Int
 }
 
 public struct CliTranslationSettings: Decodable, Sendable, Equatable {
@@ -183,6 +208,33 @@ public struct CliDispatchDefaults: Codable, Sendable, Equatable {
 extension CoreClient {
     public func cliTranslationSettings(summary: Bool = false) async throws -> CliTranslationSettings {
         try await get(Self.cliBase + (summary ? "/summary-settings" : "/translation-settings"))
+    }
+
+    public func autoApprovalSettings() async throws -> AutoApprovalSettings {
+        try await get(Self.cliBase + "/auto-approval")
+    }
+
+    public func autoApprovalHistory() async throws -> [AutoApprovalRecord] {
+        try await get(Self.cliBase + "/auto-approval/history")
+    }
+
+    public func saveAutoApproval(enabled: Bool, selection: CliTranslationSelection?, script: String, version: Int) async throws -> AutoApprovalSettings {
+        struct Body: Encodable {
+            let enabled: Bool
+            let selection: CliTranslationSelection?
+            let script: String
+            let version: Int
+            enum CodingKeys: String, CodingKey { case enabled, selection, script, version }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(enabled, forKey: .enabled)
+                try c.encode(selection, forKey: .selection)
+                try c.encode(script, forKey: .script)
+                try c.encode(version, forKey: .version)
+            }
+        }
+        let body = Body(enabled: enabled, selection: selection, script: script, version: version)
+        return try await send(request(Self.cliBase + "/auto-approval", query: [], body: JSONEncoder().encode(body), method: "PUT"), as: AutoApprovalSettings.self)
     }
 
     public func cliNextStepSettings() async throws -> CliNextStepSettings {
@@ -505,13 +557,14 @@ extension CoreClient {
         }
     }
 
-    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil, claudeSettings: CliClaudeSettings? = nil, pasteRanges: [CliPasteRange]? = nil) async throws -> CliSendResult {
         let body = CliSendBody(
             key: key,
             text: text,
             delivery: "queue",
             clientMessageId: clientMessageId?.isEmpty == false ? clientMessageId : UUID().uuidString,
-            requestId: requestId?.isEmpty == false ? requestId : UUID().uuidString
+            requestId: requestId?.isEmpty == false ? requestId : UUID().uuidString,
+            claudeSettings: claudeSettings, pasteRanges: pasteRanges
         )
         return try await postCliMessage("/send", body: body)
     }
@@ -562,11 +615,11 @@ extension CoreClient {
         try await post(Self.cliBase + "/queue/resume", body: CliKeyBody(key: key))
     }
 
-    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil, claudeSettings: CliClaudeSettings? = nil, pasteRanges: [CliPasteRange]? = nil) async throws -> CliSendResult {
         if let revisesMessageId, !revisesMessageId.isEmpty {
             // Never fall back to /send: an older Core would append a second prompt.
             let id = requestId ?? UUID().uuidString
-            let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: id, requestId: id, revisesMessageId: revisesMessageId)
+            let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: id, requestId: id, revisesMessageId: revisesMessageId, pasteRanges: pasteRanges)
             let result: CliSendResult = try await postCliMessage("/regenerate", body: body)
             if result.status == "withdrawn" { throw CoreError(kind: .http, message: "本轮已结束", code: "turn_changed") }
             if result.status == "failed" { throw CoreError(kind: .http, message: "重新生成失败") }
@@ -577,17 +630,18 @@ extension CoreClient {
         }
         let hasClientId = clientMessageId?.isEmpty == false
         let hasRequestId = requestId?.isEmpty == false
-        if hasClientId || hasRequestId {
+        if hasClientId || hasRequestId || claudeSettings != nil {
             let body = CliSendBody(
                 key: key,
                 text: text,
                 delivery: "send",
                 clientMessageId: hasClientId ? clientMessageId : UUID().uuidString,
-                requestId: hasRequestId ? requestId : UUID().uuidString
+                requestId: hasRequestId ? requestId : UUID().uuidString,
+                claudeSettings: claudeSettings, pasteRanges: pasteRanges
             )
             return try await postCliMessage("/send", body: body)
         }
-        return try await postCliMessage("/send", body: CliSendBody(key: key, text: text))
+        return try await postCliMessage("/send", body: CliSendBody(key: key, text: text, pasteRanges: pasteRanges))
     }
 
     /// Idempotent workbench send using stable `clientMessageId` and `requestId` so retries never duplicate delivery.
@@ -598,9 +652,9 @@ extension CoreClient {
     }
 
     /// The first message uses the same outbox request even if its HTTP acknowledgement was lost.
-    func cliSendFirst(key: CliSessionKey, text: String, launchID: String) async throws -> CliSendResult {
+    func cliSendFirst(key: CliSessionKey, text: String, launchID: String, pasteRanges: [CliPasteRange]? = nil) async throws -> CliSendResult {
         guard text.utf8.count <= Self.cliMaxSendBytes else { throw CoreError(kind: .http, message: "内容太长", status: 400, code: "too_large") }
-        let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: launchID, requestId: launchID)
+        let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: launchID, requestId: launchID, pasteRanges: pasteRanges)
         return try await postCliMessage("/send", body: body)
     }
 

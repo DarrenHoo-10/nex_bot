@@ -8,7 +8,7 @@ struct SettingsView: View {
     @Environment(UIState.self) private var ui
     @Environment(LocalDeviceController.self) private var device
     @Environment(\.dismissWindow) private var dismissWindow
-    @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.account
+    @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.general
     @State private var confirmingLogout = false
 
     var body: some View {
@@ -23,6 +23,7 @@ struct SettingsView: View {
                 .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
                 .frame(width: 192)
                 ZStack(alignment: .topLeading) {
+                    pane(.general) { scroll { GeneralPane(workspace: model.workspace) } }
                     pane(.account) { scroll { AccountPane(active: category == .account) { confirmingLogout = true } } }
                     if let ws = model.workspace {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
@@ -60,7 +61,20 @@ struct SettingsView: View {
             if loggedOut { dismissWindow(id: "settings") }
         }
         .onDisappear { model.workspace?.setResourceVisible("settings", false) }
-        .logoutConfirmation(isPresented: $confirmingLogout) { AppUpdater.shared.stop(); await device.stop(revoke: true); await model.logout(); return model.workspace == nil }
+        .logoutConfirmation(isPresented: $confirmingLogout) {
+            AppUpdater.shared.stop()
+            let stopResult = await device.stop(revoke: true)
+            guard stopResult.verified else {
+                return stopResult.error ?? "部分后台任务未能确认停止，请重试退出登录"
+            }
+            guard stopResult.revoked != false else {
+                return stopResult.error ?? "本机后台已停止，但远端设备撤销尚未确认，请联网后重试或手动撤销"
+            }
+            FloatingPanelController.shared.close()
+            ui.openTopics.removeAll()
+            await model.logout()
+            return model.workspace == nil ? nil : "退出未完成，请重试"
+        }
     }
 
     private func scroll<C: View>(@ViewBuilder _ content: () -> C) -> some View {
@@ -166,6 +180,123 @@ private struct OutlineButton: View {
     }
 }
 
+private struct GeneralPane: View {
+    let workspace: WorkspaceStore?
+    @Environment(UIState.self) private var ui
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+    @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
+    @AppStorage(CliAgentsModel.notifyDefault) private var cliNotifyRaw = "0"
+
+    private var currentAppearance: AppAppearance {
+        AppAppearance(rawValue: appearanceRaw) ?? .system
+    }
+
+    private var companionsBinding: Binding<Bool> {
+        Binding(
+            get: { ComposerCompanionsPref.isEnabled(raw: companionsRaw) },
+            set: { companionsRaw = $0 ? "1" : "0" }
+        )
+    }
+
+    private var notificationsBinding: Binding<Bool> {
+        Binding(
+            get: { ui.activeAgents?.notificationsOn ?? (cliNotifyRaw == "1") },
+            set: { next in
+                Task {
+                    let allowed = next ? await AgentNotifier.requestAuthorization() : false
+                    if let agents = ui.activeAgents {
+                        agents.setNotifications(allowed)
+                    } else {
+                        cliNotifyRaw = allowed ? "1" : "0"
+                    }
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            paneHeader("通用")
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("外观与界面").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.muted)
+                MBCard(padding: 0) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 12) {
+                            Text("外观").font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                            Spacer(minLength: 12)
+                            ToneSegmentedControl(
+                                options: AppAppearance.allCases,
+                                selection: currentAppearance
+                            ) { next in
+                                appearanceRaw = next.rawValue
+                            } label: { option, active in
+                                Text(option.label)
+                                    .font(Theme.font(12, weight: active ? .medium : .regular))
+                                    .foregroundStyle(active ? Theme.foreground : Theme.muted)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                            }
+                            .accessibilityLabel("外观")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+
+                        Hairline().padding(.leading, 16)
+
+                        HStack(spacing: 12) {
+                            Text("输入框桌宠").font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                            Spacer(minLength: 12)
+                            CompanionsMiniPreview(size: 22)
+                            Toggle("输入框桌宠", isOn: companionsBinding)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("工作区与通知").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.muted)
+                MBCard(padding: 0) {
+                    VStack(spacing: 0) {
+                        if let workspace, workspace.state?.todoSummary != nil {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("今日待办").font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                                    Text("每天首次打开时显示").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+                                }
+                                Spacer(minLength: 12)
+                                DailyPanelToggle(workspace: workspace, inSettings: false, labelHidden: true)
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+
+                            Hairline().padding(.leading, 16)
+                        }
+
+                        HStack(spacing: 12) {
+                            Text("会话通知").font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                            Spacer(minLength: 12)
+                            Toggle("会话通知", isOn: notificationsBinding)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct AccountPane: View {
     @Environment(AppModel.self) private var model
     @Environment(LocalDeviceController.self) private var device
@@ -183,7 +314,15 @@ private struct AccountPane: View {
                     HStack(spacing: 14) {
                         if let workspace = model.workspace { EditUserAvatarButton(workspace: workspace) }
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(model.workspace?.account?.displayName ?? "NexorAI 用户").font(Theme.font(15, weight: .semibold))
+                            if let workspace = model.workspace {
+                                EditableNicknameView(
+                                    workspace: workspace,
+                                    font: Theme.font(15, weight: .semibold),
+                                    showQuotaWhenIdle: true
+                                )
+                            } else {
+                                Text("NexorAI 用户").font(Theme.font(15, weight: .semibold))
+                            }
                             if let credential = model.credential {
                                 Text("本次登录有效期至 \(stamp(Date(timeIntervalSince1970: credential.expiresAt / 1000)))")
                                     .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
@@ -196,7 +335,6 @@ private struct AccountPane: View {
             }
             if let workspace = model.workspace {
                 if active { AccountMethodsSection(workspace: workspace).id(ObjectIdentifier(workspace)) }
-                DailyPanelToggle(workspace: workspace)
                 SessionsSection(workspace: workspace)
                 VStack(alignment: .leading, spacing: 8) {
                     OutlineButton(title: deleting ? "正在注销…" : "注销账号", danger: true) { confirmingDelete = true }
@@ -266,7 +404,7 @@ private struct SessionsSection: View {
             HStack {
                 Text("登录设备").font(Theme.font(13.5, weight: .semibold))
                 Spacer()
-                Text("\(orderedSessions.count) 个有效登录").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.brandInk)
+                Text("\(orderedSessions.count) / \(workspace.maxClientSessions)").font(Theme.font(11, weight: .medium).monospacedDigit()).foregroundStyle(Theme.brandInk)
                     .padding(.horizontal, 10).padding(.vertical, 3).background(Theme.brandSoft, in: Capsule())
             }
             if !orderedSessions.isEmpty {

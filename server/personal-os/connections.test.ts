@@ -109,6 +109,42 @@ describe('Model providers (供应商)', () => {
     expect(f.app.store.modelConfig(bot)).toMatchObject({ connectionId: second, model: 'second-model', apiKey: 'synthetic-second' });
   });
 
+  it('saves defaults and composer choices during a live request without retargeting accepted messages', async () => {
+    const f = await fixture();
+    const first = { provider: 'openai', endpoint: f.first.origin + '/v1' };
+    await f.request('config', { ...first, model: 'first-model', apiKey: 'synthetic-first' });
+    const { id: second } = await f.request<{ id: string }>('connections/save', {
+      name: '第二家', provider: 'openai', endpoint: f.second.origin + '/v1', apiKey: 'synthetic-second', defaultModel: 'second-model',
+    });
+    const bot = f.app.store.createBot('合成助手');
+    let release!: () => void;
+    f.first.scripts.push({ kind: 'openai-text', text: 'first done', waitFor: new Promise<void>(resolve => { release = resolve; }) });
+    f.second.scripts.push({ kind: 'openai-text', text: 'second done' });
+    const active = f.app.agents.send(bot, 'first', 'live', undefined, { newConversation: true });
+    try {
+      await wait(() => f.first.requests.some(r => r.url.includes('completions')));
+      await f.request('connections/default', { id: 'default', model: 'new-default', version: 1 });
+      expect(f.app.store.modelConfig(bot).model).toBe('new-default');
+      await f.request('connections/save', { ...first, id: 'default', name: 'Default', version: 2, defaultModel: 'edited' });
+      expect(f.app.store.modelConfig(bot).model).toBe('edited');
+      await f.request('connections/default', { id: second, model: 'second-default', version: 1 });
+      expect(f.app.store.modelConfig().model).toBe('second-default');
+      await f.request('bots/model', { id: bot, connectionId: second, model: 'queued-model', reasoning: 'medium', version: 0 });
+      const queued = f.app.agents.send(bot, 'second', 'queued', undefined, { conversationId: active.conversationId });
+      expect(queued.queued).toBe(true);
+      await f.request('bots/model', { id: bot, connectionId: second, model: 'later', reasoning: 'max', version: 1 });
+      expect(f.app.store.modelConfig(bot)).toMatchObject({ model: 'later', reasoning: 'max' });
+      expect(f.app.store.taskModelConfig(active.taskId!)).toMatchObject({ connectionId: 'default', model: 'first-model', reasoning: 'high' });
+      expect(f.app.store.taskModelOverride(active.taskId!)).toBeUndefined();
+      expect(f.app.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?', active.taskId!)?.selection_json).not.toContain('synthetic-first');
+      const version = f.app.store.connection('default')!.version;
+      await expect(f.request('connections/save', { ...first, id: 'default', name: 'Default', version, apiKey: 'changed' })).rejects.toThrow('正在使用');
+      await expect(f.request('connections/remove', { id: 'default', version })).rejects.toThrow('正在使用');
+    } finally { release(); }
+    await wait(() => f.second.requests.some(r => r.url.includes('completions')));
+    expect(JSON.parse(f.second.requests.find(r => r.url.includes('completions'))!.body)).toMatchObject({ model: 'queued-model', reasoning_effort: 'medium' });
+  }, 40000);
+
   it('switches an assistant between providers with its own model and reasoning, refusing stale versions', async () => {
     const f = await fixture();
     await f.request('config', { provider: 'openai', endpoint: f.first.origin + '/v1', model: 'first-model', apiKey: 'synthetic-first' });

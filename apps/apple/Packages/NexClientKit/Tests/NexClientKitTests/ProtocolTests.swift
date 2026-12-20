@@ -23,6 +23,23 @@ final class ProtocolTests: XCTestCase {
         let e = LaunchOptions.parse(arguments: ["app"], environment: ["NEXBOT_PROFILE": "env", "NEXBOT_CORE_ORIGIN": "https://x.com"])
         XCTAssertEqual(e, LaunchOptions(profile: "env", origin: "https://x.com"))
         XCTAssertEqual(LaunchOptions.parse(arguments: ["--profile="], environment: [:]).profile, nil)
+        let standaloneFixture = LaunchOptions.parse(arguments: ["app", "--fixture"], environment: [:])
+        XCTAssertTrue(standaloneFixture.fixture)
+        XCTAssertFalse(standaloneFixture.isDefaultProfile)
+        XCTAssertNotEqual(standaloneFixture.effectiveProfile, "default")
+        XCTAssertTrue(standaloneFixture.effectiveProfile.hasPrefix("fixture-"))
+        XCTAssertTrue(LaunchOptions.parse(arguments: ["app"], environment: ["NEXBOT_FIXTURE": "1"]).fixture)
+        XCTAssertTrue(LaunchOptions.parse(arguments: ["app", "--profile=fixture-01"], environment: [:]).fixture)
+        XCTAssertFalse(LaunchOptions.parse(arguments: ["app", "--profile=custom"], environment: [:]).fixture)
+        XCTAssertTrue(LaunchOptions.parse(arguments: ["app"], environment: [:]).isDefaultProfile)
+        XCTAssertTrue(LaunchOptions.parse(arguments: ["app", "--profile=default"], environment: [:]).isDefaultProfile)
+        XCTAssertTrue(LaunchOptions.isValidFixtureProfileName("fixture-01"))
+        XCTAssertFalse(LaunchOptions.isValidFixtureProfileName("default"))
+        XCTAssertFalse(LaunchOptions.isValidFixtureProfileName("../escape"))
+        XCTAssertFalse(LaunchOptions.isValidFixtureProfileName("nested/path"))
+        XCTAssertThrowsError(try LaunchOptions(profile: "../escape", fixture: true).validatedFixtureProfile())
+        XCTAssertThrowsError(try LaunchOptions(profile: "default", fixture: true).validatedFixtureProfile())
+        XCTAssertEqual(try LaunchOptions(profile: "fixture-01", fixture: true).validatedFixtureProfile(), "fixture-01")
         XCTAssertThrowsError(try LaunchOptions(origin: "http://example.com").originOverride())
     }
 
@@ -90,6 +107,48 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(s.unfinishedTask(botID: "b1")?.id, "t1")
         XCTAssertEqual(s.routines[0].enabled, true)
         XCTAssertEqual(s.onlineDevices, ["d1"])
+        XCTAssertNil(s.activityItems)
+    }
+
+    func testMobileBotReportsKeepOptInAndUseOnlyNotificationFields() throws {
+        let prior = Bot(row: ["id": "b", "unread_count": 0])
+        let old = try decode(Bot.self, #"{"id":"b","name":"raw name","unread_count":1,"last_message":"raw reply"}"#)
+        XCTAssertEqual(old.notificationTitle, "助手")
+        XCTAssertEqual(old.mobileReply(after: prior)?.body, "发来新消息")
+        XCTAssertEqual(old.mobileReply(after: prior)?.kind, .reply)
+        let bot = try decode(Bot.self, """
+        {"id":"b","name":"raw name","unread_count":2,"notification_title":"安全名称","notification_seq":5,
+         "notification_preview":"任务暂时受阻","notification_urgent":true}
+        """)
+        let report = try XCTUnwrap(bot.mobileReply(after: old))
+        XCTAssertEqual(bot.notificationTitle, "安全名称")
+        XCTAssertEqual(report.body, "任务暂时受阻")
+        XCTAssertTrue(report.kind.requiresReplyOptIn)
+        XCTAssertFalse(report.kind.passive)
+        XCTAssertTrue(BotNotificationKind.reply.requiresReplyOptIn)
+        XCTAssertTrue(BotNotificationKind.reply.passive)
+        XCTAssertFalse(BotNotificationKind.approval.requiresReplyOptIn)
+        XCTAssertNil(bot.mobileReply(after: bot), "an unchanged eligible seq is not a new reply")
+        let receipt = Bot(row: ["notification_preview": .null, "notification_urgent": true])
+        XCTAssertNil(receipt.mobileReply(after: bot))
+    }
+
+    func testActivityItemsDecoding() throws {
+        let json = """
+        {"sync":{"cursor":1,"coreId":"c1","bootId":"b1"},
+         "activityItems":[
+           {"key":"bot:b1:approval:a1","phase":"needs_you","rank":10,"title":"小助手 · 机票改签","preview":"需要调用连接器，允许吗？","since":1760000000000,"source":"bot","botId":"b1"},
+           {"key":"bot:b1:job:j1","phase":"working","rank":30,"title":"小助手 · 整理报销单","preview":"","since":1760000001000,"source":"bot","botId":"b1"}
+         ]}
+        """
+        let state = try decode(WorkspaceState.self, json)
+        let items = try XCTUnwrap(state.activityItems)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].botId, "b1")
+        XCTAssertEqual(items[0].phase, "needs_you")
+        XCTAssertEqual(items[0].title, "小助手 · 机票改签")
+        XCTAssertEqual(items[1].phase, "working")
+        XCTAssertEqual(items[1].source, "bot")
     }
 
     func testOnboardingUsesCurrentModelAndAnyBotsMessage() throws {

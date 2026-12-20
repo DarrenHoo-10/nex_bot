@@ -49,6 +49,9 @@ struct ApprovalCard: View {
                 .font(Theme.font(13))
                 .foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
+            if let reason = approval.reviewReason {
+                Text("转人工：\(reason)").font(Theme.font(13)).foregroundStyle(Theme.muted)
+            }
             if !details.isEmpty {
                 Button {
                     withAnimation(IOSToneMotion.animation(.easeOut(duration: 0.15), reduceMotion: reduceMotion)) {

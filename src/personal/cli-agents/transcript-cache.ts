@@ -44,7 +44,7 @@ function olderPagePrefix(key: CliSessionKey): string {
   return `cli-older:${encodeURIComponent(key)}:`;
 }
 
-// The stream is owned by one login + Core/boot/privacy generation, never by a global session ID.
+// The stream belongs to one signed-in workspace and is discarded on a hard privacy reset.
 const recent = new WeakMap<CliStream, Map<CliSessionKey, MemoryPage>>();
 
 // Execution records can contain command input and output. Never persist them or

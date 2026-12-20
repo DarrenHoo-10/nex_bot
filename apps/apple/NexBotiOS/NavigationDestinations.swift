@@ -8,7 +8,20 @@ extension Navigation {
         switch route {
         case .chat(let id):
             if id == workspace.financeBotID {
-                FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { self.openAgentDetail(id) })
+                if let topicID = self.openTopics[id] {
+                    FinanceTopicsView(
+                        workspace: workspace,
+                        botID: id,
+                        conversationID: topicID,
+                        embeddedInChat: true,
+                        onOpenDetail: { self.openAgentDetail(id) },
+                        onBackToChat: { self.closeTopic(botID: id) },
+                        onSelectTopic: { self.openTopic(botID: id, topicID: $0) }
+                    )
+                    .id("\(id):\(topicID)")
+                } else {
+                    FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { self.openAgentDetail(id) })
+                }
             } else {
                 ChatView(workspace: workspace, botID: id).id(id)
             }
@@ -33,7 +46,7 @@ extension Navigation {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar(.visible, for: .navigationBar)
         case .settings: SettingsView(model: model, workspace: workspace)
-        case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, category: category)
+        case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, agents: agents, category: category)
         case .agentDetail(let id): AgentDetailView(workspace: workspace, botID: id)
         case .file(let bot, let target): ChatFileReader(workspace: workspace, botID: bot, target: target).navigationTitle("文件预览").navigationBarTitleDisplayMode(.inline)
         }

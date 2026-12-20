@@ -85,6 +85,8 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     /// A focused pane can mark this result read before its badge is shown.
     public var pendingResult: Bool
     public var dispatch: CliAttentionDispatch?
+    public var mobileTitle: String?
+    public var mobilePreview: String?
     /// Last turn's error text, only kept when `phase == .error`.
     public var error: String?
 
@@ -108,7 +110,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.error = phase == .error ? error : nil
     }
 
-    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, pendingResult, dispatch, error }
+    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, pendingResult, dispatch, error, mobileTitle, mobilePreview }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -130,6 +132,8 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.since = since
         self.pendingResult = (try? c.decode(Bool.self, forKey: .pendingResult)) ?? false
         self.dispatch = try? c.decodeIfPresent(CliAttentionDispatch.self, forKey: .dispatch)
+        self.mobileTitle = try? c.decodeIfPresent(String.self, forKey: .mobileTitle)
+        self.mobilePreview = try? c.decodeIfPresent(String.self, forKey: .mobilePreview)
         let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
         self.error = phase == .error ? rawError : nil
     }

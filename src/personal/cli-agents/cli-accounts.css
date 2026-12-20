@@ -1,35 +1,39 @@
 /* Compact per-account weekly quota bars and account manager modal. */
 .na-acc-quota {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin-top: 3px;
+  display: grid;
+  grid-template-columns: auto minmax(48px, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 4px;
+  margin-top: 4px;
   min-width: 0;
 }
 
 .na-acc-quota-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 6px;
+  display: contents;
+}
+
+.na-acc-quota-name {
   font-size: 11px;
   line-height: 1.25;
   color: var(--na-muted, var(--muted-foreground, #6b7280));
+  white-space: nowrap;
 }
 
 .na-acc-quota-track {
   position: relative;
-  height: 4px;
+  height: 5px;
   border-radius: 999px;
-  background: color-mix(in srgb, currentColor 16%, transparent);
+  background: color-mix(in srgb, currentColor 11%, transparent);
   overflow: hidden;
+  min-width: 48px;
 }
 
 .na-acc-quota-track > span {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: var(--na-accent, var(--primary, #176643));
+  background: var(--success, var(--na-accent, #1a7e64));
   transition: width 0.2s ease;
 }
 
@@ -42,16 +46,26 @@
 }
 
 .na-acc-quota-row[data-pace="idle"] .na-acc-quota-track > span {
-  background: color-mix(in srgb, currentColor 38%, transparent);
+  background: color-mix(in srgb, currentColor 34%, transparent);
 }
 
 .na-acc-quota-label {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--na-muted, var(--muted-foreground, #6b7280));
   white-space: nowrap;
+  text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.na-acc-quota-row[data-pace="tight"] .na-acc-quota-label {
+  color: #b45309;
+  font-weight: 500;
 }
 
 .na-acc-quota-row[data-pace="exhaust"] .na-acc-quota-label {
   color: var(--destructive, #dc2626);
+  font-weight: 500;
 }
 
 .na-acc-quota-empty {
@@ -100,6 +114,12 @@
   color: var(--na-muted, var(--muted-foreground, #6b7280));
 }
 
+.na-acc-tag[data-tone="accent"] {
+  background: var(--na-soft, color-mix(in srgb, var(--na-accent, #3569e8) 12%, transparent));
+  color: var(--na-accent, var(--primary, #3569e8));
+  font-weight: 500;
+}
+
 .na-acc-tag[data-tone="ok"] {
   background: color-mix(in srgb, var(--success, #16a34a) 14%, transparent);
   color: var(--success-ink, #15803d);
@@ -115,12 +135,48 @@
   color: var(--destructive, #dc2626);
 }
 
-.na-acc-back-head {
+.na-acc-head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 6px;
   border-bottom: 1px solid var(--na-line, var(--border, #e5e7eb));
+}
+
+.na-acc-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--na-ink, var(--foreground, inherit));
+}
+
+.na-acc-head-title > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.na-acc-back-count {
+  font-size: 11px;
+  color: var(--na-muted, var(--muted-foreground, #6b7280));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.na-acc-sub-status[data-tone="warn"] {
+  color: #b45309;
+}
+
+.na-acc-sub-status[data-tone="danger"] {
+  color: var(--destructive, #dc2626);
+}
+
+.na-acc-row[aria-selected="true"] .na-acc-tag[data-tone="accent"] {
+  background: var(--na-paper, var(--card, #fff));
 }
 
 .na-acc-back-btn {
@@ -444,22 +500,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* SessionInfoCard switch action */
-.na-info-row-btn {
-  margin-left: auto;
-  padding: 0 4px;
-  border: 0;
-  background: transparent;
-  color: var(--na-accent, var(--primary, #176643));
-  font-size: 11.5px;
-  cursor: pointer;
-  flex: none;
-}
-
-.na-info-row-btn:hover {
-  text-decoration: underline;
 }
 
 @media (max-width: 720px) {

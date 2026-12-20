@@ -81,6 +81,11 @@ public struct SessionCheck: Codable, Sendable, Equatable {
 
 /// The `sync` object of `/api/state` and every feed response.
 public struct SyncIdentity: Codable, Sendable, Equatable {
+    struct CallRetention: Codable, Sendable {
+        let since: Int
+        let tasks: [String]
+    }
+    var callRetention: CallRetention?
     public var cursor: Int
     public var privacyEpoch: Int
     public var coreId: String
@@ -104,6 +109,25 @@ public struct SyncIdentity: Codable, Sendable, Equatable {
         bootId = c.lenient(.init("bootId"))?.stringValue ?? ""
         revision = c.lenient(.init("revision"))?.intValue
         at = c.lenient(.init("at"))?.intValue
+        callRetention = try? c.decode(CallRetention.self, forKey: .init("callRetention"))
+    }
+    func isCallRetention(after previous: SyncIdentity) -> Bool {
+        guard let batch = callRetention, batch.since >= 0, batch.since <= previous.privacyEpoch,
+              !batch.tasks.isEmpty, batch.tasks.allSatisfy({ !$0.isEmpty }) else { return false }
+        return coreId == previous.coreId && privacyEpoch > previous.privacyEpoch
+    }
+    public func canKeepWorkspace(after previous: SyncIdentity) -> Bool {
+        if sameGeneration(as: previous) { return true }
+        return cursor >= previous.cursor && (sameDurableStore(as: previous) || isCallRetention(after: previous))
+    }
+    /// True when `self` and `other` belong to the same Core workspace (`coreId`) and `self` predates `other`
+    /// under Core's durable ordering (`privacyEpoch`, then `cursor`, and `revision` only within the same `bootId`).
+    func isOlder(than other: SyncIdentity) -> Bool {
+        guard !coreId.isEmpty, coreId == other.coreId else { return false }
+        if privacyEpoch != other.privacyEpoch { return privacyEpoch < other.privacyEpoch }
+        if cursor != other.cursor { return cursor < other.cursor }
+        if bootId == other.bootId, let mine = revision, let theirs = other.revision { return mine < theirs }
+        return false
     }
     /// True when cached content from `self` may be merged with content from `other` (cursor may differ).
     public func sameGeneration(as other: SyncIdentity) -> Bool {
@@ -140,16 +164,57 @@ struct AnyKey: CodingKey {
     init?(intValue: Int) { nil }
 }
 
+public struct UserNicknameQuota: Codable, Sendable, Equatable {
+    public var used: Int
+    public var limit: Int
+    public var remaining: Int
+    public var resetAt: Double?
+    public var window: String
+
+    public init(used: Int = 0, limit: Int = 3, remaining: Int = 3, resetAt: Double? = nil, window: String = "month") {
+        self.used = used; self.limit = limit; self.remaining = remaining; self.resetAt = resetAt; self.window = window
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        used = c.lenient(.init("used"))?.intValue ?? 0
+        limit = c.lenient(.init("limit"))?.intValue ?? 3
+        remaining = c.lenient(.init("remaining"))?.intValue ?? max(0, limit - used)
+        resetAt = c.lenient(.init("resetAt"))?.doubleValue
+        window = c.lenient(.init("window"))?.stringValue ?? "month"
+    }
+}
+
+public struct UserProfile: Codable, Sendable, Equatable {
+    public var nickname: String
+    public var isCustom: Bool
+    public var version: Int
+    public var quota: UserNicknameQuota
+
+    public init(nickname: String, isCustom: Bool = false, version: Int = 1, quota: UserNicknameQuota = UserNicknameQuota()) {
+        self.nickname = nickname; self.isCustom = isCustom; self.version = version; self.quota = quota
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        nickname = c.lenient(.init("nickname"))?.stringValue ?? ""
+        isCustom = c.lenient(.init("isCustom"))?.boolValue ?? false
+        version = c.lenient(.init("version"))?.intValue ?? 1
+        quota = (try? c.decode(UserNicknameQuota.self, forKey: .init("quota"))) ?? UserNicknameQuota()
+    }
+}
+
 /// `GET /api/auth/status`: whether the token is signed in, and the NexorAI account it belongs to.
 public struct AccountStatus: Decodable, Sendable, Equatable {
     public var authenticated: Bool
-    /// The account's display name from the user center, e.g. 演示账号.
+    /// The account's display name or custom nickname from Core.
     public var displayName: String?
     public var deviceName: String?
     public var expiresAt: Double?
+    public var nicknameQuota: UserNicknameQuota?
 
-    public init(authenticated: Bool, displayName: String? = nil, deviceName: String? = nil, expiresAt: Double? = nil) {
-        self.authenticated = authenticated; self.displayName = displayName; self.deviceName = deviceName; self.expiresAt = expiresAt
+    public init(authenticated: Bool, displayName: String? = nil, deviceName: String? = nil, expiresAt: Double? = nil, nicknameQuota: UserNicknameQuota? = nil) {
+        self.authenticated = authenticated; self.displayName = displayName; self.deviceName = deviceName; self.expiresAt = expiresAt; self.nicknameQuota = nicknameQuota
     }
 
     public init(from decoder: Decoder) throws {
@@ -159,5 +224,13 @@ public struct AccountStatus: Decodable, Sendable, Equatable {
         let account = c.lenient(.init("account"))?.objectValue
         displayName = account?["displayName"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         deviceName = account?["deviceName"]?.stringValue
+        if let quotaObj = account?["nicknameQuota"]?.objectValue {
+            let used = quotaObj["used"]?.intValue ?? 0
+            let limit = quotaObj["limit"]?.intValue ?? 3
+            let remaining = quotaObj["remaining"]?.intValue ?? max(0, limit - used)
+            let resetAt = quotaObj["resetAt"]?.doubleValue
+            let window = quotaObj["window"]?.stringValue ?? "month"
+            nicknameQuota = UserNicknameQuota(used: used, limit: limit, remaining: remaining, resetAt: resetAt, window: window)
+        }
     }
 }

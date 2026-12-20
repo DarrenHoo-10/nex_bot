@@ -31,6 +31,8 @@ import { ZcodeScanner, type ZcodeScannerOptions } from "./zcode.ts";
 export interface SessionsDiff {
   /** true for the first report and after resync(): `upserts` is every session and `removes` is empty */
   full: boolean;
+  /** false when the scan producing this diff encountered errors (never authoritative for deletions, S1.06). */
+  ok: boolean;
   upserts: CliSessionWire[];
   removes: CliSessionRef[];
 }
@@ -58,6 +60,7 @@ export interface SessionDiscoveryOptions {
   repoRoots?: RepoRootLookup;
   /** sessions that run in a nex_bot terminal: ref to herdr-core terminal address */
   nexbotTerminals?: () => ReadonlyMap<string, string>;
+  terminalEffort?: (address: string) => string | undefined;
   /** Codex threads loaded in a shared app-server daemon, per CODEX_HOME: `threads` is the last known
    * set (undefined: no daemon), `refresh` asks the daemon again. Never starts one. */
   codexDaemon?: {
@@ -168,7 +171,12 @@ export class SessionDiscovery {
   async start(): Promise<void> {
     if (!this.stopped) return;
     this.stopped = false;
-    await this.refresh({ flush: true });
+    try {
+      await this.refresh({ flush: true });
+    } catch (error) {
+      this.stopped = true;
+      throw error;
+    }
     if (this.stopped) return;
     this.liveTimer = setInterval(() => void this.scanLiveRound(), this.options.liveMs ?? SCAN_LIVE_MS);
     this.historyTimer = setInterval(() => void this.scanHistoryRound(), this.options.historyMs ?? SCAN_HISTORY_MS);
@@ -245,6 +253,8 @@ export class SessionDiscovery {
   /** The next report is a full one (after the link to Core was re-established). */
   resync(): void {
     this.forceFull = true;
+    // Never emit an empty/incomplete snapshot before the initial scan completes or when the last scan had errors (S1.06).
+    if (!this.scanned || !this.lastRefreshOk) return;
     this.schedule(true);
   }
 
@@ -255,7 +265,7 @@ export class SessionDiscovery {
   private lastMergedCount = 0;
 
   get lastRefreshOk(): boolean {
-    return !this.lastRefreshHadError;
+    return !this.lastRefreshHadError && !this.liveRoundHadError && !this.historyRoundHadError;
   }
 
   /** Runs the live and history scans now and returns whether this refresh
@@ -268,10 +278,10 @@ export class SessionDiscovery {
     await this.scanHistoryRound(false);
     const historyErr = this.historyRoundHadError;
     await this.warmRoots();
+    this.recompute();
     const hadError = this.totalScanErrors !== errorsBefore || liveErr || historyErr;
     this.lastRefreshHadError = hadError;
     this.scanned = true;
-    this.recompute();
     this.schedule(options.flush === true);
     return { ok: !hadError, truncated: this.lastMergedCount > MAX_SESSIONS || this.rows.size >= MAX_SESSIONS };
   }
@@ -302,7 +312,7 @@ export class SessionDiscovery {
     const errorsBefore = this.totalScanErrors;
     const run = (async () => {
       await Promise.all([
-        this.options.codexDesktopQueue?.refresh(),
+        this.options.codexDesktopQueue?.refresh().catch((error) => this.fail(error)),
         ...this.pluggableSources().map((source) => source.scan().catch((error) => this.fail(error))),
         ...this.claudeDirs.map(async (dir) => {
           try {
@@ -479,7 +489,7 @@ export class SessionDiscovery {
       for (const [ref, row] of merged) {
         const address = terminals.get(ref);
         if (!address) continue;
-        const next: Row = { ...row, liveIn: "nexbot", terminal: address, sendVia: "terminal" };
+        const next: Row = { ...row, liveIn: "nexbot", terminal: address, sendVia: "terminal", effort: this.options.terminalEffort?.(address) };
         if (next.route?.via !== "inbox") delete next.route;
         // a session in a live nex_bot terminal is not stopped, whatever its files say
         if (next.state === "stopped") next.state = "idle";
@@ -532,6 +542,7 @@ export class SessionDiscovery {
 
   private emit(): void {
     const full = !this.emittedOnce || this.forceFull;
+    const ok = this.lastRefreshOk;
     const current = new Map<string, string>();
     const upserts: CliSessionWire[] = [];
     for (const [ref, row] of this.rows) {
@@ -541,14 +552,21 @@ export class SessionDiscovery {
       if (full || this.reported.get(ref) !== json) upserts.push(wire);
     }
     const removes: CliSessionRef[] = [];
-    if (!full) for (const ref of this.reported.keys()) if (!current.has(ref)) removes.push(ref as CliSessionRef);
+    if (!full && ok) for (const ref of this.reported.keys()) if (!current.has(ref)) removes.push(ref as CliSessionRef);
     if (!full && upserts.length === 0 && removes.length === 0) return;
-    this.reported = current;
-    this.emittedOnce = true;
-    this.forceFull = false;
+    if (ok) {
+      this.reported = current;
+      this.emittedOnce = true;
+      this.forceFull = false;
+    } else {
+      // Incomplete scan: keep previously reported entries and keep `forceFull` armed so the next
+      // clean scan emits an authoritative full snapshot instead of silently deleting absent rows (S1.06).
+      for (const [ref, json] of current) this.reported.set(ref, json);
+      if (full) this.forceFull = true;
+    }
     this.lastEmitAt = Date.now();
     try {
-      this.options.onChange?.({ full, upserts, removes });
+      this.options.onChange?.({ full, ok, upserts, removes });
     } catch (error) {
       this.fail(error);
     }
@@ -576,6 +594,7 @@ function toWire(row: Row, resolveAccountId?: (row: Row) => string | undefined): 
   if (row.forkOf !== undefined) wire.forkOf = row.forkOf;
   if (row.sideOf !== undefined) wire.sideOf = row.sideOf;
   if (row.model !== undefined) wire.model = row.model;
+  if (row.effort !== undefined) wire.effort = row.effort;
   if (row.cliVersion !== undefined) wire.cliVersion = row.cliVersion;
   if (row.context !== undefined) wire.context = { ...row.context };
   if (row.archived === true) wire.archived = true;

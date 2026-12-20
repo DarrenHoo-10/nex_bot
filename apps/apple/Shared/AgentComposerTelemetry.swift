@@ -243,10 +243,116 @@ struct AgentComposerTelemetrySnapshot: Sendable {
 
 // MARK: - Plush Companions Perched on Top of the Composer
 
+enum ComposerCompanionsPref {
+    static let key = "nexbot.companions"
+    static func isEnabled(raw: String) -> Bool { raw != "0" }
+    static let previewAvatars: [PlushAvatar] = [.apricot, .iris, .petal, .slate]
+}
+
+extension Notification.Name {
+    static let nexOpenGeneralSettings = Notification.Name("nex.openGeneralSettings")
+    static let nexCompanionsHiddenByMenu = Notification.Name("nex.companionsHiddenByMenu")
+}
+
+struct CompanionsMiniPreview: View {
+    var size: CGFloat = 20
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(ComposerCompanionsPref.previewAvatars, id: \.self) { avatar in
+                ZStack {
+                    if let coat = PlushArtwork.image(avatar.rawValue, small: true),
+                       let mask = PlushArtwork.image(avatar.eyesAssetName, small: true) {
+                        let face = avatar.face
+                        let eyes = face.width * size * 1.11
+                        Image(decorative: coat, scale: 1).resizable().scaledToFit()
+                        Image(decorative: mask, scale: 1).resizable().scaledToFit()
+                            .frame(width: eyes)
+                            .rotationEffect(.degrees(face.tilt))
+                            .offset(x: size * (face.x - 0.5), y: size * (face.y - 0.5))
+                    } else {
+                        Image("NexBotMark").resizable().scaledToFit()
+                    }
+                }
+                .frame(width: size, height: size)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+struct CompanionsUndoToastModifier: ViewModifier {
+    let openGeneralSettings: @MainActor @Sendable () -> Void
+    @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
+    @State private var toastToken: UUID?
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .nexCompanionsHiddenByMenu)) { _ in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    toastToken = UUID()
+                }
+            }
+            .onChange(of: companionsRaw) { _, next in
+                if ComposerCompanionsPref.isEnabled(raw: next), toastToken != nil {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        toastToken = nil
+                    }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let token = toastToken {
+                    HStack(spacing: 10) {
+                        Text("已隐藏桌宠 · 可在「设置 → 通用」重新开启")
+                            .font(Theme.font(12.5))
+                            .foregroundStyle(Theme.onInk)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Button("撤销") {
+                            companionsRaw = "1"
+                            withAnimation(.easeOut(duration: 0.16)) { toastToken = nil }
+                        }
+                        .buttonStyle(.plain)
+                        .font(Theme.font(12.5, weight: .semibold))
+                        .foregroundStyle(Theme.onInk)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Theme.onInk.opacity(0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        Button("通用设置") {
+                            withAnimation(.easeOut(duration: 0.16)) { toastToken = nil }
+                            openGeneralSettings()
+                        }
+                        .buttonStyle(.plain)
+                        .font(Theme.font(12.5, weight: .medium))
+                        .foregroundStyle(Theme.onInk.opacity(0.84))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 8)
+                    .background(Theme.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .task(id: token) {
+                        do { try await Task.sleep(for: .seconds(4.5)) } catch { return }
+                        if toastToken == token {
+                            withAnimation(.easeOut(duration: 0.18)) { toastToken = nil }
+                        }
+                    }
+                }
+            }
+    }
+}
+
 @MainActor
 struct ChatComposerCompanions: ViewModifier {
     let state: CompanionState
     var hidden: Bool = false
+    @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var celebrations = 0
     @State private var wideEnough = false
     #if os(iOS)
@@ -262,7 +368,7 @@ struct ChatComposerCompanions: ViewModifier {
     }
 
     private var visible: Bool {
-        !hidden && supportsCompanions && wideEnough
+        !hidden && ComposerCompanionsPref.isEnabled(raw: companionsRaw) && supportsCompanions && wideEnough
     }
 
     func body(content: Content) -> some View {
@@ -388,6 +494,7 @@ struct AgentPixelCompanions: View {
         .init(avatar: .slate, index: 3, idlePhase: 1.65, blinkPhase: 3.9, hopPhase: 0.48),
     ]
 
+    @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var epoch = Date().timeIntervalSinceReferenceDate
     @State private var burstStarts: [PlushAvatar: TimeInterval] = [:]
     @State private var hoveredAvatar: PlushAvatar?
@@ -405,6 +512,20 @@ struct AgentPixelCompanions: View {
                 }
             } else {
                 companionsRow(at: nil)
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button {
+                companionsRaw = "0"
+                NotificationCenter.default.post(name: .nexCompanionsHiddenByMenu, object: nil)
+            } label: {
+                Label("隐藏桌宠", systemImage: "eye.slash")
+            }
+            Button {
+                NotificationCenter.default.post(name: .nexOpenGeneralSettings, object: nil)
+            } label: {
+                Label("通用设置…", systemImage: "slider.horizontal.3")
             }
         }
         .onContinuousHover { phase in
@@ -757,6 +878,7 @@ struct AgentTelemetryPopover: View {
             popoverContent.fixedSize(horizontal: false, vertical: true)
             // Short on room (keyboard up, a phone in landscape): scroll instead of shrinking the numbers.
             ScrollView { popoverContent.fixedSize(horizontal: false, vertical: true) }
+                .scrollBounceBehavior(.basedOnSize)
         }
         #if os(macOS)
         .frame(width: 448)

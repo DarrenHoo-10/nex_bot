@@ -7,7 +7,11 @@ import type { CliAttentionView, CliRequestView, CliSessionView, ServerMessage } 
 import { apnsFromEnvironment, providerToken, type ApnsProvider, type ApnsRequest } from "./apns.ts";
 import { ClientIdentity } from "./clients.ts";
 import { createPersonalApp } from "./index.ts";
+import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
+import { formatErrorLine, notificationText, requestPreview } from "./notification-preview.ts";
+import { activityState, botActivityItems, type LiveActivityItem } from "./live-activity.ts";
 import { pushLine } from "./push.ts";
+import { CoreStore, hash, id } from "./store.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -36,6 +40,32 @@ async function fixture(provider?: ApnsProvider) {
 }
 
 describe("APNs", () => {
+  it.each(["main", "preview"])("keeps both paste and activity schemas when upgrading %s migration 111", source => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-apns-upgrade-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const key = randomBytes(32);
+    let store = new CoreStore(dir, key, "synthetic");
+    cleanup.push(() => store.close());
+    const history = () => store.all("SELECT version,checksum FROM schema_migrations WHERE version BETWEEN 111 AND 113 ORDER BY version");
+    const expected = history();
+    if (source === "preview") {
+      store.db.exec(`DROP TABLE cli_agent_pastes;
+        DELETE FROM schema_migrations WHERE version IN (110,111);
+        UPDATE schema_migrations SET version=version-2 WHERE version IN (112,113);`);
+    } else {
+      store.db.exec(`ALTER TABLE apns_devices DROP COLUMN activity_bot_enabled;
+        ALTER TABLE apns_devices DROP COLUMN activity_hash;
+        ALTER TABLE apns_devices DROP COLUMN activity_token;
+        DELETE FROM schema_migrations WHERE version IN (112,113);
+        INSERT INTO cli_agent_pastes(op_id,session_key,sent_at,layout) VALUES('prior','d:codex:s',1,'saved');`);
+    }
+    store.close();
+    store = new CoreStore(dir, key, "synthetic");
+    expect(history()).toEqual(expected);
+    expect(store.get("SELECT layout FROM cli_agent_pastes WHERE op_id='prior'")?.layout).toBe(source === "main" ? "saved" : undefined);
+    expect(store.all("SELECT activity_token,activity_hash,activity_bot_enabled FROM apns_devices")).toEqual([]);
+  });
+
   it("reassigns a token across accounts even when the old installation id is unavailable", async () => {
     const send = vi.fn(async () => ({ status: 200 }));
     const old = await fixture({ topic, send });
@@ -140,6 +170,193 @@ describe("APNs", () => {
     expect(Array.from(pushLine("😀".repeat(200), ""))).toHaveLength(140);
   });
 
+  it("does not push replies or approvals originating inside external group topics", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botID = app.store.createBot("开发专家");
+    const peerBotID = app.store.createBot("协作专家");
+    await post("register", { ...registration, cliEnabled: false, replyBotIds: [botID, peerBotID] });
+    const groupTopic = app.agents.createTopic(botID, {
+      title: "群聊话题",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_feedback", chatName: "反馈群", inline: true },
+    });
+    app.agents.publish(botID, "assistant", "message", "群聊回复不应推送", "answer:group-1", null, null, undefined, groupTopic.conversationId);
+    // Cross-bot delegated reply inside Bot A's external group must also stay silent.
+    app.agents.publish(peerBotID, "assistant", "message", "跨 Bot 群聊回复不应推送", "answer:group-peer-1", null, null, undefined, groupTopic.conversationId);
+
+    const makePendingApproval = (conversationId: string, targetBotID: string) => {
+      const taskId = app.store.accept(conversationId, "触发审批", `ap-${id()}`, app.store.session);
+      const runtimeId = String(app.store.get("SELECT id FROM runtime_sessions WHERE conversation_id=?", conversationId)!.id);
+      const conn = app.store.defaultConnection()!;
+      const runId = id(), callId = id(), approvalId = id(), args = JSON.stringify({ action: "skill.delete" }), digest = hash(args);
+      const scope = { ...app.store.scope(), task_id: taskId, conversation_id: conversationId, bot_id: targetBotID, runtime_session_id: runtimeId };
+      app.store.insert("task_runs", { ...scope, id: runId, run_no: 1, worker_instance_id: "fixture", model_connection_id: conn.id, model_connection_version: conn.version, model_id: "fake", status: "active", started_at: Date.now() });
+      app.store.insert("tool_calls", { ...scope, id: callId, run_id: runId, assistant_entry_id: id(), provider_tool_call_id: id(), tool_name: "skill.delete", tool_version: "1", target_kind: "memory", target_id: targetBotID, arguments_json: args, canonical_envelope: args, argument_hash: digest, status: "awaiting_approval", created_at: Date.now() });
+      app.store.insert("approvals", { ...app.store.scope(), id: approvalId, tool_call_id: callId, argument_hash: digest, bot_policy_version: app.store.get("SELECT version FROM bot_policies WHERE bot_id=?", targetBotID)!.version, status: "pending", created_at: Date.now(), expires_at: Date.now() + 60_000 });
+      return callId;
+    };
+
+    const groupApprovalCallId = makePendingApproval(groupTopic.conversationId, botID);
+    app.push!.approval(groupApprovalCallId);
+
+    // Cross-bot delegated child conversation inside Bot A's external group must stay silent
+    // and expose root_bot_id / root_conversation_id / external_group in state().
+    const delegatedChildConv = app.store.createConversation(peerBotID, "跨 Bot 群内委派");
+    app.store.run("INSERT OR IGNORE INTO agent_topic_children VALUES(?,?)", delegatedChildConv, groupTopic.conversationId);
+    const delegatedApprovalCallId = makePendingApproval(delegatedChildConv, peerBotID);
+    app.push!.approval(delegatedApprovalCallId);
+
+    const privateTopic = app.agents.createTopic(botID, {
+      title: "私人话题",
+      audience: "private",
+      sourceContext: { channel: "nexbot" },
+    });
+    const privateApprovalCallId = makePendingApproval(privateTopic.conversationId, botID);
+    app.push!.approval(privateApprovalCallId);
+    app.agents.publish(botID, "assistant", "message", "私密话题回复照常推送", "answer:private-1", null, null, undefined, privateTopic.conversationId);
+
+    const snapshot = app.store.state();
+    const snapshotApprovals = snapshot.approvals;
+    const privateApproval = snapshotApprovals.find(row => row.call_id === privateApprovalCallId);
+    expect(botActivityItems(app.store, app.vault).map(item => item.key))
+      .toEqual([`bot:${botID}:approval:${privateApproval?.id}`]);
+    const contact = app.agents.contacts(false, true).find(row => row.id === botID);
+    expect(contact?.notification_preview).toBe("私密话题回复照常推送");
+    expect(snapshotApprovals.find((row) => row.call_id === groupApprovalCallId)).toEqual(expect.objectContaining({
+      bot_id: botID,
+      root_bot_id: botID,
+      root_conversation_id: groupTopic.conversationId,
+      external_group: 1,
+    }));
+    expect(snapshotApprovals.find((row) => row.call_id === delegatedApprovalCallId)).toEqual(expect.objectContaining({
+      bot_id: peerBotID,
+      root_bot_id: botID,
+      root_conversation_id: groupTopic.conversationId,
+      external_group: 1,
+    }));
+    expect(snapshotApprovals.find((row) => row.call_id === privateApprovalCallId)).toEqual(expect.objectContaining({
+      bot_id: botID,
+      root_bot_id: botID,
+      external_group: 0,
+    }));
+    expect(snapshot.tasks.find((row) => row.conversation_id === delegatedChildConv)).toEqual(expect.objectContaining({
+      bot_id: peerBotID,
+      root_conversation_id: groupTopic.conversationId,
+      external_group: 1,
+    }));
+
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent.map((req) => JSON.parse(req.payload))).toEqual(expect.arrayContaining([
+      expect.objectContaining({ botID, kind: "approval" }),
+      expect.objectContaining({ botID, kind: "reply", aps: expect.objectContaining({ alert: expect.objectContaining({ body: "私密话题回复照常推送" }) }) }),
+    ]));
+  });
+
+  it("allows standalone and root sessions only, including after workers detach", async () => {
+    const { app } = await fixture();
+    const make = (id: string): CliSessionView => ({
+      key: `d:codex:${id}`, title: id, nativeId: id, deviceId: "d", engine: "codex",
+      cwd: "/", configDir: "/", state: "waiting", hidden: false, online: true, lastActivityAt: 1,
+    });
+    const rows = [make("root"), make("legacy"), make("worker"), make("old"), make("branch"), make("bot"),
+      { ...make("fork"), forkOf: "root" }, { ...make("side"), sideOf: "root" },
+      { ...make("hidden"), hidden: true }, { ...make("archived"), archived: true }];
+    for (const [id, kind] of [["root", "main"], ["worker", "worker"], ["branch", "fork"]]) {
+      app.store.run("INSERT INTO cli_agent_workbench(id,session_key,kind,created_at,updated_at) VALUES(?,?,?,1,1)", id, "d:codex:" + id, kind);
+    }
+    for (const [id, actor] of [["old", "team:run:lead"], ["bot", "bot:b"]]) {
+      app.store.run(`INSERT INTO cli_agent_ops(id,device_id,session_key,op,args_json,status,created_by,created_at)
+        VALUES(?,'d',?,'start','{}','succeeded',?,1)`, id, "d:codex:" + id, actor);
+    }
+    expect(markMobileRoots(app.store, rows).filter(s => s.mobileNotify).map(s => s.title)).toEqual(["root", "legacy"]);
+  });
+
+  it("keeps the activity token separate, encrypted and bound to the bell", async () => {
+    const { app, post, devices } = await fixture({ topic, send: async () => ({ status: 200 }) });
+    const activityToken = "fa".repeat(32);
+    expect((await post("register", { ...registration, activityToken: "bad" })).status).toBe(400);
+    await post("register", { ...registration, activityToken });
+    expect(devices()[0].activity_token).not.toBe(activityToken);
+    expect(app.store.decrypt(String(devices()[0].activity_token))).toBe(activityToken);
+    await post("register", { ...registration, activityToken, cliEnabled: false });
+    expect(devices()[0].activity_token).toBeNull();
+    expect(devices()[0].activity_hash).toBeNull();
+    expect(devices()[0].token_ciphertext).toBeTruthy();
+  });
+
+  it("extracts the result, question or safe approval without copying secrets or shell input", () => {
+    const vault = { allMaskEntries: () => [{ value: "private-example-value", label: "private" }] };
+    const clean = (s: string) => notificationText(vault, s);
+    expect(clean("已检查全部任务。\n**结论**：修复了重复提醒。\n```sh\nrm private\n```")).toBe("结论：修复了重复提醒。");
+    expect(notificationText(vault, "已经完成。\n要立即发布吗？", true)).toBe("要立即发布吗？");
+    expect(clean("结果：private-example-value")).toBe("");
+    expect(clean("结果：private-**example**-value")).toBe("");
+    expect(clean("结果：private-\u200bexample-value")).toBe("");
+    expect(clean("密**码**：synthetic")).toBe("");
+    expect(clean("结果：" + "a".repeat(140) + "private-**example**-value")).toBe("");
+    expect(clean("Authorization: Bearer sensitive")).toBe("");
+    const card: CliRequestView = { key: "d:codex:s", id: "a", kind: "permission", tool: "Bash",
+      summary: "curl https://example.com", detail: "never include", createdAt: 1, expiresAt: 2 };
+    expect(requestPreview(card, clean)).toBe("需要执行终端命令，允许吗？");
+    expect(requestPreview({ ...card, tool: "shell", detail: "命令：private\n原因：核对签名状态" }, clean))
+      .toBe("允许执行终端命令：核对签名状态");
+    expect(requestPreview({ ...card, tool: "apply_patch", summary: "更新版本号和发布说明" }, clean))
+      .toBe("允许修改文件：更新版本号和发布说明");
+    expect(requestPreview({ ...card, kind: "secret-fill" }, clean)).toBe("请填写密钥");
+    expect(requestPreview({ ...card, kind: "secret-reveal" }, clean)).toBe("允许使用密钥吗？");
+    expect(formatErrorLine("云盘空间不足，备份未完成。")).toBe("云盘空间不足，备份未完成。");
+    expect(formatErrorLine("HTTP 502")).toBe("出错：HTTP 502");
+  });
+
+  it("never uses a credential-bearing session or bot name as the mobile title", async () => {
+    const { app } = await fixture();
+    const key = "d:codex:s";
+    const title = "验证码：123456";
+    app.store.insert("cli_agent_sessions", { key, device_id: "d", engine: "codex", native_id: "s", config_dir: "/",
+      cwd: "/", title, state: "waiting", last_activity_at: 1, first_seen_at: 1, updated_at: 1 });
+    app.store.insert("cli_agent_requests", { id: "test", session_key: key, kind: "permission", tool: "Bash",
+      summary_json: app.store.encrypt(JSON.stringify({ summary: "允许吗？" })), status: "pending", created_at: 1, expires_at: Date.now() + 60_000 });
+    expect(app.cliHub.requests(key)[0]?.mobileTitle).toBe("Agent 会话");
+    const botId = app.store.createBot(title);
+    app.agents.ensure(botId);
+    expect(app.agents.contacts(false, true).find(row => row.id === botId)?.notification_title).toBe("助手");
+  });
+
+  it("applies the sound cooldown only to devices that received the previous alert", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, client, login } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const secondToken = "ef".repeat(32);
+    app.push!.register(client.sessionId, registration);
+    app.push!.register(login().sessionId, { ...registration, token: secondToken, replyBotIds: [] });
+    await app.push!.deliver({ ...reply, urgent: true });
+    await app.push!.deliver({ ...reply, kind: "approval", event: "approval:2" });
+    const sounds = (token: string) => sent.filter(req => req.token === token).map(req => JSON.parse(req.payload).aps.sound);
+    expect(sounds(registration.token)).toEqual(["default", undefined]);
+    expect(sounds(secondToken)).toEqual(["default"]);
+  });
+
+  it("aggregates only public status, prioritizes questions and keeps ordinary completions passive", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const view: CliAttentionView = { key: "d:codex:s", phase: "working", counted: false, rank: 30, since: 1 };
+    const state = activityState([view, { ...view, key: "d:codex:q", phase: "asked", rank: 15, mobilePreview: "要发布吗？" },
+      { ...view, key: "d:codex:r", phase: "done", rank: 20, mobilePreview: "已修复重复提醒" }]);
+    expect(state.items.map(row => row.preview)).toEqual(["要发布吗？", "已修复重复提醒"]);
+    expect(state).toMatchObject({
+      key: "d:codex:q", phase: "asked", waiting: 1, working: 1, unread: 1,
+    });
+    await post("register", registration);
+    const cli = { event: "done:1", title: "开发", body: "有新回复", cliSessionKey: view.key };
+    await app.push!.deliver({ ...cli, completedAt: 1 });
+    await app.push!.deliver({ ...cli, event: "ask:1" });
+    await app.push!.deliver({ ...cli, event: "ask:2" });
+    expect(sent.map(r => JSON.parse(r.payload).aps.sound)).toEqual([undefined, "default", undefined]);
+    expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
+    expect(JSON.parse(sent[0].payload).aps["interruption-level"]).toBe("passive");
+  });
+
   it("skips the initial snapshot and deduplicates waiting, repeated cards and unchanged attention", async () => {
     const sent: ApnsRequest[] = [];
     const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
@@ -154,7 +371,7 @@ describe("APNs", () => {
     let update!: (snapshot: { sessions: CliAttentionView[]; needsYou: number; unread: number }) => void;
     const snapshot = (sessions: CliAttentionView[]) => ({ sessions, needsYou: sessions.length, unread: 0 });
     app.push!.observe({
-      session: () => session, requests: () => cards, onRequests: fn => { requests = fn; return () => {}; },
+      mobileRoots: () => new Set([session.key]), session: () => session, requests: () => cards, onRequests: fn => { requests = fn; return () => {}; },
     }, { snapshot: () => snapshot([view]), onChange: fn => { update = fn; return () => {}; } });
     update(snapshot([view]));
     update(snapshot([]));
@@ -171,6 +388,303 @@ describe("APNs", () => {
     update(snapshot([{ ...view, phase: "error", since: 3 }]));
     await vi.waitFor(() => expect(sent).toHaveLength(5));
     expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
-    expect(sent.map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["等你处理", "tool 确认", "请填写密钥", "派活待你决定", "会话出错"]);
+    expect(sent.map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["需要你确认一下", "允许使用 tool：确认", "请填写密钥", "需要你拍板决定", "运行出错"]);
+  });
+
+  it("supports standalone Bot Live Activity without cliEnabled while keeping old clients compatible", async () => {
+    const { app, post, devices } = await fixture({ topic, send: async () => ({ status: 200 }) });
+    const activityToken = "bc".repeat(32);
+    expect((await post("register", { ...registration, activityToken, activityBotEnabled: "yes" })).status).toBe(400);
+    // New client: cliEnabled=false + activityBotEnabled=true retains activity_token for Bot-only Live Activity.
+    expect((await post("register", { ...registration, cliEnabled: false, activityBotEnabled: true, activityToken })).status).toBe(200);
+    expect(devices()).toMatchObject([{ cli_enabled: 0, activity_bot_enabled: 1 }]);
+    expect(app.store.decrypt(String(devices()[0].activity_token))).toBe(activityToken);
+    // Turning Live Activity off clears activity_token while preserving the device token.
+    expect((await post("register", { ...registration, cliEnabled: false, activityBotEnabled: false })).status).toBe(200);
+    expect(devices()[0].activity_token).toBeNull();
+    expect(devices()[0].activity_bot_enabled).toBe(0);
+    expect(devices()[0].token_ciphertext).toBeTruthy();
+  });
+
+  it.each(["omitted", "disabled", "rotated", "unsubscribed", "logged-out"])("rechecks unread reports and the same installation before fallback: %s", async scenario => {
+    const sent: ApnsRequest[] = [];
+    const { app, client, clients } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const botId = app.store.createBot("助手");
+    const options = { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [botId] };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.register(client.sessionId, options);
+    app.push!.observeBots(() => []);
+    const messageId = app.agents.publish(botId, "assistant", "result", "月报已整理", "routine-report:one")!;
+    app.push!.published(messageId);
+    const rotated = "ac".repeat(32);
+    if (scenario === "logged-out") clients.revoke(client.sessionId);
+    if (scenario === "disabled") app.push!.register(client.sessionId, { ...options, activityBotEnabled: false, activityToken: undefined });
+    if (scenario === "rotated") app.push!.register(client.sessionId, { ...options, token: rotated, activityToken: "cb".repeat(32) });
+    if (scenario === "unsubscribed") app.push!.register(client.sessionId, { ...options, replyBotIds: [] });
+    await vi.advanceTimersByTimeAsync(1500);
+    const alerts = sent.filter(request => !request.activity);
+    if (scenario === "logged-out" || scenario === "unsubscribed") {
+      expect(alerts).toEqual([]);
+    } else {
+      expect(alerts.map(r => r.token)).toEqual([scenario === "rotated" ? rotated : registration.token]);
+      expect(JSON.parse(alerts[0].payload).aps).toMatchObject({ alert: { body: "月报已整理" }, "interruption-level": "passive" });
+    }
+  });
+
+  it("falls back only for the current unread Agent turn when ActivityKit rejects an update", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, client } = await fixture({ topic, send: async request => {
+      sent.push(request);
+      return { status: request.activity ? 410 : 200 };
+    } });
+    const view: CliAttentionView = { key: "d:codex:s", phase: "done", since: 2, rank: 20, counted: false };
+    app.push!.observe({
+      mobileRoots: () => new Set([view.key]), session: () => null, requests: () => [], onRequests: () => () => {},
+    }, { snapshot: () => ({ sessions: [view], needsYou: 0, unread: 1 }), onChange: () => () => {} });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.register(client.sessionId, { ...registration, activityToken: "de".repeat(32) });
+    for (const since of [1, 2]) {
+      await app.push!.deliver({ cliSessionKey: view.key, event: `turn:${since}`, title: "开发", body: `第 ${since} 轮`, completedAt: since });
+    }
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(sent.filter(r => !r.activity).map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["第 2 轮"]);
+  });
+
+  it("does not fall back for a message read while its Live Activity update was in flight", async () => {
+    const sent: ApnsRequest[] = [];
+    let finish!: (value: { status: number }) => void;
+    const { app, client } = await fixture({ topic, send: request => {
+      sent.push(request);
+      return new Promise(resolve => { finish = resolve; });
+    } });
+    const botId = app.store.createBot("助手");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.register(client.sessionId, { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [botId] });
+    app.agents.publish(botId, "assistant", "result", "完成", "routine-report:one");
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(sent.map(r => r.activity)).toEqual([true]);
+    app.agents.read(botId, 100);
+    finish({ status: 503 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("serializes A-B-A updates and rechecks an expired empty timer against the newest unread state", async () => {
+    const sent: ApnsRequest[] = [];
+    let finish!: (value: { status: number }) => void;
+    const { app, client } = await fixture({ topic, send: request => {
+      sent.push(request);
+      if (sent.length === 2) return new Promise(resolve => { finish = resolve; });
+      return Promise.resolve({ status: 200 });
+    } });
+    const item: LiveActivityItem = { source: "bot", botId: "b", phase: "working", key: "job", title: "任务", preview: "", since: 1, rank: 30 };
+    let items = [item];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.observeBots(() => items);
+    app.push!.register(client.sessionId, { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [] });
+    await vi.advanceTimersByTimeAsync(1500);
+    items = [{ ...item, phase: "needs_you" }];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1500);
+    items = [item];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(sent).toHaveLength(2);
+    finish({ status: 200 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent.map(r => JSON.parse(r.payload).aps["content-state"].phase)).toEqual(["working", "needs_you", "working"]);
+    items = [];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1500 + 59_000);
+    items = [{ ...item, key: "report", phase: "done" }];
+    app.push!.activityChanged();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(JSON.parse(sent.at(-1)!.payload).aps).toMatchObject({ event: "update", "content-state": { unread: 1 } });
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(JSON.parse(sent.at(-1)!.payload).aps.event).toBe("end");
+  });
+
+  it("keeps another routine's unread failure behind more than thirty reports of the same routine", async () => {
+    const { app } = await fixture();
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botId = app.store.createBot("助手");
+    app.agents.ensure(botId);
+    const at = Date.now();
+    app.store.insert("agent_routines", { id: "daily", bot_id: botId, name: "巡检", prompt: "巡检", schedule_kind: "interval",
+      interval_ms: 300_000, time_zone: "UTC", enabled: 0, created_at: at });
+    app.agents.publish(botId, "system", "error", "同步失败", "routine-report:other", null, null, at - 3600_000);
+    const conv = app.store.createConversation(botId, "巡检");
+    for (let i = 0; i < 31; i++) {
+      const task = app.store.accept(conv, "巡检", `run:${i}`);
+      app.store.run("UPDATE tasks SET status='succeeded', ended_at=? WHERE id=?", at, task);
+      app.store.insert("routine_occurrences", { id: `run:${i}`, routine_id: "daily", routine_version: 1, scheduled_at: at + i,
+        status: "succeeded", task_id: task, created_at: at, name: "巡检", prompt: "巡检", task_kind: "monitor", trigger_source: "manual" });
+      app.agents.publish(botId, "assistant", "result", `第 ${i} 次`, `routine-report:${task}`, task, null, at + i);
+    }
+    const rows = botActivityItems(app.store, app.vault, { at: at + 31 });
+    expect(rows.map(r => r.phase)).toEqual(["error", "done"]);
+    expect(rows[1].preview).toBe("第 30 次");
+  });
+
+  it("aggregates Bot jobs, approvals and reports without double-counting, chat leaks or stale history", async () => {
+    const { app } = await fixture({ topic, send: async () => ({ status: 200 }) });
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botId = app.store.createBot("小助手");
+    app.agents.ensure(botId);
+    const nowMs = Date.now();
+
+    // Ordinary chat reply (`answer:*`) must never enter Live Activity.
+    app.agents.publish(botId, "assistant", "message", "晚上好，有什么我可以帮忙的？", "answer:chat-1", null, null, nowMs);
+    expect(botActivityItems(app.store, app.vault, { at: nowMs })).toEqual([]);
+
+    // Active background job + pending approval on the same job must count ONCE (as needs_you, not duplicated).
+    const convA = app.store.createConversation(botId, "后台任务：机票改签");
+    const taskA = app.store.accept(convA, "后台任务：机票改签", "job:job-a:1");
+    app.store.insert("agent_jobs", {
+      id: "job-a", bot_id: botId, conversation_id: convA, origin_task_id: null, todo_id: null,
+      title: "机票改签", brief_json: "{}", source_key: "job-start:a", created_at: nowMs - 5_000,
+    });
+    const runtimeId = String(app.store.get("SELECT id FROM runtime_sessions WHERE conversation_id=?", convA)!.id);
+    const connection = app.store.defaultConnection()!;
+    const digest = hash("fixture-approval");
+    app.store.insert("task_runs", {
+      ...app.store.scope(), task_id: taskA, conversation_id: convA, bot_id: botId, runtime_session_id: runtimeId,
+      id: "run-a", run_no: 1, worker_instance_id: "fixture", model_connection_id: connection.id,
+      model_connection_version: connection.version, model_id: "fake", status: "active", started_at: nowMs - 3_000,
+    });
+    app.store.insert("tool_calls", {
+      id: "call-a", task_id: taskA, run_id: "run-a", ...app.store.scope(), conversation_id: convA, bot_id: botId,
+      runtime_session_id: runtimeId, assistant_entry_id: "e-a", provider_tool_call_id: "p-a",
+      tool_name: "connector.call", tool_version: "1", target_kind: "connector", target_id: "c1",
+      arguments_json: JSON.stringify({ secret: "Bearer top-secret-token" }), canonical_envelope: "{}", argument_hash: digest,
+      status: "awaiting_approval", authorization_snapshot_json: "{}", created_at: nowMs - 2_000,
+    });
+    app.store.insert("approvals", {
+      id: "appr-a", tool_call_id: "call-a", ...app.store.scope(), argument_hash: digest,
+      bot_policy_version: 1, status: "pending", created_at: nowMs - 2_000, expires_at: nowMs + 60_000,
+    });
+    app.store.run("UPDATE tasks SET status='awaiting_approval' WHERE id=?", taskA);
+
+    // Second running background job without approval -> working.
+    const convB = app.store.createConversation(botId, "后台任务：整理报销单");
+    app.store.accept(convB, "后台任务：整理报销单", "job:job-b:1");
+    app.store.insert("agent_jobs", {
+      id: "job-b", bot_id: botId, conversation_id: convB, origin_task_id: null, todo_id: null,
+      title: "整理报销单", brief_json: "{}", source_key: "job-start:b", created_at: nowMs - 4_000,
+    });
+
+    // Settled failed job-report (stored as role='system', kind='error') -> error once, cleared once read.
+    const convC = app.store.createConversation(botId, "后台任务：同步云盘");
+    const taskC = app.store.accept(convC, "后台任务：同步云盘", "job:job-c:1");
+    app.store.run("UPDATE tasks SET status='failed',ended_at=? WHERE id=?", nowMs - 1_000, taskC);
+    app.store.insert("agent_jobs", {
+      id: "job-c", bot_id: botId, conversation_id: convC, origin_task_id: null, todo_id: null,
+      title: "同步云盘", brief_json: "{}", source_key: "job-start:c", created_at: nowMs - 10_000,
+    });
+    const msgC = app.agents.publishReport(botId, "system", "error", "后台任务「同步云盘」\n网盘剩余空间不足，42 张原图尚未上传。", "job-report:rep-c", taskC)!;
+    app.store.insert("agent_job_reports", {
+      id: "rep-c", job_id: "job-c", task_id: taskC, state: "failed",
+      summary: "网盘剩余空间不足，42 张原图尚未上传。", question: null, waiting_for: null, automatic: 0,
+      message_id: msgC, created_at: nowMs - 1_000,
+    });
+
+    // Unread routine-report (succeeded) and cancelled routine-report (must be ignored).
+    const convR1 = app.store.createConversation(botId, "例行任务：每日早报");
+    const taskR1 = app.store.accept(convR1, "每日早报", "routine:r1");
+    app.store.run("UPDATE tasks SET status='succeeded',ended_at=? WHERE id=?", nowMs - 500, taskR1);
+    app.agents.publishReport(botId, "assistant", "result", "定时任务「每日早报」\n今日重点日程已整理完毕。", `routine-report:${taskR1}`, taskR1);
+
+    const convR2 = app.store.createConversation(botId, "例行任务：已取消巡检");
+    const taskR2 = app.store.accept(convR2, "已取消巡检", "routine:r2");
+    app.store.run("UPDATE tasks SET status='cancelled',ended_at=? WHERE id=?", nowMs - 500, taskR2);
+    app.agents.publishReport(botId, "system", "error", "定时任务「已取消巡检」\n已停止", `routine-report:${taskR2}`, taskR2);
+
+    const bots = botActivityItems(app.store, app.vault, { at: nowMs });
+    expect(bots.map(b => [b.phase, b.title, b.preview])).toEqual([
+      ["error", "小助手 · 同步云盘", "网盘剩余空间不足，42 张原图尚未上传。"],
+      ["needs_you", "小助手 · 机票改签", "需要调用连接器，允许吗？"],
+      ["done", "小助手 · 每日早报", "今日重点日程已整理完毕。"],
+      ["working", "小助手 · 整理报销单", ""],
+    ]);
+
+    // Mix Bot + Agent main session in unified activityState.
+    const agentView: CliAttentionView = {
+      key: "d:codex:main", phase: "asked", counted: false, rank: 15, since: nowMs - 1_500,
+      mobileTitle: "旅行预算表", mobilePreview: "酒店押金按每人还是每间分摊？",
+    };
+    const merged = activityState([agentView], bots);
+    expect(merged).toMatchObject({ waiting: 3, working: 1, unread: 1, phase: "error", source: "bot", botId });
+    expect(merged.items).toHaveLength(2);
+    expect(merged.items[0]).toMatchObject({ phase: "error", source: "bot", botId, title: "小助手 · 同步云盘" });
+    expect(merged.items[1]).toMatchObject({ phase: "needs_you", source: "bot", botId, title: "小助手 · 机票改签" });
+
+    // Verify the recency limit while these reports are still unread.
+    const staleReport = botActivityItems(app.store, app.vault, { at: nowMs + 48 * 3600_000 });
+    expect(staleReport.some(b => b.key.includes(":report:"))).toBe(false);
+
+    // Reading the Bot inbox immediately clears read job-reports and routine-reports.
+    const maxSeq = Number(app.store.get("SELECT MAX(seq) seq FROM agent_messages WHERE bot_id=?", botId)?.seq ?? 0);
+    app.agents.read(botId, maxSeq);
+    const afterRead = botActivityItems(app.store, app.vault, { at: nowMs });
+    expect(afterRead.map(b => b.phase)).toEqual(["needs_you", "working"]);
+  });
+
+  it("delivers system/error job reports to opted-in bots and suppresses duplicate passive reports shown on Live Activity", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
+    const botId = app.store.createBot("财务助理");
+    app.agents.ensure(botId);
+    const activityToken = "de".repeat(32);
+    await post("register", { ...registration, cliEnabled: false, activityBotEnabled: true, activityToken, replyBotIds: [botId] });
+
+    // Failed job-report (system/error) still sends an immediate alert (with sound) to opted-in device.
+    const convErr = app.store.createConversation(botId, "后台任务：导出账单");
+    const taskErr = app.store.accept(convErr, "导出账单", "job:err:1");
+    app.store.run("UPDATE tasks SET status='failed',ended_at=? WHERE id=?", Date.now(), taskErr);
+    app.store.insert("agent_jobs", {
+      id: "job-err", bot_id: botId, conversation_id: convErr, origin_task_id: null, todo_id: null,
+      title: "导出账单", brief_json: "{}", source_key: "job-start:err", created_at: Date.now() - 2_000,
+    });
+    const errMsg = app.agents.publishReport(botId, "system", "error", "后台任务「导出账单」\n表格格式不兼容，未能导出。", "job-report:rep-err", taskErr)!;
+    app.store.insert("agent_job_reports", {
+      id: "rep-err", job_id: "job-err", task_id: taskErr, state: "failed",
+      summary: "表格格式不兼容，未能导出。", question: null, waiting_for: null, automatic: 0,
+      message_id: errMsg, created_at: Date.now(),
+    });
+    await vi.waitFor(() => expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "表格格式不兼容，未能导出。")).toBe(true));
+    const errAlert = sent.find(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "表格格式不兼容，未能导出。")!;
+    expect(JSON.parse(errAlert.payload).aps.sound).toBe("default");
+    const snapshot = app.stateBody({ user_id: app.store.owner }, "summary", app.origin);
+    expect(snapshot.bots).toContainEqual(expect.objectContaining({ id: botId, notification_title: "财务助理", notification_urgent: true }));
+
+    // Mark the error read so a subsequent ready report fits inside the top-2 Live Activity items.
+    const errSeq = Number(app.store.get("SELECT MAX(seq) seq FROM agent_messages WHERE bot_id=?", botId)?.seq ?? 0);
+    app.agents.read(botId, errSeq);
+
+    // Normal ready job-report with active Bot Live Activity is deferred to Live Activity instead of double-notifying immediately.
+    const convOk = app.store.createConversation(botId, "后台任务：月度对账");
+    const taskOk = app.store.accept(convOk, "月度对账", "job:ok:1");
+    app.store.run("UPDATE tasks SET status='succeeded',ended_at=? WHERE id=?", Date.now(), taskOk);
+    app.store.insert("agent_jobs", {
+      id: "job-ok", bot_id: botId, conversation_id: convOk, origin_task_id: null, todo_id: null,
+      title: "月度对账", brief_json: "{}", source_key: "job-start:ok", created_at: Date.now() - 2_000,
+    });
+    const okMsg = app.agents.publishReport(botId, "assistant", "result", "后台任务「月度对账」\n本月 18 笔账单已全部核对一致。", "job-report:rep-ok", taskOk)!;
+    app.store.insert("agent_job_reports", {
+      id: "rep-ok", job_id: "job-ok", task_id: taskOk, state: "ready",
+      summary: "本月 18 笔账单已全部核对一致。", question: null, waiting_for: null, automatic: 0,
+      message_id: okMsg, created_at: Date.now(),
+    });
+    // Ordinary chat (`answer:*`) still sends passive APNs immediately even while Live Activity is active.
+    app.agents.publish(botId, "assistant", "message", "好的，有需要随时叫我。", "answer:chat-after");
+    await vi.waitFor(() => expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "好的，有需要随时叫我。")).toBe(true));
+    await vi.waitFor(() => expect(sent.some(r => r.activity && JSON.parse(r.payload).aps["content-state"].items
+      .some((item: { key: string }) => item.key === `bot:${botId}:report:${okMsg}`))).toBe(true), { timeout: 4000 });
+    expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "本月 18 笔账单已全部核对一致。")).toBe(false);
   });
 });

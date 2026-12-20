@@ -7,11 +7,11 @@ enum InspectorTab: String, CaseIterable { case work = "工作", settings = "设�
 
 /// Categories of the Settings window. Raw values double as the `@AppStorage("nexbot.settingsCategory")` value.
 enum SettingsCategory: String, CaseIterable {
-    case account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     static let storageKey = "nexbot.settingsCategory"
     var icon: String {
         switch self {
-        case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
+        case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
         }
     }
 }
@@ -73,6 +73,19 @@ final class UIState {
     var statsFocusNonce = 0
     /// Optional `document:<id>` / `memory:<id>` deep-link when opening the knowledge library from a reply reference card.
     var libraryItemID: String?
+    /// Active in-place topic / external group conversation per Bot, shared between `ConversationView` and `InspectorWorkTab`.
+    var openTopics: [String: String] = [:]
+    /// Active NexAgent model owned by `MainView`, referenced weakly so Settings -> 通用 stays in sync with `AccountMenu`.
+    weak var activeAgents: CliAgentsModel?
+
+    func openTopic(botID: String, topicID: String) {
+        page = .conversation
+        openTopics[botID] = topicID
+    }
+
+    func closeTopic(botID: String) {
+        openTopics.removeValue(forKey: botID)
+    }
 
     /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
     func openLibrary(itemID: String? = nil) {
@@ -103,8 +116,63 @@ final class UIState {
     func openInspector(_ tab: InspectorTab) { inspectorVisible = true; inspectorTab = tab }
 }
 
-/// Quitting stops the bundled executor first (without revoking the device), so no `node` child is left behind.
+/// Distinguishes interactive user `Cmd+Q` / MenuBar quit from non-interactive update install & OS logout (§4.2).
+enum AppTerminationReason: Equatable, Sendable {
+    case userInteractive
+    case appUpdateInstall
+    case systemLogout
+}
+
+@MainActor
+final class TerminationCoordinator {
+    static let shared = TerminationCoordinator()
+    var pendingReason: AppTerminationReason = .userInteractive
+
+    func requestQuit(reason: AppTerminationReason) {
+        pendingReason = reason
+        RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+    }
+
+    func consumeReason() -> AppTerminationReason {
+        let current = pendingReason
+        pendingReason = .userInteractive
+        return current
+    }
+}
+
+/// Manages macOS reopen and termination:
+/// - Interactive quit (`Cmd+Q` / MenuBar) prompts when logged in or background Daemon is active:
+///   "仅关闭界面（后台继续）" (default), "完全退出并停止后台", "取消" (zero side effects).
+/// - Update install & OS logout/shutdown detach GUI IPC non-interactively without prompting (§4.2).
+@MainActor
 final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
+    private var powerOffObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // S3.57: Pin running GUI bundle identity at startup before any update swap can occur.
+        AppUpdater.pinRunningIdentityAtLaunch()
+        if LaunchOptions.current.daemonAgent {
+            // Headless `SMAppService.agent` bootstrap (`--daemon-agent --auto-relaunch`, Stage 3 / R12):
+            // stay out of Dock/windows, honor `stopped_by_user`/`logged_out`/`revoked`, spawn detached Daemon if active, then exit.
+            NSApp.setActivationPolicy(.accessory)
+            for window in NSApp.windows { window.close() }
+            Task { @MainActor in
+                let code = await LocalDeviceController.shared.runHeadlessDaemonAgentBoot()
+                exit(code)
+            }
+            return
+        }
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                TerminationCoordinator.shared.pendingReason = .systemLogout
+            }
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag, let main = sender.windows.first(where: { $0.identifier?.rawValue.contains("main") == true }) ?? sender.windows.first(where: { $0.canBecomeMain }) {
             main.makeKeyAndOrderFront(nil)
@@ -114,28 +182,90 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        FloatingPanelController.shared.close()
-        guard LocalDeviceController.shared.isRunning else { return .terminateNow }
-        Task { @MainActor in
-            await LocalDeviceController.shared.shutdown()
-            sender.reply(toApplicationShouldTerminate: true)
+        let reason = TerminationCoordinator.shared.consumeReason()
+        if reason == .appUpdateInstall || reason == .systemLogout {
+            // Non-interactive GUI-only detach: NEVER prompt and NEVER kill background Daemon (§4.2).
+            FloatingPanelController.shared.close()
+            LocalDeviceController.shared.detachForGuiExit()
+            return .terminateNow
         }
-        return .terminateLater
+
+        let device = LocalDeviceController.shared
+        guard device.hasActiveSessionOrBackgroundDaemon() else {
+            FloatingPanelController.shared.close()
+            device.detachForGuiExit()
+            return .terminateNow
+        }
+
+        // Interactive user quit: ask BEFORE detaching or mutating state; Cancel has ZERO side effects (§4.2).
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "退出 NexBot"
+        alert.informativeText = "选择退出方式"
+        alert.addButton(withTitle: "仅关闭界面（后台继续）")
+        alert.addButton(withTitle: "完全退出并停止后台")
+        let cancelButton = alert.addButton(withTitle: "取消")
+        cancelButton.keyEquivalent = "\u{1b}"
+
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            FloatingPanelController.shared.close()
+            device.detachForGuiExit()
+            return .terminateNow
+        case .alertSecondButtonReturn:
+            Task { @MainActor in
+                let result = await device.stopAllAndVerify(timeout: 25, clearSession: false)
+                if result.verified {
+                    FloatingPanelController.shared.close()
+                    sender.reply(toApplicationShouldTerminate: true)
+                } else {
+                    let errAlert = NSAlert()
+                    errAlert.alertStyle = .warning
+                    errAlert.messageText = "未能完全停止后台"
+                    errAlert.informativeText = result.error ?? "部分后台任务未能确认停止，请稍后重试。"
+                    errAlert.addButton(withTitle: "确定")
+                    errAlert.runModal()
+                    sender.reply(toApplicationShouldTerminate: false)
+                }
+            }
+            return .terminateLater
+        default:
+            // Cancel: zero side effects!
+            return .terminateCancel
+        }
     }
 }
 
 @main
 struct NexBotMacApp: App {
     @State private var model = NexBotMacApp.makeModel()
-    /// DEBUG fixture runs may keep the session in memory (`NEXBOT_FIXTURE_MEMORY_CREDENTIALS=1`):
-    /// the Keychain refuses access while the screen is locked (-25308).
+    /// Fixture runs (via `--fixture`, `NEXBOT_FIXTURE=1`, or `--profile=fixture-*`) ALWAYS use an in-memory
+    /// credential store so they never read or auto-resume production Keychain logins (P0.04).
     private static func makeModel() -> AppModel {
-        #if DEBUG
-        if ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_MEMORY_CREDENTIALS"] == "1", LaunchOptions.current.profile?.hasPrefix("fixture-") == true {
-            return AppModel(options: .current, store: InMemoryCredentialStore(), deviceName: AppModel.defaultDeviceName())
+        let options = LaunchOptions.current
+        let model: AppModel
+        if options.fixture {
+            model = AppModel(options: options, store: InMemoryCredentialStore(), deviceName: AppModel.defaultDeviceName())
+        } else {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_MEMORY_CREDENTIALS"] == "1" {
+                model = AppModel(options: options, store: InMemoryCredentialStore(), deviceName: AppModel.defaultDeviceName())
+            } else {
+                model = AppModel()
+            }
+            #else
+            model = AppModel()
+            #endif
         }
-        #endif
-        return AppModel()
+        // When the standalone background Daemon is bundled, Daemon is the SOLE `/api/auth/refresh` authority (R05).
+        if LocalDeviceController.shared.hasBundledDaemon {
+            model.externalSessionAuthority = true
+            model.onBootstrapExternalSession = { await LocalDeviceController.shared.attachAndFetchActiveSession() }
+            model.onCheckSessionAuth = { version in await LocalDeviceController.shared.checkSessionAuth(version: version) }
+            model.onSessionConfirmedInvalidated = { cred in await LocalDeviceController.shared.handleConfirmedSessionInvalidation(for: cred) }
+        }
+        return model
     }
     @State private var ui = UIState()
     @State private var preferences = ContactPreferences()
@@ -144,6 +274,8 @@ struct NexBotMacApp: App {
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
 
     init() {
+        // S3.57: Capture running GUI bundle identity ONCE at process startup so retries NEVER re-read a swapped on-disk `.app`.
+        AppUpdater.pinRunningIdentityAtLaunch()
         AppAppearance.migrateLegacyIfNeeded()
         AppFonts.register()
     }
@@ -161,12 +293,16 @@ struct NexBotMacApp: App {
                 .environment(device)
                 .preferredColorScheme(preferredScheme)
                 .task {
-                    device.attach(model)
-                    #if DEBUG
-                    LocalDeviceDebug.start(device: device, model: model)
-                    MBDebug.start()
-                    #endif
-                    await model.start()
+                    guard !LaunchOptions.current.daemonAgent else { return }
+                    // S3.07 / S3.34: Strictly recover any pending/interrupted update handoff BEFORE normal `device.attach` / `model.start`.
+                    _ = await AppUpdater.shared.runStartupHandoffGate(forceRetry: false) {
+                        device.attach(model)
+                        #if DEBUG
+                        LocalDeviceDebug.start(device: device, model: model)
+                        MBDebug.start()
+                        #endif
+                        await model.start()
+                    }
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -224,19 +360,63 @@ struct NexBotMacApp: App {
     }
 }
 
-/// Switches between launch, login and the connected workspace.
+/// Switches between launch, blocked update recovery, login and the connected workspace.
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(UIState.self) private var ui
+    @Environment(LocalDeviceController.self) private var device
     @Environment(\.openWindow) private var openWindow
+    @State private var updater = AppUpdater.shared
+    @State private var retryingRecovery = false
 
     var body: some View {
-        LaunchSurface(model: model) {
-            if case .loggedOut = model.phase {
-                LoginView()
-            } else if let workspace = model.workspace {
-                MainView(workspace: workspace)
-                    .environment(workspace)
+        Group {
+            if let blockMessage = updater.handoffBlockMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 28))
+                        .foregroundStyle(Theme.danger)
+                    Text("更新恢复受阻")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(blockMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.muted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    HStack(spacing: 10) {
+                        Button(retryingRecovery ? "正在核验…" : "重试核验") {
+                            retryingRecovery = true
+                            Task {
+                                defer { retryingRecovery = false }
+                                _ = await updater.runStartupHandoffGate(forceRetry: true) {
+                                    device.attach(model)
+                                    #if DEBUG
+                                    LocalDeviceDebug.start(device: device, model: model)
+                                    MBDebug.start()
+                                    #endif
+                                    await model.start()
+                                }
+                            }
+                        }
+                        .disabled(retryingRecovery)
+                        Button("退出") {
+                            TerminationCoordinator.shared.requestQuit(reason: .appUpdateInstall)
+                        }
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !updater.handoffRecoveryCompleted {
+                ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                LaunchSurface(model: model) {
+                    if case .loggedOut = model.phase {
+                        LoginView()
+                    } else if let workspace = model.workspace {
+                        MainView(workspace: workspace)
+                            .environment(workspace)
+                    }
+                }
             }
         }
         .frame(minWidth: 760, idealWidth: 1280, minHeight: 600, idealHeight: 880)
@@ -247,13 +427,17 @@ struct RootView: View {
             NSApp.activate()
             openWindow(id: "settings")
         }
+        .onReceive(NotificationCenter.default.publisher(for: .nexOpenGeneralSettings)) { _ in
+            guard model.workspace != nil else { return }
+            ui.openSettings(.general)
+        }
     }
 }
 
 extension WorkspaceStore {
     /// What an Agent's avatar and status line show.
     func companionState(_ botID: String) -> CompanionState {
-        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID }, connected: connection == .connected)
+        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection == .connected)
     }
     func appearance(_ bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
 }

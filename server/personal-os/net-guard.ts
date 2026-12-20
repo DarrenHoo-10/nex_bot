@@ -246,12 +246,39 @@ export function assertPublicUrlSync(rawUrl: string, options?: { allowHttp?: bool
   return parsed;
 }
 
+/**
+ * Parses a comma/whitespace-separated list (or array) of exact public DNS hostnames that are
+ * explicitly exempted from private-IP DNS rejection (for example, an operator-run relay domain
+ * routed over split-DNS). Rejects IP literals, single-label hosts, local/internal suffixes,
+ * wildcards, ports, paths, and schemes.
+ */
+export function parseAllowedPrivateHosts(raw: string | readonly string[] | undefined): string[] {
+  if (!raw) return [];
+  const entries = typeof raw === "string" ? raw.split(/[\s,]+/) : raw;
+  const accepted = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
+    const host = entry.trim().toLowerCase().replace(/\.+$/, "");
+    if (!host || host.length > 253 || /[^a-z0-9.-]/.test(host)) continue;
+    if (isIP(host) !== 0 || isPrivateHostname(host)) continue;
+    accepted.add(host);
+  }
+  return [...accepted].sort();
+}
+
+function normalizeAllowedHostSet(hosts: readonly string[] | undefined): ReadonlySet<string> | undefined {
+  if (!hosts || hosts.length === 0) return undefined;
+  const parsed = parseAllowedPrivateHosts(hosts);
+  return parsed.length > 0 ? new Set(parsed) : undefined;
+}
+
 const defaultHostLookup: HostLookup = (host: string) => dnsLookup(host, { all: true, verbatim: true });
 
 async function resolvePublicAddresses(
   hostname: string,
   lookup: HostLookup,
   timeoutMs = DEFAULT_DNS_TIMEOUT_MS,
+  allowPrivateHosts?: ReadonlySet<string>,
 ): Promise<Array<{ address: string; family: 4 | 6 }>> {
   const bare = hostname.replace(/^\[|\]$/g, "");
   if (isPrivateHostname(bare)) {
@@ -264,6 +291,8 @@ async function resolvePublicAddresses(
     }
     return [{ address: canonical, family: isIP(canonical) === 6 ? 6 : 4 }];
   }
+  const normalizedHost = bare.toLowerCase().replace(/\.+$/, "");
+  const allowPrivateForHost = allowPrivateHosts?.has(normalizedHost) === true;
   let timer: NodeJS.Timeout | undefined;
   let records: Array<{ address: string; family?: number }>;
   try {
@@ -286,7 +315,7 @@ async function resolvePublicAddresses(
   const vetted: Array<{ address: string; family: 4 | 6 }> = [];
   for (const record of records) {
     const canonical = canonicalIp(record.address);
-    if (!canonical || isPrivateOrReservedIp(record.address)) {
+    if (!canonical || (!allowPrivateForHost && isPrivateOrReservedIp(record.address))) {
       throw new PublicNetGuardError("不允许访问本机或私有网络地址");
     }
     vetted.push({ address: canonical, family: isIP(canonical) === 6 ? 6 : 4 });
@@ -296,12 +325,17 @@ async function resolvePublicAddresses(
 
 export async function assertPublicUrl(
   rawUrl: string,
-  options?: { allowHttp?: boolean; lookup?: HostLookup; timeoutMs?: number },
+  options?: { allowHttp?: boolean; lookup?: HostLookup; timeoutMs?: number; allowPrivateHosts?: readonly string[] },
 ): Promise<URL> {
   const parsed = assertPublicUrlSync(rawUrl, options);
   const bareHost = parsed.hostname.replace(/^\[|\]$/g, "");
   if (isIP(bareHost) === 0) {
-    await resolvePublicAddresses(bareHost, options?.lookup ?? defaultHostLookup, options?.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS);
+    await resolvePublicAddresses(
+      bareHost,
+      options?.lookup ?? defaultHostLookup,
+      options?.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS,
+      normalizeAllowedHostSet(options?.allowPrivateHosts),
+    );
   }
   return parsed;
 }
@@ -311,9 +345,10 @@ export async function assertPublicUrl(
  * vets every returned IP against private/reserved ranges, and hands only vetted IPs directly to the socket
  * while preserving the original hostname for TLS SNI and certificate verification.
  */
-export function createPublicLookup(options?: { lookup?: HostLookup; timeoutMs?: number }): LookupFunction {
+export function createPublicLookup(options?: { lookup?: HostLookup; timeoutMs?: number; allowPrivateHosts?: readonly string[] }): LookupFunction {
   const lookup = options?.lookup ?? defaultHostLookup;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
+  const allowPrivateHosts = normalizeAllowedHostSet(options?.allowPrivateHosts);
   return (hostname, lookupOptions, callback) => {
     const familyHint = typeof lookupOptions === "number" ? lookupOptions : lookupOptions?.family;
     const wantAll = typeof lookupOptions === "object" && lookupOptions !== null && lookupOptions.all === true;
@@ -324,7 +359,7 @@ export function createPublicLookup(options?: { lookup?: HostLookup; timeoutMs?: 
       settled = true;
       cb(error as NodeJS.ErrnoException, "");
     };
-    void resolvePublicAddresses(hostname, lookup, timeoutMs).then((vetted) => {
+    void resolvePublicAddresses(hostname, lookup, timeoutMs, allowPrivateHosts).then((vetted) => {
       if (settled) return;
       const matching = familyHint === 4 || familyHint === 6
         ? vetted.filter((entry) => entry.family === familyHint)
@@ -346,17 +381,31 @@ export function createPublicLookup(options?: { lookup?: HostLookup; timeoutMs?: 
 }
 
 let sharedPublicAgent: Agent | undefined;
-function getSharedPublicAgent(): Agent {
-  sharedPublicAgent ??= new Agent({
-    connect: { lookup: createPublicLookup({ timeoutMs: DEFAULT_DNS_TIMEOUT_MS }) },
-  });
-  return sharedPublicAgent;
+const allowlistAgents = new Map<string, Agent>();
+function getPublicAgent(allowPrivateHosts?: readonly string[]): Agent {
+  const normalized = allowPrivateHosts?.length ? parseAllowedPrivateHosts(allowPrivateHosts) : [];
+  if (normalized.length === 0) {
+    sharedPublicAgent ??= new Agent({
+      connect: { lookup: createPublicLookup({ timeoutMs: DEFAULT_DNS_TIMEOUT_MS }) },
+    });
+    return sharedPublicAgent;
+  }
+  const key = normalized.join(",");
+  let agent = allowlistAgents.get(key);
+  if (!agent) {
+    agent = new Agent({
+      connect: { lookup: createPublicLookup({ timeoutMs: DEFAULT_DNS_TIMEOUT_MS, allowPrivateHosts: normalized }) },
+    });
+    allowlistAgents.set(key, agent);
+  }
+  return agent;
 }
 
 export interface PublicFetchOptions {
   allowHttp?: boolean;
   timeoutMs?: number;
   lookup?: HostLookup;
+  allowPrivateHosts?: readonly string[];
 }
 
 /**
@@ -399,11 +448,12 @@ export async function publicFetch(
           lookup: createPublicLookup({
             lookup: options.lookup,
             timeoutMs: options.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS,
+            allowPrivateHosts: options.allowPrivateHosts,
           }),
         },
       })
     : undefined;
-  const dispatcher = customAgent ?? getSharedPublicAgent();
+  const dispatcher = customAgent ?? getPublicAgent(options?.allowPrivateHosts);
 
   const undiciInit: UndiciRequestInit = {
     ...(method ? { method } : {}),

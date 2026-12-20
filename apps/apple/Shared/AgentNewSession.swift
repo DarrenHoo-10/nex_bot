@@ -247,20 +247,105 @@ private struct AgentBranchPicker: View {
 
 private enum AgentWorktreeTab: Hashable { case named, new }
 
-/// One of the chips in the row above the box: project, CLI, branch/worktree, and permissions.
-private struct AgentPickChip<Label: View>: View {
+/// Subtle interactive hit target inside the New Session context bar (hover fill on macOS, active fill on touch).
+private struct AgentContextBarHit<Label: View>: View {
     var active = false
-    var dashed = false
+    var horizontalPadding: CGFloat = 5
+    var verticalPadding: CGFloat = 3
+    var cornerRadius: CGFloat = 6
     @ViewBuilder let label: () -> Label
+    #if os(macOS)
+    @State private var hovering = false
+    #endif
+
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        HStack(spacing: 6) { label() }
-            .font(Theme.font(13, weight: .medium))
-            .foregroundStyle(dashed ? Theme.nexAgentMuted : Theme.nexAgentInk)
-            .lineLimit(1)
-            .padding(.horizontal, 10).frame(height: 34)
-            .background(active ? Theme.nexAgentSoft : Theme.nexAgentSurface, in: shape)
-            .overlay(shape.strokeBorder(active ? Theme.nexAgentAccent : Theme.nexAgentBorder, style: StrokeStyle(lineWidth: 1, dash: dashed ? [3, 2] : [])))
+        #if os(macOS)
+        let highlighted = active || hovering
+        #else
+        let highlighted = active
+        #endif
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        HStack(spacing: 4) { label() }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .background(highlighted ? Theme.nexAgentInk.opacity(0.07) : Color.clear, in: shape)
+            .contentShape(shape)
+            #if os(macOS)
+            .onHover { hovering = $0 }
+            #endif
+    }
+}
+
+/// Anchored single-purpose permission picker popover used by New Session on macOS, iPad, and iPhone.
+private struct AgentPermissionPopover: View {
+    let engine: CliEngine
+    let modes: [CliPermissionMode]
+    let selected: CliPermissionMode
+    let onSelect: @MainActor (CliPermissionMode) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("操作权限")
+                    .font(Theme.font(12, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(modes, id: \.self) { mode in
+                    let isSelected = mode == selected
+                    let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                    Button {
+                        onSelect(mode)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: mode == .full ? "checkmark.shield" : "exclamationmark.shield")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(mode == .full ? Theme.nexAgentMuted : Theme.approval)
+                            Text(CliPermissions.label(engine: engine, mode: mode))
+                                .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(Theme.nexAgentAccent)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 34)
+                        .background(isSelected ? Theme.nexAgentSoft.opacity(0.55) : Color.clear, in: shape)
+                        .contentShape(shape)
+                    }
+                    .buttonStyle(TonePressStyle(.row))
+                    .toneGlideItem(id: mode, suppressed: isSelected)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
+        }
+        .frame(width: 224, alignment: .leading)
+        .background(Theme.nexAgentSurface)
+        #if os(iOS)
+        .presentationCompactAdaptation(.popover)
+        #else
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        #endif
     }
 }
 
@@ -271,7 +356,7 @@ enum CliCatalogLoadState: Equatable {
     case failed
 }
 
-private enum NewSessionPicker: Hashable { case directory, options, model, skills }
+private enum NewSessionPicker: Hashable { case directory, engine, account, options, permissions, model, skills }
 
 struct AgentNewSessionPage: View {
     let model: CliAgentsModel
@@ -335,7 +420,7 @@ struct AgentNewSessionPage: View {
         // Antigravity starts each new session form with full access, including after an old default was saved.
         for engine in CliEngine.allCases where engine != .agy {
             if let value = raw[engine.rawValue],
-               let mode = CliPermissionMode(rawValue: value),
+               let mode = CliPermissionMode(rawValue: engine == .claude && value == "auto" ? "ask" : value),
                CliPermissions.modes(engine: engine, features: ["permissions", "permissionModes"]).contains(mode) {
                 out[engine] = mode
             }
@@ -815,7 +900,9 @@ struct AgentNewSessionPage: View {
         let currentStatus = statusLine(for: draftState)
         let canStart = isReady(for: draftState)
         return VStack(alignment: .leading, spacing: 8) {
-            options
+            if !usesIntegratedTopCap {
+                mobileContextCard
+            }
             if let line = probeError.isEmpty ? currentStatus : probeError {
                 HStack(spacing: 8) {
                     Text(line).font(.caption).foregroundStyle(Theme.danger).lineLimit(1)
@@ -844,6 +931,12 @@ struct AgentNewSessionPage: View {
                     initialAuthAccountId: managingAuthAccountId
                 )
             }
+        }
+        .onChange(of: showsAccountControl) { _, shown in
+            if !shown && picker == .account { picker = nil }
+        }
+        .onChange(of: canChoosePermissions) { _, shown in
+            if !shown && picker == .permissions { picker = nil }
         }
         .frame(maxWidth: 780)
         #if os(iOS)
@@ -1069,181 +1162,469 @@ struct AgentNewSessionPage: View {
         }
     }
 
-    private var options: some View {
-        #if os(iOS)
-        let chipSpacing: CGFloat = 6
+    private var usesIntegratedTopCap: Bool {
+        #if os(macOS)
+        true
         #else
-        let chipSpacing: CGFloat = 8
+        horizontalSizeClass == .regular
         #endif
-        return HStack(spacing: chipSpacing) {
-            Button { picker = picker == .directory ? nil : .directory } label: {
-                AgentPickChip(active: picker == .directory, dashed: dir == nil) {
-                    Image(systemName: "folder").foregroundStyle(Theme.nexAgentMuted)
-                    Text(dir.map { CliPaths.name($0.path) } ?? "选择目录")
-                    if dir?.create == true { Text("新建").font(Theme.font(10.5, weight: .semibold)).foregroundStyle(Theme.success).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.successSoft, in: RoundedRectangle(cornerRadius: 5)) }
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+    }
+
+    private var engineAccounts: [CliAccountView] {
+        model.accounts(for: deviceId, engine: engine)
+    }
+
+    private var showsAccountControl: Bool {
+        supportsAccounts && activeAccount != nil && (engineAccounts.count > 1 || accountUnauth)
+    }
+
+    private var accountStatusColor: Color? {
+        activeAccount.flatMap { cliAccountStatusLabel($0.status)?.color }
+    }
+
+    private var desktopBranchLabel: String {
+        if let named = selectedNamed {
+            return worktreeSwitching ? "\(named.name) · \(effectiveWorktreeBranch)" : named.name
+        }
+        if worktreeOn && worktreeTab == .named { return "常用工作树" }
+        if worktreeOn { return customNewWorktreeName.isEmpty ? "Worktree" : customNewWorktreeName }
+        return selectedBranch
+    }
+
+    private var mobileBranchText: String {
+        if let named = selectedNamed {
+            return effectiveWorktreeBranch.isEmpty ? named.name : effectiveWorktreeBranch
+        }
+        if worktreeOn && worktreeTab == .named { return "常用工作树" }
+        if worktreeOn {
+            let trimmed = newBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Worktree" : trimmed
+        }
+        return selectedBranch
+    }
+
+    private var mobileWorktreeBadge: String? {
+        guard worktreeOn else { return nil }
+        if let named = selectedNamed { return named.name }
+        return customNewWorktreeName.isEmpty ? "Worktree" : customNewWorktreeName
+    }
+
+    @ViewBuilder
+    private func harnessPickerPopover(width: CGFloat) -> some View {
+        AgentHarnessPicker(
+            startable: startable,
+            installedEngines: engines,
+            selectedEngine: engine,
+            accountsForEngine: { model.accounts(for: deviceId, engine: $0) },
+            preferredAccountId: { e in
+                e == engine ? activeAccount?.id : accountByKey["\(deviceId)\n\(e.rawValue)"]
+            },
+            agyNeedsUpdate: device?.cliAgents?.agyNeedsUpdate == true,
+            missingPickable: missingPickable,
+            supportsAccounts: supportsAccounts,
+            popoverWidth: width,
+            onSelectEngine: { e in
+                if engine != e {
+                    chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
+                }
+                engine = e
+                pickedEngine = true
+                picker = nil
+            },
+            onManageAccounts: {
+                managingAuthAccountId = nil
+                managingAccounts = true
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func accountPickerPopover(width: CGFloat) -> some View {
+        CliAccountSwitchPopover(
+            engine: engine,
+            accounts: engineAccounts,
+            activeAccountId: activeAccount?.id,
+            title: "\(agentName(engine)) 账号",
+            popoverWidth: width,
+            onSelect: { acc in
+                if accountByKey["\(deviceId)\n\(engine.rawValue)"] != acc.id {
+                    chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
+                }
+                accountByKey["\(deviceId)\n\(engine.rawValue)"] = acc.id
+                picker = nil
+            },
+            onManageAccounts: {
+                managingAuthAccountId = nil
+                managingAccounts = true
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var permissionPickerPopover: some View {
+        AgentPermissionPopover(
+            engine: engine,
+            modes: permissionModes,
+            selected: selectedPermissions,
+            onSelect: { mode in
+                modeOf[engine] = mode
+                Self.savePermission(mode, for: engine)
+                picker = nil
+            }
+        )
+    }
+
+    /// Style 2 (Desktop & iPad regular): single-line context bar fused into the top of the composer card.
+    private var desktopContextCap: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Button { picker = picker == .engine ? nil : .engine } label: {
+                    AgentContextBarHit(active: picker == .engine, horizontalPadding: 5, verticalPadding: 3) {
+                        AgentEngineIcon(engine: engine, tone: .idle, size: 18, showStatusDot: false)
+                        Text(agentName(engine))
+                            .font(Theme.font(12.5, weight: .semibold))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(device?.online != true || device?.cliAgents == nil)
+                .accessibilityLabel("运行工具")
+                .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
+                    harnessPickerPopover(width: 296)
+                }
+
+                if showsAccountControl, let acc = activeAccount {
+                    MaxWidthCap(maxWidth: 136) {
+                        Button { picker = picker == .account ? nil : .account } label: {
+                            AgentContextBarHit(active: picker == .account, horizontalPadding: 4, verticalPadding: 3) {
+                                Text("· \(acc.name)")
+                                    .font(Theme.font(12, weight: .medium))
+                                    .foregroundStyle(accountStatusColor ?? Theme.nexAgentMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("账号 · \(acc.name)")
+                        .accessibilityLabel("账号")
+                        .accessibilityValue(acc.name)
+                        .popover(isPresented: presenting(.account), arrowEdge: .bottom) {
+                            accountPickerPopover(width: 316)
+                        }
+                    }
                 }
             }
-            .buttonStyle(.plain)
-            .disabled(deviceId.isEmpty)
-            .help(dir.map { ($0.create ? "将新建 " : "") + $0.path } ?? "选择工作目录")
-            .accessibilityLabel("工作目录")
-            #if os(macOS)
-            .popover(isPresented: presenting(.directory), arrowEdge: .bottom) {
-                directoryBrowser
-            }
-            #endif
+            .layoutPriority(1)
 
-            Menu {
-                ForEach(startable, id: \.self) { e in
-                    let installed = engines.contains(e)
-                    let accList = model.accounts(for: deviceId, engine: e)
-                    if installed && accList.count > 1 {
-                        let resolved = resolveCliAccount(accList, engine: e, preferredId: e == engine ? activeAccount?.id : accountByKey["\(deviceId)\n\(e.rawValue)"])
-                        Menu {
-                            ForEach(accList) { acc in
-                                let selected = e == engine && resolved?.id == acc.id
-                                let quotaSuffix = cliAccountQuotaSummary(acc.weekly)
-                                let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
-                                Button {
-                                    if engine != e || accountByKey["\(deviceId)\n\(e.rawValue)"] != acc.id {
-                                        chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
-                                    }
-                                    engine = e
-                                    pickedEngine = true
-                                    accountByKey["\(deviceId)\n\(e.rawValue)"] = acc.id
-                                } label: {
-                                    let text = acc.name + (acc.isDefault ? " (默认)" : "") + stSuffix + quotaSuffix
-                                    if selected { Label(text, systemImage: "checkmark") } else { Text(text) }
+            Spacer(minLength: 8)
+
+            HStack(spacing: 4) {
+                MaxWidthCap(maxWidth: 156) {
+                    Button { picker = picker == .directory ? nil : .directory } label: {
+                        if let dir {
+                            AgentContextBarHit(active: picker == .directory, horizontalPadding: 5, verticalPadding: 3) {
+                                Text(CliPaths.name(dir.path))
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if dir.create {
+                                    Text("新建")
+                                        .font(Theme.font(10, weight: .semibold))
+                                        .foregroundStyle(Theme.success)
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 1)
+                                        .background(Theme.successSoft, in: Capsule())
+                                        .fixedSize()
                                 }
                             }
-                        } label: {
-                            Text(resolved.map { "\(agentName(e)) · \($0.name)" } ?? agentName(e))
-                        }
-                    } else {
-                        Button {
-                            if engine != e {
-                                chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
+                        } else {
+                            HStack(spacing: 4) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("选择目录")
+                                    .font(Theme.font(11.5, weight: .medium))
+                                    .lineLimit(1)
                             }
-                            engine = e
-                            pickedEngine = true
-                        } label: {
-                            if e == engine && installed { Label(agentName(e), systemImage: "checkmark") }
-                            else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : missingPickable ? " · 未安装" : " · 不可用")) }
-                        }
-                        .disabled(!installed && !missingPickable)
-                    }
-                }
-                if supportsAccounts {
-                    Divider()
-                    Button {
-                        managingAuthAccountId = nil
-                        managingAccounts = true
-                    } label: { Label("管理账号…", systemImage: "key") }
-                }
-            } label: {
-                AgentPickChip {
-                    AgentEngineIcon(engine: engine, tone: .idle, size: 17)
-                    Text(agentName(engine))
-                    if model.accounts(for: deviceId, engine: engine).count > 1, let acc = activeAccount {
-                        Text(acc.name)
-                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(Theme.nexAgentAccent)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(picker == .directory ? Theme.nexAgentSoft : Theme.nexAgentSurface.opacity(0.8), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.nexAgentAccent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+                        }
                     }
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                    .buttonStyle(.plain)
+                    .disabled(deviceId.isEmpty)
+                    .help(dir.map { ($0.create ? "将新建 " : "") + $0.path } ?? "选择工作目录")
+                    .accessibilityLabel("工作目录")
+                    #if os(macOS)
+                    .popover(isPresented: presenting(.directory), arrowEdge: .bottom) {
+                        directoryBrowser
+                    }
+                    #endif
+                }
+
+                if dir != nil && (!desktopBranchLabel.isEmpty || worktreeOn) {
+                    Text("/")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.nexAgentMuted.opacity(0.55))
+                }
+
+                MaxWidthCap(maxWidth: 192) {
+                    Button { picker = picker == .options ? nil : .options } label: {
+                        if worktreeOn {
+                            Text(Self.chipText(desktopBranchLabel, limit: 24))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(branchError != nil ? Theme.danger : Theme.success)
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
+                                .background(branchError != nil ? Theme.danger.opacity(0.12) : Theme.successSoft, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        picker == .options ? Theme.success.opacity(0.5) : (branchError != nil ? Theme.danger.opacity(0.45) : .clear),
+                                        lineWidth: 1
+                                    )
+                                )
+                        } else if !desktopBranchLabel.isEmpty {
+                            AgentContextBarHit(active: picker == .options, horizontalPadding: 5, verticalPadding: 3) {
+                                Text(Self.chipText(desktopBranchLabel, limit: 24))
+                                    .font(.system(size: 11.5, weight: switchingInPlace ? .semibold : .medium, design: .monospaced))
+                                    .foregroundStyle(branchError != nil ? Theme.danger : (switchingInPlace ? Theme.nexAgentAccent : Theme.nexAgentMuted))
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            AgentContextBarHit(active: picker == .options, horizontalPadding: 5, verticalPadding: 4) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(branchError != nil ? Theme.danger : Theme.nexAgentMuted.opacity(0.72))
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(optionsHelp)
+                    .accessibilityLabel("会话选项")
+                    #if os(macOS)
+                    .popover(isPresented: presenting(.options), arrowEdge: .bottom) {
+                        AgentFittedPopover(width: 376, estimatedHeight: estimatedOptionsHeight, maxHeight: 540) {
+                            sessionOptions
+                                .padding(14)
+                        }
+                    }
+                    #endif
+                }
+
+                if canChoosePermissions {
+                    let currentPermission = CliPermissions.label(engine: engine, mode: selectedPermissions)
+                    let restricted = selectedPermissions != .full
+                    Button { picker = picker == .permissions ? nil : .permissions } label: {
+                        if restricted {
+                            let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.shield")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text(currentPermission)
+                                    .font(Theme.font(11.5, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Theme.approval)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .background(Theme.approvalSoft, in: shape)
+                            .contentShape(shape)
+                        } else {
+                            AgentContextBarHit(active: picker == .permissions, horizontalPadding: 6, verticalPadding: 3, cornerRadius: 7) {
+                                Image(systemName: "checkmark.shield")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text(currentPermission)
+                                    .font(Theme.font(11.5, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Theme.nexAgentMuted)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("权限 · \(currentPermission)")
+                    .accessibilityLabel("权限")
+                    .accessibilityValue(currentPermission)
+                    .popover(isPresented: presenting(.permissions), arrowEdge: .bottom) {
+                        permissionPickerPopover
+                    }
                 }
             }
-            .menuStyle(.button).buttonStyle(.plain).fixedSize()
-            .accessibilityLabel("运行工具")
+        }
+    }
 
-            Button { picker = picker == .options ? nil : .options } label: {
-                AgentPickChip(active: picker == .options) {
-                    Image(systemName: "arrow.triangle.branch").foregroundStyle(worktreeOn || switchingInPlace ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                    if let named = selectedNamed {
-                        #if os(macOS)
-                        Text(Self.chipText(worktreeSwitching ? "\(named.name) · \(effectiveWorktreeBranch)" : named.name))
-                        #else
-                        if worktreeSwitching {
-                            Circle().fill(Theme.nexAgentAccent).frame(width: 6, height: 6)
-                        }
-                        #endif
-                    } else if worktreeOn && worktreeTab == .named {
-                        #if os(macOS)
-                        Text("常用工作树")
-                        #endif
-                    } else if worktreeOn {
-                        #if os(macOS)
-                        Text(Self.chipText(customNewWorktreeName.isEmpty ? "Worktree" : customNewWorktreeName))
-                        #else
-                        Text("Worktree")
-                        #endif
-                    } else {
-                        #if os(macOS)
-                        if !selectedBranch.isEmpty {
-                            Text(Self.chipText(selectedBranch))
-                        }
-                        #else
-                        if switchingInPlace {
-                            Circle().fill(Theme.nexAgentAccent).frame(width: 6, height: 6)
-                        }
-                        #endif
-                    }
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                }
-                #if os(macOS)
-                // a flexible max-width frame took the row's spare width and floated the chip
-                // away from its neighbours; the label is shortened instead and the chip hugs it
-                .fixedSize()
-                #endif
+    /// Style 1 (iPhone compact): quiet 2-line brand context card above the composer with strict per-line truncation.
+    private var mobileContextCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        let cardOpen = picker == .engine || picker == .account || picker == .directory || picker == .options || picker == .permissions
+        return HStack(alignment: .center, spacing: 10) {
+            Button { picker = picker == .engine ? nil : .engine } label: {
+                AgentEngineIcon(engine: engine, tone: .idle, size: 28, showStatusDot: false)
             }
             .buttonStyle(.plain)
-            .help(optionsHelp)
-            .accessibilityLabel("会话选项")
-            #if os(macOS)
-            .popover(isPresented: presenting(.options), arrowEdge: .bottom) {
-                AgentFittedPopover(width: 376, estimatedHeight: estimatedOptionsHeight, maxHeight: 540) {
-                    sessionOptions
-                        .padding(14)
-                }
-            }
-            #endif
+            .disabled(device?.online != true || device?.cliAgents == nil)
+            .accessibilityLabel("切换运行工具")
 
-            if canChoosePermissions {
-                let currentPermission = CliPermissions.label(engine: engine, mode: selectedPermissions)
-                Menu {
-                    ForEach(permissionModes, id: \.self) { mode in
-                        Button {
-                            modeOf[engine] = mode
-                            Self.savePermission(mode, for: engine)
-                        } label: {
-                            let title = CliPermissions.label(engine: engine, mode: mode)
-                            if selectedPermissions == mode {
-                                Label(title, systemImage: "checkmark")
-                            } else {
-                                Text(title)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Button { picker = picker == .engine ? nil : .engine } label: {
+                        AgentContextBarHit(active: picker == .engine, horizontalPadding: 3, verticalPadding: 1.5) {
+                            Text(agentName(engine))
+                                .font(Theme.font(13, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(device?.online != true || device?.cliAgents == nil)
+                    .layoutPriority(2)
+                    .accessibilityLabel("运行工具")
+                    .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
+                        harnessPickerPopover(width: 288)
+                    }
+
+                    if showsAccountControl, let acc = activeAccount {
+                        MaxWidthCap(maxWidth: 118) {
+                            Button { picker = picker == .account ? nil : .account } label: {
+                                AgentContextBarHit(active: picker == .account, horizontalPadding: 3, verticalPadding: 1.5) {
+                                    Text("· \(acc.name)")
+                                        .font(Theme.font(12, weight: .medium))
+                                        .foregroundStyle(accountStatusColor ?? Theme.nexAgentMuted)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("账号")
+                            .accessibilityValue(acc.name)
+                            .popover(isPresented: presenting(.account), arrowEdge: .bottom) {
+                                accountPickerPopover(width: 300)
                             }
                         }
                     }
-                } label: {
-                    AgentPickChip {
-                        Image(systemName: selectedPermissions == .full ? "checkmark.shield" : "exclamationmark.shield")
-                            .foregroundStyle(selectedPermissions == .full ? Theme.nexAgentMuted : Theme.approval)
-                        #if os(macOS)
-                        Text(currentPermission)
-                        #endif
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+
+                    Spacer(minLength: 4)
+
+                    if canChoosePermissions {
+                        let currentPermission = CliPermissions.label(engine: engine, mode: selectedPermissions)
+                        let restricted = selectedPermissions != .full
+                        Button { picker = picker == .permissions ? nil : .permissions } label: {
+                            let btnShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            Image(systemName: restricted ? "exclamationmark.shield" : "checkmark.shield")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(restricted ? Theme.approval : Theme.nexAgentMuted)
+                                .frame(width: 24, height: 22)
+                                .background(
+                                    restricted ? Theme.approvalSoft : (picker == .permissions ? Theme.nexAgentInk.opacity(0.07) : Color.clear),
+                                    in: btnShape
+                                )
+                                .contentShape(btnShape)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("权限")
+                        .accessibilityValue(currentPermission)
+                        .popover(isPresented: presenting(.permissions), arrowEdge: .bottom) {
+                            permissionPickerPopover
+                        }
                     }
                 }
-                .menuStyle(.button).buttonStyle(.plain).fixedSize()
-                .help("权限 · \(currentPermission)")
-                .accessibilityLabel("权限")
-                .accessibilityValue(currentPermission)
+
+                HStack(spacing: 4) {
+                    MaxWidthCap(maxWidth: 138) {
+                        Button { picker = picker == .directory ? nil : .directory } label: {
+                            if let dir {
+                                AgentContextBarHit(active: picker == .directory, horizontalPadding: 3, verticalPadding: 1.5) {
+                                    Text(CliPaths.name(dir.path))
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    if dir.create {
+                                        Text("新建")
+                                            .font(Theme.font(9.5, weight: .semibold))
+                                            .foregroundStyle(Theme.success)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 0.5)
+                                            .background(Theme.successSoft, in: Capsule())
+                                            .fixedSize()
+                                    }
+                                }
+                            } else {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                    Text("选择目录")
+                                        .font(Theme.font(11.5, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Theme.nexAgentAccent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Theme.nexAgentSoft.opacity(0.5), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.nexAgentAccent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(deviceId.isEmpty)
+                        .accessibilityLabel("工作目录")
+                    }
+
+                    if dir != nil && (!mobileBranchText.isEmpty || worktreeOn) {
+                        Text("/")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.nexAgentMuted.opacity(0.55))
+                    }
+
+                    Button { picker = picker == .options ? nil : .options } label: {
+                        HStack(spacing: 6) {
+                            if !mobileBranchText.isEmpty {
+                                Text(Self.chipText(mobileBranchText, limit: 22))
+                                    .font(.system(size: 11.5, weight: switchingInPlace ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle(branchError != nil ? Theme.danger : (switchingInPlace ? Theme.nexAgentAccent : Theme.nexAgentMuted))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            } else {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(branchError != nil ? Theme.danger : Theme.nexAgentMuted.opacity(0.7))
+                            }
+                            Spacer(minLength: 0)
+                            if let badge = mobileWorktreeBadge {
+                                MaxWidthCap(maxWidth: 78) {
+                                    Text(badge)
+                                        .font(Theme.font(10, weight: .semibold))
+                                        .foregroundStyle(branchError != nil ? Theme.danger : Theme.success)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .padding(.horizontal, 6)
+                                        .frame(height: 17)
+                                        .background(branchError != nil ? Theme.danger.opacity(0.12) : Theme.successSoft, in: Capsule())
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 1.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(picker == .options ? Theme.nexAgentInk.opacity(0.07) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("会话选项")
+                }
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(cardOpen ? Theme.nexAgentInset.opacity(0.35) : Theme.nexAgentSurface, in: shape)
+        .overlay(shape.strokeBorder(cardOpen ? Theme.nexAgentBorderStrong : Theme.nexAgentBorder, lineWidth: 1))
+        .shadow(color: Theme.shadowInk.opacity(0.05), radius: 6, y: 2)
     }
 
     private var sessionOptions: some View {
@@ -1735,8 +2116,32 @@ struct AgentNewSessionPage: View {
     }
 
     private func box(canStart: Bool) -> some View {
-        DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: canStart) {
-            VStack(alignment: .leading, spacing: 10) {
+        #if os(iOS)
+        let capRadius = ToneRadius.xl
+        #else
+        let capRadius: CGFloat = 18
+        #endif
+        return VStack(alignment: .leading, spacing: 0) {
+            if usesIntegratedTopCap {
+                desktopContextCap
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .background(
+                        Theme.nexAgentInset.opacity(0.45),
+                        in: UnevenRoundedRectangle(
+                            topLeadingRadius: capRadius,
+                            bottomLeadingRadius: 0,
+                            bottomTrailingRadius: 0,
+                            topTrailingRadius: capRadius,
+                            style: .continuous
+                        )
+                    )
+                Rectangle()
+                    .fill(Theme.nexAgentBorder)
+                    .frame(height: 1)
+            }
+            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: canStart) {
+                VStack(alignment: .leading, spacing: 10) {
                 PastedTextCardStrip(
                     cards: textCards,
                     surface: .nexAgent,
@@ -1920,8 +2325,9 @@ struct AgentNewSessionPage: View {
                     #endif
                 }
             }
+            }
+            .padding(14)
         }
-        .padding(14)
         .messageComposerSurface(focused: focused, dictation: dictation)
     }
 
@@ -1966,7 +2372,8 @@ struct AgentNewSessionPage: View {
                                                 switchDirty: targetSwitchDirty,
                                                 switchCreate: targetSwitchCreate,
                                                 files: files.map { CliLaunchFile(name: $0.name, data: $0.data) },
-                                                preserveWhitespace: !textCards.isEmpty))
+                                                preserveWhitespace: !textCards.isEmpty,
+                                                pasteRanges: PastedTextCard.ranges(after: PastedTextCard.hasNonWhitespace(message) ? [message] : [], cards: textCards)))
         AgentDrafts.recordLaunch(key: key, model: launchModel, effort: launchEffort)
         if let chosenPermissions {
             AgentDrafts.permissions[key] = (chosenPermissions, false)
@@ -2121,8 +2528,16 @@ struct AgentMacModelPopover: View {
     let onDismiss: () -> Void
     var loading: Bool = false
     var error: String = ""
+    var disabled: Bool = false
+    var note: String = ""
     var onRetry: (() -> Void)? = nil
+    var accounts: [CliAccountView] = []
+    var activeAccount: CliAccountView? = nil
+    var onSwitchAccount: (@MainActor (CliAccountView) -> Void)? = nil
+    var onManageAccounts: (@MainActor () -> Void)? = nil
     @State private var query = ""
+    @State private var pickingAccount = false
+    @State private var hoveringAccountBar = false
     @State private var activeRowID: String?
     @State private var glide = ToneHoverGlideState()
     @State private var scrollNonce = 0
@@ -2130,6 +2545,8 @@ struct AgentMacModelPopover: View {
     @FocusState private var searchFocused: Bool
     @FocusState private var listFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showAccountSwitcher: Bool { accounts.count > 1 && onSwitchAccount != nil }
 
     private var searchable: Bool { catalog.models.count > 8 }
 
@@ -2209,6 +2626,7 @@ struct AgentMacModelPopover: View {
     }
 
     private func chooseRow(_ id: String) {
+        guard !disabled else { return }
         selection = id
         onDismiss()
     }
@@ -2227,100 +2645,207 @@ struct AgentMacModelPopover: View {
         let rowsHeight: CGFloat = matches.isEmpty ? 0 : CGFloat(matches.count) * rowHeight + CGFloat(matches.count - 1) * 2
         let listHeight = min(300, max(38, defaultHeight + rowsHeight + statusHeight + (statusHeight > 0 && rowsHeight > 0 ? 2 : 0)))
         VStack(alignment: .leading, spacing: 0) {
-            Text("模型")
-                .font(Theme.font(12, weight: .semibold))
-                .foregroundStyle(Theme.nexAgentMuted)
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-                .padding(.bottom, 6)
-            if !levels.isEmpty {
-                ChatEffortChoices(levels: levels, selection: selectedEffort, label: CliLaunches.effortLabel, tint: Theme.nexAgentAccent, choose: chooseEffort)
-                    .padding(.horizontal, 9)
-                    .padding(.top, 4)
-                    .padding(.bottom, 6)
-            }
-            if searchable {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Theme.nexAgentMuted)
-                    TextField("搜索模型", text: $query).textFieldStyle(.plain).font(Theme.font(13)).focused($searchFocused)
-                        .toneFieldArrowMonitor(active: searchFocused) { up in
-                            guard !ids.isEmpty else { return false }
-                            moveActive(up ? -1 : 1, ids: ids)
-                            return true
-                        }
-                        .onSubmit { _ = commitActive(ids: ids, trimmed: trimmed) }
-                        .onKeyPress(.escape) { onDismiss(); return .handled }
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                            searchFocused = true
-                        } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
+            if showAccountSwitcher {
+                Button {
+                    withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                        pickingAccount.toggle()
                     }
+                    if pickingAccount { listFocused = true }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                        Text(activeAccount?.name ?? "默认账号")
+                            .font(Theme.font(12.5, weight: .semibold))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text("账号")
+                            .font(Theme.font(10, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Theme.nexAgentInset, in: Capsule())
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .rotationEffect(.degrees(pickingAccount ? 90 : 0))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 30)
+                    .background(
+                        (pickingAccount || hoveringAccountBar) ? Theme.nexAgentInset : .clear,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 9)
-                .frame(height: 32)
-                .background(searchFocused ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(searchFocused ? Theme.nexAgentBorderStrong : Theme.nexAgentBorder, lineWidth: 1))
-                .padding(.horizontal, 4)
-                .padding(.bottom, 6)
+                .buttonStyle(TonePressStyle(.row))
+                .onHover { hoveringAccountBar = $0 }
+                .padding(.horizontal, 2)
+                .padding(.top, 2)
+                .padding(.bottom, 4)
+                .accessibilityLabel("切换账号")
+
+                Divider()
+                    .overlay(Theme.nexAgentBorder)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 4)
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if trimmed.isEmpty {
-                            modelRow("", title: "默认", subtitle: defaultSubtitle, clearsOnLeave: true)
-                                .id("")
-                            if !matches.isEmpty {
-                                Divider()
-                                    .overlay(Theme.nexAgentBorder)
-                                    .padding(.vertical, 4)
-                                    .padding(.horizontal, 8)
+            if pickingAccount && showAccountSwitcher {
+                let accountStack = VStack(alignment: .leading, spacing: 2) {
+                    ForEach(accounts) { acc in
+                        CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
+                            pickingAccount = false
+                            onDismiss()
+                            onSwitchAccount?(acc)
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
+
+                ViewThatFits(in: .vertical) {
+                    accountStack.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { accountStack }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(height: 280)
+                }
+                .frame(maxHeight: 280)
+
+                if let onManageAccounts {
+                    Divider()
+                        .overlay(Theme.nexAgentBorder)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                    Button {
+                        onDismiss()
+                        Task { @MainActor in onManageAccounts() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "key")
+                                .font(.system(size: 12, weight: .medium))
+                            Text("管理账号…")
+                                .font(Theme.font(12.5, weight: .medium))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TonePressStyle(.row))
+                }
+            } else {
+                Text("模型")
+                    .font(Theme.font(12, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 10)
+                    .padding(.top, showAccountSwitcher ? 4 : 8)
+                    .padding(.bottom, 6)
+                if !levels.isEmpty {
+                    ChatEffortChoices(levels: levels, selection: selectedEffort, label: CliLaunches.effortLabel, tint: Theme.nexAgentAccent, choose: chooseEffort)
+                        .disabled(disabled)
+                        .padding(.horizontal, 9)
+                        .padding(.top, 4)
+                        .padding(.bottom, 6)
+                }
+                if searchable {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Theme.nexAgentMuted)
+                        TextField("搜索模型", text: $query).textFieldStyle(.plain).font(Theme.font(13)).focused($searchFocused)
+                            .toneFieldArrowMonitor(active: searchFocused) { up in
+                                guard !ids.isEmpty else { return false }
+                                moveActive(up ? -1 : 1, ids: ids)
+                                return true
                             }
+                            .onSubmit { _ = commitActive(ids: ids, trimmed: trimmed) }
+                            .onKeyPress(.escape) { onDismiss(); return .handled }
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                                searchFocused = true
+                            } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
                         }
-                        ForEach(matches) { row in
-                            let sub = [row.providerLabel, row.providerBadge, row.description].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
-                            modelRow(row.id, title: row.label, subtitle: sub.isEmpty ? nil : sub, clearsOnLeave: trimmed.isEmpty)
-                                .id(row.id)
-                        }
-                        if loading {
-                            Text("正在获取模型…").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
-                        } else if !error.isEmpty {
-                            HStack(spacing: 8) {
-                                Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
-                                if let onRetry {
-                                    Button("重试") { onRetry() }.font(Theme.font(12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 32)
+                    .background(searchFocused ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(searchFocused ? Theme.nexAgentBorderStrong : Theme.nexAgentBorder, lineWidth: 1))
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 6)
+                }
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            if trimmed.isEmpty {
+                                modelRow("", title: "默认", subtitle: defaultSubtitle, clearsOnLeave: true)
+                                    .id("")
+                                if !matches.isEmpty {
+                                    Divider()
+                                        .overlay(Theme.nexAgentBorder)
+                                        .padding(.vertical, 4)
+                                        .padding(.horizontal, 8)
                                 }
                             }
-                            .padding(10)
-                        } else if matches.isEmpty && trimmed.isEmpty {
-                            Text("暂无可用模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
-                        } else if matches.isEmpty {
-                            Text("没有匹配的模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                            ForEach(matches) { row in
+                                let sub = [row.providerLabel, row.providerBadge, row.description].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
+                                modelRow(row.id, title: row.label, subtitle: sub.isEmpty ? nil : sub, clearsOnLeave: trimmed.isEmpty)
+                                    .id(row.id)
+                            }
+                            if loading {
+                                Text("正在获取模型…").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                            } else if !error.isEmpty {
+                                HStack(spacing: 8) {
+                                    Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
+                                    if let onRetry {
+                                        Button("重试") { onRetry() }.font(Theme.font(12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
+                                    }
+                                }
+                                .padding(10)
+                            } else if matches.isEmpty && trimmed.isEmpty {
+                                Text("暂无可用模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                            } else if matches.isEmpty {
+                                Text("没有匹配的模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(10)
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                        .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 9, clearsOnExit: trimmed.isEmpty && activeRowID == nil, state: glide)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: listHeight)
+                    .onChange(of: scrollNonce) { _, _ in
+                        guard let id = activeRowID else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                            proxy.scrollTo(id, anchor: nil)
                         }
                     }
-                    .padding(.horizontal, 2)
-                    .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 9, clearsOnExit: trimmed.isEmpty && activeRowID == nil, state: glide)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: listHeight)
-                .onChange(of: scrollNonce) { _, _ in
-                    guard let id = activeRowID else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
-                        proxy.scrollTo(id, anchor: nil)
+                    .onChange(of: resetScrollNonce) { _, _ in
+                        if let first = ids.first {
+                            proxy.scrollTo(first, anchor: .top)
+                        }
                     }
                 }
-                .onChange(of: resetScrollNonce) { _, _ in
-                    if let first = ids.first {
-                        proxy.scrollTo(first, anchor: .top)
-                    }
+                if !note.isEmpty {
+                    Divider()
+                        .overlay(Theme.nexAgentBorder)
+                        .padding(.horizontal, 6)
+                        .padding(.top, 4)
+                    Text(note)
+                        .font(Theme.font(11.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                 }
             }
         }
         .padding(6)
         .frame(width: 320)
         .background(Theme.nexAgentSurface)
-        .focusable(!searchable)
+        .focusable(!searchable || pickingAccount)
         .focusEffectDisabled()
         .focused($listFocused)
         .task(id: searchable) {
@@ -2380,20 +2905,29 @@ struct AgentMacModelPopover: View {
             }
         }
         .onKeyPress(.downArrow) {
-            guard listFocused, !searchFocused else { return .ignored }
+            guard !pickingAccount, !disabled, listFocused, !searchFocused else { return .ignored }
             moveActive(1, ids: ids)
             return .handled
         }
         .onKeyPress(.upArrow) {
-            guard listFocused, !searchFocused else { return .ignored }
+            guard !pickingAccount, !disabled, listFocused, !searchFocused else { return .ignored }
             moveActive(-1, ids: ids)
             return .handled
         }
         .onKeyPress(.return) {
-            guard listFocused, !searchFocused else { return .ignored }
+            guard !pickingAccount, !disabled, listFocused, !searchFocused else { return .ignored }
             return commitActive(ids: ids, trimmed: trimmed) ? .handled : .ignored
         }
-        .onKeyPress(.escape) { onDismiss(); return .handled }
+        .onKeyPress(.escape) {
+            if pickingAccount {
+                withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                    pickingAccount = false
+                }
+                return .handled
+            }
+            onDismiss()
+            return .handled
+        }
     }
 
     private func modelRow(_ id: String, title: String, subtitle: String?, clearsOnLeave: Bool) -> some View {
@@ -2432,7 +2966,9 @@ struct AgentMacModelPopover: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(TonePressStyle(.row))
-        .toneGlideItem(id: id, isActive: controlled, clearsOnLeave: clearsOnLeave) { inside in
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+        .toneGlideItem(id: id, isActive: controlled, suppressed: disabled, clearsOnLeave: clearsOnLeave) { inside in
             if inside && activeRowID != nil {
                 activeRowID = nil
             }
@@ -2459,10 +2995,17 @@ struct AgentComposerModelOptions: View {
     var disabled: Bool = false
     var note: String = ""
     var onRetry: (() -> Void)? = nil
+    var accounts: [CliAccountView] = []
+    var activeAccount: CliAccountView? = nil
+    var onSwitchAccount: (@MainActor (CliAccountView) -> Void)? = nil
+    var onManageAccounts: (@MainActor () -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var pickedProvider = ""
     @State private var pickingProvider = false
+    @State private var pickingAccount = false
+    @State private var openManageOnDisappear = false
     @State private var query = ""
+    private var showAccountSwitcher: Bool { accounts.count > 1 && onSwitchAccount != nil }
     private var groups: [CliModelProviderGroup] { CliLaunches.providerGroups(catalog.models) }
     private var resolvedFallback: String {
         let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2540,49 +3083,84 @@ struct AgentComposerModelOptions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            headerBar
-                .padding(.horizontal, 8)
-                .padding(.top, isPopover ? 8 : 16)
-                .padding(.bottom, 6)
-
-            if pickingProvider && groups.count > 1 {
+            if showAccountSwitcher {
+                accountBar
+                    .padding(.horizontal, 8)
+                    .padding(.top, isPopover ? 8 : 16)
+                    .padding(.bottom, 4)
                 Divider().overlay(Theme.hairline).padding(.horizontal, 10)
-                adaptiveList(providerRows)
-                    .padding(.vertical, 6)
-            } else {
-                if !levels.isEmpty {
-                    ChatEffortChoices(
-                        levels: levels,
-                        selection: selection,
-                        label: CliLaunches.effortLabel,
-                        tint: Theme.brand,
-                        choose: chooseEffort
-                    )
-                    .disabled(disabled)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 2)
-                    .padding(.bottom, 10)
-                    Divider().overlay(Theme.hairline).padding(.horizontal, 10)
-                }
-
-                if catalog.models.count > 8 || !trimmedQuery.isEmpty {
-                    searchBar
-                        .padding(.horizontal, 10)
-                        .padding(.top, 8)
-                        .padding(.bottom, 4)
-                }
-
-                adaptiveList(modelRows)
-                    .padding(.vertical, 6)
             }
 
-            if !note.isEmpty {
-                Divider().overlay(Theme.hairline).padding(.horizontal, 10)
-                Text(note)
-                    .font(Theme.font(12))
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+            if pickingAccount && showAccountSwitcher {
+                adaptiveList(accountRows)
+                    .padding(.vertical, 6)
+                if onManageAccounts != nil {
+                    Divider().overlay(Theme.hairline).padding(.horizontal, 10)
+                    Button {
+                        openManageOnDisappear = true
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "key")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("管理账号…")
+                                .font(Theme.font(13, weight: .medium))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: isPopover ? 36 : 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TonePressStyle(.row))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                }
+            } else {
+                headerBar
+                    .padding(.horizontal, 8)
+                    .padding(.top, showAccountSwitcher ? 6 : (isPopover ? 8 : 16))
+                    .padding(.bottom, 6)
+
+                if pickingProvider && groups.count > 1 {
+                    Divider().overlay(Theme.hairline).padding(.horizontal, 10)
+                    adaptiveList(providerRows)
+                        .padding(.vertical, 6)
+                } else {
+                    if !levels.isEmpty {
+                        ChatEffortChoices(
+                            levels: levels,
+                            selection: selection,
+                            label: CliLaunches.effortLabel,
+                            tint: Theme.brand,
+                            choose: chooseEffort
+                        )
+                        .disabled(disabled)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 2)
+                        .padding(.bottom, 10)
+                        Divider().overlay(Theme.hairline).padding(.horizontal, 10)
+                    }
+
+                    if catalog.models.count > 8 || !trimmedQuery.isEmpty {
+                        searchBar
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
+                            .padding(.bottom, 4)
+                    }
+
+                    adaptiveList(modelRows)
+                        .padding(.vertical, 6)
+                }
+
+                if !note.isEmpty {
+                    Divider().overlay(Theme.hairline).padding(.horizontal, 10)
+                    Text(note)
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
             }
         }
         .frame(width: isPopover ? 316 : nil, alignment: .leading)
@@ -2593,6 +3171,61 @@ struct AgentComposerModelOptions: View {
         .presentationContentInteraction(.scrolls)
         .presentationCornerRadius(ToneRadius.xl)
         .animation(.easeOut(duration: 0.14), value: pickingProvider)
+        .animation(.easeOut(duration: 0.14), value: pickingAccount)
+        .onDisappear {
+            guard openManageOnDisappear, let open = onManageAccounts else { return }
+            openManageOnDisappear = false
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(80))
+                open()
+            }
+        }
+    }
+
+    private var accountBar: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        return Button {
+            pickingAccount.toggle()
+            if pickingAccount { pickingProvider = false }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "key")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                Text(activeAccount?.name ?? "默认账号")
+                    .font(Theme.font(13, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("账号")
+                    .font(Theme.font(11, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 6)
+                    .frame(height: 19)
+                    .background(Theme.nexAgentInset, in: Capsule())
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .rotationEffect(.degrees(pickingAccount ? 90 : 0))
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 32)
+            .background(pickingAccount ? Theme.wash : .clear, in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(TonePressStyle(.button))
+        .accessibilityLabel("切换账号")
+    }
+
+    @ViewBuilder private var accountRows: some View {
+        ForEach(accounts) { acc in
+            CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
+                pickingAccount = false
+                dismiss()
+                onSwitchAccount?(acc)
+            }
+        }
     }
 
     @ViewBuilder private var headerBar: some View {

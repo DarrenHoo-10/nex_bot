@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { CLI_FEATURES, parseCliOpArgs, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_FEATURES, MAX_SEND_TEXT, parseCliOpArgs, parseCoreCliMessage, parseDeviceCliMessage, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { buildTeamReportBrief, formatWorkerStats, isPureNexCommand, parseTeamWorker, summarizeFindingCounts } from "../../../shared/cli-team.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
@@ -23,6 +23,7 @@ import {
   CODEX_NEX_MCP_SERVER,
   codexMcpArgs,
   ensureTeamBin,
+  isSafeAutoApproveNexCommand,
   leadInstruction,
 } from "../cli-agents-node/team-cli.ts";
 
@@ -37,7 +38,7 @@ afterEach(async () => {
 const OWNER = "synthetic-team-owner";
 const CAP = {
   version: 1,
-  engines: ["claude", "codex", "agy"],
+  engines: [...CLI_ENGINES],
   features: [...CLI_FEATURES],
   terminal: { name: "herdr-core", version: "0.1.21", ready: true },
 };
@@ -126,7 +127,7 @@ interface FakeDevice {
   send(message: unknown): void;
   sessions(upserts: unknown[], extra?: { full?: boolean; removes?: string[]; seq?: number }): void;
   turn(ref: string, turn: number): void;
-  teamCall(ref: CliSessionRef, command: string, args?: Record<string, unknown>): Promise<Record<string, any>>;
+  teamCall(ref: CliSessionRef | null, command: string, args?: Record<string, unknown>, requestId?: string): Promise<Record<string, any>>;
   disconnect(): Promise<void>;
   reconnect(): Promise<void>;
 }
@@ -244,9 +245,9 @@ async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win
     turn(ref, turn) {
       device.send({ type: "cli.turn", ref, turn, endedAt: Date.now(), reason: "end" });
     },
-    async teamCall(ref, command, args = {}) {
+    async teamCall(ref, command, args = {}, requestId) {
       const callId = `call-${Math.random().toString(36).slice(2, 10)}`;
-      device.send({ type: "cli.team.call", callId, ref, command, args });
+      device.send({ type: "cli.team.call", callId, ...(requestId ? { requestId } : {}), ref, command, args });
       return until(() => device.msgs.find((m) => m.type === "cli.team.result" && m.callId === callId), `cli.team.result:${command}`);
     },
     async disconnect() {
@@ -343,6 +344,30 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(isPureNexCommand("nex start agy --title \"unclosed")).toBe(false);
   });
 
+  it("checks file paths separately from quoted inline report findings", () => {
+    const dir = tempDir();
+    const report = path.join(dir, "review.md");
+    const findings = path.join(dir, "findings.json");
+    const outside = path.join(tempDir(), "outside.json");
+    const data = JSON.stringify([{ severity: "P1", file: "src/a.ts", issue: "请检查 退出状态" }]);
+    writeFileSync(report, "报告");
+    writeFileSync(findings, data);
+    writeFileSync(outside, data);
+    const approve = (args: string) => isSafeAutoApproveNexCommand(`nex report --outcome succeeded ${args}`, dir);
+    for (const sep of [" ", "="]) {
+      expect(approve(`--file "${report}" --findings${sep}'${data}'`)).toBe(true);
+      expect(approve(`--findings${sep}"${findings}"`)).toBe(true);
+      expect(approve(`--findings${sep}"${outside}"`)).toBe(false);
+      expect(approve(`--findings${sep}'${data}' --file "${outside}"`)).toBe(false);
+      expect(approve(`--findings${sep}'[broken'`)).toBe(false);
+      expect(approve(`--findings${sep}'{}'`)).toBe(false);
+      expect(approve(`--findings${sep}'${data}' && echo extra`)).toBe(false);
+    }
+    expect(approve("--findings [1]")).toBe(false);
+    expect(approve("--findings '[\"$HOME\"]'")).toBe(false);
+    expect(approve("--file '[]'")).toBe(false);
+  });
+
   it("rejects Codex Folder access dialog in codexEmptyComposer and parses trust dialogs in screen-prompts", () => {
     const codexTrustScreen = [
       "Folder access",
@@ -371,6 +396,40 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(parsedClaude!.deny?.number).toBe("1");
   });
 
+  it("scopes native launcher credentials to devices and open, and revokes them on link loss", async () => {
+    const dir = tempDir();
+    const server = new HookServer({
+      dir, emit: () => true, turns: new TurnTracker(() => true), active: () => true, isLive: () => true,
+      enableHttpFallback: true, socketDir: dir,
+      nativeOpen: async (command, args) => ({ ok: true, data: { command, ...args } }),
+      teamCall: async () => ({ ok: true, text: "managed" }),
+      secretCall: async () => ({ ok: true, text: "private" }),
+    });
+    cleanups.push(() => server.close());
+    await server.start();
+    const { binDir, mcpScript } = ensureTeamBin(dir, process.execPath);
+    const token = server.issueOpenToken();
+    const env = { ...process.env, NEX_SESSION: token, NEX_HTTP: server.httpUrl!, NEX_PIPE: undefined };
+    const script = path.join(binDir, "nex.mjs");
+    const spec = path.join(dir, "prompt.md");
+    writeFileSync(spec, "检查入口\n仅审查");
+    const devices = await runNode(script, ["devices", "--json"], env);
+    expect(JSON.parse(devices.stdout)).toMatchObject({ ok: true, data: { command: "devices" } });
+    const listed = await runNode(script, ["open", "--list", "--device=Mac Air", "--json"], env);
+    expect(JSON.parse(listed.stdout)).toMatchObject({ ok: true, data: { command: "open", list: true, device: "Mac Air" } });
+    const opened = await runNode(script, ["open", "agy", "--device", "Mac Air", "--cwd", "~/Projects/app", "--file", spec, "--json"], env);
+    expect(JSON.parse(opened.stdout)).toMatchObject({ ok: true, data: { agent: "agy", device: "Mac Air", cwd: "~/Projects/app", body: "检查入口\n仅审查" } });
+    for (const args of [["start", "agy"], ["secret", "list"], ["todo", "list"], ["status"]]) {
+      expect((await runNode(script, args, env)).code).toBe(1);
+    }
+    const mcp = await runNode(mcpScript, [], { ...env, NEX_SESSION: server.sessionTokenFor("codex:managed") },
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "nex_open", arguments: { agent: "zcode" } } }) + "\n");
+    expect(JSON.parse(mcp.stdout).result.content[0].text).toBe("managed");
+    server.linkLost();
+    expect((await runNode(script, ["open", "agy"], { ...env, NEX_PIPE: server.pipe })).code).toBe(1);
+    expect(isPureNexCommand("nex open agy")).toBe(false);
+  });
+
   it("builds single-launch Codex MCP flags and lead instructions", () => {
     expect(leadInstruction("off")).toBe("");
     expect(leadInstruction("prompt")).toContain("nex guide");
@@ -386,6 +445,7 @@ describe("pure nex command validator & worktree trust fixes", () => {
     });
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_models.approval_mode="approve"`);
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_start.approval_mode="approve"`);
+    expect(args).not.toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_open.approval_mode="approve"`);
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_report.approval_mode="approve"`);
     expect(args.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
 
@@ -446,6 +506,25 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     );
     expect(pipeRun.code).toBe(0);
     expect(pipeRun.stdout).toContain("OK:agy:real-agy-1:start:中文任务说明 100% \"quoted\"");
+
+    const findings = [{ severity: "P1", file: "src/app.ts", line: 42, issue: "检查退出状态" }];
+    const findingsFile = path.join(dir, "findings.json");
+    writeFileSync(findingsFile, JSON.stringify(findings), "utf8");
+    const report = (args: string[]) => runNode(path.join(binDir, "nex.mjs"),
+      ["report", "--outcome", "succeeded", "--file", specFile, ...args],
+      { ...process.env, NEX_PIPE: server.pipe, NEX_SESSION: agyToken });
+    for (const args of [["--findings", JSON.stringify(findings)], [`--findings=${JSON.stringify(findings)}`], ["--findings", findingsFile]]) {
+      expect((await report(args)).code).toBe(0);
+      expect(seen.at(-1)).toMatchObject({ command: "report", args: { findings } });
+    }
+    const beforeInvalid = seen.length;
+    for (const invalid of ["[broken", "{}", specFile]) {
+      const failure = await report(["--findings", invalid]);
+      expect(failure.code).toBe(1);
+      expect(failure.stderr).toContain("JSON 数组");
+      expect(failure.stderr).not.toContain("无法读取");
+    }
+    expect(seen).toHaveLength(beforeInvalid);
 
     // 2. nex.mjs via HTTP fallback (simulating Windows restricted sandbox where pipe fails)
     const codexToken = server.sessionTokenFor("codex:x1");
@@ -568,6 +647,167 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
     return { f, dev, leadRef, leadKey } as const;
   }
+
+  it("never forwards a legacy Claude classifier or the owner's approval script to executors", async () => {
+    const { f, dev } = await launchFixture();
+    const route = "cli-agents/team-settings";
+    expect((await f.call("cli-agents/auto-approval", { enabled: false, version: 0, selection: null, script: "private approval rules" }, "PUT")).status).toBe(200);
+    await f.call(route, { settings: { networkProxy: "off", claudeAutoModeModel: "legacy" } }, "PUT");
+    const latest = () => dev.msgs.filter(m => m.type === "cli.team.config").at(-1);
+    await until(() => latest()?.config.networkProxy === "off");
+    expect(parseCoreCliMessage(latest())).toMatchObject({ config: { networkProxy: "off" } });
+    expect(JSON.stringify(dev.msgs)).not.toContain("private approval rules");
+    expect(latest()?.config).not.toHaveProperty("claudeAutoModeModel");
+    expect(latest()?.config).not.toHaveProperty("script");
+  });
+
+  it("opens standalone sessions from managed and native projects without creating a team", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const listed = await dev.teamCall(leadRef, "open", { list: true });
+    expect(listed.data.agents).toEqual(expect.arrayContaining([...CLI_ENGINES]));
+    expect(dev.started).toHaveLength(0);
+    const managed = await dev.teamCall(leadRef, "open", { agent: "codex", model: "gpt-5.4", effort: "high", body: "检查入口" });
+    expect(managed).toMatchObject({ ok: true, data: { key: `${dev.id}:codex:w-1`, queued: true } });
+    expect(dev.started[0]).toMatchObject({ cwd: "C:/repo", permissions: "full", model: "gpt-5.4", effort: "high" });
+    await until(() => dev.sentTexts.some((s) => s.ref === "codex:w-1" && s.text.includes("检查入口")));
+    expect(dev.sentTexts[0].text).toContain("不是用户本人");
+    expect(f.app.cliWorkbench.find(managed.data.key)).toMatchObject({ kind: "main", parent_id: null });
+    const cwd = "C:/native";
+    for (const engine of CLI_ENGINES) {
+      const row = { engine, nativeId: `native-${engine}`, configDir: "C:/cfg", cwd, title: "native", state: "running",
+        liveIn: engine === "zcode" ? "background" : "terminal", lastActivityAt: Date.now() };
+      const key = `${dev.id}:${engine}:${row.nativeId}`;
+      dev.sessions([row]);
+      await until(() => f.app.cliHub.session(key)?.state === "running");
+      const result = await dev.teamCall(null, "open", { agent: engine, sourceCwd: cwd });
+      expect(result).toMatchObject({ ok: true, data: { deviceId: dev.id, cwd, engine, permissions: "full", queued: false } });
+      expect(dev.started.at(-1)).toMatchObject({ engine, permissions: "full" });
+      dev.sessions([{ ...row, state: "stopped" }]);
+      await until(() => f.app.cliHub.session(key)?.state === "stopped");
+    }
+    expect(dev.started.every((s) => !s.team)).toBe(true);
+    expect(dev.sentTexts).toHaveLength(1);
+  });
+
+  it("routes a managed launch by name and a native launch by ID, resolving ~ on the target", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const mac = await connectDevice(f, "Mac Air", CAP.features, "macos");
+    const macCwd = "/Users/other/Projects/My App";
+    mac.sessions([{ engine: "claude", nativeId: "outside", configDir: "/Users/other/.claude", cwd: macCwd,
+      title: "private project", state: "running", liveIn: "terminal", lastActivityAt: Date.now() }], { full: true });
+    await until(() => f.app.cliHub.session(`${mac.id}:claude:outside`)?.online);
+    const onOp = mac.onOp;
+    mac.onOp = (m) => m.op === "dirs" ? { ok: true, result: { path: "", exists: true, entries: [
+      { name: "home", path: "/Users/other" }, { name: "/", path: "/" },
+    ] } } : onOp(m);
+    const directory = await dev.teamCall(leadRef, "devices");
+    expect(directory.data.devices).toContainEqual({ id: mac.id, name: "Mac Air", platform: "macos", online: true, local: false, engines: expect.arrayContaining(["codex"]) });
+    expect(JSON.stringify(directory)).not.toContain("/Users/other");
+    expect(JSON.stringify(directory)).not.toContain(mac.token);
+    expect((await dev.teamCall(leadRef, "open", { list: true, device: "Mac Air" })).data.deviceId).toBe(mac.id);
+    expect(mac.started).toHaveLength(0);
+    const result = await dev.teamCall(leadRef, "open", { device: "Mac Air", cwd: "~/Projects/My App", agent: "codex", text: "检查 macOS" });
+    expect(result).toMatchObject({ ok: true, data: { key: `${mac.id}:codex:w-1`, deviceId: mac.id, cwd: macCwd, queued: true } });
+    expect(mac.started).toMatchObject([{ cwd: macCwd, engine: "codex", permissions: "full" }]);
+    await until(() => mac.sentTexts.some((s) => s.ref === "codex:w-1" && s.text.includes("检查 macOS")));
+    expect(dev.started).toHaveLength(0);
+    expect(dev.sentTexts).toHaveLength(0);
+    const native = { sourceCwd: macCwd, device: dev.id, cwd: "D:\\Projects\\app", agent: "agy" };
+    expect((await mac.teamCall(null, "devices", { sourceCwd: macCwd })).data.devices).toContainEqual(expect.objectContaining({ id: dev.id, local: false }));
+    expect((await mac.teamCall(null, "open", { ...native, sourceCwd: "/no/live/session" })).ok).toBe(false);
+    expect((await mac.teamCall(null, "open", native)).data).toMatchObject({ deviceId: dev.id, cwd: native.cwd, queued: false });
+    expect(dev.started).toMatchObject([{ cwd: native.cwd, engine: "agy", permissions: "full" }]);
+  });
+
+  it("never guesses a device, remote directory or engine and never falls back to the source", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const remote = await connectDevice(f, "Build", CAP.features, "linux");
+    const duplicate = await connectDevice(f, "Build", CAP.features, "linux");
+    const open = (device: string, cwd?: string) => dev.teamCall(leadRef, "open", { device, agent: "codex", cwd });
+    expect((await open("Build", "/repo")).error).toContain("同名");
+    expect((await open("missing", "/repo")).ok).toBe(false);
+    for (const cwd of [undefined, "relative", "C:/repo", "~/../other", "/repo/../other", "//host/share"]) {
+      expect((await open(remote.id, cwd)).ok).toBe(false);
+    }
+    expect((await open(remote.id, "/repo")).data.deviceId).toBe(remote.id);
+    await remote.disconnect();
+    await until(() => f.app.cliHub.linkGen(remote.id) === undefined);
+    expect((await open(remote.id, "/repo")).error).toContain("离线");
+    expect((await open("Build", "/repo")).error).toContain("同名");
+    expect(remote.started).toHaveLength(1);
+    expect(duplicate.started).toHaveLength(0);
+    expect(dev.started).toHaveLength(0);
+  });
+
+  it("rechecks dispatch authorization after resolving a remote home", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const remote = await connectDevice(f, "remote", CAP.features, "linux");
+    const onOp = remote.onOp;
+    remote.onOp = (m) => {
+      if (m.op !== "dirs") return onOp(m);
+      f.app.cliHub.setAutomationPaused("user", true);
+      return { ok: true, result: { path: "", exists: true, entries: [{ name: "home", path: "/home/test" }] } };
+    };
+    const result = await dev.teamCall(leadRef, "open", { agent: "claude", device: remote.id, cwd: "~/repo" });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("暂停");
+    expect(remote.started).toHaveLength(0);
+  });
+
+  it("rejects forged scope, worker recursion, paused automation and invalid prompts before launching", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const request = { type: "cli.team.call", callId: "open-1", ref: null, command: "start", args: { sourceCwd: "C:/repo" } };
+    expect(parseDeviceCliMessage(request)).toBeNull();
+    expect(parseDeviceCliMessage({ ...request, command: "open", args: { sourceCwd: "relative", cwd: "C:/repo" } })).toBeNull();
+    expect(parseDeviceCliMessage({ ...request, command: "devices", args: { cwd: "C:/repo" } })).toBeNull();
+    expect((await dev.teamCall(null, "open", { sourceCwd: "C:/repo", agent: "agy" })).ok).toBe(false);
+    for (const args of [{ cwd: "C:/other" }, { deviceId: "another" }, { permissions: "full" }, { text: "x".repeat(MAX_SEND_TEXT) }, { effort: "never" }]) {
+      expect((await dev.teamCall(leadRef, "open", { agent: "codex", ...args })).ok).toBe(false);
+    }
+    f.app.cliTeams.saveSettings({ dispatchMode: "off" });
+    expect((await dev.teamCall(leadRef, "open", { agent: "claude" })).ok).toBe(false);
+    f.app.cliTeams.saveSettings({ dispatchMode: "prompt", enabledEngines: ["agy"] });
+    expect((await dev.teamCall(leadRef, "open", { agent: "claude" })).ok).toBe(false);
+    await f.call("cli-agents/pause", { paused: true }, "PUT");
+    expect((await dev.teamCall(leadRef, "open", { agent: "agy" })).ok).toBe(false);
+    await f.call("cli-agents/pause", { paused: false }, "PUT");
+    expect(dev.started).toHaveLength(0);
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "检查", body: "检查" })).ok).toBe(true);
+    expect((await dev.teamCall(dev.started[0].ref as CliSessionRef, "open", { agent: "agy" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(1);
+  });
+
+  it.each([
+    { engine: "codex", permissions: "readonly" },
+    { engine: "claude", permissions: "plan" },
+  ] as const)("opens independent sessions with full access without changing the $permissions caller", async ({ engine, permissions }) => {
+    const { f, dev } = await launchFixture();
+    const caller = await f.app.cliHub.start("user", dev.id, engine, "C:/repo", undefined, { permissions });
+    const ref = dev.started[0].ref as CliSessionRef;
+    expect((await dev.teamCall(ref, "open", { list: true })).data.agents).toEqual(expect.arrayContaining([...CLI_ENGINES]));
+    for (const agent of CLI_ENGINES) {
+      expect(await dev.teamCall(ref, "open", { agent })).toMatchObject({ ok: true, data: { engine: agent, permissions: "full" } });
+    }
+    expect(dev.started.slice(1).map((s) => s.permissions)).toEqual(CLI_ENGINES.map(() => "full"));
+    expect(f.app.cliHub.session(caller.key)?.permissions).toBe(permissions);
+  });
+
+  it("does not offer or launch sessions on executors that cannot take full permissions", async () => {
+    const { dev, leadRef } = await launchFixture(CLI_FEATURES.filter((feature) => feature !== "permissions"));
+    expect((await dev.teamCall(leadRef, "open", { list: true })).data.agents).toEqual([]);
+    expect((await dev.teamCall(leadRef, "open", { agent: "codex" })).ok).toBe(false);
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "检查", body: "检查" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(0);
+  });
+
+  it("does not retry an unconfirmed launch or claim that a first message was sent", async () => {
+    const { dev, leadRef } = await launchFixture();
+    dev.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const result = await dev.teamCall(leadRef, "open", { agent: "agy", text: "检查" });
+    expect(result).toMatchObject({ ok: false, uncertain: true });
+    expect(dev.msgs.filter((m) => m.op === "start")).toHaveLength(1);
+    expect(dev.msgs.filter((m) => m.op === "send")).toHaveLength(0);
+  });
 
   it("deletes only this lead's historical and current workers, keeping forks, side chats and another team in the same folder", async () => {
     const { f, dev, leadRef, leadKey } = await launchFixture();
@@ -825,27 +1065,28 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   });
 
   it.each([
-    { agent: "codex", role: "Code Reviewer", modes: true, expected: "full", platform: "windows" },
-    { agent: "codex", role: "Code Reviewer", modes: true, expected: "readonly", platform: "macos" },
-    { agent: "codex", role: "复核", modes: false, expected: "full", platform: "windows" },
-    { agent: "claude", role: "审查", modes: true, expected: "plan", platform: "windows" },
-    { agent: "claude", role: "审查", modes: false, expected: "full", platform: "windows" },
-    { agent: "claude", role: "实现", modes: true, expected: "full", platform: "windows" },
-    { agent: "agy", role: "评审", modes: true, expected: "full", platform: "windows" },
-  ])("launches $agent $role with $expected on $platform (permissionModes: $modes) and shows the same mode", async ({ agent, role, modes, expected, platform }) => {
+    { agent: "codex", role: "Code Reviewer", modes: true, platform: "windows", isReview: true },
+    { agent: "codex", role: "Code Reviewer", modes: true, platform: "macos", isReview: true },
+    { agent: "codex", role: "复核", modes: false, platform: "windows", isReview: true },
+    { agent: "claude", role: "审查", modes: true, platform: "windows", isReview: true },
+    { agent: "claude", role: "审查", modes: false, platform: "windows", isReview: true },
+    { agent: "claude", role: "实现", modes: true, platform: "windows", isReview: false },
+    { agent: "agy", role: "评审", modes: true, platform: "windows", isReview: true },
+  ])("launches $agent $role with full on $platform (permissionModes: $modes) and enforces read-only review via prompt rules", async ({ agent, role, modes, platform, isReview }) => {
     const { f, dev, leadRef, leadKey } = await launchFixture(CLI_FEATURES.filter((feature) => modes || feature !== "permissionModes"), platform);
 
     const start = await dev.teamCall(leadRef, "start", { agent, role, title: "检查", body: "检查结果" });
     expect(start.ok).toBe(true);
-    expect(start.data?.permissions).toBe(expected);
-    expect(dev.started[0]?.permissions).toBe(expected);
+    expect(start.data?.permissions).toBe("full");
+    expect(dev.started[0]?.permissions).toBe("full");
     const teams = await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`);
-    expect(teams.data.runs[0].workers[0].permissions).toBe(expected);
-    if (expected === "readonly") {
-      const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
-      expect(task.ok).toBe(true);
-      expect(task.text).toContain("nex_report");
-      expect(task.text).not.toContain("--file <汇报文件>");
+    expect(teams.data.runs[0].workers[0].permissions).toBe("full");
+    const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
+    expect(task.ok).toBe(true);
+    if (isReview) {
+      expect(task.text).toContain("只读审查角色");
+    } else {
+      expect(task.text).not.toContain("只读审查角色");
     }
   });
 
@@ -1914,11 +2155,12 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     }], { full: true });
     await until(() => f.app.cliHub.session(leadKey), "lead registered");
 
-    // 1. Agents listing reflects Claude review auto-plan alongside Codex auto-readonly.
+    // 1. Agents listing always reports full permissions (review read-only is enforced via task rules).
     const agents = await dev.teamCall(leadRef, "agents");
     expect(agents.ok).toBe(true);
-    expect(agents.text).toContain("full（审查角色自动 plan）");
-    expect(agents.text).toContain("full（审查角色自动 readonly）");
+    expect(agents.text).toContain("权限: full");
+    expect(agents.text).not.toContain("自动 plan");
+    expect(agents.text).not.toContain("自动 readonly");
 
     // 2. Structured initial task delivery carries `[来自协作 Team，不是用户本人]` inside the envelope body.
     const started = await dev.teamCall(leadRef, "start", { agent: "agy", title: "首轮实现", body: "请实现核心模块" });
@@ -1984,5 +2226,230 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await wait(100);
     expect(f.app.cliWorkbench.queueForSessionKey(agyKey)).toMatchObject({ paused: true, pauseReason: "stopped" });
     expect(dev.sentTexts.some((s) => s.ref === agyRef && s.text.includes("不应自动解开用户暂停的队列"))).toBe(false);
+  });
+
+  it("deduplicates mutating team calls by durable requestId and reports explicit unknown after crash recovery (R09)", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f);
+    const leadRef: CliSessionRef = "claude:lead-idem";
+    const leadKey = `${dev.id}:${leadRef}`;
+    dev.sessions([{
+      engine: "claude", nativeId: "lead-idem", configDir: "C:/cfg", cwd: "C:/repo", title: "幂等回执回归",
+      state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://lead-idem", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(leadKey), "lead registered");
+
+    const reqStart = "req-start-idem-0001";
+    const first = await dev.teamCall(leadRef, "start", { agent: "agy", title: "幂等实现", body: "只派发一次" }, reqStart);
+    expect(first.ok).toBe(true);
+    expect(first.requestId).toBe(reqStart);
+    expect(dev.started).toHaveLength(1);
+
+    // Replaying the EXACT same `requestId` MUST return the cached durable receipt without launching a second worker!
+    const replay = await dev.teamCall(leadRef, "start", { agent: "agy", title: "幂等实现", body: "只派发一次" }, reqStart);
+    expect(replay.ok).toBe(true);
+    expect(replay.requestId).toBe(reqStart);
+    expect(replay.text).toBe(first.text);
+    expect(dev.started).toHaveLength(1);
+
+    // Interrupted `in_progress` receipt transitions to explicit `unknown` on `recover()` and returns uncertain=true on replay!
+    // Uses exact migration 116 columns (`server/personal-os/cli-agents/schema.ts`: caller_key, command, request_id, status, result_json, created_at, updated_at).
+    const reqCrashed = "req-send-crashed-0002";
+    const now = Date.now();
+    f.app.store.run(
+      `INSERT INTO cli_team_call_receipts (caller_key, command, request_id, status, result_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'in_progress', NULL, ?, ?)`,
+      leadKey,
+      "send",
+      reqCrashed,
+      now,
+      now,
+    );
+    f.app.cliTeams.recover();
+    const row = f.app.store.get(
+      "SELECT status FROM cli_team_call_receipts WHERE caller_key=? AND command=? AND request_id=?",
+      leadKey,
+      "send",
+      reqCrashed,
+    );
+    expect(row?.status).toBe("unknown");
+
+    const uncertainReply = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "可能已执行" }, reqCrashed);
+    expect(uncertainReply.ok).toBe(false);
+    expect(uncertainReply.status).toBe("unknown");
+    expect(uncertainReply.uncertain).toBe(true);
+    expect(uncertainReply.requestId).toBe(reqCrashed);
+  });
+
+  it("fails closed with explicit unknown and ZERO business execution when receipt lookup, insert, or finalization fails (S3.01)", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f);
+    const leadRef: CliSessionRef = "claude:lead-fc";
+    const leadKey = `${dev.id}:${leadRef}`;
+    dev.sessions([{
+      engine: "claude", nativeId: "lead-fc", configDir: "C:/cfg", cwd: "C:/repo", title: "收据失败门禁回归",
+      state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://lead-fc", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(leadKey), "lead registered");
+
+    // Seed one active worker so `send` and `stop` would both execute if not blocked by receipt gate!
+    const seedStart = await dev.teamCall(leadRef, "start", { agent: "agy", title: "基线工人", body: "基线任务" }, "req-seed-0000");
+    expect(seedStart.ok).toBe(true);
+    expect(dev.started).toHaveLength(1);
+    const mailCountBefore = () => Number(f.app.store.get("SELECT COUNT(*) AS c FROM cli_team_mail")?.c ?? 0);
+    const workerStatus = () => String(f.app.store.get("SELECT status FROM cli_team_workers WHERE name='agy-1'")?.status ?? "");
+
+    // 1. Receipt `INSERT` fails (e.g. read-only DB / disk full) -> start, send, stop ALL return explicit `unknown` with ZERO execution!
+    const origRun = f.app.store.run.bind(f.app.store);
+    let failMode: "none" | "insert" | "update_done" = "insert";
+    f.app.store.run = ((sql: string, ...params: unknown[]) => {
+      if (failMode === "insert" && sql.includes("INSERT INTO cli_team_call_receipts")) {
+        throw new Error("SQLITE_READONLY: attempt to write a readonly database");
+      }
+      if (failMode === "update_done" && sql.includes("UPDATE cli_team_call_receipts SET status='done'")) {
+        throw new Error("SQLITE_IOERR: failed to finalize receipt");
+      }
+      return origRun(sql, ...(params as Parameters<typeof origRun> extends [string, ...infer R] ? R : never));
+    }) as typeof f.app.store.run;
+
+    const mailBeforeInsertFail = mailCountBefore();
+    const startInsertFail = await dev.teamCall(leadRef, "start", { agent: "codex", title: "不应启动", body: "blocked" }, "req-ins-start-1");
+    expect(startInsertFail).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-ins-start-1" });
+    expect(dev.started).toHaveLength(1);
+
+    const sendInsertFail = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "不应入队" }, "req-ins-send-1");
+    expect(sendInsertFail).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-ins-send-1" });
+    expect(mailCountBefore()).toBe(mailBeforeInsertFail);
+
+    const stopInsertFail = await dev.teamCall(leadRef, "stop", { worker: "agy-1" }, "req-ins-stop-1");
+    expect(stopInsertFail).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-ins-stop-1" });
+    expect(workerStatus()).toBe("active");
+
+    // 2. Final `UPDATE cli_team_call_receipts SET status='done'` fails -> MUST return `unknown` (NEVER `ok: true`),
+    //    AND replaying the exact same `requestId` MUST return `unknown` without re-executing `cmdSend`!
+    failMode = "update_done";
+    const mailBeforeFinalizeFail = mailCountBefore();
+    const sendFinalizeFail = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "最终更新失败" }, "req-upd-send-2");
+    expect(sendFinalizeFail).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-upd-send-2" });
+    const mailAfterFirstExec = mailCountBefore();
+    expect(mailAfterFirstExec).toBe(mailBeforeFinalizeFail + 1);
+
+    failMode = "none";
+    const replayAfterFinalizeFail = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "最终更新失败" }, "req-upd-send-2");
+    expect(replayAfterFinalizeFail).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-upd-send-2" });
+    expect(mailCountBefore()).toBe(mailAfterFirstExec);
+
+    // 3. Receipt table missing (`DROP TABLE cli_team_call_receipts`) -> start, send, stop ALL return explicit `unknown` with ZERO execution!
+    f.app.store.run = origRun;
+    f.app.store.run("DROP TABLE cli_team_call_receipts");
+    const mailBeforeDrop = mailCountBefore();
+
+    const startDropped = await dev.teamCall(leadRef, "start", { agent: "codex", title: "缺表不应启动", body: "blocked" }, "req-drop-start-3");
+    expect(startDropped).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-drop-start-3" });
+    expect(dev.started).toHaveLength(1);
+
+    const sendDropped = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "缺表不应发送" }, "req-drop-send-3");
+    expect(sendDropped).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-drop-send-3" });
+    expect(mailCountBefore()).toBe(mailBeforeDrop);
+
+    const stopDropped = await dev.teamCall(leadRef, "stop", { worker: "agy-1" }, "req-drop-stop-3");
+    expect(stopDropped).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-drop-stop-3" });
+    expect(workerStatus()).toBe("active");
+  });
+
+  it("enforces fail-closed durable receipts for mutating nex open (including ref=null native calls) while keeping devices and open --list read-only", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f);
+    const leadRef: CliSessionRef = "claude:lead-open-idem";
+    const leadKey = `${dev.id}:${leadRef}`;
+    const nativeCwd = "C:/native-open-repo";
+    dev.sessions([
+      {
+        engine: "claude", nativeId: "lead-open-idem", configDir: "C:/cfg", cwd: "C:/repo", title: "managed open",
+        state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://lead-open-idem", lastActivityAt: Date.now(),
+      },
+      {
+        engine: "codex", nativeId: "native-open-1", configDir: "C:/cfg", cwd: nativeCwd, title: "native open",
+        state: "running", liveIn: "terminal", lastActivityAt: Date.now(),
+      },
+    ], { full: true });
+    await until(() => f.app.cliHub.session(leadKey) && f.app.cliHub.session(`${dev.id}:codex:native-open-1`)?.state === "running", "sessions registered");
+
+    // 1. Native ref === null mutating `open` with the SAME requestId across DIFFERENT callIds MUST only create once.
+    const nativeReqId = "req-native-open-0001";
+    const firstNative = await dev.teamCall(null, "open", { agent: "codex", sourceCwd: nativeCwd }, nativeReqId);
+    expect(firstNative).toMatchObject({ ok: true, requestId: nativeReqId, data: { deviceId: dev.id, cwd: nativeCwd, engine: "codex" } });
+    expect(dev.started).toHaveLength(1);
+
+    const replayNative = await dev.teamCall(null, "open", { agent: "codex", sourceCwd: nativeCwd }, nativeReqId);
+    expect(replayNative).toEqual({ ...firstNative, callId: replayNative.callId });
+    expect(dev.started).toHaveLength(1);
+
+    // 2. Managed ref mutating `open` with the SAME requestId across DIFFERENT callIds MUST also deduplicate.
+    const managedReqId = "req-managed-open-0002";
+    const firstManaged = await dev.teamCall(leadRef, "open", { agent: "agy" }, managedReqId);
+    expect(firstManaged).toMatchObject({ ok: true, requestId: managedReqId, data: { deviceId: dev.id, cwd: "C:/repo", engine: "agy" } });
+    expect(dev.started).toHaveLength(2);
+
+    const replayManaged = await dev.teamCall(leadRef, "open", { agent: "agy" }, managedReqId);
+    expect(replayManaged).toEqual({ ...firstManaged, callId: replayManaged.callId });
+    expect(dev.started).toHaveLength(2);
+
+    // 3. When underlying start returns `unknown` for a tracked `open` requestId, receipt stays `unknown`
+    //    and replaying the same requestId returns explicit `unknown` without launching again.
+    const origOnOp = dev.onOp;
+    let unknownStartCalls = 0;
+    dev.onOp = (m) => {
+      if (m.op === "start") {
+        unknownStartCalls += 1;
+        return { ok: false, error: { code: "unknown" } };
+      }
+      return origOnOp(m);
+    };
+    const unknownReqId = "req-native-open-unk-0003";
+    const unkFirst = await dev.teamCall(null, "open", { agent: "claude", sourceCwd: nativeCwd }, unknownReqId);
+    expect(unkFirst).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: unknownReqId });
+    expect(unknownStartCalls).toBe(1);
+
+    dev.onOp = origOnOp;
+    const unkReplay = await dev.teamCall(null, "open", { agent: "claude", sourceCwd: nativeCwd }, unknownReqId);
+    expect(unkReplay).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: unknownReqId });
+    expect(dev.started).toHaveLength(2);
+
+    // 4. Receipt DB write/read failures fail closed for mutating `open` with ZERO session launches,
+    //    while read-only `devices` and `open --list` keep working normally.
+    const origRun = f.app.store.run.bind(f.app.store);
+    f.app.store.run = ((sql: string, ...params: unknown[]) => {
+      if (sql.includes("INSERT INTO cli_team_call_receipts")) {
+        throw new Error("SQLITE_READONLY: receipt insert blocked");
+      }
+      return origRun(sql, ...(params as Parameters<typeof origRun> extends [string, ...infer R] ? R : never));
+    }) as typeof f.app.store.run;
+
+    const blockedNativeOpen = await dev.teamCall(null, "open", { agent: "agy", sourceCwd: nativeCwd }, "req-open-ins-fail-1");
+    expect(blockedNativeOpen).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-open-ins-fail-1" });
+    const blockedManagedOpen = await dev.teamCall(leadRef, "open", { agent: "codex" }, "req-open-ins-fail-2");
+    expect(blockedManagedOpen).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-open-ins-fail-2" });
+    expect(dev.started).toHaveLength(2);
+
+    // Read-only `devices` and `open --list` bypass receipt persistence and continue succeeding even when receipts DB fails!
+    f.app.store.run = origRun;
+    f.app.store.run("DROP TABLE cli_team_call_receipts");
+
+    const nativeDevices = await dev.teamCall(null, "devices", { sourceCwd: nativeCwd });
+    expect(nativeDevices.ok).toBe(true);
+    expect(nativeDevices.data.devices).toEqual(expect.arrayContaining([expect.objectContaining({ id: dev.id, local: true })]));
+
+    const managedList = await dev.teamCall(leadRef, "open", { list: true });
+    expect(managedList.ok).toBe(true);
+    expect(managedList.data.agents).toEqual(expect.arrayContaining(["claude", "codex", "agy"]));
+
+    const nativeList = await dev.teamCall(null, "open", { list: true, sourceCwd: nativeCwd });
+    expect(nativeList.ok).toBe(true);
+    expect(nativeList.data.agents).toEqual(expect.arrayContaining(["claude", "codex", "agy"]));
+
+    const droppedMutatingOpen = await dev.teamCall(null, "open", { agent: "agy", sourceCwd: nativeCwd }, "req-open-drop-fail-3");
+    expect(droppedMutatingOpen).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-open-drop-fail-3" });
+    expect(dev.started).toHaveLength(2);
   });
 });

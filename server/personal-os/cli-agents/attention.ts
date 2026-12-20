@@ -7,6 +7,7 @@ import {
   type CliAttentionView,
 } from "../../../shared/cli-agents.ts";
 import type { TurnDigest } from "../../../shared/cli-timeline.ts";
+import { mobileSessionTitle } from "../notification-preview.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
 import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
@@ -85,7 +86,7 @@ export class CliAttention {
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
   private readonly running = new Set<string>();
   private readonly idleSince = new Map<string, number>();
-  private readonly questions = new Map<string, { previousEnd?: number; asked?: boolean }>();
+  private readonly questions = new Map<string, { previousEnd?: number; asked?: boolean; preview?: string }>();
   private readonly offTurnEnd: () => void;
   private readonly offQueue: () => void;
   private readonly offTeam: () => void;
@@ -129,6 +130,7 @@ export class CliAttention {
       const cached = this.questions.get(key);
       if (cached?.asked === undefined) return;
       delete cached.asked;
+      delete cached.preview;
       this.schedule();
     });
     this.offList = hub.onList((delta) => this.onList(delta));
@@ -472,7 +474,9 @@ export class CliAttention {
     const cached = this.questions.get(key) ?? {};
     if (cached.asked === undefined) {
       try {
-        cached.asked = isCliReplyQuestion(this.cachedTurnReply(key, row, cached.previousEnd));
+        const reply = this.cachedTurnReply(key, row, cached.previousEnd);
+        cached.asked = isCliReplyQuestion(reply);
+        cached.preview = this.hub.notificationText?.(reply, cached.asked);
       } catch {
         // An unreadable cached transcript must not break the attention list.
         cached.asked = false;
@@ -484,7 +488,7 @@ export class CliAttention {
 
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
-    const visible = this.hub.directoryVisibleSessions();
+    const visible = this.hub.directoryVisibleSessions(false);
     const { dispatches } = this.botLinks.attentionData();
     const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 
@@ -609,6 +613,22 @@ export class CliAttention {
         ...(pendingResult ? { pendingResult: true } : {}),
         ...(displayPhase === "error" && turnError !== undefined ? { error: turnError } : {}),
       });
+    }
+
+    const clean = this.hub.notificationText;
+    if (clean && views.length) {
+      const candidates = views.filter(v => !v.dispatch && v.phase !== "idle");
+      const roots = this.hub.mobileRoots(candidates.map(v => v.key));
+      const titles = new Map(visible.map(s => [s.key, s.title]));
+      const cards = pendingRequests.size ? this.hub.requestsByKey() : undefined;
+      for (const view of candidates) {
+        if (!roots.has(view.key)) continue;
+        view.mobileTitle = mobileSessionTitle(titles.get(view.key) ?? "", clean);
+        const detail = view.phase === "error" ? clean(view.error ?? "")
+          : view.phase === "needs_you" ? cards?.get(view.key)?.[0]?.mobilePreview
+          : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;
+        if (detail) view.mobilePreview = detail;
+      }
     }
 
     if (updates.length) {

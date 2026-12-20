@@ -163,7 +163,7 @@ struct MemoryBookshelf: View {
                 }
                 .accessibilityLabel("返回 NexBot")
                 Spacer()
-                Button { collapsed = true } label: { Image(systemName: "sidebar.left").padding(8) }
+                Button { collapsed = true } label: { LucideIcon(glyph: .sidebarCollapse, size: 16, lineWidth: 1.75).padding(8) }
                     .foregroundStyle(Theme.muted).accessibilityLabel("收起导航")
             }
             .padding(.horizontal, 6).padding(.top, 18).padding(.bottom, 8)

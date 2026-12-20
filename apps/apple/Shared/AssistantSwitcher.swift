@@ -50,30 +50,20 @@ struct AssistantSwitcher: View {
     #else
     @State private var centered: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if os(iOS)
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    #endif
 
     private let rowHeight: CGFloat = 44
     private let copies = 9
+    private let maxVisibleRows = 8
     private var assistants: [Bot] { workspace.bots }
     private var count: Int { assistants.count }
     private var middle: Int { (copies / 2) * count }
     private var visibleRows: Int {
-        #if os(macOS)
         let limit = Int(((NSScreen.main?.visibleFrame.height ?? 600) - 160) / rowHeight)
-        #else
-        let limit = verticalSizeClass == .compact ? 4 : 9
-        #endif
-        return min(count, max(1, limit))
+        return min(count, max(1, min(maxVisibleRows, limit)))
     }
     private var leadingRows: Int { (visibleRows - 1) / 2 }
     private var fittingWidth: CGFloat {
-        #if os(macOS)
         let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        #else
-        let font = UIFont.systemFont(ofSize: 14, weight: .semibold)
-        #endif
         let nameWidth = assistants.map { ($0.name as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
         return min(240, ceil(nameWidth) + 56)
     }

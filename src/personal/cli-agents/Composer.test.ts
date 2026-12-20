@@ -14,7 +14,7 @@ const fetchSkills = vi.hoisted(() => vi.fn(async () => [
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), uploadAttachment, fetchSkills }));
 const layout = vi.hoisted(() => ({ compact: false }));
 vi.mock("../components/use-compact-composer", () => ({ useCompactComposer: () => layout.compact }));
-import { Composer, deliveryNote, HELD_NOTE, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
+import { Composer, deliveryNote, HELD_NOTE, NATIVE_QUEUED_NOTE, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
 import { session } from "./fixtures";
 import { CliStream } from "./stream";
 
@@ -273,6 +273,7 @@ describe("what a send says about a session on the computer", () => {
     expect(deliveryNote({ turn: 0, delivery: "confirmed" })).toBe("");
     // an idle Claude on the computer that did not take it in is holding it for approval there
     expect(deliveryNote({ turn: 0, delivery: "unconfirmed", held: true })).toBe(HELD_NOTE);
+    expect(deliveryNote({ turn: 0, delivery: "unconfirmed", nativeQueued: true })).toBe(NATIVE_QUEUED_NOTE);
     expect(deliveryNote(undefined)).toBe("");
   });
 });
@@ -537,6 +538,28 @@ describe("the toolbar under the message", () => {
   const press = async (target: Element) => { await act(async () => { target.dispatchEvent(new Event("pointerdown", { bubbles: true })); }); };
   const click = async (label: string) => { await act(async () => { container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click(); }); };
   const menu = () => document.querySelector(".na-model-menu");
+
+  it("shows the worker's reported effort unless a local change is pending, without applying anything on open", async () => {
+    const onLaunch = vi.fn();
+    const render = (reported?: string, chosen = "", applied = "") => act(async () => {
+      root.render(createElement(Composer, {
+        session: session({ nativeId: "worker", engine: "claude", model: "cpa/fixture", effort: reported }),
+        launch: { model: "", effort: chosen }, appliedEffort: applied, onLaunch,
+        features: ["launchOptions"], onSend: async () => ({}), onInterrupt: async () => ({}),
+      }));
+    });
+    const level = () => container.querySelector(".na-effort")?.textContent;
+    await render();
+    expect(level()).toBeUndefined();
+    await render("xhigh");
+    expect(level()).toBe("很高");
+    await render("xhigh", "high", "high");
+    expect(level()).toBe("很高");
+    await render("xhigh", "medium", "high");
+    expect(level()).toBe("中");
+    await click("模型设置");
+    expect(onLaunch).not.toHaveBeenCalled();
+  });
 
   it("shows the model on one button just left of the context ring", async () => {
     await show(session({ model: "claude-opus-5" }));

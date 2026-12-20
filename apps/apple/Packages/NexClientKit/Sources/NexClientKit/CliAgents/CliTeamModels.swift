@@ -881,7 +881,8 @@ public struct CliTeamSettingsPatch: Encodable, Sendable {
     public var script: String?
 
     public init(dispatchMode: CliTeamDispatchMode? = nil, maxWorkers: Int? = nil, allowNexInAsk: Bool? = nil,
-                networkProxy: CliNetworkProxyMode? = nil, enabledEngines: [CliEngine]? = nil, script: String? = nil) {
+                networkProxy: CliNetworkProxyMode? = nil,
+                enabledEngines: [CliEngine]? = nil, script: String? = nil) {
         self.dispatchMode = dispatchMode
         self.maxWorkers = maxWorkers
         self.allowNexInAsk = allowNexInAsk

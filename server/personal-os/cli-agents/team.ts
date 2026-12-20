@@ -12,10 +12,13 @@ import {
   CLI_PERMISSION_MODES,
   MAX_SEND_TEXT,
   cliKey,
+  isAbsoluteCwd,
   isCliBranchName,
   isCliEffort,
   isCliEngine,
   isCliModel,
+  isCliOpenCommand,
+  isNativeOpenSource,
   isSafeCliArg,
   parseCliKey,
   utf8ByteLength,
@@ -25,6 +28,7 @@ import {
   type CliModelCatalog,
   type CliModelOption,
   type CliOpArgs,
+  type CliOpenCommand,
   type CliPermissionMode,
   type CliRequestView,
   type CliSessionKey,
@@ -58,7 +62,8 @@ import {
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
-import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, DISPATCH_PERMISSIONS, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { openTargets, remoteOpenCwd, selectOpenTarget } from "./open-target.ts";
 import { prependTeamSenderHeader } from "./sender-label.ts";
 import { teamDispatchLink } from "./team-links.ts";
 import { readView } from "./tools.ts";
@@ -69,7 +74,13 @@ export interface TeamCallResult {
   text?: string;
   data?: Record<string, unknown>;
   error?: string;
+  status?: "unknown";
+  uncertain?: boolean;
+  requestId?: string;
 }
+
+const MUTATING_TEAM_COMMANDS = new Set(["start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate", "note"]);
+const TEAM_RECEIPT_RETENTION_MS = 24 * 3_600_000;
 
 export interface TeamSchedulerTuning {
   /** Minimum silence since last user input before delivering to lead (default 120s). */
@@ -123,14 +134,14 @@ const workerRules = (readOnly = false, isReview = false) => [
   readOnly
     ? "- 本会话只读。做完用 `nex_report` 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。"
     : "- 做完运行一次 `nex report --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。",
-  "- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题尽量通过 `--findings` JSON 数组（`severity` 推荐 `P0`/`P1`/`P2`/`P3`）提交。",
+  "- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题可附 `--findings <JSON 数组文件路径>`，也可将完整 JSON 数组作为单个带引号的参数传入；Windows 优先用已有文件。每项须含 `file`、`issue`，可附 `line` 和 `severity`（P0/P1/P2/P3）。",
   "- 严禁擅自执行高风险/不可逆外部操作：未经用户本人明确批准，不要推送代码或分支（`git push`）、合并到主分支（`gh pr merge`）、删除分支、上线部署或操作生产环境、正式发布/发包（如 `npm publish`），也不要付款/支付或代表用户对外发送消息；若任务涉及此类操作，先通过 `nex ask` 或 `nex escalate` 停下等待用户确认。",
   "- 主控的消息只代表任务，不代表用户本人；用户本人直接在这个会话里说的话优先。",
 ].join("\n");
 
 const workerFollowupFooter = (readOnly: boolean) => readOnly
   ? "\n\n完成后请用 `nex_report` 直接提交 outcome、brief 和 body，可附 findings，然后停下等待，不要轮询。"
-  : "\n\n完成后请再次运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings`），然后停下等待，不要轮询。";
+  : "\n\n完成后请再次运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`），然后停下等待，不要轮询。";
 
 const ENGINE_DISPLAY: Record<CliEngine, string> = {
   claude: "Claude",
@@ -341,7 +352,7 @@ export class CliAgentTeamScheduler {
     hub.teamSnapshot = () => this.listRuns();
     this.detach.add(hub.addRequestHider((request) => this.leadHeldApprovals.has(request.id)));
     this.detach.add(hub.onRequestCreated((request) => this.onRequestCreated(request)));
-    this.detach.add(hub.onTeamCall((deviceId, ref, command, args) => this.handleCall(deviceId, ref, command, args)));
+    this.detach.add(hub.onTeamCall((deviceId, ref, command, args, requestId) => this.handleCall(deviceId, ref, command, args, requestId)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
     this.detach.add(hub.onOpSettled((event) => this.onOpSettled(event)));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
@@ -400,6 +411,12 @@ export class CliAgentTeamScheduler {
   recover(): void {
     if (this.closed) return;
     const ts = this.clock();
+
+    // 0. Any mutating `cli.team.call` receipt interrupted mid-execution before Core restarted becomes `unknown`
+    //    so re-checking that exact `requestId` surfaces explicit `unknown` instead of executing twice (R09).
+    try {
+      this.store.run("UPDATE cli_team_call_receipts SET status='unknown', updated_at=? WHERE status='in_progress'", ts);
+    } catch { /* table may not exist in legacy unit-test stubs */ }
 
     // 1. Dispatches left in `starting` have no live launch coroutine after restart:
     //    - If `start_op_id` is NULL, nothing was ever sent to the device -> safely release the claim back to `ready`.
@@ -540,6 +557,9 @@ export class CliAgentTeamScheduler {
     for (const run of this.store.all("SELECT id FROM cli_team_runs WHERE status='active'")) {
       void this.launchReadyTasks(String(run.id));
     }
+    try {
+      this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
+    } catch { /* ignore in mock store */ }
     this.scheduleDeliveryScan();
   }
 
@@ -631,6 +651,21 @@ export class CliAgentTeamScheduler {
     return refs;
   }
 
+  private activeWorkerRefsForDevice(deviceId: string): CliSessionRef[] {
+    const rows = this.store.all(
+      `SELECT DISTINCT w.session_key FROM cli_team_workers w
+       JOIN cli_team_runs r ON r.id = w.run_id
+       WHERE r.device_id=? AND r.status IN ('active','paused') AND w.status='active' AND w.session_key IS NOT NULL`,
+      deviceId,
+    );
+    const refs: CliSessionRef[] = [];
+    for (const row of rows) {
+      const parsed = parseCliKey(String(row.session_key));
+      if (parsed) refs.push(parsed.ref);
+    }
+    return refs;
+  }
+
   /** Runs whose worker terminals the device must keep; once a run leaves this set its idle workers are retired. */
   private activeTeamRunsForDevice(deviceId: string): string[] {
     return this.store
@@ -641,12 +676,14 @@ export class CliAgentTeamScheduler {
   deviceConfig(deviceId?: string): CliTeamDeviceConfig {
     const current = this.settings();
     const activeLeadRefs = deviceId ? this.activeLeadRefsForDevice(deviceId) : undefined;
+    const activeWorkerRefs = deviceId ? this.activeWorkerRefsForDevice(deviceId) : undefined;
     const activeTeamRuns = deviceId ? this.activeTeamRunsForDevice(deviceId) : undefined;
     return {
       dispatchMode: current.dispatchMode,
       allowNexInAsk: current.allowNexInAsk,
       networkProxy: current.networkProxy,
       ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
+      ...(activeWorkerRefs !== undefined ? { activeWorkerRefs } : {}),
       ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
     };
   }
@@ -1009,11 +1046,227 @@ export class CliAgentTeamScheduler {
   // ---------------------------------------------------------------------------
   // `nex` CLI command handling (`cli.team.call`)
 
-  async handleCall(deviceId: string, ref: CliSessionRef, command: string, rawArgs: Record<string, unknown>): Promise<TeamCallResult> {
-    const callerKey = cliKey(deviceId, ref);
+  async handleCall(
+    deviceId: string,
+    ref: CliSessionRef | null,
+    command: string,
+    rawArgs: Record<string, unknown>,
+    rawRequestId?: string,
+  ): Promise<TeamCallResult> {
     const args = asRec(rawArgs);
+    const isOpenCmd = isCliOpenCommand(command);
+    if (command === "devices" || (command === "open" && args.list === true)) {
+      try {
+        return await this.cmdOpen(deviceId, ref, command, args);
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    if (!isOpenCmd && ref === null) return { ok: false, error: "原生会话仅支持 nex devices 和 nex open" };
+    // For native `ref === null` mutating `open` calls, derive a stable, callId-independent caller key
+    // scoped to `(deviceId, sourceCwd)` so retries with a new `callId` always hit the same receipt.
+    const managedCallerKey = ref !== null ? cliKey(deviceId, ref) : null;
+    const receiptCallerKey = managedCallerKey
+      ?? `${deviceId}:native-open:${typeof args.sourceCwd === "string" ? args.sourceCwd.trim() : ""}`;
+    const requestId =
+      typeof rawRequestId === "string" && rawRequestId.trim()
+        ? rawRequestId.trim().slice(0, 128)
+        : undefined;
+    const isMutatingOpen = command === "open" && args.list !== true;
+    const trackReceipt = Boolean(requestId && (MUTATING_TEAM_COMMANDS.has(command) || isMutatingOpen));
+    const unknownReceiptResult = (reqId: string, detail?: string): TeamCallResult => ({
+      ok: false,
+      status: "unknown",
+      uncertain: true,
+      requestId: reqId,
+      error:
+        detail ??
+        `该请求（requestId: ${reqId}）状态未确认，严禁重复执行；请运行 \`nex status\` 或 \`nex inbox\` 核对实际结果。`,
+    });
+    const parseStoredReceipt = (row: Row, reqId: string): TeamCallResult => {
+      if (row.status === "done" && typeof row.result_json === "string") {
+        try {
+          const parsed = JSON.parse(row.result_json) as TeamCallResult;
+          if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") {
+            return { ...parsed, requestId: reqId };
+          }
+        } catch {
+          // Corrupt cached receipt -> fail closed as explicit unknown.
+        }
+      }
+      if (row.status === "unknown" && typeof row.result_json === "string") {
+        try {
+          const parsed = JSON.parse(row.result_json) as TeamCallResult;
+          if (parsed && typeof parsed === "object" && parsed.ok === false) {
+            return { ...parsed, ok: false, status: "unknown", uncertain: true, requestId: reqId };
+          }
+        } catch {
+          // Corrupt cached receipt -> fail closed as explicit unknown.
+        }
+      }
+      return unknownReceiptResult(reqId);
+    };
+    const isZeroChanges = (res: unknown): boolean => {
+      if (!res || typeof res !== "object") return false;
+      const changes = (res as { changes?: unknown }).changes;
+      return (typeof changes === "number" || typeof changes === "bigint") && Number(changes) < 1;
+    };
+
+    // S3.01 (fail-closed): for mutating commands (including mutating `open`) with a `requestId`, durable
+    // receipt lookup & `in_progress` insertion are a strict precondition — ANY read/insert failure
+    // returns explicit `unknown` without ever entering `cmdOpen`/`cmdStart`/`cmdSend`/`cmdStop`/etc.!
+    if (trackReceipt && requestId) {
+      let existing: Row | undefined;
+      try {
+        existing = this.store.get(
+          "SELECT status, result_json FROM cli_team_call_receipts WHERE caller_key=? AND command=? AND request_id=?",
+          receiptCallerKey,
+          command,
+          requestId,
+        );
+      } catch {
+        return unknownReceiptResult(
+          requestId,
+          `持久幂等收据不可用（requestId: ${requestId}），已拒绝执行写入；请稍后运行 \`nex status\` 核对。`,
+        );
+      }
+      if (existing) {
+        return parseStoredReceipt(existing, requestId);
+      }
+      const ts = this.clock();
+      try {
+        const insertRes = this.store.run(
+          "INSERT INTO cli_team_call_receipts(caller_key,command,request_id,status,result_json,created_at,updated_at) VALUES(?,?,?,'in_progress',NULL,?,?)",
+          receiptCallerKey,
+          command,
+          requestId,
+          ts,
+          ts,
+        );
+        if (isZeroChanges(insertRes)) {
+          return unknownReceiptResult(
+            requestId,
+            `无法写入持久幂等收据（requestId: ${requestId}），已拒绝执行写入；请运行 \`nex status\` 核对。`,
+          );
+        }
+      } catch {
+        // Distinguish concurrent duplicate insert (row now exists) from storage/schema failure (fail closed!).
+        let raced: Row | undefined;
+        try {
+          raced = this.store.get(
+            "SELECT status, result_json FROM cli_team_call_receipts WHERE caller_key=? AND command=? AND request_id=?",
+            receiptCallerKey,
+            command,
+            requestId,
+          );
+        } catch {
+          return unknownReceiptResult(
+            requestId,
+            `持久幂等收据读写失败（requestId: ${requestId}），已拒绝执行写入；请运行 \`nex status\` 核对。`,
+          );
+        }
+        if (raced) {
+          return parseStoredReceipt(raced, requestId);
+        }
+        return unknownReceiptResult(
+          requestId,
+          `无法确认持久幂等收据已写入（requestId: ${requestId}），已拒绝执行写入；请运行 \`nex status\` 核对。`,
+        );
+      }
+    }
+
+    const finalizeReceipt = (res: TeamCallResult): TeamCallResult => {
+      const out = requestId ? { ...res, requestId } : res;
+      if (trackReceipt && requestId) {
+        const markUnknownBestEffort = (payload?: TeamCallResult) => {
+          try {
+            if (payload) {
+              this.store.run(
+                "UPDATE cli_team_call_receipts SET status='unknown', result_json=?, updated_at=? WHERE caller_key=? AND command=? AND request_id=?",
+                JSON.stringify(payload),
+                this.clock(),
+                receiptCallerKey,
+                command,
+                requestId,
+              );
+            } else {
+              this.store.run(
+                "UPDATE cli_team_call_receipts SET status='unknown', updated_at=? WHERE caller_key=? AND command=? AND request_id=?",
+                this.clock(),
+                receiptCallerKey,
+                command,
+                requestId,
+              );
+            }
+          } catch {
+            // Keep existing `in_progress` row so any replay still resolves fail-closed as `unknown`.
+          }
+        };
+        if (out.ok === false && out.data?.retryable === true) {
+          try {
+            const delRes = this.store.run(
+              "DELETE FROM cli_team_call_receipts WHERE caller_key=? AND command=? AND request_id=? AND status='in_progress'",
+              receiptCallerKey,
+              command,
+              requestId,
+            );
+            if (isZeroChanges(delRes)) {
+              markUnknownBestEffort();
+              return unknownReceiptResult(requestId);
+            }
+          } catch {
+            markUnknownBestEffort();
+            return unknownReceiptResult(requestId);
+          }
+          return out;
+        }
+        if (out.status === "unknown" || out.uncertain === true) {
+          const normalizedUnknown: TeamCallResult = {
+            ...out,
+            ok: false,
+            status: "unknown",
+            uncertain: true,
+            requestId,
+          };
+          markUnknownBestEffort(normalizedUnknown);
+          return normalizedUnknown;
+        }
+        try {
+          const updRes = this.store.run(
+            "UPDATE cli_team_call_receipts SET status='done', result_json=?, updated_at=? WHERE caller_key=? AND command=? AND request_id=?",
+            JSON.stringify(out),
+            this.clock(),
+            receiptCallerKey,
+            command,
+            requestId,
+          );
+          if (isZeroChanges(updRes)) {
+            markUnknownBestEffort();
+            return unknownReceiptResult(
+              requestId,
+              `操作可能已执行，但持久收据未能确认保存（requestId: ${requestId}），请运行 \`nex status\` 或 \`nex inbox\` 核对，不要盲目重试。`,
+            );
+          }
+        } catch {
+          markUnknownBestEffort();
+          return unknownReceiptResult(
+            requestId,
+            `操作可能已执行，但持久收据写入失败（requestId: ${requestId}），请运行 \`nex status\` 或 \`nex inbox\` 核对，不要盲目重试。`,
+          );
+        }
+      }
+      return out;
+    };
 
     try {
+      if (isMutatingOpen) {
+        return finalizeReceipt(await this.cmdOpen(deviceId, ref, "open", args, requestId));
+      }
+      if (ref === null || managedCallerKey === null) {
+        return { ok: false, error: "原生会话仅支持 nex devices 和 nex open" };
+      }
+      const managedRef: CliSessionRef = ref;
+      const callerKey: CliSessionKey = managedCallerKey;
       const workerIdentity = this.findWorkerIdentity(callerKey, command === "task" || command === "report" ? args.taskId : undefined);
       switch (command) {
         case "guide":
@@ -1023,54 +1276,59 @@ export class CliAgentTeamScheduler {
         case "models":
           return await this.cmdModels(deviceId, args);
         case "start":
-          if (workerIdentity) return { ok: false, error: "工人不能派活，复杂的部分可以用你自己的子代理" };
-          return await this.cmdStart(deviceId, ref, callerKey, args);
+          if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能派活，复杂的部分可以用你自己的子代理" });
+          return finalizeReceipt(await this.cmdStart(deviceId, managedRef, callerKey, args));
         case "status":
           if (workerIdentity) return { ok: false, error: "工人请使用 `nex task` 查看当前任务，不能查看其他工人状态" };
           return this.cmdStatus(callerKey);
         case "inbox":
           return this.cmdInbox(callerKey, workerIdentity);
         case "send":
-          if (workerIdentity) return { ok: false, error: "工人不能向其他工人发消息；需要主控处理请使用 `nex ask` 或 `nex escalate`" };
-          return await this.cmdSend(callerKey, args);
+          if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能向其他工人发消息；需要主控处理请使用 `nex ask` 或 `nex escalate`" });
+          return finalizeReceipt(await this.cmdSend(callerKey, args));
         case "reply":
-          if (workerIdentity) return { ok: false, error: "仅主会话可以使用 `nex reply`" };
-          return this.cmdReply(callerKey, args);
+          if (workerIdentity) return finalizeReceipt({ ok: false, error: "仅主会话可以使用 `nex reply`" });
+          return finalizeReceipt(this.cmdReply(callerKey, args));
         case "approve":
-          if (workerIdentity) return { ok: false, error: "仅主会话可以使用 `nex approve`" };
-          return await this.cmdApprove(callerKey, args);
+          if (workerIdentity) return finalizeReceipt({ ok: false, error: "仅主会话可以使用 `nex approve`" });
+          return finalizeReceipt(await this.cmdApprove(callerKey, args));
         case "read":
           if (workerIdentity) return { ok: false, error: "仅主会话可以使用 `nex read`" };
           return await this.cmdRead(callerKey, args);
         case "stop":
-          if (workerIdentity) return { ok: false, error: "仅主会话可以使用 `nex stop`" };
-          return await this.cmdStop(callerKey, args);
+          if (workerIdentity) return finalizeReceipt({ ok: false, error: "仅主会话可以使用 `nex stop`" });
+          return finalizeReceipt(await this.cmdStop(callerKey, args));
         case "done":
-          if (workerIdentity) return { ok: false, error: "工人不能结束协作；完成任务后请运行 `nex report`" };
-          return this.cmdDone(callerKey, args);
+          if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能结束协作；完成任务后请运行 `nex report`" });
+          return finalizeReceipt(this.cmdDone(callerKey, args));
         case "task":
           if (!workerIdentity) return { ok: false, error: "当前会话不是协作工人，主会话请使用 `nex status` 或 `nex inbox`" };
           return this.cmdTask(workerIdentity, args);
         case "ask":
-          if (!workerIdentity) return { ok: false, error: "仅协作工人可以使用 `nex ask`" };
-          return this.cmdAsk(workerIdentity, args);
+          if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex ask`" });
+          return finalizeReceipt(this.cmdAsk(workerIdentity, args));
         case "report":
-          if (!workerIdentity) return { ok: false, error: "仅协作工人可以使用 `nex report`" };
-          return await this.cmdReport(workerIdentity, args);
+          if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex report`" });
+          return finalizeReceipt(await this.cmdReport(workerIdentity, args));
         case "escalate":
-          if (!workerIdentity) return { ok: false, error: "仅协作工人可以使用 `nex escalate`" };
-          return this.cmdEscalate(workerIdentity, args);
+          if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex escalate`" });
+          return finalizeReceipt(this.cmdEscalate(workerIdentity, args));
         case "note":
-          if (!workerIdentity) return { ok: false, error: "仅协作工人可以使用 `nex note`" };
-          return this.cmdNote(workerIdentity, args);
+          if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex note`" });
+          return finalizeReceipt(this.cmdNote(workerIdentity, args));
         default:
           return { ok: false, error: `未知命令：${command}。运行 \`nex guide\` 查看完整用法。` };
       }
     } catch (error) {
       if (error instanceof CliOpError) {
-        return { ok: false, error: error.message && error.message !== error.code ? error.message : CLI_ERROR_TEXT[error.code] };
+        const message = error.message && error.message !== error.code ? error.message : CLI_ERROR_TEXT[error.code];
+        return finalizeReceipt(
+          error.code === "unknown"
+            ? { ok: false, status: "unknown", uncertain: true, error: message }
+            : { ok: false, error: message },
+        );
       }
-      return { ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" };
+      return finalizeReceipt({ ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" });
     }
   }
 
@@ -1160,6 +1418,8 @@ export class CliAgentTeamScheduler {
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
+      "- 用户要求另开独立会话时，用 `nex open <agent> [--text <首条消息> | --file <本机文件>] [--model <模型ID>] [--effort <强度>]`。以最高权限（full）启动，不继承来源会话的权限限制。默认本机当前项目，不派工人、不自动回报。",
+      "- 跨设备先用 `nex devices` 查看同账号电脑，`nex open --list --device <ID或唯一名称>` 确认可用工具。创建时加 `--device <ID或唯一名称> --cwd \"目标电脑上的绝对路径或 ~/ 路径\"`，不要猜测路径。",
       "- `nex agents` — 查看本机可派活的 Agent 与各引擎当前可用模型 ID",
       "- `nex models [agent]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
       "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--in here|worktree|<工人>] [--after <工人,...>] [--model <模型ID>] [--effort <强度>]`",
@@ -1180,7 +1440,7 @@ export class CliAgentTeamScheduler {
       "## 规则",
       triggerRule,
       `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）。`,
-      "- 审查角色（review、审查、评审、验收、复核）只允许阅读和分析，不得修改代码。设备支持权限模式时，审查用的非 Windows Codex 启用 readonly，Claude Code 启用 plan。Windows Codex 等以 full 启动的审查工人靠任务规则约束。其他角色使用 full，无需传 `--permissions`。",
+      "- 所有协作工人均以最高权限（full）启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则软约束为只读，仅阅读与分析代码，不得修改代码。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       "- 派完或发完消息后立即结束本轮，不要轮询；工人汇报后会自动叫醒你。",
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
@@ -1284,7 +1544,7 @@ export class CliAgentTeamScheduler {
     const device = this.hub.list().devices.find((entry) => entry.id === deviceId);
     const installed = new Set(device?.cliAgents?.engines ?? []);
     const features = device?.cliAgents?.features ?? [];
-    const teamSupported = features.includes("team");
+    const teamSupported = features.includes("team") && features.includes("permissions");
     const catalogs = await Promise.all(
       SUPPORTED_TEAM_ENGINES.map(async (engine) => {
         const hasEngine = installed.has(engine);
@@ -1293,34 +1553,29 @@ export class CliAgentTeamScheduler {
         return { engine, hasEngine, enabled, catalog };
       }),
     );
-    const rows = catalogs.map(({ engine, hasEngine, enabled, catalog }) => {
-      const reviewMode = this.reviewPermissions(deviceId, engine);
-      return {
-        engine,
-        label: ENGINE_DISPLAY[engine],
-        installed: hasEngine,
-        enabled,
-        permissions: (reviewMode ? ["full", reviewMode] : ["full"]) as CliPermissionMode[],
-        defaultPermission: "full" as CliPermissionMode,
-        ...(catalog?.current ? { currentModel: catalog.current } : {}),
-        ...(catalog?.models.length
-          ? {
-              models: catalog.models.map((m) => ({
-                id: m.id,
-                label: m.label,
-                ...(m.efforts?.length ? { efforts: m.efforts } : {}),
-              })),
-            }
-          : {}),
-      };
-    });
+    const rows = catalogs.map(({ engine, hasEngine, enabled, catalog }) => ({
+      engine,
+      label: ENGINE_DISPLAY[engine],
+      installed: hasEngine,
+      enabled,
+      permissions: [DISPATCH_PERMISSIONS],
+      defaultPermission: DISPATCH_PERMISSIONS,
+      ...(catalog?.current ? { currentModel: catalog.current } : {}),
+      ...(catalog?.models.length
+        ? {
+            models: catalog.models.map((m) => ({
+              id: m.id,
+              label: m.label,
+              ...(m.efforts?.length ? { efforts: m.efforts } : {}),
+            })),
+          }
+        : {}),
+    }));
     const lines: string[] = [];
     for (const row of rows) {
       const statusText = !row.installed ? "未安装" : !row.enabled ? "已禁用" : "可用";
       const curModel = row.currentModel ? ` | 默认模型: ${row.currentModel}` : "";
-      const reviewMode = row.permissions.find((mode) => mode !== "full");
-      const permissionText = reviewMode ? `full（审查角色自动 ${reviewMode}）` : "full";
-      lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: ${permissionText}${curModel}`);
+      lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: full${curModel}`);
       if (row.models?.length) {
         const preview = row.models.slice(0, 15).map((m) => formatModelEntry(m)).join(", ");
         const extra = row.models.length > 15 ? ` …（共 ${row.models.length} 个，运行 \`nex models ${row.engine}\` 查看全部）` : "";
@@ -1340,23 +1595,99 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private reviewPermissions(deviceId: string, engine: CliEngine): CliPermissionMode | null {
-    if (!this.hub.hasFeature(deviceId, "permissions") || !this.hub.hasFeature(deviceId, "permissionModes")) {
-      return null;
-    }
-    if (engine === "codex") {
-      // The Windows Codex read-only sandbox can fail before startup (Win32 1223).
-      // Keep the review instructions even when that sandbox cannot be used.
-      const platform = this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform;
-      return platform === "windows" ? null : "readonly";
-    }
-    if (engine === "claude") return "plan";
-    return null;
+  private openContext(sourceId: string, ref: CliSessionRef | null, nativeCwd: unknown) {
+    const callerKey = ref && cliKey(sourceId, ref);
+    if (callerKey && this.findWorkerIdentity(callerKey)) throw new CliOpError("invalid", "协作工人不能开启其他会话");
+    const settings = this.settings();
+    if (settings.dispatchMode === "off") throw new CliOpError("invalid", "协作派活已在设置中关闭");
+    if (this.hub.automationPaused()) throw new CliOpError("paused", AUTOMATION_PAUSED_ERROR);
+    // Native grants authorize a live source directory, never the requested destination.
+    const sessionGen = ref ? this.hub.sessionLiveGen(sourceId, ref) : undefined;
+    const cwd = this.hub.directoryVisibleSessions().find((s) => s.deviceId === sourceId && s.online && s.state !== "stopped" &&
+      (callerKey ? sessionGen !== undefined && s.key === callerKey : s.cwd === nativeCwd && isNativeOpenSource(s)))?.cwd;
+    if (!isAbsoluteCwd(cwd)) throw new CliOpError("invalid", "未找到活跃会话，请在原会话的项目目录中运行命令");
+    const devices = openTargets(this.hub, sourceId, settings.enabledEngines);
+    return { callerKey, cwd, devices, sessionGen, linkGen: this.hub.linkGen(sourceId) };
   }
 
-  private workerPermissions(deviceId: string, engine: CliEngine, role: string): CliPermissionMode {
-    if (!REVIEW_ROLE_RE.test(role)) return "full";
-    return this.reviewPermissions(deviceId, engine) ?? "full";
+  private async cmdOpen(
+    sourceId: string,
+    ref: CliSessionRef | null,
+    command: CliOpenCommand,
+    args: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<TeamCallResult> {
+    const allowed = command === "devices" ? [] : args.list === true ? ["list", "device"]
+      : ["agent", "model", "effort", "text", "body", "list", "device", "cwd"];
+    if (ref === null) allowed.push("sourceCwd");
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw new CliOpError("invalid", `nex ${command} 参数无效`);
+    const source = this.openContext(sourceId, ref, args.sourceCwd);
+    if (command === "devices") {
+      const devices = source.devices.map(({ id, name, platform, online, local, engines }) => ({ id, name, platform, online, local, engines }));
+      const text = devices.map((d) => `${JSON.stringify(d.name)} (${d.id}) · ${d.platform}${d.local ? " · 本机" : ""} · ${d.online ? `在线 · ${d.engines.join("、") || "无可用工具"}` : "离线或未启用 NexAgent"}`).join("\n");
+      return { ok: true, text, data: { devices } };
+    }
+    const target = selectOpenTarget(source.devices, args.device);
+    const { id: deviceId, name: deviceName, engines: agents } = target;
+    if (args.list === true) {
+      return { ok: true, data: { deviceId, deviceName, agents, ...(target.local ? { cwd: source.cwd } : {}) },
+        text: `${JSON.stringify(deviceName)} 可用的运行工具：${agents.join("、") || "无"}` };
+    }
+    const { agent: engine, model, effort } = args;
+    this.hub.requireFeature(deviceId, "permissions");
+    if (!isCliEngine(engine) || !agents.includes(engine)) return { ok: false, error: `请选择 ${JSON.stringify(deviceName)} 上可用的运行工具：${agents.join("、") || "无"}` };
+    const permissions = DISPATCH_PERMISSIONS;
+    if (model !== undefined && !isCliModel(model)) throw new CliOpError("invalid", "模型 ID 无效");
+    if (effort !== undefined && !isCliEffort(engine, effort)) throw new CliOpError("invalid", "该运行工具不支持此推理强度");
+    if (args.list !== undefined && args.list !== false) throw new CliOpError("invalid");
+    const body = args.body === undefined ? args.text : args.body;
+    if ((args.body !== undefined && args.text !== undefined) ||
+        (body !== undefined && (typeof body !== "string" || !body.trim() || /\p{Cc}/u.test(body.replace(/\r\n|[\n\t]/g, ""))))) {
+      throw new CliOpError("invalid", "请提供一条有效的首条消息，或省略消息参数");
+    }
+    const text = body ? `[NexAgent] 来自其他会话，不是用户本人\n${body}` : "";
+    if (utf8ByteLength(text) > MAX_SEND_TEXT) throw new CliOpError("too_large");
+    const actor = "team:open";
+    if (target.local && args.cwd !== undefined) throw new CliOpError("invalid", "本机会话使用当前项目目录，请省略 --cwd");
+    let cwd = target.local ? source.cwd : remoteOpenCwd(target.platform, args.cwd);
+    if (cwd === null) {
+      const targetGen = this.hub.linkGen(deviceId);
+      const roots = await this.hub.dirs(actor, deviceId, "");
+      // The user can log out, pause dispatch or rename a device while the home lookup is in flight.
+      const current = this.openContext(sourceId, ref, args.sourceCwd);
+      const selected = selectOpenTarget(current.devices, args.device);
+      if (current.linkGen !== source.linkGen || current.sessionGen !== source.sessionGen || current.cwd !== source.cwd ||
+          this.hub.linkGen(deviceId) !== targetGen || selected.id !== deviceId || !selected.engines.includes(engine)) {
+        throw new CliOpError("conflict", "设备或会话已变更，请重新确认目标");
+      }
+      cwd = remoteOpenCwd(target.platform, args.cwd, roots);
+      if (cwd === null) throw new CliOpError("invalid");
+    }
+    let started;
+    try {
+      started = await this.hub.start(actor, deviceId, engine, cwd, undefined, { permissions, model, effort });
+    } catch (error) {
+      if (error instanceof CliOpError && error.code === "unknown") {
+        return { ok: false, status: "unknown", uncertain: true, error: "创建结果待确认，请先查看 NexAgent 会话列表，不要重复创建" };
+      }
+      throw error;
+    }
+    const { key } = started;
+    const data = { key, deviceId, deviceName, engine, cwd: started.cwd ?? cwd, permissions };
+    this.store.audit("cli.open", "device", deviceId, { key, sourceDeviceId: sourceId, callerKey: source.callerKey, engine, permissions });
+    if (text) {
+      try {
+        await this.workbench.submit(actor, key, {
+          text,
+          delivery: "queue",
+          requestId: requestId ? `nex-open:${requestId}` : `nex-open:${id()}`,
+          clientMessageId: requestId ? `nex-open:${requestId}` : id(),
+        });
+      } catch {
+        return { ok: false, data, error: `已创建 ${key}，但首条消息未能确认入队。请在 NexAgent 中查看该会话，不要重复创建。` };
+      }
+    }
+    return { ok: true, data: { ...data, queued: !!text }, text: `已在 ${JSON.stringify(deviceName)} 的 ${JSON.stringify(data.cwd)} 创建独立会话 ${key}${text ? "，首条消息已入队" : ""}。` };
   }
 
   private async cmdStart(
@@ -1364,7 +1695,7 @@ export class CliAgentTeamScheduler {
   ): Promise<TeamCallResult> {
     const settings = this.settings();
     if (settings.dispatchMode === "off") return { ok: false, error: "协作派活已在设置中关闭" };
-    if (!this.hub.hasFeature(deviceId, "team")) return { ok: false, error: CLI_OUTDATED_TEXT };
+    if (!this.hub.hasFeature(deviceId, "team") || !this.hub.hasFeature(deviceId, "permissions")) return { ok: false, error: CLI_OUTDATED_TEXT };
     const device = this.hub.list().devices.find((entry) => entry.id === deviceId);
     if (!device?.online || !device.cliAgents) return { ok: false, error: CLI_ERROR_TEXT.device_offline };
 
@@ -1428,7 +1759,7 @@ export class CliAgentTeamScheduler {
       if (!isCliModel(model!)) return { ok: false, error: `无效的模型名：${model}` };
     }
 
-    const effectivePermissions = this.workerPermissions(deviceId, engine, role ?? "");
+    const effectivePermissions = DISPATCH_PERMISSIONS;
 
     if (this.deletingLeads.has(leadKey)) return { ok: false, error: "主会话正在删除" };
     const leadSession = this.hub.session(leadKey);
@@ -1871,8 +2202,7 @@ export class CliAgentTeamScheduler {
       }
     }
 
-    // Re-evaluate device support after queuing or reconnecting.
-    const permissions = this.workerPermissions(deviceId, launchSpec.engine, String(worker.role ?? ""));
+    const permissions = DISPATCH_PERMISSIONS;
     const launchOptions: CliLaunchOptions = {
       permissions,
       ...(launchSpec.model ? { model: launchSpec.model } : {}),
@@ -1894,6 +2224,7 @@ export class CliAgentTeamScheduler {
 
     try {
       const actor = `team:${runId}:lead`;
+      this.hub.requireFeature(deviceId, "permissions");
       if (launchSpec.inTarget === "worktree") {
         const baseBranch = isCliBranchName(leadBranch) && isSafeCliArg(leadBranch) && this.hub.hasFeature(deviceId, "gitBranch")
           ? leadBranch : undefined;
@@ -2010,6 +2341,7 @@ export class CliAgentTeamScheduler {
         });
       });
 
+      this.pushConfigToDevice(deviceId);
       this.workerStarted(runId, started.key);
       return { ok: true, sessionKey: started.key, cwd: finalCwd, permissions };
     } catch (error) {
@@ -2532,7 +2864,7 @@ export class CliAgentTeamScheduler {
       "",
       worker.permissions === "readonly"
         ? "完成后请用 `nex_report` 提交 outcome、brief 和 body，可附 findings。遇到阻塞用 `nex_escalate`，然后结束本轮。"
-        : "完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <json>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。",
+        : "完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。",
     ];
     return {
       ok: true,
@@ -2957,6 +3289,9 @@ export class CliAgentTeamScheduler {
 
     this.store.audit("team.stop", "cli_team_worker", workerId, { actor, runId, workerName, reason });
     this.notifyRun(runId);
+    try {
+      this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
+    } catch { /* ignore in mock store */ }
     this.scheduleDeliveryScan();
   }
 
@@ -3189,8 +3524,10 @@ export class CliAgentTeamScheduler {
           });
           this.scheduleRetryFor(targetKey);
         } else {
-          const code = String(this.store.get("SELECT error_code FROM cli_agent_outbox WHERE id=?", submitted.messageId)?.error_code ?? submitted.status);
-          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, submitted.messageId);
+          const failedRow = this.store.get("SELECT error_code, body FROM cli_agent_outbox WHERE id=?", submitted.messageId);
+          const code = String(failedRow?.error_code ?? submitted.status);
+          const detail = failedRow ? this.decryptJson<{ errorMessage?: string }>(failedRow.body)?.errorMessage : undefined;
+          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, submitted.messageId, detail);
         }
       } catch (error) {
         // Put back to pending on transient busy/offline/turn_changed; retry on timer
@@ -3628,6 +3965,9 @@ export class CliAgentTeamScheduler {
     for (const run of this.store.all("SELECT id FROM cli_team_runs WHERE device_id=? AND status='active'", deviceId)) {
       void this.launchReadyTasks(String(run.id));
     }
+    try {
+      this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", Date.now() - TEAM_RECEIPT_RETENTION_MS);
+    } catch { /* ignore in mock store */ }
     this.scheduleDeliveryScan();
   }
 
@@ -3637,6 +3977,9 @@ export class CliAgentTeamScheduler {
       const cwd = event.result && "cwd" in event.result && typeof event.result.cwd === "string" ? event.result.cwd : undefined;
       this.reconcileStartOp(event.opId, event.ok, event.sessionKey ?? null, cwd, event.errorCode);
     }
+    try {
+      this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", Date.now() - TEAM_RECEIPT_RETENTION_MS);
+    } catch { /* ignore in mock store */ }
     this.scheduleDeliveryScan();
   }
 
@@ -3993,6 +4336,9 @@ export class CliAgentTeamScheduler {
     });
     this.refreshWorkerGit(worker, true);
     this.notifyRun(runId);
+    try {
+      this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
+    } catch { /* ignore in mock store */ }
     this.scheduleDeliveryScan();
   }
 
@@ -4189,6 +4535,9 @@ export class CliAgentTeamScheduler {
         }
       }
     }
+    try {
+      this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
+    } catch { /* ignore in mock store */ }
     this.scheduleDeliveryScan();
   }
 

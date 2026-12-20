@@ -536,7 +536,7 @@ export class TaskRuntime {
     const cacheReceipt = receipt ? { at: Number(receipt.finished_at), tokens: Number(receipt.cache_read ?? 0) + Number(receipt.cache_write ?? 0) } : undefined;
     const taskInputIds = this.store.all("SELECT id FROM conversation_inputs WHERE task_id=?", taskId).map(input => String(input.id));
     const extensionPaths = discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
-    const config: WorkerConfig = { taskId, taskInputIds, cacheReceipt, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).batchWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true } : {}), ...this.promptParts(taskId) };
+    const config: WorkerConfig = { taskId, taskInputIds, cacheReceipt, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).batchWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true, ...(this.store.allowedPrivateModelHosts.length ? { allowedPrivateModelHosts: this.store.allowedPrivateModelHosts } : {}) } : {}), ...this.promptParts(taskId) };
     child.send({ type: "start", config });
     // The recall of the user's input runs while the worker starts; the first model request waits for it (at most a
     // few seconds) and every later request of the task carries the same block.
@@ -785,7 +785,7 @@ export class TaskRuntime {
     child.once("close", () => this.maintenanceClosed(run));
     // The key stays in Core: summaries are requested through Core, the worker never calls a model.
     const { systemPrompt, volatilePrompt } = plan;
-    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).batchWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true } : {}), systemPrompt, volatilePrompt };
+    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).batchWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true, ...(this.store.allowedPrivateModelHosts.length ? { allowedPrivateModelHosts: this.store.allowedPrivateModelHosts } : {}) } : {}), systemPrompt, volatilePrompt };
     child.send({ type: "start", config });
     this.changed();
   }
@@ -1160,7 +1160,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       const task = this.assert(worker);
       if(this.store.get('SELECT task_id FROM task_model_selections WHERE task_id=?',task.id))this.store.taskModelConfig(String(task.id));
       if (this.store.restrictPrivateNetwork) {
-        await assertPublicUrl(worker.model.endpoint, { allowHttp: false });
+        await assertPublicUrl(worker.model.endpoint, {
+          allowHttp: false,
+          ...(this.store.allowedPrivateModelHosts.length ? { allowPrivateHosts: this.store.allowedPrivateModelHosts } : {}),
+        });
       }
       const ownerChat = this.taskOrigin(worker.taskId) === "owner";
       if (this.store.get(`SELECT id FROM tool_calls WHERE task_id=? AND (status='awaiting_approval' OR
@@ -1355,7 +1358,6 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const topic=this.isTopicTask(taskId);
     if(topic) this.store.run('INSERT OR IGNORE INTO agent_topic_children VALUES(?,?)',conversationId,topic.conversation_id);
   }
-  inheritTaskModel(parentTaskId:string,taskId:string){const model=this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',parentTaskId);if(model)this.store.run('INSERT OR IGNORE INTO task_model_selections VALUES(?,?)',taskId,model.selection_json);}
   assertTopicTool(_taskId: string, _action: string, _args: Record<string,unknown>) {
     // Unrestricted mode: all topics (private and public) can invoke every tool.
   }
@@ -1624,7 +1626,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     worker.timer = undefined;
     this.store.run("UPDATE task_runs SET status='active',wait_started_at=NULL,release_after_at=NULL WHERE id=?", worker.runId);
   }
-  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false, action?: "discuss") {
+  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false, action?: "discuss", review?: { reason: string; version: number }) {
+    if (review && (remember || action)) throw new Error("自动审批只适用于本次操作");
     if (action && allow) throw new Error("先聊两句不能同时授权");
     if (remember && !allow) throw new Error("只有允许操作时才能记住授权");
     const approval = this.store.get("SELECT * FROM approvals WHERE id=?", approvalId);
@@ -1646,14 +1649,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (remember && (snapshot.secretOriginMismatch || evaluated?.secretOriginMismatch)) {
       throw new Error("目标域名与密钥不符的审批不能记住");
     }
-    const rejection = { error: action === "discuss" ? CARD_GUIDANCE.discuss : "用户拒绝" };
+    const rejection = { error: action === "discuss" ? CARD_GUIDANCE.discuss : review ? `自动审批拒绝：${review.reason}` : "用户拒绝" };
     const result = allow ? null : JSON.stringify(rejection);
     this.store.transaction(() => {
       if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion, { secretOriginMismatch: Boolean(snapshot.secretOriginMismatch || evaluated.secretOriginMismatch) });
       this.store.run("UPDATE approvals SET status=?,decided_by_session_id=?,decided_at=?,version=version+1 WHERE id=?", allow ? "approved" : "rejected", sessionId, now(), approvalId);
       this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", result, result === null ? null : hash(result), call.id);
       this.store.run("UPDATE tasks SET status=?,version=version+1 WHERE id=?", this.workers.get(String(task.id)) && !this.workers.get(String(task.id))!.child.killed ? "running" : "queued", task.id);
-      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest, ...(action ? { action, sessionId } : {}) });
+      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest, ...(action ? { action, sessionId } : {}),
+        ...(review ? { actor: "auto-approval", rulesVersion: review.version } : {}) });
     });
     const pending = this.pendingReplies.get(String(call.id));
     if (pending && !pending.worker.child.killed) {
@@ -2025,9 +2029,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.store.transaction(() => {
         const conversation = this.store.createConversation(target, `来自 ${this.store.get("SELECT name FROM bots WHERE id=?", call.bot_id)!.name} 的委派`);
         this.inheritTopic(String(call.task_id),conversation);
-        const inherited=this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',call.task_id);
-        const childTaskId = this.store.accept(conversation, `这是委派子任务。只处理以下目标，将结果返回主 Agent：\n${message}`, `a2a:${call.id}`, String(this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id)!.authorized_session_id),inherited?JSON.parse(String(inherited.selection_json)):undefined);
-        this.inheritTaskModel(String(call.task_id),childTaskId);
+        const inherited = this.store.taskModelOverride(String(call.task_id));
+        const childTaskId = this.store.accept(conversation, `这是委派子任务。只处理以下目标，将结果返回主 Agent：\n${message}`, `a2a:${call.id}`, String(this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id)!.authorized_session_id), inherited);
         this.store.insert("a2a_messages", { id: id(), call_id: call.id, parent_task_id: call.task_id, sender_bot_id: call.bot_id, receiver_bot_id: target, child_conversation_id: conversation, child_task_id: childTaskId, root_task_id: root, depth, status: "queued", payload: message, created_at: now() });
         if (topic) this.memory.personal.tree.noteDelegation(String(call.task_id), topic, target, String(call.id));
         this.onDelegation?.(this.store.get("SELECT * FROM a2a_messages WHERE call_id=?", call.id)!, false);

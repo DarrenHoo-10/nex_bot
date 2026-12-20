@@ -315,7 +315,7 @@ describe("Composer pasted text attachments", () => {
     await submit();
     expect(uploadAttachment).not.toHaveBeenCalled();
     expect(onSend).toHaveBeenCalledTimes(1);
-    expect(onSend).toHaveBeenCalledWith(`看这段\n\n${code}`);
+    expect(onSend).toHaveBeenCalledWith(`看这段\n\n${code}`, undefined, undefined, [{ start: 5, length: code.length }]);
     expect(pasteCards()).toHaveLength(0);
 
     // Failure restores both text and pasted cards when the box is still empty.
@@ -349,6 +349,7 @@ describe("Composer pasted text attachments", () => {
     expect(uploadAttachment).toHaveBeenCalledTimes(1);
     expect(onSend).toHaveBeenLastCalledWith(
       `重试\n\n${code}\n\n![shot.png](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)`,
+      undefined, undefined, [{ start: 4, length: code.length }],
     );
 
     // Failure must not overwrite a newer draft typed while the previous send was in flight; offer merge/discard instead.
@@ -385,7 +386,7 @@ describe("Composer pasted text attachments", () => {
     await renderComposer({ session: session({ nativeId: "send-flow", state: "running" }), onSend });
     await pastePlain(code);
     await submit();
-    expect(onSend).toHaveBeenLastCalledWith(code, "queue");
+    expect(onSend).toHaveBeenLastCalledWith(code, "queue", undefined, [{ start: 0, length: code.length }]);
   });
 
   it("delivers pasted cards inline once with preserveWhitespace while keeping plain starter text trimmed", async () => {
@@ -402,14 +403,14 @@ describe("Composer pasted text attachments", () => {
     await pastePlain(raw);
     await submit();
     expect(uploadAttachment).not.toHaveBeenCalled();
-    expect(onStart).toHaveBeenLastCalledWith(raw, [], true);
+    expect(onStart).toHaveBeenLastCalledWith(raw, [], true, [{ start: 0, length: raw.length }]);
     expect(pasteCards()).toHaveLength(0);
     expect(area().value).toBe("");
 
     await type("  启动  ");
     await pastePlain(raw);
     await submit();
-    expect(onStart).toHaveBeenLastCalledWith(`启动\n\n${raw}`, [], true);
+    expect(onStart).toHaveBeenLastCalledWith(`启动\n\n${raw}`, [], true, [{ start: 4, length: raw.length }]);
   });
 
   it("isolates pasted drafts across sessions and preserves pasted cards and attachments on rejected direct send", async () => {
@@ -667,7 +668,9 @@ describe("async failed send recovery", () => {
     expect(sendButton().disabled).toBe(false);
     await submit();
     expect(onSend).toHaveBeenCalledTimes(2);
-    expect(onSend).toHaveBeenLastCalledWith(`旧正文\n\n新正文\n\n${oldCard}\n\n${newCard}`);
+    expect(onSend).toHaveBeenLastCalledWith(`旧正文\n\n新正文\n\n${oldCard}\n\n${newCard}`, undefined, undefined, [
+      { start: 10, length: oldCard.length }, { start: 12 + oldCard.length, length: newCard.length },
+    ]);
   });
 
   it("preserves order and deduplicates colliding card ids on merge", async () => {

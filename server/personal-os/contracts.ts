@@ -34,6 +34,8 @@ export interface WorkerConfig {
   extensionPaths?: string[];
   /** When true, outbound model requests in the Pi worker must use HTTPS with DNS-pinned public IP enforcement. */
   restrictPrivateNetwork?: boolean;
+  /** Exact public DNS hostnames exempted from private-IP DNS rejection for model requests in this worker. */
+  allowedPrivateModelHosts?: string[];
 }
 export interface WorkerEvent {
   type: "request" | "tool" | "extension_tool" | "snapshot" | "delta" | "done" | "error" | "compact";

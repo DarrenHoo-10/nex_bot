@@ -5,6 +5,33 @@ import { sessionTitle } from "./session-model";
 
 const STORE_KEY = "nexbot.cliNotify";
 
+interface AndroidNotifyBridge {
+  platform?: string;
+  setCliNotifyPreference?(enabled: boolean): Promise<unknown>;
+}
+
+function androidBridge(): AndroidNotifyBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  const host = (window as unknown as { nex?: AndroidNotifyBridge }).nex;
+  return host?.platform === "android" ? host : undefined;
+}
+
+export function isAndroidPlatform(): boolean {
+  return androidBridge() !== undefined;
+}
+
+/** On Android, the OS notification permission gates delivery; respect an explicit "0" opt-out. */
+export function isAndroidCliNotifyEnabled(): boolean {
+  try { return localStorage.getItem(STORE_KEY) !== "0"; } catch { return true; }
+}
+
+/** Syncs the stored CLI notification toggle to the Android native layer. */
+export function syncAndroidCliNotifyPreference(): void {
+  const bridge = androidBridge();
+  if (!bridge?.setCliNotifyPreference) return;
+  void bridge.setCliNotifyPreference(isAndroidCliNotifyEnabled()).catch(() => undefined);
+}
+
 export function notificationsSupported(): boolean {
   return typeof Notification !== "undefined";
 }
@@ -17,6 +44,11 @@ export function notificationsEnabled(): boolean {
 
 /** Call from a click only: this is what asks the browser for permission. */
 export async function enableNotifications(): Promise<boolean> {
+  if (isAndroidPlatform()) {
+    try { localStorage.setItem(STORE_KEY, "1"); } catch { /* storage unavailable */ }
+    syncAndroidCliNotifyPreference();
+    return true;
+  }
   if (!notificationsSupported()) return false;
   let permission = Notification.permission;
   if (permission === "default") permission = await Notification.requestPermission();
@@ -27,6 +59,7 @@ export async function enableNotifications(): Promise<boolean> {
 
 export function disableNotifications(): void {
   try { localStorage.setItem(STORE_KEY, "0"); } catch { /* storage unavailable */ }
+  if (isAndroidPlatform()) syncAndroidCliNotifyPreference();
 }
 
 export function sessionStates(sessions: readonly CliSessionView[]): Map<string, CliSessionState> {

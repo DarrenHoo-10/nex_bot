@@ -4,6 +4,14 @@ import { api, desktop } from "../api";
 import { userErrorText } from "../../lib/http-errors";
 import "./message-selection.css";
 
+export interface MessageQuote { author: string; text: string; isSelection: boolean }
+
+export function quotePrefix({ author, text, isSelection }: MessageQuote): string {
+  // Only a whole-message reply is a preview. Keep every selected line in the quote.
+  const body = isSelection ? text.replace(/\r\n?|\n/g, "\n> ") : text.replace(/\s+/g, " ").slice(0, 140);
+  return `> ${author}：${body}\n\n`;
+}
+
 export function useMessageActions(scope: string, disabled: boolean) {
   const [active, setActive] = useState<string>();
   const toggle = useCallback((id: string) => setActive(current => current === id ? undefined : id), []);
@@ -46,13 +54,18 @@ export function SelectableMessage({ id, selection, toggle, children, disabled }:
 }) {
   const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null);
   const held = useRef(false);
+  const touchText = useRef(false);
   const cancel = () => { if (press.current) clearTimeout(press.current.timer); press.current = null; };
   useEffect(() => cancel, []);
   const selecting = !!selection && !disabled;
   return <div className={selecting ? "selectable-message selecting" : "selectable-message"}
     onPointerDown={event => {
       cancel(); held.current = false;
-      if (disabled || selection || event.button !== 0 || !event.isPrimary) return;
+      // Let the browser start a range, even when the pointer rests before
+      // dragging. A touch contextmenu can arrive before selectionchange.
+      const text = event.target instanceof Element && !!event.target.closest(".message .markdown");
+      touchText.current = text && event.pointerType === "touch";
+      if (disabled || selection || text || event.button !== 0 || !event.isPrimary) return;
       press.current = { x: event.clientX, y: event.clientY, timer: setTimeout(() => {
         held.current = true; toggle(id); window.getSelection()?.removeAllRanges(); cancel();
       }, 500) };
@@ -62,8 +75,11 @@ export function SelectableMessage({ id, selection, toggle, children, disabled }:
     }}
     onPointerCancel={cancel} onPointerLeave={cancel} onPointerUp={cancel}
     onContextMenu={event => {
-      if (disabled) return;
-      event.preventDefault(); cancel();
+      cancel();
+      if (disabled || event.defaultPrevented || touchText.current) return;
+      const range = window.getSelection();
+      if (range && !range.isCollapsed && range.containsNode(event.currentTarget, true)) return;
+      event.preventDefault();
       if (!selection && !held.current) { held.current = true; toggle(id); }
     }}
     onClickCapture={event => {

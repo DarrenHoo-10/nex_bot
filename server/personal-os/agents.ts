@@ -1,7 +1,7 @@
 import { publicMessage, publicModelFailure, publicTask, publicToolFailure } from "./model-errors.ts";
 import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
-import { CoreStore, hash, id, now, optionalText, text, canonical, type Row } from "./store.ts";
+import { CoreStore, externalGroupTopicSql, hash, id, isExternalGroupConversationSql, now, optionalText, text, canonical, type Row, type TaskModelSelection } from "./store.ts";
 import { taskReferences } from "./task-references.ts";
 import { CARD_GUIDANCE, type CardAction } from "../../shared/task-asks.ts";
 import { askFromCall, type TaskAsk } from "./task-asks.ts";
@@ -14,6 +14,8 @@ import { universalActions } from '../../shared/personal-capabilities.ts';
 import { parseAppearance } from "../../shared/personal-appearance.ts";
 import { phoneOperationLabel } from "../../shared/phone-control.ts";
 import { secretRefsIn } from "../../shared/secrets.ts";
+import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
+import { notificationText } from "./notification-preview.ts";
 import { Vault } from "./vault.ts";
 
 // The contact and its inbox survive any number of execution contexts. Pi
@@ -27,6 +29,16 @@ const visibleInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_me
 // Dispatch wakeups are durable input for the reviewing Bot. Keep them in the
 // transcript without a second human badge or a reply push from the inbox.
 const humanUnread = "m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.source_key NOT LIKE 'cli-dispatch:%' AND m.source_key NOT LIKE 'cli-dispatch-start:%' AND m.source_key NOT LIKE 'cli-dispatch-approval:%' AND m.source_key NOT LIKE 'cli-approval:%'";
+// External group chats (Feishu / WeCom groups) live in the right-hand inspector and stay silent.
+const externalGroupTopic = externalGroupTopicSql("p");
+function parseSourceContext(raw: unknown): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(String(raw ?? "{}"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
 const computerOpLabels: Record<string, string> = {
   tools: "查询界面能力",
   check_permissions: "检查系统权限",
@@ -153,7 +165,6 @@ export class AgentModule {
     const selection = this.store.transaction(() => {
       this.ensure(botId);
       if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("助手已归档");
-      if (this.store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", botId)) throw new Error("请等待当前任务结束或停止任务后切换模型");
       // With connectionId the assistant may switch provider; without it (older clients) the provider must not have changed.
       const saved = this.store.saveBotModel(botId, { ...data, model });
       this.store.modelConfig(botId);
@@ -385,7 +396,30 @@ export class AgentModule {
   }
   topics(botId: string, compact = false, conversationId?: string) {
     this.ensure(botId);
-    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN ${humanUnread} AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,kind,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse().map(publicMessage)) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
+    const hasFeishuGroups = Boolean(this.store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='feishu_group_settings'"));
+    const groupNames = new Map<string, string>();
+    const feishuGroupName = (appId: string, chatId: string): string | undefined => {
+      if (!hasFeishuGroups) return undefined;
+      const cacheKey = `${appId}:${chatId}`;
+      if (groupNames.has(cacheKey)) return groupNames.get(cacheKey) || undefined;
+      const found = appId
+        ? this.store.get("SELECT name FROM feishu_group_settings WHERE app_id=? AND chat_id=? AND name IS NOT NULL AND TRIM(name)!='' LIMIT 1", appId, chatId)
+        : this.store.get("SELECT name FROM feishu_group_settings WHERE chat_id=? AND name IS NOT NULL AND TRIM(name)!='' ORDER BY COALESCE(refreshed_at, updated_at) DESC LIMIT 1", chatId);
+      const name = typeof found?.name === "string" ? found.name.trim() : "";
+      groupNames.set(cacheKey, name);
+      return name || undefined;
+    };
+    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN NOT ${externalGroupTopic} AND ${humanUnread} AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => {
+      const sourceContext = parseSourceContext(row.source_context);
+      const isFeishuGroup = sourceContext.channel === "feishu" && (row.audience === "public" || sourceContext.chatType === "group");
+      const chatId = typeof sourceContext.chatId === "string" ? sourceContext.chatId.trim() : "";
+      if (isFeishuGroup && chatId) {
+        const appId = typeof sourceContext.appId === "string" ? sourceContext.appId.trim() : "";
+        const liveName = feishuGroupName(appId, chatId);
+        if (liveName) sourceContext.chatName = liveName;
+      }
+      return {...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext,messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,kind,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse().map(publicMessage)) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null};
+    });
   }
   topicMessages(botId: string, conversationId: string, before = Number.MAX_SAFE_INTEGER, after = -1, limit = 200, until?: number) {
     this.topic(botId,conversationId);
@@ -419,7 +453,7 @@ export class AgentModule {
     `, botId, selection.selected_connection, model, conversationId, conversationId);
     return { usedTokens: usage?.used_tokens == null ? null : Number(usage.used_tokens), contextWindow };
   }
-  private sendTopic(botId: string, content: string, clientId: string, sessionId: string, options: TopicInputOptions) {
+  private sendTopic(botId: string, content: string, clientId: string, sessionId: string, options: TopicInputOptions, queuedModel?: TaskModelSelection) {
     this.ensure(botId); content=text(content); clientId=text(clientId,200);
     if (options.newConversation && options.conversationId) throw new Error('新话题与已有话题不能同时指定');
     if (options.audience && !['private','public'].includes(options.audience)) throw new Error('受众无效');
@@ -430,8 +464,8 @@ export class AgentModule {
       const prior=this.store.get('SELECT * FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId);
       if (prior) { if (prior.request_hash!==digest) throw new Error('同一消息 ID 的请求不同'); return prior; }
       if(this.store.get('SELECT task_id FROM agent_input_receipts WHERE bot_id=? AND client_message_id=?',botId,clientId)) throw new Error('消息 ID 已使用');
-      const modelSelection=options.modelSelection!==undefined?this.store.resolveInputModel(botId,options.modelSelection):null;
-      if(!modelSelection)this.store.modelConfig(botId);
+      const modelSelection = queuedModel ?? (options.modelSelection !== undefined
+        ? this.store.resolveInputModel(botId, options.modelSelection) : this.store.botTaskModel(botId));
       const conversationId=options.conversationId ? text(options.conversationId,100) : this.store.createConversation(botId,content.slice(0,60));
       if(options.conversationId) {
         const topic=this.topic(botId,conversationId);
@@ -439,7 +473,7 @@ export class AgentModule {
         if(topic.status!=='open'||options.audience&&options.audience!==topic.audience||options.sourceContext&&source!==topic.source_context) throw new Error('话题受众或来源不可更改');
       } else this.store.insert('agent_topics',{conversation_id:conversationId,bot_id:botId,audience:options.audience??'private',source_context:source,created_at:now()});
       const messageId=this.publish(botId,'user','message',content,`agent-input:${botId}:${clientId}`,null,null,now(),conversationId)!;
-      this.store.insert('agent_topic_inputs',{bot_id:botId,client_id:clientId,request_hash:digest,conversation_id:conversationId,message_id:messageId,content,session_id:sessionId,status:'pending',model_selection_json:modelSelection?JSON.stringify(modelSelection):null});
+      this.store.insert('agent_topic_inputs',{bot_id:botId,client_id:clientId,request_hash:digest,conversation_id:conversationId,message_id:messageId,content,session_id:sessionId,status:'pending',model_selection_json:JSON.stringify(modelSelection)});
       return this.store.get('SELECT * FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId)!;
     });
     this.drainTopics(); this.runtime.changed();
@@ -452,7 +486,6 @@ export class AgentModule {
       this.store.transaction(() => {
         const taskId=this.store.accept(String(input.conversation_id),String(input.content),String(input.client_id),String(input.session_id),input.model_selection_json?JSON.parse(String(input.model_selection_json)):undefined);
         this.store.run('INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)',taskId,input.bot_id,'owner',`owner-task:${taskId}`);
-        if(input.model_selection_json)this.store.run('INSERT OR IGNORE INTO task_model_selections VALUES(?,?)',taskId,input.model_selection_json);
         this.store.run("UPDATE agent_topic_inputs SET status='accepted',task_id=? WHERE position=? AND status='pending'",taskId,input.position);
         this.store.run('UPDATE agent_messages SET task_id=? WHERE id=?',taskId,input.message_id);
       });
@@ -473,19 +506,28 @@ export class AgentModule {
     if(this.store.get(`SELECT id FROM tasks WHERE id IN (${marks}) AND ended_at IS NULL LIMIT 1`,...tree)) throw new Error('子任务仍在进行，请先核对并停止');
     const unsafe=this.store.get(`SELECT id FROM tool_calls WHERE task_id IN (${marks}) AND status IN ('succeeded','executing','unknown') AND retention_stage<2 AND tool_name NOT IN (${retrySafeTools.map(()=>'?').join(',')}) LIMIT 1`,...tree,...retrySafeTools);
     if(unsafe || tree.some(id=>this.store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",retentionKey("effect",id)))) throw new Error('本任务含已执行或结果未知的操作，请核对效果后发送新的要求');
-    return this.send(botId,String(task.objective),text(clientId,200),sessionId,{conversationId,...(this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId)?{modelSelection:JSON.parse(String(this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId)!.selection_json))}:{})});
+    const modelSelection = this.store.taskModelOverride(taskId);
+    return this.send(botId, String(task.objective), text(clientId, 200), sessionId, { conversationId, ...(modelSelection ? { modelSelection } : {}) });
   }
   editTopic(botId: string, conversationId: string, messageId: string, content: string, clientId: string, sessionId=this.store.session) {
     this.topic(botId,conversationId); content=text(content);clientId=text(clientId,200);
     const digest=hash(canonical({conversationId,messageId,content}));
     return this.store.transaction(()=>{
       const edit=this.store.get('SELECT * FROM agent_topic_edits WHERE bot_id=? AND client_id=?',botId,clientId);
-      if(edit) { if(edit.request_hash!==digest) throw new Error('编辑请求标识已用于不同内容'); const replay=this.store.get('SELECT model_selection_json FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId);return this.send(botId,content,clientId,sessionId,{conversationId,...(replay?.model_selection_json?{modelSelection:JSON.parse(String(replay.model_selection_json))}:{})}); }
+      const resend = (input: Row | undefined) => {
+        const saved: TaskModelSelection | undefined = input?.model_selection_json ? JSON.parse(String(input.model_selection_json)) : undefined;
+        if (saved?.botDefault) return this.sendTopic(botId, content, clientId, sessionId, { conversationId }, saved);
+        return this.send(botId, content, clientId, sessionId, { conversationId, ...(saved ? { modelSelection: saved } : {}) });
+      };
+      if (edit) {
+        if (edit.request_hash !== digest) throw new Error('编辑请求标识已用于不同内容');
+        return resend(this.store.get('SELECT model_selection_json FROM agent_topic_inputs WHERE bot_id=? AND client_id=?', botId, clientId));
+      }
       const pending=this.store.get("SELECT * FROM agent_topic_inputs WHERE bot_id=? AND conversation_id=? AND message_id=? AND status='pending' AND task_id IS NULL",botId,conversationId,messageId);
       if(!pending) throw new Error('只能编辑尚未开始的排队消息，执行后的操作须先核对');
       this.store.run("UPDATE agent_topic_inputs SET status='cancelled' WHERE position=?",pending.position);
       this.store.run("UPDATE agent_messages SET content='[已替换]' WHERE id=?",messageId);
-      const result=this.send(botId,content,clientId,sessionId,{conversationId,...(pending.model_selection_json?{modelSelection:JSON.parse(String(pending.model_selection_json))}:{})});
+      const result = resend(pending);
       this.store.insert('agent_topic_edits',{bot_id:botId,client_id:clientId,request_hash:digest});
       return result;
     });
@@ -690,7 +732,7 @@ export class AgentModule {
   searchConversations(query: string, before?: number) {
     const value = text(query,200), needle = '%' + value.replace(/[\\%_]/g,'\\$&') + '%';
     if (before!==undefined && (!Number.isSafeInteger(before)||before<=0)) throw new Error('搜索位置无效');
-    const rows = this.store.all("SELECT m.rowid position,m.id,m.bot_id,m.seq,m.role,m.kind,m.content,m.created_at,b.name bot_name FROM " + visibleInbox + " m JOIN bots b ON b.id=m.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' AND m.rowid<? AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND m.content LIKE ? ESCAPE '\\' ORDER BY m.rowid DESC LIMIT 51",this.store.workspace,this.store.owner,before??Number.MAX_SAFE_INTEGER,needle);
+    const rows = this.store.all(`SELECT m.rowid position,m.id,m.bot_id,m.seq,m.role,m.kind,m.content,m.created_at,b.name bot_name FROM ${visibleInbox} m JOIN bots b ON b.id=m.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' AND m.rowid<? AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")} AND m.content LIKE ? ESCAPE '\\' ORDER BY m.rowid DESC LIMIT 51`,this.store.workspace,this.store.owner,before??Number.MAX_SAFE_INTEGER,needle);
     const page=rows.slice(0,50);
     return { results:page.map(row=>{
       const content=String(publicMessage(row).content),index=content.toLowerCase().indexOf(value.toLowerCase()),start=Math.max(0,index-45);
@@ -699,10 +741,14 @@ export class AgentModule {
   }
   messagesAround(botId: string, messageId: string) {
     this.ensure(botId);
-    const target=this.store.get("SELECT seq FROM " + visibleInbox + " m WHERE bot_id=? AND id=? AND content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id)",botId,messageId);
+    const target=this.store.get(`SELECT seq,conversation_id FROM ${visibleInbox} m WHERE bot_id=? AND id=? AND content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}`,botId,messageId);
     if (!target) throw new IdentityError(404,'该消息已不存在或已遗忘');
-    const before=this.store.all('SELECT * FROM (SELECT * FROM ' + visibleInbox + ' WHERE bot_id=? AND seq<? ORDER BY seq DESC LIMIT 40) ORDER BY seq',botId,target.seq);
-    const after=this.store.all('SELECT * FROM ' + visibleInbox + ' WHERE bot_id=? AND seq>=? ORDER BY seq LIMIT 60',botId,target.seq);
+    const convId = target.conversation_id == null ? null : String(target.conversation_id);
+    const targetIsTopic = Boolean(convId && this.store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", convId));
+    const scopeFilter = targetIsTopic ? " AND conversation_id=?" : withoutTopics;
+    const scopeParams = targetIsTopic ? [convId] : [];
+    const before=this.store.all(`SELECT * FROM (SELECT * FROM ${visibleInbox} agent_messages_scope WHERE bot_id=? AND seq<?${scopeFilter} ORDER BY seq DESC LIMIT 40) ORDER BY seq`,botId,target.seq,...scopeParams);
+    const after=this.store.all(`SELECT * FROM ${visibleInbox} agent_messages_scope WHERE bot_id=? AND seq>=?${scopeFilter} ORDER BY seq LIMIT 60`,botId,target.seq,...scopeParams);
     return this.projectMessages([...before,...after]);
   }
   read(botId: string, seq: number, conversationId?: string) {
@@ -881,12 +927,27 @@ export class AgentModule {
       return publicMessage(projected as Row);
     });
   }
-  contacts(compact = false) {
+  contacts(compact = false, mobilePreviews = false) {
     const preview = compact ? "SUBSTR(content,1,180)" : "content";
-    const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))`;
-    const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND ${humanUnread})`;
+    const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id))`;
+    const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND NOT ${externalGroupTopic} AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
-    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
-      .map((row): Row => row.last_message_kind === "error" ? { ...row, last_message: publicModelFailure(String(row.last_message ?? "")) } : row);
+    const previewInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages m WHERE NOT ${isExternalGroupConversationSql("m.conversation_id", "p")})`;
+    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
+      .map((row): Row => {
+        if (row.last_message_kind === "error") row.last_message = publicModelFailure(String(row.last_message ?? ""));
+        if (mobilePreviews && this.runtime.vault) {
+          row.notification_title = notificationText(this.runtime.vault, String(row.name)) || "助手";
+          if (Number(row.unread_count) > 0) {
+            // Unread counts also grow for internal receipts. Only a newer eligible message should alert.
+            const message = unreadBotMessage(this.store, { botId: String(row.id) });
+            const preview = message && botMessagePreview(this.runtime.vault, message);
+            row.notification_seq = message?.seq ?? 0;
+            row.notification_preview = preview?.body ?? null;
+            row.notification_urgent = preview?.urgent ? 1 : 0;
+          }
+        }
+        return row;
+      });
   }
 }

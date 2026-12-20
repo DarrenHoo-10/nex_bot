@@ -5,7 +5,8 @@ import NexClientKit
 /// Cancel is the default action and has initial focus; Escape cancels unless a logout is in flight.
 struct LogoutConfirmation: View {
     let close: () -> Void
-    let confirm: () async -> Bool
+    /// Returns `nil` when logout succeeded, or an error message to keep the dialog open and surface to the user (S2.19).
+    let confirm: () async -> String?
 
     @State private var pending = false
     @State private var error: String?
@@ -63,15 +64,19 @@ struct LogoutConfirmation: View {
     private func run() {
         pending = true; error = nil
         Task {
-            if await confirm() { return }
-            error = "退出未完成，请重试"; pending = false
+            if let failure = await confirm() {
+                error = failure
+                pending = false
+                return
+            }
+            return
         }
     }
 }
 
 extension View {
     /// Presents ``LogoutConfirmation`` over this view while `isPresented`.
-    func logoutConfirmation(isPresented: Binding<Bool>, confirm: @escaping () async -> Bool) -> some View {
+    func logoutConfirmation(isPresented: Binding<Bool>, confirm: @escaping () async -> String?) -> some View {
         overlay { if isPresented.wrappedValue { LogoutConfirmation(close: { isPresented.wrappedValue = false }, confirm: confirm) } }
     }
 }

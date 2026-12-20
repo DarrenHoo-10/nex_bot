@@ -16,12 +16,22 @@
 // listening, a wrong token, a timeout, a stdin that is not JSON.
 //
 // Wire format, one JSON line each way (the bridge side is hooks.ts):
-//   hook -> bridge  {"v":1,"token":"…","event":"question|permission|post|stop","input":{…}}
+//   hook -> bridge  {"v":1,"token":"…","requestId":"<uuid>","event":"question|permission|post|stop","input":{…}}
 //   bridge -> hook  {"v":1,"decision":"allow|deny|pass","message"?:"…","answers"?:{…},"always"?:true}
 //
 // `always` allows the call and applies the rules Claude Code itself suggested
 // for this prompt (permission_suggestions) for the rest of the session only.
+//
+// R09 retry boundary:
+// - Generates ONE stable `requestId` per hook invocation.
+// - Performs bounded backoff retries strictly within the original total timeout budget ONLY
+//   when confirmed NOT written (connect refused / pipe missing / pre-connect timeout) or when
+//   the server explicitly returns `{ retryable: true }`.
+// - NEVER automatically retries once bytes have been written to the socket!
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import net from "node:net";
+import { pathToFileURL } from "node:url";
 
 const MODES = new Set(["question", "nex_pre", "permission", "post", "stop"]);
 const STDIN_LIMIT = 8 * 1024 * 1024;
@@ -29,6 +39,8 @@ const REPLY_LIMIT = 256 * 1024;
 const DELIVER_WAIT_MS = 3000;
 const DEFAULT_WAIT_MS = 1_795_000;
 const CONNECT_MS = 3000;
+const DEFAULT_BACKOFF_MS = [50, 150, 300, 600, 1000];
+const PRE_WRITE_RETRY_CODES = new Set(["ECONNREFUSED", "ENOENT", "EPIPE", "EAGAIN", "ETIMEDOUT", "CONNECT_TIMEOUT"]);
 // Both the permission and the post hook slim the input the same way, so the
 // bridge can pair a PostToolUse with the request it closes.
 const MAX_STRING = 2000;
@@ -92,10 +104,11 @@ function permissionOutput(input, reply) {
   return null;
 }
 
-/** Sends one line and waits for one line back. Resolves null on any failure. */
-function exchange(pipe, line, waitMs, parentWatch) {
+/** Sends one line and waits for one line back, strictly distinguishing pre-write failures from post-write loss (R09). */
+export function exchangeOnce(pipe, line, waitMs, parentWatch, connectBudgetMs = CONNECT_MS) {
   return new Promise((resolve) => {
     let settled = false;
+    let written = false;
     let buffer = "";
     let watch = null;
     let timer = null;
@@ -103,18 +116,37 @@ function exchange(pipe, line, waitMs, parentWatch) {
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      clearTimeout(connectTimer);
       if (timer) clearTimeout(timer);
       if (watch) clearInterval(watch);
       socket.destroy();
       resolve(value);
     };
-    const connectTimer = setTimeout(() => finish(null), CONNECT_MS);
+    const effectiveConnectMs = Math.max(50, Math.min(connectBudgetMs, waitMs));
+    const connectTimer = setTimeout(() => {
+      finish({ ok: false, phase: written ? "written_unknown" : "not_written", retryable: !written, code: "CONNECT_TIMEOUT" });
+    }, effectiveConnectMs);
     socket.setEncoding("utf8");
-    socket.on("error", () => finish(null));
-    socket.on("close", () => finish(null));
+    socket.on("error", (err) => {
+      const code = err && typeof err === "object" && typeof err.code === "string" ? err.code : "SOCKET_ERROR";
+      if (!written) {
+        finish({ ok: false, phase: "not_written", retryable: PRE_WRITE_RETRY_CODES.has(code), code });
+      } else {
+        finish({ ok: false, phase: "written_unknown", retryable: false, code });
+      }
+    });
+    socket.on("close", () => {
+      if (!written) {
+        finish({ ok: false, phase: "not_written", retryable: true, code: "CONNECT_CLOSED" });
+      } else {
+        finish({ ok: false, phase: "written_unknown", retryable: false, code: "UNCERTAIN_CLOSED" });
+      }
+    });
     socket.on("connect", () => {
       clearTimeout(connectTimer);
-      timer = setTimeout(() => finish(null), waitMs);
+      timer = setTimeout(() => {
+        finish({ ok: false, phase: "written_unknown", retryable: false, code: "UNCERTAIN_TIMEOUT" });
+      }, Math.max(50, waitMs));
       // When Claude Code ends this hook because the prompt was answered in the
       // terminal, it may kill only the shell around us. Leave when it is gone,
       // which closes the connection and tells the bridge the prompt is closed.
@@ -129,26 +161,85 @@ function exchange(pipe, line, waitMs, parentWatch) {
             process.kill(parent, 0);
             seen = true;
           } catch {
-            if (seen) finish(null);
+            if (seen) finish({ ok: false, phase: "parent_gone", retryable: false, code: "PARENT_GONE" });
           }
         };
         look();
         watch = seen ? setInterval(look, 1000) : null;
       }
+      written = true;
       socket.write(line + "\n");
     });
     socket.on("data", (chunk) => {
       buffer += chunk;
-      if (buffer.length > REPLY_LIMIT) return finish(null);
+      if (buffer.length > REPLY_LIMIT) return finish({ ok: false, phase: "written_unknown", retryable: false, code: "REPLY_TOO_LARGE" });
       const end = buffer.indexOf("\n");
       if (end < 0) return;
       try {
-        finish(JSON.parse(buffer.slice(0, end)));
+        const parsed = JSON.parse(buffer.slice(0, end));
+        if (parsed && parsed.retryable === true) {
+          finish({ ok: false, phase: "server_retryable", retryable: true, reply: parsed, code: "SERVER_RETRYABLE" });
+          return;
+        }
+        finish({ ok: true, phase: "replied", retryable: false, reply: parsed });
       } catch {
-        finish(null);
+        finish({ ok: false, phase: "written_unknown", retryable: false, code: "INVALID_REPLY" });
       }
     });
   });
+}
+
+/**
+ * Bounded backoff retry wrapper strictly accounted against `totalWaitMs` (R09):
+ * - Uses ONE invariant `line` (carrying the same `requestId`) across all retries.
+ * - Retries ONLY confirmed `not_written` or explicit `server_retryable` outcomes.
+ * - NEVER retries once bytes were written to the socket (`written_unknown`).
+ */
+export async function exchangeWithRetry(pipe, line, totalWaitMs, parentWatch, options = {}) {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const backoffMs = Array.isArray(options.backoffMs) ? options.backoffMs : DEFAULT_BACKOFF_MS;
+  const connectMs = typeof options.connectMs === "number" ? options.connectMs : CONNECT_MS;
+  const deadline = now() + Math.max(50, totalWaitMs);
+  let attempts = 0;
+
+  for (;;) {
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      return { ok: false, phase: "timeout", reply: null, attempts };
+    }
+    attempts += 1;
+    const res = await exchangeOnce(pipe, line, remaining, parentWatch, Math.min(connectMs, remaining));
+    if (res.ok) {
+      return { ok: true, phase: "replied", reply: res.reply, attempts };
+    }
+    if (!res.retryable) {
+      return { ok: false, phase: res.phase, code: res.code, reply: null, attempts };
+    }
+    const retryIndex = attempts - 1;
+    if (retryIndex >= backoffMs.length) {
+      return { ok: false, phase: res.phase, code: res.code, reply: null, attempts };
+    }
+    const afterAttemptRemaining = deadline - now();
+    if (afterAttemptRemaining <= 20) {
+      return { ok: false, phase: "timeout", code: res.code, reply: null, attempts };
+    }
+    const delay = Math.min(backoffMs[retryIndex], Math.max(0, afterAttemptRemaining - 20));
+    if (delay > 0) await sleep(delay);
+  }
+}
+
+export function buildHookPayload(token, mode, input, requestId = randomUUID()) {
+  const sent = {
+    hook_event_name: input.hook_event_name,
+    session_id: input.session_id,
+    cwd: input.cwd,
+    tool_name: input.tool_name,
+    tool_use_id: input.tool_use_id,
+    tool_input: slim(input.tool_input),
+    ...(Array.isArray(input.permission_suggestions) ? { permission_suggestions: slim(input.permission_suggestions) } : {}),
+  };
+  return { v: 1, token, requestId, event: mode, input: sent };
 }
 
 async function main() {
@@ -181,19 +272,12 @@ async function main() {
     // Mark oversized commands so the bridge never auto-allows a truncated command.
     if (rawCmd.length > MAX_STRING) input.tool_input = { ...rawToolInput, __oversized: true };
   }
-  const sent = {
-    hook_event_name: input.hook_event_name,
-    session_id: input.session_id,
-    cwd: input.cwd,
-    tool_name: input.tool_name,
-    tool_use_id: input.tool_use_id,
-    tool_input: slim(input.tool_input),
-    ...(Array.isArray(input.permission_suggestions) ? { permission_suggestions: slim(input.permission_suggestions) } : {}),
-  };
-  const line = JSON.stringify({ v: 1, token, event: mode, input: sent });
+  const requestId = randomUUID();
+  const line = JSON.stringify(buildHookPayload(token, mode, input, requestId));
   const interactive = mode === "permission" || mode === "question";
   const waitMs = interactive ? Number(process.env.NEXBOT_HOOK_TIMEOUT_MS) || DEFAULT_WAIT_MS : DELIVER_WAIT_MS;
-  const reply = await exchange(pipe, line, waitMs, interactive);
+  const exchanged = await exchangeWithRetry(pipe, line, waitMs, interactive);
+  const reply = exchanged.ok ? exchanged.reply : null;
   if (!reply || reply.v !== 1) return null;
   if (mode === "nex_pre") {
     if (reply.decision !== "allow") return null;
@@ -222,11 +306,22 @@ function asciiJson(value) {
   return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
-let output = null;
-try {
-  output = await main();
-} catch {
-  output = null;
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
 }
-if (output) process.stdout.write(asciiJson(output), () => process.exit(0));
-else process.exit(0);
+
+if (isDirectEntry()) {
+  let output = null;
+  try {
+    output = await main();
+  } catch {
+    output = null;
+  }
+  if (output) process.stdout.write(asciiJson(output), () => process.exit(0));
+  else process.exit(0);
+}

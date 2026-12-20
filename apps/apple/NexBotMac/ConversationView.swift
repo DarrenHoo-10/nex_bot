@@ -2,16 +2,6 @@ import SwiftUI
 import AppKit
 import NexClientKit
 
-/// Port of the web `senderLabel`: 我 / 系统 / peer name or 同伴 Agent / bot name or Agent.
-@MainActor func senderLabel(_ message: AgentMessage, bot: Bot?, workspace: WorkspaceStore) -> String {
-    switch message.role {
-    case "user": return "我"
-    case "system": return "系统"
-    case "peer": return (message.a2aPeerID ?? message.senderBotID).flatMap { workspace.bot($0)?.name } ?? "同伴 Agent"
-    default: return bot?.name ?? "Agent"
-    }
-}
-
 struct ConversationView: View {
     let workspace: WorkspaceStore
     let botID: String
@@ -28,10 +18,11 @@ struct ConversationView: View {
     @State private var memoryDetail: MemoryUpdateNotice?
     @State private var imagePreview: ChatImagePreview?
     @State private var videoPreview: ChatVideoPreview?
-    @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
     @State private var scrollPillVisible = false
     @State private var computerPreviewTarget: ComputerPreviewMacTarget?
+
+    private var openTopicID: String? { ui.openTopics[botID] }
 
     private var dropHighlight: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.brand, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -46,7 +37,7 @@ struct ConversationView: View {
     }
     private var isActive: Bool { activeState == .key && scenePhase == .active }
     private var isMainChatActive: Bool { isActive && openTopicID == nil }
-    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
+    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal && !$0.isExternalGroup } }
     private var activeComputerTask: AgentTask? { workspace.state?.activeComputerTask(botID: botID) }
 
     /// `version:updated_at` of every memory this agent can see; a change makes the 已更新记忆 pill appear.
@@ -65,7 +56,8 @@ struct ConversationView: View {
                     botID: botID,
                     conversationID: topicID,
                     embeddedInChat: true,
-                    onBackToChat: { openTopicID = nil }
+                    onBackToChat: { ui.closeTopic(botID: botID) },
+                    onSelectTopic: { ui.openTopic(botID: botID, topicID: $0) }
                 )
                 .id(topicID)
             } else {
@@ -78,7 +70,7 @@ struct ConversationView: View {
                     scrollPillVisible: $scrollPillVisible,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
-                    onOpenTopic: { openTopicID = $0 }
+                    onOpenTopic: { ui.openTopic(botID: botID, topicID: $0) }
                 )
                 VStack(spacing: 10) {
                     if let task = activeComputerTask, let deviceID = task.computerDeviceId {
@@ -99,7 +91,12 @@ struct ConversationView: View {
                     }
                     ForEach(pendingApprovals) { approval in
                         let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
-                        ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
+                        ApprovalCard(
+                            workspace: workspace,
+                            approval: approval,
+                            jobTitle: jobTitle,
+                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id
+                        )
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
                     if messageSelection != nil {
@@ -214,17 +211,17 @@ struct ConversationView: View {
                     .accessibilityHint("点按查看更新详情")
                 }
                 if showsInspectorToggle {
-                    let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                    let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
                     RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
                 }
             }
 
             Button { switchingAssistant.toggle() } label: {
                 HStack(spacing: 7) {
-                    Text(bot?.name ?? "NexBot").font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
                     if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
+                    Text(bot?.name ?? "NexBot").font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
                 }
-                .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 4)
+                .padding(.leading, 5).padding(.trailing, 12).padding(.vertical, 4)
                 .background(switchingAssistant ? Theme.wash : .clear, in: Capsule())
                 .contentShape(Capsule())
             }
@@ -233,6 +230,7 @@ struct ConversationView: View {
             .popover(isPresented: $switchingAssistant, arrowEdge: .bottom) {
                 AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                     switchingAssistant = false
+                    ui.closeTopic(botID: id)
                     if id != botID { workspace.select(id) }
                 }
             }
@@ -269,7 +267,7 @@ struct ConversationView: View {
             Circle().fill(Theme.approval).frame(width: 6, height: 6)
             Text("\(workspace.bot(peerID)?.name ?? "同伴") 等待你的批准").font(Theme.font(11)).foregroundStyle(Theme.muted)
             Spacer()
-            Button { workspace.select(peerID) } label: {
+            Button { ui.closeTopic(botID: peerID); workspace.select(peerID) } label: {
                 Text("前往处理").font(Theme.font(11)).foregroundStyle(Theme.brand).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -337,18 +335,23 @@ private struct MessageList: View {
     @Environment(\.colorScheme) private var scheme
 
     private var botID: String { conversation.botID }
-    private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
-    private var livePlans: [NexBotPlan] {
-        var list = botPlans.filter(\.isLive)
+    private func livePlans(from botPlans: [NexBotPlan]) -> [NexBotPlan] {
+        let stateTasks = workspace.state?.tasks ?? []
+        var list = botPlans.filter { plan in
+            guard plan.isLive else { return false }
+            if stateTasks.first(where: { $0.id == plan.taskID })?.isExternalGroup == true { return false }
+            if let approvalID = plan.approvalID, workspace.approvals.first(where: { $0.id == approvalID })?.isExternalGroup == true { return false }
+            return true
+        }
         let covered = Set(list.compactMap(\.approvalID))
-        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !covered.contains(approval.id) {
+        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !approval.isExternalGroup && !covered.contains(approval.id) {
             if let fallback = NexBotPlan.fromApproval(approval) { list.append(fallback) }
         }
         return list
     }
-    private var tasks: [AgentTask] {
+    private func visibleTasks() -> [AgentTask] {
         let excluded = conversation.topicActiveTaskIDs
-        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
+        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup && !excluded.contains($0.id) }
     }
     private var focusedID: String? { conversation.focusedMessageID }
 
@@ -356,7 +359,7 @@ private struct MessageList: View {
     private var focusKey: String { "\(focusedID ?? "")|\(conversation.isLoaded)" }
     private var loadKey: String { "\(botID)|\(conversation.isLoaded)|\(conversation.unreadJumpRevision)" }
 
-    private var livePlansKey: String {
+    private func livePlansKey(_ livePlans: [NexBotPlan]) -> String {
         livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
     }
 
@@ -407,18 +410,42 @@ private struct MessageList: View {
 
     var body: some View {
         let items = conversation.timelineItems
+        let indexed = items.indices.lazy.map { (offset: $0, element: items[$0]) }
+        let showsScrollPill = (!atBottom && !items.isEmpty) || focusedID != nil
+        let botPlans = workspace.state?.plans(botID: botID) ?? []
+        let livePlans = livePlans(from: botPlans)
+        let tasks = visibleTasks()
+        let latestUserJobSeq: [String: Int] = conversation.messages.reduce(into: [:]) { result, message in
+            guard message.isFromUser, let jobID = message.jobID else { return }
+            result[jobID] = max(result[jobID] ?? 0, message.seq)
+        }
+        let nextAskAnswers: [String: String] = {
+            var result: [String: String] = [:]
+            var nextUser: String? = conversation.optimisticMessages.first?.text
+            for item in items.reversed() {
+                guard case .message(let message) = item else { continue }
+                if message.isFromUser {
+                    nextUser = message.content
+                } else if !message.asks.isEmpty, let nextUser {
+                    result[message.id] = nextUser
+                }
+            }
+            return result
+        }()
         let endedByTaskID: [String: NexBotPlan] = Dictionary(
             botPlans.filter { !$0.isLive }.map { ($0.taskID, $0) },
             uniquingKeysWith: { _, latest in latest }
         )
         let planBeforeMessageID: [String: NexBotPlan] = {
             var result: [String: NexBotPlan] = [:]
+            guard !endedByTaskID.isEmpty else { return result }
             var placed: Set<String> = []
             for item in items {
                 if case .message(let m) = item, m.role == "assistant", let taskID = m.taskID,
                    let plan = endedByTaskID[taskID], !placed.contains(taskID) {
                     placed.insert(taskID)
                     result[m.id] = plan
+                    if placed.count == endedByTaskID.count { break }
                 }
             }
             return result
@@ -454,91 +481,94 @@ private struct MessageList: View {
                         .onAppear { if settled { loadOlder(proxy) } }
                         .id("older")
                     }
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        let previous = index > 0 ? items[index - 1] : nil
-                        let next = index + 1 < items.count ? items[index + 1] : nil
-                        let day = Self.dayLabel(item.createdAt)
-                        let isFindActive = findOpen && activeFindMatch?.scrollID == item.id
-                        let isFindHit = findOpen && !isFindActive && findMatchedIDs.contains(item.id)
-                        if let day, day != Self.dayLabel(previous?.createdAt) {
-                            DayDivider(label: day)
-                        }
-                        switch item {
-                        case .message(let message):
-                            let previousMsg: AgentMessage? = {
-                                if case .message(let m) = previous { return m }
-                                return nil
-                            }()
-                            let nextMsg: AgentMessage? = {
-                                if case .message(let m) = next { return m }
-                                return nil
-                            }()
-                            let joined = MessageGrouping.joins(previousMsg, message)
-                            let hasJobReply: Bool = {
-                                guard message.isJobReport, let jobID = message.jobID else { return false }
-                                return conversation.messages.contains { $0.seq > message.seq && $0.isFromUser && $0.jobID == jobID }
-                            }()
-                            let askAnswer = nextUserAnswer(after: message, in: conversation.messages, optimistic: conversation.optimisticMessages)
-                            VStack(alignment: .leading, spacing: 0) {
-                                if focusedID == nil && message.id == conversation.unreadAnchorID {
-                                    UnreadDivider()
+                    ForEach(indexed, id: \.element.id) { index, item in
+                        // Keep a single child per ID so LazyVStack can skip offscreen rows,
+                        // including conditional date dividers, when opening a long chat.
+                        VStack(alignment: .leading, spacing: 0) {
+                            let previous = index > 0 ? items[index - 1] : nil
+                            let next = index + 1 < items.count ? items[index + 1] : nil
+                            let isFindActive = findOpen && activeFindMatch?.scrollID == item.id
+                            let isFindHit = findOpen && !isFindActive && findMatchedIDs.contains(item.id)
+                            if let date = item.createdAt, Self.startsDay(date, after: previous?.createdAt) {
+                                DayDivider(label: TimeFormat.dayLabel(date))
+                            }
+                            switch item {
+                            case .message(let message):
+                                let previousMsg: AgentMessage? = {
+                                    if case .message(let m) = previous { return m }
+                                    return nil
+                                }()
+                                let nextMsg: AgentMessage? = {
+                                    if case .message(let m) = next { return m }
+                                    return nil
+                                }()
+                                let joined = MessageGrouping.joins(previousMsg, message)
+                                let hasJobReply: Bool = {
+                                    guard message.isJobReport, let jobID = message.jobID else { return false }
+                                    return latestUserJobSeq[jobID].map { $0 > message.seq } ?? false
+                                }()
+                                let askAnswer = nextAskAnswers[message.id]
+                                VStack(alignment: .leading, spacing: 0) {
+                                    if focusedID == nil && message.id == conversation.unreadAnchorID {
+                                        UnreadDivider()
+                                    }
+                                    if let endedPlan = planBeforeMessageID[message.id] {
+                                        NexBotPlanCard(plan: endedPlan)
+                                            .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
+                                    }
+                                    MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, joined: joined,
+                                               groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, askAnswer: askAnswer,
+                                               onOpenImage: onOpenImage,
+                                               onOpenGallery: { clickedLink, clickedImage, clickedData in
+                                                   openConversationGallery(messageID: message.id, link: clickedLink, image: clickedImage, data: clickedData)
+                                               },
+                                               onOpenVideo: onOpenVideo)
+                                        .overlay {
+                                            if message.id == focusedID {
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
+                                                    .padding(-6).allowsHitTesting(false)
+                                            } else if isFindActive {
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
+                                                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                                    .padding(-5).allowsHitTesting(false)
+                                            } else if isFindHit {
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                                                    .padding(-4).allowsHitTesting(false)
+                                            }
+                                        }
+                                        .chatSelectable(message.id, selection: $messageSelection)
+                                        .padding(.top, joined ? 4 : 14)
                                 }
-                                if let endedPlan = planBeforeMessageID[message.id] {
-                                    NexBotPlanCard(plan: endedPlan)
-                                        .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
-                                }
-                                MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, joined: joined,
-                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, askAnswer: askAnswer,
-                                           onOpenImage: onOpenImage,
-                                           onOpenGallery: { clickedLink, clickedImage, clickedData in
-                                               openConversationGallery(messageID: message.id, link: clickedLink, image: clickedImage, data: clickedData)
-                                           },
-                                           onOpenVideo: onOpenVideo)
+                                .id(item.id)
+                            case .topic(let topic):
+                                VStack(alignment: .leading, spacing: 0) {
+                                    if focusedID == nil && topic.id == conversation.unreadTopicAnchorID {
+                                        UnreadDivider()
+                                    }
+                                    InlineTopicBubble(
+                                        topic: topic,
+                                        fontSize: 14,
+                                        highlighted: focusedID == nil && topic.id == conversation.unreadTopicAnchorID
+                                    ) {
+                                        onOpenTopic(topic.id)
+                                    }
                                     .overlay {
-                                        if message.id == focusedID {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
-                                                .padding(-6).allowsHitTesting(false)
-                                        } else if isFindActive {
+                                        if isFindActive {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                 .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
-                                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                                .padding(-5).allowsHitTesting(false)
+                                                .padding(-4).allowsHitTesting(false)
                                         } else if isFindHit {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                 .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
-                                                .padding(-4).allowsHitTesting(false)
+                                                .padding(-3).allowsHitTesting(false)
                                         }
                                     }
-                                    .chatSelectable(message.id, selection: $messageSelection)
-                                    .padding(.top, joined ? 4 : 14)
+                                    .padding(.top, 14)
+                                }
+                                .id(item.id)
                             }
-                            .id(item.id)
-                        case .topic(let topic):
-                            VStack(alignment: .leading, spacing: 0) {
-                                if focusedID == nil && topic.id == conversation.unreadTopicAnchorID {
-                                    UnreadDivider()
-                                }
-                                InlineTopicBubble(
-                                    topic: topic,
-                                    fontSize: 14,
-                                    highlighted: focusedID == nil && topic.id == conversation.unreadTopicAnchorID
-                                ) {
-                                    onOpenTopic(topic.id)
-                                }
-                                .overlay {
-                                    if isFindActive {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
-                                            .padding(-4).allowsHitTesting(false)
-                                    } else if isFindHit {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
-                                            .padding(-3).allowsHitTesting(false)
-                                    }
-                                }
-                                .padding(.top, 14)
-                            }
-                            .id(item.id)
                         }
                     }
                     ForEach(conversation.optimisticMessages) { optimistic in
@@ -629,8 +659,14 @@ private struct MessageList: View {
                     welcome
                 }
             }
+            .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil) { id, text in
+                guard let message = conversation.messages.first(where: { $0.id == id }) else { return }
+                actionMessageID = nil
+                conversation.replyJob = nil
+                AgentUI.shared.quotes[botID] = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
+                ui.composerFocusTick += 1
+            })
             .overlay(alignment: .bottomTrailing) {
-                let showsScrollPill = (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil
                 if showsScrollPill {
                     let showBadge = focusedID == nil && unseenCount > 0
                     Button {
@@ -699,7 +735,7 @@ private struct MessageList: View {
                     proxy.scrollTo(hit.scrollID, anchor: .center)
                 }
             }
-            .onChange(of: (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil, initial: true) { _, next in
+            .onChange(of: showsScrollPill, initial: true) { _, next in
                 if scrollPillVisible != next { scrollPillVisible = next }
             }
             .onDisappear { scrollPillVisible = false }
@@ -729,7 +765,7 @@ private struct MessageList: View {
                 workspace: workspace,
                 conversation: conversation,
                 livePlans: livePlans,
-                livePlansKey: livePlansKey,
+                livePlansKey: livePlansKey(livePlans),
                 tasks: tasks,
                 streamHandoff: streamHandoff
             ) {
@@ -932,8 +968,9 @@ private struct MessageList: View {
         }
     }
 
-    static func dayLabel(_ date: Date?) -> String? {
-        date.map { TimeFormat.dayLabel($0) }
+    private static func startsDay(_ date: Date, after previous: Date?) -> Bool {
+        guard let previous else { return true }
+        return !Calendar.current.isDate(previous, inSameDayAs: date)
     }
 }
 
@@ -1090,12 +1127,13 @@ private struct MessageRow: View {
     private var actionsVisible: Bool { canAct && (actionMessageID == message.id || AgentUI.shared.alwaysShowActions) }
 
     var body: some View {
-        if message.todos.isEmpty {
+        let todos = message.todos
+        if todos.isEmpty {
             messageBody
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 messageBody
-                TodoCardView(workspace: workspace, entries: message.todos).padding(.leading, 34)
+                TodoCardView(workspace: workspace, entries: todos).padding(.leading, 34)
             }
         }
     }
@@ -1201,6 +1239,7 @@ private struct MessageRow: View {
             if !parsed.body.isEmpty {
                 ChatMarkdown(source: parsed.body, hug: true)
                     .equatable()
+                    .environment(\.agentAnnotationMessageID, message.id)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(Theme.userBubble, in: Bubble.user)
@@ -1221,7 +1260,10 @@ private struct MessageRow: View {
     // MARK: Assistant and peer
 
     private var assistantBody: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let steps = message.toolSteps
+        let content = message.content
+        let asks = message.asks
+        return VStack(alignment: .leading, spacing: 4) {
             if message.role == "peer" {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 22) }
@@ -1229,26 +1271,26 @@ private struct MessageRow: View {
                 }
                 .padding(.leading, 4)
             }
-            if !message.streamProgress.isEmpty || !message.toolSteps.isEmpty {
-                MoreContent(durationMs: workDurationMs(steps: message.toolSteps, endedAt: message.createdAt)) {
+            if !message.streamProgress.isEmpty || !steps.isEmpty {
+                MoreContent(durationMs: workDurationMs(steps: steps, endedAt: message.createdAt)) {
                     if !message.streamProgress.isEmpty {
                         let firstLine = message.streamProgress.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-                        NexBotThinkingSection(preview: firstLine) {
+                        NexBotThinkingSection(preview: firstLine, initiallyOpen: false) {
                             MarkdownText(source: message.streamProgress)
                         }
                     }
-                    if !message.toolSteps.isEmpty {
-                        NexBotToolStepsList(workspace: workspace, steps: message.toolSteps) { path in
+                    if !steps.isEmpty {
+                        NexBotToolStepsList(workspace: workspace, steps: steps) { path in
                             AgentUI.shared.previewFile(path, botID: botID)
                         }
                     }
                 }
             }
-            if let screenStep = message.toolSteps.last(where: \.screen) {
+            if let screenStep = steps.last(where: \.screen) {
                 AgentScreenView(
                     workspace: workspace,
                     step: screenStep,
-                    live: message.toolSteps.contains { $0.status == "executing" || $0.status == "running" }
+                    live: steps.contains { $0.status == "executing" || $0.status == "running" }
                 ) { data, _ in
                     guard let image = NSImage(data: data) else { return }
                     let filename = screenStep.toolName == "device.phone" ? "手机画面.png" : "电脑画面.png"
@@ -1260,15 +1302,19 @@ private struct MessageRow: View {
                     ))
                 }
             }
-            if !message.content.isEmpty {
+            if !content.isEmpty {
                 if message.kind == "error" {
-                    FailureNotice(text: message.content)
+                    FailureNotice(text: content)
                         .chatActionTrigger(message.id, active: $actionMessageID)
                 } else {
-                    let media = AttachmentLink.embeddedImages(message.content)
+                    let media = AttachmentLink.embeddedImages(content)
                     // Markdown indentation and blank lines inside code must survive the streaming handoff.
-                    let body = message.role == "assistant" && media.isEmpty ? message.content : AttachmentLink.stripped(message.content)
-                    if !body.allSatisfy(\.isWhitespace) { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
+                    let body = message.role == "assistant" && media.isEmpty ? content : AttachmentLink.stripped(content)
+                    if !body.allSatisfy(\.isWhitespace) {
+                        replyCard(body)
+                            .environment(\.agentAnnotationMessageID, message.id)
+                            .chatActionTrigger(message.id, active: $actionMessageID)
+                    }
                     if !media.isEmpty {
                         mediaQueueView(media, trailing: false)
                     }
@@ -1281,9 +1327,9 @@ private struct MessageRow: View {
                     onOpenAttachment: { id, name in AgentUI.shared.previewAttachment(id: id, name: name, botID: botID) }
                 )
             }
-            if message.role == "assistant", !message.asks.isEmpty {
+            if message.role == "assistant", !asks.isEmpty {
                 AskCardsView(
-                    asks: message.asks,
+                    asks: asks,
                     answer: askAnswer,
                     busy: workspace.conversation(for: botID).isSending,
                     onAnswer: { text in await workspace.conversation(for: botID).send(text: text, plain: true) },
@@ -1294,11 +1340,29 @@ private struct MessageRow: View {
         }
     }
 
+    private enum ReplyStyle {
+        case bubble
+        case document([String])
+    }
+
+    private static let replyStyles = BoundedValueCache<UTF8StringKey, ReplyStyle>(
+        countLimit: 192, maxEntryCost: 200_000, maxTotalCost: 1_500_000
+    )
+
+    private static func replyStyle(_ body: String) -> ReplyStyle {
+        let key = UTF8StringKey(body)
+        if let cached = replyStyles.get(key) { return cached }
+        let layout = ReplyLayout.of(body)
+        let style: ReplyStyle = layout.document ? .document(layout.headings ? ReplyLayout.outline(body) : []) : .bubble
+        replyStyles.set(style, for: key, cost: body.utf8.count)
+        return style
+    }
+
     /// A long reply (headings, or many lines) becomes a document card; anything else a card bubble.
     @ViewBuilder private func replyCard(_ body: String) -> some View {
         let taskID = message.role == "assistant" ? message.taskID : nil
-        if message.role == "assistant", ReplyLayout.of(body).document {
-            DocumentCard(outline: ReplyLayout.outline(body), tail: groupEnd) {
+        if message.role == "assistant", case .document(let outline) = Self.replyStyle(body) {
+            DocumentCard(outline: outline, tail: groupEnd) {
                 ChatMarkdown(source: body, handoffTaskID: taskID).equatable()
             }
         } else {
@@ -1364,7 +1428,7 @@ private struct MessageRow: View {
     private func marker(_ direction: String) -> some View {
         HStack(spacing: 8) {
             Text(direction == "received" ? "消息来自" : "已发消息给").font(Theme.font(12)).foregroundStyle(Theme.muted)
-            Button { if let peer { workspace.select(peer.id) } } label: {
+            Button { if let peer { ui.closeTopic(botID: peer.id); workspace.select(peer.id) } } label: {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 20) }
                     Text(peer?.name ?? "Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground)
@@ -1661,7 +1725,7 @@ private struct BotEmptyOverlay<Welcome: View>: View {
                 ProgressView().controlSize(.large)
                 Text("正在载入历史会话…").font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
-        } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty
+        } else if conversation.timelineIsEmpty && conversation.optimisticMessages.isEmpty
                     && !conversation.hasStreamingReplies && livePlans.isEmpty
                     && !isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
             welcome()
@@ -1701,7 +1765,7 @@ private struct BotFollowObserver: ViewModifier {
             streamingBytes: bytes,
             approvalCount: workspace.approvals.count,
             livePlansKey: livePlansKey,
-            activeTaskID: conversation.activeTask?.id ?? "",
+            activeTaskID: tasks.first?.id ?? "",
             processing: isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks)
         )
         content

@@ -50,10 +50,48 @@ describe("Model and long-term memory settings", () => {
       return { selection: null, available: false, version: 0 };
     });
   });
+  it("chooses a workspace approval provider, saves replacement rules and restores the defaults", async () => {
+    let config = { version: 0, enabled: false, selection: null, script: "", defaultScript: "默认规则", available: true };
+    vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+      if (url !== "/api/cli-agents/auto-approval") return Response.json({});
+      if (options.method === "PUT") config = { ...config, ...JSON.parse(String(options.body)), version: config.version + 1 };
+      return Response.json(config);
+    });
+    await render("model", [primary, second]);
+    await act(async () => button("自动审批").click());
+    const rules = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="审批规则"]')!;
+    expect(rules.value).toBe("默认规则");
+    expect(button("选择审批模型").classList.contains("ms-row")).toBe(true);
+    await act(async () => button("选择审批模型").click());
+    expect(button("跟随默认模型").matches('.model-menu-row[role="option"][aria-selected="true"]')).toBe(true);
+    expect(button("跟随默认模型").querySelector(".model-menu-check")).not.toBeNull();
+    await act(async () => button("切换供应商，当前：CPA").click());
+    await pickOption("智谱");
+    expect(config.version).toBe(0);
+    await pickOption("glm-5.3");
+    expect(config.selection).toEqual({ connectionId: second.id, model: "glm-5.3" });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(rules, "仅允许读取");
+      rules.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => button("保存规则").click());
+    expect(config.script).toBe("仅允许读取");
+    await act(async () => container.querySelector<HTMLInputElement>('[data-approval-settings] [role="switch"]')!.click());
+    expect(config.enabled).toBe(true);
+    await act(async () => button("恢复默认").click());
+    await act(async () => button("保存规则").click());
+    expect(config.script).toBe("默认规则");
+    expect(button("选择审批模型").querySelector(".ms-row-val")?.textContent).toBe("glm-5.3 · 智谱");
+    await act(async () => button("选择审批模型").click());
+    expect(button("跟随默认模型").getAttribute("aria-selected")).toBe("false");
+    expect(container.querySelector('.model-menu-row[aria-selected="true"] .model-menu-name')?.textContent).toBe("glm-5.3");
+    await pickOption("跟随默认模型");
+    expect(config.selection).toBeNull();
+  });
   it("lists 供应商设置 before 默认模型, omits 翻译模型, and opens sub-pages for memory settings", async () => {
     await render("model");
     const entries = [...container.querySelectorAll<HTMLButtonElement>(".ms-root .ms-row")].map(el => el.querySelector(".ms-row-title")?.textContent);
-    expect(entries).toEqual(["供应商设置", "默认模型", "Bot 派发 NexAgent", "记忆与压缩", "生图模型"]);
+    expect(entries).toEqual(["供应商设置", "默认模型", "Bot 派发 NexAgent", "自动审批", "记忆与压缩", "生图模型", "下一步指令提示"]);
     expect(container.textContent).not.toContain("翻译");
     expect(container.querySelector(".model-settings-tabs")).toBeNull();
     expect(fixture.listConnectionModels).not.toHaveBeenCalled();

@@ -46,7 +46,7 @@ struct InspectorMemoryTab: View {
 
             if let sync = state?.sync {
                 MemoryWorkbench(workspace: workspace, botID: botID, forgotten: $forgotten)
-                    .id("\(botID)|\(sync.bootId)|\(sync.privacyEpoch)")
+                    .id("\(botID)|\(sync.coreId)|\(workspace.workspaceGeneration)")
             }
         }
         .alert("撤回这条记忆？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {

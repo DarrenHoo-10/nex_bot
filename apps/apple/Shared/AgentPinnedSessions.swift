@@ -271,7 +271,7 @@ struct AgentPinnedSessionsPane: View {
                         store.pin(nextKey)
                     }
                 }
-                .id(current)
+                .id(model.logicalSessionIdentity(for: current))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }

@@ -21,6 +21,24 @@ export function sessionTone(session: Pick<CliSessionView, "state" | "online">): 
   return session.online ? session.state : "offline";
 }
 
+/** Child sessions belong to their parent conversation and stay out of top-level directories. */
+export function isChildSession(
+  session: Pick<CliSessionView, "key" | "forkOf" | "sideOf">,
+  meta?: { kind?: string; parent?: string | null; parentId?: string | null },
+  childKeys?: ReadonlySet<CliSessionKey>,
+): boolean {
+  return Boolean(
+    session.forkOf ||
+    session.sideOf ||
+    meta?.parent ||
+    meta?.parentId ||
+    meta?.kind === "fork" ||
+    meta?.kind === "side" ||
+    meta?.kind === "worker" ||
+    childKeys?.has(session.key),
+  );
+}
+
 export function folderLabel(cwd: string): string {
   const parts = cwd.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || cwd || "未知目录";

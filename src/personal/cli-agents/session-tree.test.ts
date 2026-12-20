@@ -62,6 +62,15 @@ async function mount(sessions: Row[], options: {
 
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
 const folders = () => [...container.querySelectorAll(".na-folder strong")].map((entry) => entry.textContent);
+// The directory starts folded. Open the same count button a user would press
+// before checking the contents and order of a child branch.
+async function expandChildren(scope: ParentNode = container) {
+  const toggle = scope.querySelector("button.na-child-count");
+  expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+  await click(toggle);
+  expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+}
+
 /** titles in the project tree (the pinned 进行中 rows repeat live sessions) */
 const titles = (scope: ParentNode = container) => [...scope.querySelectorAll(".cli-row-title")].filter((entry) => !entry.closest(".na-active")).map((entry) => entry.textContent);
 const older = () => container.querySelector<HTMLButtonElement>(".na-older");
@@ -259,8 +268,10 @@ describe("fork nesting", () => {
     ]);
     const tops = [...project("alpha").querySelectorAll(":scope > .na-branch > .na-node")];
     expect(tops).toHaveLength(1);
+    await expandChildren(tops[0]);
     const children = [...tops[0].querySelectorAll(":scope > .na-branch > .na-node")];
     expect(children.map((node) => node.querySelector(".cli-row-title")?.textContent)).toEqual(["分支新", "分支旧"]);
+    await expandChildren(children[0]);
     expect(titles(children[0].querySelector(":scope > .na-branch")!)).toEqual(["孙分支"]);
   });
 
@@ -282,6 +293,7 @@ describe("fork nesting", () => {
     ], { workbench });
     const tops = [...project("alpha").querySelectorAll(":scope > .na-branch > .na-node")];
     expect(tops.map((node) => node.querySelector(".cli-row-title")?.textContent)).toEqual(["丁", "丙", "甲"]);
+    await expandChildren(tops[1]);
     expect(titles(tops[1].querySelector(":scope > .na-branch")!)).toEqual(["B"]);
   });
 
@@ -290,6 +302,7 @@ describe("fork nesting", () => {
       forked("b", { nativeId: "a", title: "环甲", lastActivityAt: recent(2) }),
       forked("a", { nativeId: "b", title: "环乙", lastActivityAt: recent(1) }),
     ]);
+    await expandChildren();
     expect(titles().sort()).toEqual(["环乙", "环甲"].sort());
   });
 });
@@ -325,6 +338,7 @@ describe("earlier history", () => {
       session({ nativeId: "x1", title: "沉底一", state: "stopped", lastActivityAt: old(44) }),
       session({ nativeId: "x2", title: "沉底二", state: "stopped", lastActivityAt: old(45) }),
     ], { selectedKey: "dev1:claude:sel" });
+    await expandChildren();
     expect(titles().sort()).toEqual(["今天", "老任务在跑", "老任务等你", "正打开的", "老父", "新子"].sort());
     expect(older()?.textContent).toBe("更早 2");
   });
@@ -514,6 +528,9 @@ describe("time view", () => {
       await mount([lead, worker, review, solo]);
       const modeButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".na-mode-seg button")];
       expect(modeButtons().map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["最近", "true"], ["目录", "false"]]);
+      expect(titles()).toEqual(["主任务", "独立会话"]);
+      await expandChildren();
+      await expandChildren(container.querySelector('[data-level="1"]')!);
       expect(titles()).toEqual(["主任务", "实现", "检查对比度", "独立会话"]);
       expect(container.querySelector('[data-level="2"] .cli-row-title')?.textContent).toBe("检查对比度");
       await click(container.querySelector(".na-child-count"));
@@ -577,6 +594,8 @@ describe("time view", () => {
     ]);
     await mount([lead, worker, child], { workbench });
     expect(folders()).toEqual(["main"]);
+    await expandChildren(project("main"));
+    await expandChildren(project("main").querySelector(".na-node .na-node")!);
     expect(titles(project("main"))).toEqual(["主任务", "实现", "联调"]);
   });
 
@@ -592,6 +611,7 @@ describe("time view", () => {
     expect(folders()).toEqual([]);
     expect(container.querySelector(".cli-device")).toBeNull();
     // The newest child lifts its parent branch to the top and nests under it.
+    await expandChildren();
     expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
     const rows = [...container.querySelectorAll<HTMLElement>(".na-flat .cli-row")];
     expect(rows.map((r) => r.getAttribute("data-level"))).toEqual(["0", "1", "0"]);
@@ -628,6 +648,7 @@ describe("time view", () => {
     const idle = session({ nativeId: "i", title: "普通会话", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(1) });
     await mount([parent, child, idle]);
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    await expandChildren();
     expect(titles()).toEqual(["父任务", "子任务等你", "普通会话"]);
     const parentRow = () => container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
     expect(parentRow()?.getAttribute("data-child-waiting")).toBe("1");
@@ -721,6 +742,8 @@ describe("time view", () => {
     ];
     await mount([lead, worker, startingLead, oldLead, oldWorker], { teams: indexTeams(runs) });
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 1"]);
+    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "历史主任务"]);
+    await expandChildren(container.querySelector('.na-flat .cli-row-main[title="协作主任务"]')!.closest(".cli-row")!);
     expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务"]);
     const historyToggle = container.querySelector('.na-flat .cli-row-main[title="历史主任务"]')?.closest(".cli-row")?.querySelector("button.na-child-count");
     expect(historyToggle?.getAttribute("aria-expanded")).toBe("false");
@@ -838,6 +861,7 @@ describe("time view", () => {
       attention,
       pending: new Map([[worker.key, 1]]),
     });
+    await expandChildren();
     const workerLine = container.querySelector('.cli-row[data-worker="1"] .na-worker-line')?.textContent ?? "";
     expect(workerLine.match(/等你处理/g)).toHaveLength(1);
   });
@@ -878,6 +902,7 @@ describe("time view", () => {
     await mount([lead, currentW, histW1, histW2], { teams: indexTeams(runs) });
     const pill = container.querySelector<HTMLButtonElement>('.na-project .cli-row[data-parent="1"] button.na-child-count');
     expect(pill?.textContent).toBe("1");
+    await expandChildren();
     expect(container.querySelector(".na-team-history-toggle")?.textContent).toBe("历史协作 2");
   });
 
@@ -889,6 +914,7 @@ describe("time view", () => {
     const other = session({ nativeId: "other", title: "其他会话", cwd: String.raw`D:\work\beta`, createdAt: recent(5), lastActivityAt: recent(5) });
 
     await mount([lead, first, second, other]);
+    await expandChildren();
     expect(titles()).toEqual(["其他会话", "主任务", "子二", "子一"]);
 
     // Earlier-created child emits newer activity: whole parent branch rises, but children keep createdAt order.

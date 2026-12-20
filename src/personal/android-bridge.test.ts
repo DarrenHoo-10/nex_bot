@@ -291,9 +291,9 @@ function makeMockPort(postImpl?: (text: string) => void) {
     onmessage: null as ((event: MessageEvent) => void) | null,
   };
 }
-function handoffPort(port: ReturnType<typeof makeMockPort>, source: unknown = null) {
+function handoffPort(port: ReturnType<typeof makeMockPort>, source: unknown = null, recovery?: ReturnType<typeof makeMockPort>) {
   const event = new MessageEvent("message", { data: "nex-workspace-port" });
-  Object.defineProperties(event, { source: { value: source }, ports: { value: [port] } });
+  Object.defineProperties(event, { source: { value: source }, ports: { value: recovery ? [port, recovery] : [port] } });
   host.dispatchEvent(event);
 }
 function postedMessages(port: ReturnType<typeof makeMockPort>) {
@@ -493,22 +493,17 @@ it("rejects only the already-sent call when flushing a queue fails mid-way on a 
   expect(await secondCall).toBe(true);
 });
 
-it("rejects queued calls and notifies both open and queued streams once on one-sided port drop, honoring reload cooldown", async () => {
+it("requests a fresh port without reloading or replaying calls after a one-sided port drop", async () => {
   vi.useFakeTimers();
-  vi.setSystemTime(new Date("2026-12-19T00:00:05.000Z"));
   const reload = vi.fn();
-  const storage = new Map<string, string>([["__nex_bridge_reload_at", String(Date.now() - 2000)]]);
   vi.stubGlobal("location", { origin: "https://fixture.nexbot.invalid", reload });
-  vi.stubGlobal("sessionStorage", {
-    getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => { storage.set(key, value); },
-  });
   try {
     let fail = false;
     const first = makeMockPort(() => {
       if (fail) throw new Error("port dead");
     });
-    handoffPort(first);
+    const recovery = makeMockPort();
+    handoffPort(first, null, recovery);
     const openEvents = new host.EventSource("/api/events?bot=open");
     const openErrors = vi.fn();
     openEvents.onerror = openErrors;
@@ -528,7 +523,7 @@ it("rejects queued calls and notifies both open and queued streams once on one-s
     const socketClosed = vi.fn();
     queuedSocket.onclose = socketClosed;
 
-    // First timeout at t+2s (4s since last reload): skips reload inside 10s cooldown, notifies each stream once.
+    expect(recovery.postMessage).toHaveBeenCalledWith("reattach");
     await vi.advanceTimersByTimeAsync(2000);
     await queuedRejection;
     expect(socketClosed).toHaveBeenCalledWith({ code: 1006 });
@@ -536,13 +531,13 @@ it("rejects queued calls and notifies both open and queued streams once on one-s
     expect(queuedErrors).toHaveBeenCalledTimes(1);
     expect(reload).not.toHaveBeenCalled();
 
-    // Advance past 10s cooldown; subsequent timeout triggers reload once without duplicating stream error.
+    // Subsequent timeouts must not replace the document or duplicate stream errors.
     await vi.advanceTimersByTimeAsync(7000);
     const laterCall = host.nex.setTheme("dark");
     const laterRejection = expect(laterCall).rejects.toThrow("连接已断开");
     await vi.advanceTimersByTimeAsync(2000);
     await laterRejection;
-    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
     expect(openErrors).toHaveBeenCalledTimes(1);
     expect(queuedErrors).toHaveBeenCalledTimes(1);
 
@@ -558,4 +553,24 @@ it("rejects queued calls and notifies both open and queued streams once on one-s
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("forwards Android notification bridge actions with expected payloads", async () => {
+  connectNative();
+  const activeCall = host.nex.setActiveView({ kind: "cli", key: "dev1:claude:s1" });
+  const prefCall = host.nex.setCliNotifyPreference(false);
+  const stateCall = host.nex.notificationState();
+  expect(native.action).toHaveBeenCalledTimes(3);
+  const [id1, name1, val1] = native.action.mock.calls[0];
+  const [id2, name2, val2] = native.action.mock.calls[1];
+  const [id3, name3, val3] = native.action.mock.calls[2];
+  expect([name1, JSON.parse(val1)]).toEqual(["activeView", { kind: "cli", key: "dev1:claude:s1" }]);
+  expect([name2, val2]).toEqual(["cliNotifyPreference", "0"]);
+  expect([name3, val3]).toEqual(["notificationState", ""]);
+  host.__nexReply(id1, { value: true });
+  host.__nexReply(id2, { value: true });
+  host.__nexReply(id3, { value: { enabled: false, permission: true } });
+  expect(await activeCall).toBe(true);
+  expect(await prefCall).toBe(true);
+  expect(await stateCall).toEqual({ enabled: false, permission: true });
 });

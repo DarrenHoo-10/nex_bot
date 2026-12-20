@@ -20,7 +20,12 @@
 .na-info-card header button{display:grid;place-items:center;background:transparent;border:0;color:inherit;padding:4px}
 .na-info-row,.na-info-card summary{min-height:31px}
 .na-info-row>svg,.na-info-row>span{flex:none}
-.na-info-row>span,.na-diff summary>span{margin-right:auto}.na-info-row b,.na-diff b{font-weight:550;overflow-wrap:anywhere}.na-info-row code{font-size:11px}
+.na-info-row>span,.na-diff summary>span{margin-right:auto}.na-info-row b,.na-diff b{font-weight:550;overflow-wrap:anywhere}
+.na-info-row code{flex:none;white-space:nowrap;font-size:11px}
+.na-info-row .na-info-branch{display:flex;flex:1;justify-content:flex-end;min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:550;text-align:end;white-space:nowrap}
+.na-info-branch>span:first-child{overflow:hidden;text-overflow:ellipsis}
+.na-info-branch>span:last-child{display:flex;justify-content:flex-end;flex:none;max-width:50%;overflow:hidden}
+.na-info-branch[aria-expanded="true"]{display:block;white-space:normal;overflow-wrap:anywhere}
 .na-info-device{display:inline-flex;align-items:center;gap:6px;min-width:0}.na-info-device b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-info-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--na-muted);opacity:.65}
 .na-info-dot[data-online="true"]{background:var(--success,#16a34a);opacity:1}
@@ -34,7 +39,7 @@
 .na-activity-group[data-compact] li span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-activity-group[data-compact] li small{flex:none;white-space:nowrap}
 .na-activity-group li[data-state="已完成"] span{color:var(--na-muted);text-decoration:line-through}.na-activity-group li[data-state="进行中"] svg{fill:var(--na-accent);color:var(--na-accent)}
-.na-info-card footer button{display:flex;align-items:center;gap:7px;background:var(--na-inset);color:var(--na-ink);padding:7px 9px;border:0;border-radius:7px}.na-info-card footer button:disabled{opacity:.55;cursor:default}
+.na-info-card footer button{display:flex;align-items:center;gap:7px;background:var(--na-inset);color:var(--na-ink);padding:7px 9px;border:0;border-radius:7px}
 @media(prefers-reduced-motion:no-preference){
   .na-stage .na-side {animation:na-side-in 160ms ease-out}
   @keyframes na-side-in {from{transform:translateX(16px);opacity:.65}to{transform:none;opacity:1}}

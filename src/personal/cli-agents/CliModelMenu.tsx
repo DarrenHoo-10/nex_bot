@@ -18,7 +18,7 @@ import { EffortChoices } from "../components/EffortChoices";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchModels } from "./api";
-import { AccountWeeklyQuota, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
+import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 /** The model and reasoning effort a session runs with; empty strings leave the CLI's own default. */
 export interface LaunchChoice { model: string; effort: string }
@@ -90,6 +90,7 @@ export interface CliModelMenuProps {
   onChange(next: LaunchChoice): void;
   /** the model the session runs with now, for the default row */
   running?: string;
+  existingSession?: boolean;
   disabled?: boolean;
   /** a line under the list: when the choice takes effect, or why it cannot be made */
   note?: string;
@@ -103,7 +104,7 @@ export interface CliModelMenuProps {
   onManageAccounts?(): void;
 }
 
-export function CliModelMenu({ deviceId, engine, live, choice, onChange, running, disabled, note, triggerClassName = "na-model-button", open: controlledOpen, onOpenChange, anchorRef, accountId, accounts, onSwitchAccount, onManageAccounts }: CliModelMenuProps) {
+export function CliModelMenu({ deviceId, engine, live, choice, onChange, running, existingSession, disabled, note, triggerClassName = "na-model-button", open: controlledOpen, onOpenChange, anchorRef, accountId, accounts, onSwitchAccount, onManageAccounts }: CliModelMenuProps) {
   const compact = useCompactComposer();
   const [localOpen, setLocalOpen] = useState(false);
   const open = controlledOpen ?? localOpen;
@@ -173,7 +174,8 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
   const dynamicCatalog = engine === "agy" || engine === "zcode";
   const levelsFor = (model: string) => models.find((row) => row.id === (model || fallback))?.efforts ?? [];
   const levels = dynamicCatalog ? levelsFor(choice.model) : CLI_REASONING_LEVELS;
-  const selectedEffort = dynamicCatalog ? resolveCliEffort(engine, levels, choice.effort || catalog.currentEffort) ?? "" : cliReasoningChoice(choice.effort);
+  const selectedEffort = dynamicCatalog ? resolveCliEffort(engine, levels, choice.effort || catalog.currentEffort) ?? ""
+    : existingSession && !choice.effort ? "" : cliReasoningChoice(choice.effort);
   const commitLevel = (next: string) => {
     if (!disabled && next !== choice.effort) onChange({ ...choice, effort: next });
   };
@@ -218,7 +220,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
   const title = choice.model ? label(choice.model) : fallback ? label(fallback) : "默认模型";
   return <div className="model-menu-root" ref={root}>
     {!anchorRef && <button ref={trigger} type="button" className={triggerClassName} aria-label="模型设置" aria-haspopup="dialog" aria-expanded={open} title={choice.model || fallback || undefined} onClick={() => setOpen(!open)}>
-      <span>{title}</span>{(!dynamicCatalog || levels.length > 0) && <span className="na-effort">{effortLabel(selectedEffort)}</span>}<ChevronDown size={13}/>
+      <span>{title}</span>{selectedEffort && (!dynamicCatalog || levels.length > 0) && <span className="na-effort">{effortLabel(selectedEffort)}</span>}<ChevronDown size={13}/>
     </button>}
     {open && <div ref={panel} popover="manual" className="model-menu na-model-menu" role="dialog" aria-label="模型设置" tabIndex={-1} onKeyDown={(event) => {
       if (event.key === "Escape") {
@@ -259,6 +261,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
           <div className="model-menu-list na-provider-list" role="listbox" aria-label="选择账号">
             {list.map((acc) => {
               const selected = activeAcc?.id === acc.id;
+              const defaultTag = accountDefaultLabel(acc);
               const st = accountStatusMeta(acc.status);
               return (
                 <button
@@ -276,7 +279,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
                   <span className="na-acc-row-main">
                     <span className="na-acc-row-head">
                       <span className="na-acc-row-name">{acc.name}</span>
-                      {acc.isDefault ? <span className="na-acc-tag">默认</span> : null}
+                      {defaultTag ? <span className="na-acc-tag" data-tone="accent">{defaultTag}</span> : null}
                       {st ? <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span> : null}
                     </span>
                     <AccountWeeklyQuota weekly={acc.weekly} compact/>

@@ -7,6 +7,7 @@ import { AgentAvatar } from "./AgentAvatar";
 
 const rowHeight = 44;
 const copies = 9;
+const maxVisibleRows = 8;
 const panelClearance = 28; // Viewport margin, anchor gap and panel border/padding.
 // Show six rows, or a search field and five full rows, before scrolling.
 const phoneMenuSize = { maxHeight: 292, followVisualViewport: true } as const;
@@ -127,7 +128,7 @@ function DesktopSwitcher({ assistants, activeId, onSelect, children }: SwitcherP
   const id = useId();
   const count = assistants.length;
   const loop = count > 1;
-  const visibleRows = Math.min(count, availableRows);
+  const visibleRows = Math.min(count, maxVisibleRows, availableRows);
   const leadingRows = Math.floor((visibleRows - 1) / 2);
   const middle = loop ? Math.floor(copies / 2) * count : 0;
   const rows = Array.from({ length: loop ? copies * count : count }, (_, index) => assistants[index % count]);

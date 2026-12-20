@@ -870,8 +870,21 @@ private struct StatsDashboard: View {
         }
     }
 
+    private static func collectorErrorLabel(_ code: String?) -> String? {
+        switch code {
+        case "lock_held": return "采集锁被旧版 TokenDance 占用"
+        case "register_conflict": return "设备注册冲突（账号不匹配）"
+        case "register_unauthorized": return "采集凭据已过期，正在重试"
+        case "bootstrap_failed": return "统计通道引导失败"
+        case "crashed": return "采集进程异常退出"
+        default: return nil
+        }
+    }
+
     private func deviceSyncSection(sync: CliStatsSyncInfo?, devices: [CliStatsDeviceOption]) -> some View {
-        let status = sync?.status ?? (sync?.lastCommittedAt != nil ? "healthy" : "unknown")
+        let hasActiveDeviceError = devices.contains { $0.online != false && Self.collectorErrorLabel($0.collectorError) != nil }
+        let baseStatus = sync?.status ?? (sync?.lastCommittedAt != nil ? "healthy" : "unknown")
+        let status = hasActiveDeviceError ? "warning" : baseStatus
         let statusText = status == "healthy" ? "同步正常" : status == "warning" ? "同步告警" : "等待同步"
         let statusColor = status == "warning" ? Theme.nexAgentWarn : Theme.nexAgentMuted
         let onlineCount = devices.filter { $0.online == true }.count
@@ -894,7 +907,8 @@ private struct StatsDashboard: View {
                         ForEach(devices.prefix(5)) { dev in
                             let owner = dev.collectorOwner == "nexbot" ? "NexBot 内置采集" : dev.collectorOwner == "tokendance" ? "TokenDance 桌面端" : nil
                             let meta = [dev.osType.isEmpty ? nil : dev.osType, dev.architecture, dev.collectorVersion.map { "v\($0)" }, owner].compactMap { $0 }.joined(separator: " · ")
-                            let ok = dev.online != false && dev.installationStatus != "disabled" && dev.installationStatus != "revoked"
+                            let errorText = Self.collectorErrorLabel(dev.collectorError)
+                            let ok = dev.online != false && dev.installationStatus != "disabled" && dev.installationStatus != "revoked" && errorText == nil
                             HStack(spacing: 9) {
                                 Image(systemName: "desktopcomputer")
                                     .font(.system(size: 13))
@@ -904,10 +918,18 @@ private struct StatsDashboard: View {
                                         .font(.footnote.weight(.semibold))
                                         .foregroundStyle(Theme.nexAgentInk)
                                         .lineLimit(1)
-                                    Text(meta.isEmpty ? "采集设备" : meta)
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.nexAgentMuted)
-                                        .lineLimit(1)
+                                    if let errorText {
+                                        Text(errorText)
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.nexAgentWarn)
+                                            .lineLimit(1)
+                                            .help(meta.isEmpty ? errorText : "\(errorText) · \(meta)")
+                                    } else {
+                                        Text(meta.isEmpty ? "采集设备" : meta)
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.nexAgentMuted)
+                                            .lineLimit(1)
+                                    }
                                 }
                                 Spacer()
                                 Text(relativeTime(dev.lastSeenAt))

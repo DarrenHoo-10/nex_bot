@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, ChevronDown, ChevronUp, Expand, FilePlus2, FileText, PanelLeft, PanelLeftClose, Pencil, Quote, Search, Shrink, Trash2, X,
+  ArrowLeft, ChevronDown, ChevronUp, Expand, FilePlus2, FileText, Pencil, Quote, Search, Shrink, Trash2, X,
 } from "lucide-react";
+import { SidebarToggleIcon } from "./components/SidebarToggleIcon";
 import type { LibraryBook, LibraryBookSummary, LibrarySource } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
@@ -308,7 +309,7 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
           <button className="lib-icon" type="button" aria-label="关闭查找" onClick={dismiss}><X size={17}/></button>
         </div> : <div className="lib-toolbar-actions">
           {book.revision !== summary.revision && <button type="button" className="lib-link" onClick={() => reload(savePlace())}>有更新</button>}
-          {!useOutline && <button className="lib-icon" type="button" aria-label="展开大纲" title="展开大纲" onClick={() => narrow ? setPanel("outline") : setCollapsed(false)}><PanelLeft size={17}/></button>}
+          {!useOutline && <button className="lib-icon" type="button" aria-label="展开大纲" title="展开大纲" onClick={() => narrow ? setPanel("outline") : setCollapsed(false)}><SidebarToggleIcon direction="expand" size={17}/></button>}
           {book.editable && <button className="lib-icon" type="button" aria-label="新建专题页" title="新建专题页" onClick={openCreatePage}><FilePlus2 size={17}/></button>}
           {book.editable && activeChapter?.rawContent !== undefined && <button className="lib-icon" type="button" aria-label="编辑当前页" title="编辑当前页" onClick={openEditPage}><Pencil size={16}/></button>}
           <button className="lib-icon" type="button" aria-label="在文档中查找" title="在文档中查找" onClick={openFind}><Search size={17}/></button>
@@ -329,7 +330,7 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
       <div className="lib-outline-head">
         <button type="button" onClick={start}>大纲</button>
         <button className="lib-icon" ref={drawer ? panelFocus : undefined} type="button" aria-label="收起大纲" title="收起大纲"
-          onClick={() => drawer ? dismiss() : setCollapsed(true)}><PanelLeftClose size={16}/></button>
+          onClick={() => drawer ? dismiss() : setCollapsed(true)}><SidebarToggleIcon direction="collapse" size={16}/></button>
       </div>
       <div className="lib-tree">{headings.map(heading => <button type="button" key={heading.key} title={heading.title}
         data-sub={heading.sub} aria-current={current === heading.key ? "true" : undefined} translate="no"

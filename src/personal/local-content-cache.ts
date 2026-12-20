@@ -1,4 +1,5 @@
 import type { State } from "./api";
+import { isCallRetention } from "./workspace-sync";
 
 type Row = { key: string; scope: string; size: number; used: number; value: unknown };
 type Write = { scope: string; key: string; value: unknown };
@@ -25,6 +26,7 @@ const pendingTouches = new Set<string>();
 const lastTouchMs = new Map<string, number>();
 let store: Promise<IDBDatabase | undefined> | undefined;
 let active: string | undefined;
+let authorization: { sync: State["sync"]; sessionId: string; agentScope: string } | undefined;
 let generation = 0;
 let scheduled: ScheduledHandle | undefined;
 let urgentFlushGen: number | undefined;
@@ -324,6 +326,7 @@ function resetScope(nextScope: string | undefined, removeStoredScope: boolean) {
   cancelScheduled();
   clearEvictTimer();
   active = nextScope;
+  authorization = undefined;
   queue = [];
   inFlightWrite = undefined;
   sentPreviews.clear();
@@ -365,11 +368,20 @@ export function authorizeLocalCache(sync: State["sync"], sessionId: string | und
   if (!sessionId || !sync?.coreId || !Number.isSafeInteger(sync.privacyEpoch)) return;
   const scope = JSON.stringify([sessionId, sync.coreId, sync.privacyEpoch]);
   try { window.localStorage.setItem(lastScopeStorageKey, scope); } catch { /* ignore */ }
-  if (scope === active) return;
+  if (scope === active) {
+    authorization ??= { sync, sessionId, agentScope: scope };
+    return;
+  }
+  const agentScope = authorization?.sessionId === sessionId && isCallRetention(authorization.sync, sync)
+    ? authorization.agentScope : scope;
   resetScope(scope, false);
+  authorization = { sync, sessionId, agentScope };
   if (needsEvict) scheduleTrailingEvict(generation);
   schedule();
 }
+
+/** In-flight sends and uploads belong to the live login. Persistent reads always use localCacheScope. */
+export function agentWorkspaceScope() { return authorization?.agentScope ?? active; }
 
 export function setProtectedSessions(scope: string | undefined, sessionKeys: Iterable<string>) {
   if (!scope || scope !== active) return;

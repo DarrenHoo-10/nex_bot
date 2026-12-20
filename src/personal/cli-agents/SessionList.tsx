@@ -372,7 +372,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const review=useReview();
   const narrow = usePhoneWidth();
   const wbActions = review ? undefined : onWorkbenchAction;
-  const [foldOverrides,setFoldOverrides]=useState(() => new Map<string, boolean>());
+  const [closed,setClosed]=useState<Set<string>>(()=>new Set());
+  /** Parent sessions with children the user explicitly opened. Child branches start closed. */
+  const [openedChildren,setOpenedChildren]=useState<Set<CliSessionKey>>(()=>new Set());
   /** projects whose earlier history is expanded; collapsed by default */
   const [earlier,setEarlier]=useState<Set<string>>(()=>new Set());
   /** lead sessions whose historical collaboration workers are expanded */
@@ -508,9 +510,13 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return Boolean(meta(s.key)?.archived);
   },[review,meta,deviceOf]);
   const ownRow=(key:CliSessionKey)=>{const own=meta(key);return own&&"id" in own&&own.id?own as WorkbenchMeta:undefined};
-  function toggle(id: string) {
-    const fold = !closed.has(id);
-    setFoldOverrides(previous => new Map(previous).set(id, fold));
+  function toggle(id:string){
+    const childKey=id as CliSessionKey;
+    if(childParentKeys.has(childKey)){
+      setOpenedChildren(previous=>{const next=new Set(previous);if(next.has(childKey))next.delete(childKey);else next.add(childKey);return next});
+      return;
+    }
+    setClosed(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next});
   }
   function toggleEarlier(id:string){setEarlier(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
   function toggleTeamHistory(leadKey:CliSessionKey){setTeamHistoryOpen(previous=>{const next=new Set(previous);if(next.has(leadKey))next.delete(leadKey);else next.add(leadKey);return next})}
@@ -579,7 +585,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const title=label(row)+"（fork）";
     const known=new Set(groups.flatMap(group=>group.agents.flatMap(agent=>agent.sessions.map(session=>session.key))));
     setForking({parent:row,title,known});
-    setFoldOverrides(previous => new Map(previous).set(row.key, false));
+    setOpenedChildren(current=>{const next=new Set(current);next.add(row.key);return next});
+    setClosed(current=>{const next=new Set(current);next.delete(row.key);return next});
     onSelect(row.key);
     try {
       const key=review ? await review.run("fork",row.key,{title}) : (await wbActions!.fork(row,title)).key;
@@ -696,7 +703,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           dragProject:orderCtx.projectKey,
           dragParent:parent,
         })}
-        {has&&(filter||!closed.has(s.key))&&depth<24?<div className="na-branch">
+        {has&&(filter||isChildBranchOpen(s.key))&&depth<24?<div className="na-branch">
           {creatingChild && <div className="na-node"><div className="cli-row" data-level={placeholderDepth} data-end={!kids.length && !rails.length ? "1" : undefined} role="status" aria-label="正在创建分支"
             style={{ "--tree-indent": String(treeIndent(placeholderDepth, narrow, byTime)) + "px" } as CSSProperties}>
             {placeholderGuides.map(level =>
@@ -844,7 +851,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         ? [counts.waiting && `${counts.waiting} 项待处理`, teamPaused ? "协作已暂停" : counts.working && `${counts.working} 个 Agent 工作中`].filter(Boolean).join(" · ")
         : undefined;
       const summary = waiting || view?.phase === "error" ? detail : progress || detail;
-      const isOpen = filter || !closed.has(s.key);
+      const isOpen = filter || isChildBranchOpen(s.key);
       const childCount = options?.childCount ?? 0;
       const childStatus = status || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
       const devAccounts = deviceById.get(s.deviceId)?.accounts;
@@ -1001,6 +1008,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     ()=>treeParents(allListedSessions,parentOf),
     [allListedSessions,parentOf],
   );
+  const childParentKeys=useMemo(()=>new Set([...allParents.values()].filter((key):key is CliSessionKey=>Boolean(key))),[allParents]);
+  const isChildBranchOpen=useCallback((key:CliSessionKey)=>{
+    if(childParentKeys.has(key)||openedChildren.has(key))return openedChildren.has(key);
+    return !closed.has(key);
+  },[childParentKeys,openedChildren,closed]);
   const childWaitingKeys=useMemo(()=>{
     const out=new Set<CliSessionKey>();
     for(const s of allListedSessions){
@@ -1020,35 +1032,6 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     }
     return out;
   },[allListedSessions,allParents,pending,workerBinding,attention,teams,listedByKey]);
-  // Default to one line for a settled collaboration. Ordinary branches, live sessions,
-  // pending responses and the current selection must remain discoverable.
-  const closed = useMemo(() => {
-    const folded = new Set<string>();
-    if (teams && !filter && !archived) {
-      const keepOpen = new Set<CliSessionKey>();
-      for (const session of allListedSessions) {
-        const parent = allParents.get(session.key);
-        if (!parent) continue;
-        // A worker with a branch of its own is not a leaf.
-        const grandparent = allParents.get(parent);
-        if (grandparent) keepOpen.add(grandparent);
-        const binding = workerBinding(session.key);
-        if (!binding || isRunLive(binding.run.status) || workerLiveNow(session, binding)
-          || session.key === selectedKey || childWaitingKeys.has(parent)
-          || teams.activeRunByLead.has(parent) || forking?.parent.key === parent) {
-          keepOpen.add(parent);
-        } else {
-          folded.add(parent);
-        }
-      }
-      for (const key of keepOpen) folded.delete(key);
-    }
-    for (const [key, fold] of foldOverrides) {
-      if (fold) folded.add(key);
-      else folded.delete(key);
-    }
-    return folded;
-  }, [teams, filter, archived, allListedSessions, allParents, workerBinding, workerLiveNow, selectedKey, childWaitingKeys, forking, foldOverrides]);
   const filterPills=useMemo(()=>(searchOpen && !archived && attention ? ATTENTION_FILTERS
     .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
     .filter(item => item.count || item.id === activeFilter?.id) : []),[searchOpen,archived,attention,allListedSessions,activeFilter?.id]);
@@ -1110,10 +1093,10 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       allListedSessions,
       flat,
       parentOf,
-      key=>!filter&&closed.has(key),
+      key=>!filter&&!isChildBranchOpen(key),
       siblings=>orderRecentChildren(siblings,pendingOrders),
     );
-  },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed,pendingOrders]);
+  },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed,pendingOrders,isChildBranchOpen]);
   const splitOutline=useMemo(()=>{
     if(!outline||filter||archived)return null;
     const pinned:typeof outline=[], rest:typeof outline=[];
@@ -1310,7 +1293,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           const visit = (s: CliSessionView) => {
             add(s.key);
             const has = (childCounts.get(s.key) ?? 0) > 0;
-            if (has && (filter || !closed.has(s.key)) && depth < 24) {
+            if (has && (filter || isChildBranchOpen(s.key)) && depth < 24) {
               walk(s.key, depth + 1, new Set([...ancestors, s.key]));
             }
           };
@@ -1364,7 +1347,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           {row(session, totalChildren > 0, depth === 0 ? sessionContext(session) : undefined, { childCount: totalChildren, depth, guides, historyStyle })}
         </div>,
       );
-      if (creatingChild && (filter || !closed.has(session.key))) {
+      if (creatingChild && (filter || isChildBranchOpen(session.key))) {
         const placeholderDepth = depth + 1;
         const placeholderGuides = childCount > 0 && placeholderDepth <= 4 ? [...guides, placeholderDepth] : guides;
         out.push(

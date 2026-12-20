@@ -46,8 +46,11 @@ export async function enqueueCodexText(target: CodexQueueTarget, execute: Run = 
 
 /** Older runtimes can store a queue entry without watching for external writers. */
 export function canConsumeCodexQueue(version: string | undefined): boolean {
-  const stable = /^(\d+)\.(\d+)\.\d+$/.exec(version ?? "");
-  return !!stable && (Number(stable[1]) > 0 || Number(stable[2]) >= 172);
+  const parsed = /^(\d+)\.(\d+)\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(version ?? "");
+  if (!parsed) return false;
+  const major = Number(parsed[1]), minor = Number(parsed[2]);
+  const isPrerelease = (version ?? "").includes("-");
+  return major > 0 || minor > 172 || (minor === 172 && !isPrerelease);
 }
 
 type QueueFallback = "target" | "probe" | "version" | "unsupported";
@@ -58,7 +61,7 @@ export async function tryManagedCodexQueue(target: CodexQueueTarget & { version:
     return false;
   };
   const paths = target.platform === "win32" ? path.win32 : path.posix;
-  if (!canConsumeCodexQueue(target.version) || !UUID.test(target.threadId) || !paths.isAbsolute(target.home) || !paths.isAbsolute(target.file) ||
+  if (!UUID.test(target.threadId) || !paths.isAbsolute(target.home) || !paths.isAbsolute(target.file) ||
     (target.platform === "win32" && !target.file.toLowerCase().endsWith(".exe"))) return unavailable("target");
   const probe = queueOptions(target, 3_000);
   let version: string, help: string;
@@ -66,7 +69,10 @@ export async function tryManagedCodexQueue(target: CodexQueueTarget & { version:
     const results = await Promise.all([execute(target.file, ["--version"], probe), execute(target.file, ["queue", "--help"], probe)]);
     [version, help] = results.map((result) => result.stdout);
   } catch { return unavailable("probe"); }
-  if (version.trim() !== `codex-cli ${target.version}`) return unavailable("version");
+  // The session row can retain the version from the process that created the
+  // thread. The installed executable is authoritative for this write. This
+  // also lets an upgraded Codex app serve older NexAgent sessions.
+  if (!canConsumeCodexQueue(version.trim().replace(/^codex-cli\s+/i, ""))) return unavailable("version");
   if (!CODEX_QUEUE_HELP.test(help)) return unavailable("unsupported");
   const timeout = await beforeWrite();
   const stdout = await enqueueCodexText(target, execute, timeout);

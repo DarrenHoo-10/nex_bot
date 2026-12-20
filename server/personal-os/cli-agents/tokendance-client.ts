@@ -25,6 +25,7 @@ import type {
   CliStatsSyncInfo,
   CliStatsTrendPoint,
   CollectorBootstrapPayload,
+  CollectorErrorCode,
 } from "../../../shared/cli-stats.ts";
 
 export interface TokenDanceConfig {
@@ -45,6 +46,7 @@ export interface CoreDeviceEntry {
   online: boolean;
   tokendanceInstallationId?: string;
   collectorOwner?: "tokendance" | "nexbot" | "none";
+  collectorError?: CollectorErrorCode;
 }
 
 export interface StatsQueryParams {
@@ -1040,14 +1042,15 @@ function normalizeTrendPoint(point: RawTrendPoint): CliStatsTrendPoint {
 
 function mapOnlyCoreDevices(coreDevices: CoreDeviceEntry[]): CliStatsDeviceOption[] {
   return coreDevices
-    .filter((d) => Boolean(d.tokendanceInstallationId))
+    .filter((d) => Boolean(d.tokendanceInstallationId || d.collectorError))
     .map((d) => ({
-      installationId: d.tokendanceInstallationId!,
+      installationId: d.tokendanceInstallationId ?? d.id,
       deviceId: d.id,
       deviceName: d.name,
       osType: d.platform,
       online: d.online,
       collectorOwner: d.collectorOwner,
+      ...(d.collectorError ? { collectorError: d.collectorError } : {}),
     }));
 }
 
@@ -1082,6 +1085,7 @@ function mergeDevices(
       installationStatus: detail?.installationStatus ?? undefined,
       online: core?.online,
       collectorOwner: core?.collectorOwner,
+      ...(core?.collectorError ? { collectorError: core.collectorError } : {}),
       lastSeenAt: detail?.lastSeenAt ?? lastSeenAt ?? undefined,
     });
   };
@@ -1092,14 +1096,17 @@ function mergeDevices(
     pushFromTd(detail.installationId, detail.deviceName, detail.osType, detail.lastSeenAt);
   }
   for (const core of coreDevices) {
-    if (core.tokendanceInstallationId && !seen.has(core.tokendanceInstallationId)) {
+    const instId = core.tokendanceInstallationId ?? (core.collectorError ? core.id : undefined);
+    if (instId && !seen.has(instId)) {
+      seen.add(instId);
       out.push({
-        installationId: core.tokendanceInstallationId,
+        installationId: instId,
         deviceId: core.id,
         deviceName: core.name,
         osType: core.platform,
         online: core.online,
         collectorOwner: core.collectorOwner,
+        ...(core.collectorError ? { collectorError: core.collectorError } : {}),
       });
     }
   }

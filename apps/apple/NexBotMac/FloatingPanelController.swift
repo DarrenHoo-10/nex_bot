@@ -253,6 +253,7 @@ final class FloatingPanelController {
 
     func openAssistantInMain(_ botID: String) {
         if let ui, let workspace {
+            ui.closeTopic(botID: botID)
             ui.page = .conversation
             workspace.showLatest(botID: botID)
             workspace.select(botID)

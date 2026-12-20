@@ -3,17 +3,6 @@ import PhotosUI
 import UniformTypeIdentifiers
 import NexClientKit
 
-/// A message the next send quotes.
-struct QuoteDraft: Equatable {
-    var author: String
-    var text: String
-    /// `> {author}：{text, whitespace collapsed, first 140 characters}` followed by a blank line.
-    var prefix: String {
-        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return "> \(author)：\(flat.prefix(140))\n\n"
-    }
-}
-
 /// Persists pasted text cards per assistant while switching conversations on iOS.
 @MainActor
 private enum IOSPastedTextDrafts {
@@ -69,7 +58,7 @@ struct ComposerView: View {
     /// The assistant's own model; empty while it follows the default.
     private var chatModel: String { bot?.selectedModel ?? "" }
     private var mode: ApprovalMode { bot?.approvalMode ?? .full }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
     private var showStop: Bool {
         !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && textCards.isEmpty
     }

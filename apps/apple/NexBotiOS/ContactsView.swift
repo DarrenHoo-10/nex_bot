@@ -354,8 +354,21 @@ struct ContactsView: View {
                 ?? workspace.bots.first?.id
             if let id = targetID {
                 if id == workspace.financeBotID {
-                    FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { nav.openAgentDetail(id) })
-                        .id(id)
+                    if let topicID = nav.openTopics[id] {
+                        FinanceTopicsView(
+                            workspace: workspace,
+                            botID: id,
+                            conversationID: topicID,
+                            embeddedInChat: true,
+                            onOpenDetail: { nav.openAgentDetail(id) },
+                            onBackToChat: { nav.closeTopic(botID: id) },
+                            onSelectTopic: { nav.openTopic(botID: id, topicID: $0) }
+                        )
+                        .id("\(id):\(topicID)")
+                    } else {
+                        FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { nav.openAgentDetail(id) })
+                            .id(id)
+                    }
                 } else {
                     ChatView(workspace: workspace, botID: id)
                         .id(id)
@@ -407,7 +420,7 @@ struct ContactsView: View {
                 ) { next in
                     agents.select(next)
                 }
-                .id(agents.launchedFrom[key] ?? key)
+                .id(agents.logicalSessionIdentity(for: key))
             } else {
                 VStack(spacing: 12) {
                     BrandMark(size: 40, agent: true)
@@ -464,6 +477,7 @@ struct ContactsView: View {
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
+                    nav.closeTopic(botID: match.botID)
                     workspace.openSearchResult(match)
                     nav.openChat(match.botID)
                 }
@@ -489,6 +503,7 @@ struct ContactsView: View {
         ForEach(bots) { bot in
             Button {
                 preferences.selectedAgentID = bot.id
+                nav.closeTopic(botID: bot.id)
                 workspace.showLatest(botID: bot.id)
                 workspace.select(bot.id)
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
@@ -505,7 +520,7 @@ struct ContactsView: View {
             }
             .contextMenu {
                 pinButton(bot)
-                if RemoteNotifications.shared.enabled {
+                if workspace.state != nil {
                     let on = RemoteNotifications.shared.replyBotIDs.contains(bot.id)
                     Button { RemoteNotifications.shared.toggleReply(bot.id) } label: {
                         Label(on ? "关闭回复提醒" : "开启回复提醒", systemImage: on ? "bell.slash" : "bell")
@@ -539,7 +554,7 @@ struct ContactsView: View {
     }
 
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             Button { nav.showMenu = true } label: {
                 UserAvatar(workspace: workspace, size: 36, connected: workspace.connection == .connected)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -550,6 +565,12 @@ struct ContactsView: View {
                 Text("我的")
                     .font(.system(size: 19, weight: .bold))
                     .padding(.leading, 2)
+            } else {
+                EditableNicknameView(
+                    workspace: workspace,
+                    font: .system(size: 16, weight: .semibold),
+                    compact: true
+                )
             }
             Spacer(minLength: 0)
             Group {

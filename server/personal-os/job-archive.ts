@@ -1,4 +1,4 @@
-import { canonical, hash, id, now, text, type CoreStore, type Row } from "./store.ts";
+import { canonical, hash, id, isExternalGroupConversationSql, now, text, type CoreStore, type Row } from "./store.ts";
 import { publicModelFailure } from "./model-errors.ts";
 import type { JobStage } from "./jobs.ts";
 
@@ -19,6 +19,7 @@ const facts = `WITH facts AS (
     EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=r.task_id) hidden,
     EXISTS(SELECT 1 FROM tool_calls c JOIN approvals p ON p.tool_call_id=c.id WHERE c.task_id=t.id AND p.status='pending') pending,
     EXISTS(SELECT 1 FROM device_resource_leases l WHERE l.task_id=t.id) leased,
+    ${isExternalGroupConversationSql("j.conversation_id", "gp")} external_group,
     max(j.created_at,coalesce(j.progress_at,0),coalesce(t.created_at,0),coalesce(t.ended_at,0),coalesce(r.created_at,0),coalesce(j.stopped_at,0)) activity
   FROM agent_jobs j
   LEFT JOIN tasks t ON t.rowid=(SELECT q.rowid FROM tasks q WHERE q.conversation_id=j.conversation_id ORDER BY q.created_at DESC,q.rowid DESC LIMIT 1)
@@ -63,6 +64,7 @@ function project(row: Row, running: (taskId: string) => boolean) {
     activityAt: Number(row.activity), archivedAt, version: Number(row.version), canArchive,
     canRestore: archivedAt !== null && eligible,
     canStop: !row.history && ["running","queued","question","blocked"].includes(stage) && row.task_status !== "needs_reconciliation" && row.task_status !== "paused",
+    externalGroup: row.external_group === 1,
     archiveAt: canArchive ? Math.max(Number(row.activity), Number(row.restored_at)) + duration! : null,
     archiveBatchId: archivedAt === null ? null : String(row.batch_id), archiveSource: archivedAt === null ? null : row.archive_source,
   };

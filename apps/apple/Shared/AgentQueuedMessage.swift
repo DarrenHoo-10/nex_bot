@@ -6,6 +6,7 @@ struct AgentQueuedMessage: Identifiable {
     let id: String
     let at: Int
     let text: String
+    let pasteRanges: [CliPasteRange]?
     let entry: CliQueuedEntry?
     var localImages: [CliImageUpload] = []
     var uploading = false
@@ -15,6 +16,7 @@ struct AgentQueuedMessage: Identifiable {
         id = "outbox:" + (entry.clientMessageId ?? entry.id)
         at = entry.createdAt ?? Int.max
         text = entry.text
+        pasteRanges = entry.pasteRanges
         self.entry = entry
     }
 
@@ -22,14 +24,16 @@ struct AgentQueuedMessage: Identifiable {
         id = "outbox:" + local.id.uuidString
         at = local.at
         text = local.text
+        pasteRanges = local.pasteRanges
         entry = nil
         localImages = local.localImages
         uploading = local.uploading
     }
 
     /// Single-line readable summary for the docked queue tray row.
-    static func previewText(_ raw: String) -> String {
-        let unwrapped = CliTranscript.unwrapPastedContent(raw)
+    static func previewText(_ raw: String, pasteRanges: [CliPasteRange]? = nil) -> String {
+        let split = CliPasteRange.split(raw, ranges: pasteRanges)
+        let unwrapped = CliTranscript.unwrapPastedContent(split.text)
         var cleaned = unwrapped.replacingOccurrences(
             of: #"!\[[^\]]*\]\([^)]+\)"#,
             with: "[图片]",
@@ -41,6 +45,9 @@ struct AgentQueuedMessage: Identifiable {
             options: .regularExpression
         )
         let compact = cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if !split.pastes.isEmpty {
+            return [compact, "\(split.pastes.count) 段粘贴文本"].filter { !$0.isEmpty }.joined(separator: " ")
+        }
         return compact.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : compact
     }
 
@@ -79,6 +86,7 @@ struct AgentQueuedBubble: View {
             Spacer(minLength: 40)
             AgentImageMessage(
                 text: message.text,
+                pasteRanges: message.pasteRanges,
                 messageID: "queue:\(message.id)",
                 localImages: message.localImages,
                 load: model.downloadImage,
@@ -290,7 +298,7 @@ struct AgentQueueTray: View {
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(Theme.nexAgentMuted)
 
-                Text(AgentQueuedMessage.previewText(message.text))
+                Text(AgentQueuedMessage.previewText(message.text, pasteRanges: message.pasteRanges))
                     .font(Theme.font(13.5))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
@@ -395,8 +403,8 @@ struct AgentQueueTray: View {
         case "uncertain":
             return ("待确认", true)
         case "failed":
-            if codex && entry?.errorCode == "read_only" {
-                return (FailureText.message(entry?.errorMessage ?? "", fallback: "Codex 未就绪"), true)
+            if entry?.errorCode == "read_only", codex || entry?.errorMessage != nil {
+                return (FailureText.message(entry?.errorMessage ?? "", fallback: codex ? "Codex 未就绪" : "发送失败"), true)
             }
             return ("发送失败", true)
         default:

@@ -476,6 +476,8 @@
 .na-tcal { --na-tcal-0-bg: #ece8de; --na-tcal-0-bd: rgba(0, 0, 0, 0.04); }
 :root[data-dark="1"] .na-tcal,
 [data-dark="1"] .na-tcal { --na-tcal-0-bg: rgba(255, 255, 255, 0.05); --na-tcal-0-bd: rgba(255, 255, 255, 0.05); }
+.na-stage .cli-app .na-byline .harness-mark { width: 24px; height: 24px; border-radius: 7px; }
+.na-stage .cli-app .na-byline .harness-mark svg { width: 16px; height: 16px; }
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"],
 .na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"] { color: #d4d4d0; }
 .na-stage .cli-app .na-working-dots[data-kind="codex-step"] { color: #0d0d0d; }

@@ -1059,16 +1059,14 @@ function grantedOf(asked: Rec): Rec {
   return granted;
 }
 
-/** What the card shows below the summary: the command, folder and reason, one per line. */
-function detailOf(kind: ApprovalKind, params: Rec): { detail?: string } {
-  const command = Array.isArray(params.command) ? params.command.filter((part) => typeof part === "string").join(" ") : str(params.command);
-  const lines = [
-    kind === "shell" && command ? `命令：${command}` : undefined,
-    str(params.cwd) ? `目录：${str(params.cwd)}` : undefined,
-    kind === "apply_patch" && str(params.grantRoot) ? `写入范围：${str(params.grantRoot)}` : undefined,
-    str(params.reason) ? `原因：${str(params.reason)}` : undefined,
-  ].filter((line): line is string => line !== undefined);
-  return lines.length > 1 ? { detail: clipUnits(lines.join("\n"), CLI_LIMITS.requestDetail) } : {};
+/** Preserve argv boundaries and the actual once-only grant, not just the agent's stated reason. */
+function detailOf(kind: ApprovalKind, params: Rec): { detail: string } {
+  const action = kind === "permissions"
+    ? { scope: "turn", permissions: grantedOf(rec(params.permissions) ?? {}) }
+    : kind === "shell"
+      ? { command: params.command, additionalPermissions: params.additionalPermissions, networkApprovalContext: params.networkApprovalContext }
+      : { grantRoot: params.grantRoot, changes: params.changes };
+  return { detail: clipUnits(JSON.stringify({ ...action, cwd: params.cwd, reason: params.reason }), CLI_LIMITS.requestDetail) };
 }
 
 function summaryOf(kind: ApprovalKind, params: Rec): string {

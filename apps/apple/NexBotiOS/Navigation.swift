@@ -4,9 +4,9 @@ import NexClientKit
 
 /// Categories of the Settings screen (index list pushing into each category detail screen).
 enum SettingsCategory: String, CaseIterable, Hashable {
-    case account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     var icon: String {
-        switch self { case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
+        switch self { case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
     }
 }
 
@@ -23,6 +23,8 @@ final class Navigation {
     var composerFocusBotID: String?
     /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
     var libraryItemID: String?
+    /// Active in-place topic / external group conversation per Bot, shared between `ChatView` and `AgentDetailView`.
+    var openTopics: [String: String] = [:]
     var path: [Route] = []
     // Keep at most the most recent ordinary phone chat mounted. Inactive tabs
     // cannot mutate the active navigation path during a transition.
@@ -44,7 +46,7 @@ final class Navigation {
             guard newValue != rootTab else { return }
             if rootTab != .me { lastWorkspace = rootTab }
             // Capture before SwiftUI removes the detail and closes its subscription.
-            let scope = workspace.contentCacheScope
+            let scope = workspace.agentWorkspaceScope
             switch rootTab {
             case .bot:
                 history.leave(.bot, detail: chatID, scope: scope)
@@ -93,7 +95,7 @@ final class Navigation {
     /// The account menu sheet.
     var showMenu = false
     /// The last selected Settings category (kept for deep links & debug hooks).
-    var settingsCategory = SettingsCategory.account
+    var settingsCategory = SettingsCategory.general
     /// The tab AgentDetailView shows.
     var detailTab = AgentDetailTab.work
 
@@ -149,15 +151,18 @@ final class Navigation {
         }
         rootTab = tab
         path = []
-        let scope = workspace.contentCacheScope
+        let scope = workspace.agentWorkspaceScope
         switch tab {
         case .bot:
             if let id = history.resume(.bot, scope: scope, explicit: target, available: { id in
                 workspace.bot(id) != nil || (target != nil && workspace.state == nil)
             }) {
-                if target != nil { workspace.showLatest(botID: id) }
+                if target != nil {
+                    closeTopic(botID: id)
+                    workspace.showLatest(botID: id)
+                }
                 workspace.select(id)
-                openChat(id)
+                openChat(id, clearTopic: target != nil)
             }
         case .agent:
             let explicit = target ?? agents.pendingNavigationKey
@@ -180,16 +185,42 @@ final class Navigation {
     func resetConversations() {
         history = ConversationTabHistory()
         parkedChat = nil
+        openTopics.removeAll()
         path = []
         stackID = UUID()
         agents.pendingNavigationKey = nil
         composerFocusBotID = nil
     }
 
+    func openTopic(botID: String, topicID: String) {
+        openTopics[botID] = topicID
+        if regularWidth {
+            onSelectSplitBot?(botID)
+            if path.last == .agentDetail(botID) {
+                path.removeLast()
+            } else if !path.isEmpty {
+                path = []
+            }
+        } else {
+            let previousRoute = path.count >= 2 ? path[path.count - 2] : nil
+            if path.last == .agentDetail(botID), previousRoute == .chat(botID) {
+                path.removeLast()
+            } else {
+                workspace.select(botID)
+                path = [.chat(botID)]
+            }
+        }
+    }
+
+    func closeTopic(botID: String) {
+        openTopics.removeValue(forKey: botID)
+    }
+
     /// Pushes a route unless it is already on top.
     func push(_ route: Route) { showMenu = false; if path.last != route { path.append(route) } }
-    func openChat(_ botID: String) {
+    func openChat(_ botID: String, clearTopic: Bool = true) {
         showMenu = false
+        if clearTopic { closeTopic(botID: botID) }
         rootTab = .bot
         if regularWidth {
             onSelectSplitBot?(botID)

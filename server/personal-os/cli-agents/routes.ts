@@ -24,6 +24,8 @@ import {
   isCliEffort,
   isCliEngine,
   isCliModel,
+  parseClaudeSettings,
+  parseCliPasteRanges,
   parseCliAccountUpsertInput,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
@@ -132,6 +134,7 @@ export interface CliRouteExtras {
   attention?: CliAttention;
   inputGuard?: CliInputGuard;
   nextStep?: CliNextStepService;
+  autoApproval?: import("../auto-approval.ts").AutoApproval;
 }
 
 export class CliAgentRoutes {
@@ -168,6 +171,8 @@ export class CliAgentRoutes {
     try {
       if (get) {
         switch (pathname) {
+          case "/api/cli-agents/auto-approval": return this.extras.autoApproval ? { status: 200, body: this.extras.autoApproval.settings() } : cliErrorResult("not_found");
+          case "/api/cli-agents/auto-approval/history": return this.extras.autoApproval ? { status: 200, body: this.extras.autoApproval.history() } : cliErrorResult("not_found");
           case "/api/cli-agents/summary-settings": return { status: 200, body: this.hub.summaries.settings() };
           case "/api/cli-agents/session-summary": {
             const key = request.search.get("key") ?? "";
@@ -231,6 +236,7 @@ export class CliAgentRoutes {
       }
       const data = request.data ?? {};
       if (put) {
+        if (pathname === "/api/cli-agents/auto-approval") return this.extras.autoApproval?.save(data) ?? cliErrorResult("not_found");
         if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
         if (pathname === "/api/cli-agents/next-step/settings") {
           if (!this.extras.nextStep) return cliErrorResult("not_found");
@@ -1246,7 +1252,7 @@ export class CliAgentRoutes {
     const { model, effort, permissions } = data;
     if (model !== undefined && model !== null && model !== "" && !isCliModel(model)) return null;
     if (effort !== undefined && effort !== null && effort !== "" && !isCliEffort(engine, effort)) return null;
-    const mode = CLI_PERMISSION_MODES.find((entry) => entry === permissions);
+    const mode = permissions === "auto" && engine === "claude" ? "ask" : CLI_PERMISSION_MODES.find((entry) => entry === permissions);
     if (permissions !== undefined && permissions !== null && (!mode || !cliPermissionModes(engine).includes(mode))) return null;
     return {
       ...(typeof model === "string" && model ? { model } : {}),
@@ -1430,12 +1436,17 @@ export class CliAgentRoutes {
     const text = data.text;
     if (!key || typeof text !== "string" || text.length < 1) return cliErrorResult("invalid");
     if (text.length > MAX_SEND_TEXT || utf8ByteLength(text) > MAX_SEND_TEXT) return cliErrorResult("too_large");
+    const pasteRanges = parseCliPasteRanges(text, data.pasteRanges);
+    if (data.pasteRanges !== undefined && !pasteRanges) return cliErrorResult("invalid");
     // The audit row records how much was sent, never the text itself.
     this.store.audit("cli.send", "cli_session", key, { sessionId: request.sessionId, length: text.length });
     this.extras.teams?.recordUserInput(key);
     const workbench = this.extras.workbench;
     const delivery = data.delivery;
     const contract = typeof data.clientMessageId === "string" || typeof data.requestId === "string" || delivery !== undefined;
+    const claudeSettings = data.claudeSettings === undefined ? undefined : parseClaudeSettings(data.claudeSettings);
+    if (claudeSettings === null || (claudeSettings && (!contract || !workbench || regenerate || delivery === "steer" ||
+        data.revisesMessageId !== undefined || parseCliKey(key)?.engine !== "claude"))) return cliErrorResult("invalid");
     if (contract && workbench) {
       if (!isCliDelivery(delivery)) return cliErrorResult("invalid");
       const clientMessageId = data.clientMessageId;
@@ -1448,10 +1459,12 @@ export class CliAgentRoutes {
       if (attachments !== undefined && (!Array.isArray(attachments) || attachments.length > 20 || attachments.some((entry) => typeof entry !== "string" || entry.length > 4096))) return cliErrorResult("invalid");
       const result = await workbench.submit(request.sessionId, key, {
         text,
+        pasteRanges,
         delivery,
         clientMessageId,
         requestId,
         ...waitingSteer,
+        claudeSettings,
         regenerate,
         ...(typeof revisesMessageId === "string" ? { revisesMessageId } : {}),
         ...(Array.isArray(attachments) ? { attachments: attachments as string[] } : {}),
@@ -1462,6 +1475,7 @@ export class CliAgentRoutes {
     if (!contract && workbench?.hasPendingHandoff(key)) {
       const result = await workbench.submit(request.sessionId, key, {
         text,
+        pasteRanges,
         delivery: "send",
         clientMessageId: randomUUID(),
         requestId: randomUUID(),
@@ -1472,7 +1486,7 @@ export class CliAgentRoutes {
     const legacyTargetKey = workbench?.activeSessionKeyFor(key) ?? key;
     const deviceId = parseCliKey(legacyTargetKey)!.deviceId;
     this.extras.images?.publish(text, deviceId);
-    const result = await this.hub.send(request.sessionId, legacyTargetKey, this.extras.images?.delivery(text, deviceId) ?? text);
+    const result = await this.hub.send(request.sessionId, legacyTargetKey, this.extras.images?.delivery(text, deviceId) ?? text, pasteRanges && { text, pasteRanges });
     this.touchWorktreeForSession(legacyTargetKey);
     return {
       status: 200,
@@ -1594,12 +1608,26 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: {
           configured: false,
+          period: params.range || "30d",
+          calendar: [],
+          devices: [],
+          availableAgents: [],
+          availableModels: [],
+        },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: {
+          configured: true,
+          error: UNLINKED_NEX_IDENTITY_ERROR,
           period: params.range || "30d",
           calendar: [],
           devices: [],
@@ -1615,12 +1643,27 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: {
           configured: false,
+          period: params.range || "30d",
+          models: [],
+          agents: [],
+          trendMode: params.mode || "by_model",
+          seriesKeys: [],
+          trendPoints: [],
+        },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: {
+          configured: true,
+          error: UNLINKED_NEX_IDENTITY_ERROR,
           period: params.range || "30d",
           models: [],
           agents: [],
@@ -1637,11 +1680,17 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: { configured: false, period: params.range || "30d", items: [] },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, period: params.range || "30d", items: [] },
       };
     }
     return { status: 200, body: await tokendance.getSkills(identity, params, devices) };
@@ -1651,9 +1700,12 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return { status: 200, body: { configured: false, devices: [] } };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return { status: 200, body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, devices: [] } };
     }
     return { status: 200, body: await tokendance.getQuotas(identity, params, devices) };
   }
@@ -1662,13 +1714,18 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return { status: 200, body: { configured: false, period: params.range || "30d", items: [] } };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return { status: 200, body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, period: params.range || "30d", items: [] } };
     }
     return { status: 200, body: await tokendance.getActivity(identity, params, devices) };
   }
 }
+
+const UNLINKED_NEX_IDENTITY_ERROR = "当前工作区尚未关联 NexorAI 账号";
 
 const POST_ROUTES = new Set([
   "/api/cli-agents/file/site",
@@ -1723,6 +1780,8 @@ const POST_ROUTES = new Set([
 ]);
 
 const GET_ROUTES = new Set([
+  "/api/cli-agents/auto-approval",
+  "/api/cli-agents/auto-approval/history",
   "/api/cli-agents/file",
   "/api/cli-agents/session-summary",
   "/api/cli-agents/summary-settings",
@@ -1758,6 +1817,7 @@ const GET_ROUTES = new Set([
 ]);
 
 const PUT_ROUTES = new Set([
+  "/api/cli-agents/auto-approval",
   "/api/cli-agents/summary-settings",
   "/api/cli-agents/next-step/settings",
   "/api/cli-agents/supervision",

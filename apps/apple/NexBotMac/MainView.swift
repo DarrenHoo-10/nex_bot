@@ -12,15 +12,20 @@ struct MainView: View {
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
+    @State private var railPeeking = false
+    @State private var railHoverInside = false
+    @State private var railSuppressHoverUntilLeave = false
+    @State private var railHoverTask: Task<Void, Never>?
     @State private var selectedTodo: String?
     @State private var pinnedSessions: AgentPinnedSessionsStore
     @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let inspectorWidth: CGFloat = 296
+    private let collapsedRailWidth: CGFloat = 64
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope }))
         _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
@@ -77,24 +82,92 @@ struct MainView: View {
         )
     }
 
+    private func toggleRailFromSidebar() {
+        railHoverTask?.cancel()
+        railHoverTask = nil
+        if ui.railOpen {
+            // Suppress immediate hover re-open until pointer leaves the collapsed rail.
+            railSuppressHoverUntilLeave = true
+            railPeeking = false
+            ui.railOpen = false
+        } else {
+            railSuppressHoverUntilLeave = false
+            railPeeking = false
+            ui.railOpen = true
+        }
+    }
+
+    private func handleRailHover(_ inside: Bool) {
+        railHoverInside = inside
+        railHoverTask?.cancel()
+        railHoverTask = nil
+        if inside {
+            guard !ui.railOpen, !railPeeking, !railSuppressHoverUntilLeave else { return }
+            railHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled, railHoverInside, !ui.railOpen, !railSuppressHoverUntilLeave else { return }
+                railPeeking = true
+            }
+        } else {
+            railSuppressHoverUntilLeave = false
+            guard !ui.railOpen, railPeeking, !ui.accountMenuOpen else { return }
+            railHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, !railHoverInside, !ui.railOpen, !ui.accountMenuOpen else { return }
+                railPeeking = false
+            }
+        }
+    }
+
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
-        if ui.page != .library && ui.railOpen {
+        if ui.page != .library {
             let expandedWidth = min(ui.railWidth, widthLimit)
+            let peeking = !ui.railOpen && railPeeking
+            let visualWidth = (ui.railOpen || peeking) ? expandedWidth : collapsedRailWidth
+            let peekShape = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: peeking ? 16 : 0,
+                topTrailingRadius: peeking ? 16 : 0,
+                style: .continuous
+            )
             ZStack(alignment: .trailing) {
                 ContactsList(
                     workspace: workspace,
                     agents: agents,
                     botUnread: totalBotUnread,
-                    agentWaiting: agentWaitingCount
+                    agentWaiting: agentWaitingCount,
+                    isPeeking: peeking,
+                    onToggleRail: toggleRailFromSidebar
                 )
-                    .frame(width: expandedWidth)
+                    .frame(width: visualWidth)
                     .padding(.top, topInset)
-                    .background(Theme.sidebar.ignoresSafeArea())
-                    .overlay(alignment: .trailing) {
-                        Rectangle()
-                            .fill(Theme.border)
-                            .frame(width: 0.5)
+                    .background {
+                        peekShape
+                            .fill(Theme.sidebar)
+                            .ignoresSafeArea()
                     }
+                    .overlay {
+                        if peeking {
+                            peekShape
+                                .strokeBorder(Theme.borderStrong, lineWidth: 0.75)
+                                .ignoresSafeArea()
+                        }
+                    }
+                    .overlay(alignment: .trailing) {
+                        if !peeking {
+                            Rectangle()
+                                .fill(Theme.border)
+                                .frame(width: 0.5)
+                        }
+                    }
+                    .clipShape(peekShape)
+                    .shadow(
+                        color: peeking ? Theme.shadowInk.opacity(0.22) : .clear,
+                        radius: peeking ? 24 : 0,
+                        x: peeking ? 6 : 0,
+                        y: peeking ? 8 : 0
+                    )
                 if ui.railOpen {
                     Color.clear
                         .frame(width: 8)
@@ -130,6 +203,14 @@ struct MainView: View {
                         .offset(x: 4)
                 }
             }
+            .onHover(perform: handleRailHover)
+            .onDisappear {
+                railHoverTask?.cancel()
+                railHoverTask = nil
+                railHoverInside = false
+                railPeeking = false
+                railSuppressHoverUntilLeave = false
+            }
         }
     }
 
@@ -157,22 +238,23 @@ struct MainView: View {
         let trailingDrawerTransition: AnyTransition = reduceMotion
             ? .opacity
             : .move(edge: .trailing).combined(with: .opacity)
-        let railExpandAction: MacRailExpandAction? = (!ui.railOpen && ui.page != .library)
-            ? MacRailExpandAction(
-                hasBadge: totalBotUnread > 0 || agentWaitingCount > 0,
-                isAgentBadge: agentWaitingCount > 0,
-                open: { ui.railOpen = true }
-            )
-            : nil
-        return HStack(spacing: 0) {
-            contactRail(widthLimit: widthLimit, topInset: topInset)
-                .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
-            VStack(spacing: 0) {
+        let expandedWidth = min(ui.railWidth, widthLimit)
+        let railSlotWidth: CGFloat = ui.page == .library ? 0 : (ui.railOpen ? expandedWidth : collapsedRailWidth)
+        let peeking = ui.page != .library && !ui.railOpen && railPeeking
+        let railExpandAction: MacRailExpandAction? = nil
+        return ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                if railSlotWidth > 0 {
+                    Color.clear
+                        .frame(width: railSlotWidth)
+                        .allowsHitTesting(false)
+                }
+                VStack(spacing: 0) {
                 ZStack {
                     Group {
                         switch ui.page {
                         case .todos:
-                            TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
+                            TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) }
                         case .library:
                             MemoryLibraryView(workspace: workspace, initialItemID: ui.libraryItemID) {
                                 ui.libraryItemID = nil
@@ -180,11 +262,24 @@ struct MainView: View {
                             }
                             .background(Theme.card)
                         case .agents:
-                            AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                            AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) }
                         case .conversation:
                             if let id = workspace.selectedBotID, workspace.bot(id) != nil {
-                                if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                                else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
+                                if id == workspace.financeBotID {
+                                    if let topicID = ui.openTopics[id] {
+                                        FinanceTopicsView(
+                                            workspace: workspace,
+                                            botID: id,
+                                            conversationID: topicID,
+                                            embeddedInChat: true,
+                                            onBackToChat: { ui.closeTopic(botID: id) },
+                                            onSelectTopic: { ui.openTopic(botID: id, topicID: $0) }
+                                        )
+                                        .id("\(id):\(topicID)")
+                                    } else {
+                                        FinanceTopicsView(workspace: workspace, botID: id).id(id)
+                                    }
+                                } else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
                             } else if workspace.bots.isEmpty && workspace.state != nil {
                                 NoAgentsWelcome()
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -258,7 +353,7 @@ struct MainView: View {
                     store: pinnedSessions,
                     mainSessionKey: mainAgentSessionKey,
                     existingKeys: visibleAgentSessionKeys,
-                    openAssistant: { id in ui.page = .conversation; workspace.select(id) },
+                    openAssistant: { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) },
                     openInMain: { key in
                         ui.page = .agents
                         ui.agentTimeline = false
@@ -275,6 +370,19 @@ struct MainView: View {
                 }
                 .transition(trailingDrawerTransition)
             }
+            }
+            if peeking {
+                Color.black.opacity(0.04)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        railHoverTask?.cancel()
+                        railHoverTask = nil
+                        railPeeking = false
+                    }
+                    .zIndex(15)
+            }
+            contactRail(widthLimit: widthLimit, topInset: topInset)
+                .zIndex(20)
         }
         .agentMultiSessionActions(agentMultiActions)
         .environment(\.agentOpenFloat) { key in
@@ -292,8 +400,22 @@ struct MainView: View {
         .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
+        .animation(motion, value: railPeeking)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
+        .onChange(of: ui.railOpen) { _, open in
+            if open {
+                railHoverTask?.cancel()
+                railHoverTask = nil
+                railPeeking = false
+                railSuppressHoverUntilLeave = false
+            }
+        }
+        .onChange(of: ui.accountMenuOpen) { _, open in
+            if !open && !ui.railOpen && railPeeking && !railHoverInside {
+                railPeeking = false
+            }
+        }
         .onChange(of: pinnedScope, initial: true) { _, scope in
             pinnedSessions.setScope(scope)
             reconcilePinnedSessionsIfReady()
@@ -326,6 +448,9 @@ struct MainView: View {
             selectedTodo = id
             ui.page = .todos
         })
+        .modifier(CompanionsUndoToastModifier {
+            ui.openSettings(.general)
+        })
         .onChange(of: ui.page == .todos) { _, visible in
             if !visible { selectedTodo = nil }
         }
@@ -333,16 +458,24 @@ struct MainView: View {
             if !visible { ui.libraryItemID = nil }
         }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
-            FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
-            await device.stop(revoke: true)
+            let stopResult = await device.stop(revoke: true)
+            guard stopResult.verified else {
+                return stopResult.error ?? "部分后台任务未能确认停止，请重试退出登录"
+            }
+            guard stopResult.revoked != false else {
+                return stopResult.error ?? "本机后台已停止，但远端设备撤销尚未确认，请联网后重试或手动撤销"
+            }
+            FloatingPanelController.shared.close()
+            ui.openTopics.removeAll()
             await model.logout()
-            return model.workspace == nil
+            return model.workspace == nil ? nil : "退出未完成，请重试"
         }
         #if DEBUG
         .task { await runDebugCommands(workspace: workspace, ui: ui) }
         #endif
         .onAppear {
+            ui.activeAgents = agents
             agents.installNotifier()
             let store = pinnedSessions
             agents.onSessionRekey = { [weak store] oldKey, newKey in
@@ -364,12 +497,13 @@ struct MainView: View {
             }
             agents.onUnauthorized = {
                 Task {
-                    await workspace.refresh()
-                    if workspace.connection == .connected { agents.reconnect(force: true) }
+                    let ok = await model.verifyOrRefreshAuth()
+                    if ok && workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
             AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
             AgentNotifier.shared.onOpenBot = { botID in
+                ui.closeTopic(botID: botID)
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
@@ -385,10 +519,13 @@ struct MainView: View {
             workspace.onNotify = { title, body, botID, kind in
                 AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
             }
-            AppUpdater.shared.start { workspace.client }
+            if AppUpdater.shared.handoffRecoveryCompleted && AppUpdater.shared.handoffBlockMessage == nil {
+                AppUpdater.shared.start { workspace.client }
+            }
         }
         .onDisappear {
             if model.workspace !== workspace {
+                if ui.activeAgents === agents { ui.activeAgents = nil }
                 FloatingPanelController.shared.detachIfMatching(workspace)
                 agents.stop()
                 if ui.page == .library { ui.page = .conversation }
@@ -413,12 +550,13 @@ struct MainView: View {
             AgentUI.shared.pastedTextPreview = nil
             if let next { preferences.selectedAgentID = next }
         }
-        .onChange(of: workspace.contentCacheScope) { old, new in
+        .onChange(of: workspace.agentWorkspaceScope) { old, new in
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
+            if old != new { ui.openTopics.removeAll() }
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
-        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.contentCacheScope != nil { agents.start() } }
+        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.agentWorkspaceScope != nil { agents.start() } }
         .task(id: workspace.connection) {
             if workspace.connection == .connected, workspace.selectedBotID == nil {
                 let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
@@ -427,6 +565,7 @@ struct MainView: View {
         }
         .onChange(of: model.credential?.token) { old, new in
             if new == nil {
+                ui.openTopics.removeAll()
                 FloatingPanelController.shared.close()
                 agents.stop()
                 return
@@ -517,7 +656,7 @@ func message(of error: Error) -> String {
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["general": .general, "account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }

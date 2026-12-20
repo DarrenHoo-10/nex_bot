@@ -239,6 +239,40 @@ describe("parsePromptScreen", () => {
     expect(parsePromptScreen(CLAUDE_READ)!.fingerprint).toBe(parsePromptScreen("noise above\n" + CLAUDE_READ)!.fingerprint);
     expect(parsePromptScreen(CLAUDE_READ)!.fingerprint).not.toBe(parsePromptScreen(CLAUDE_READ.replace("x.txt", "y.txt"))!.fingerprint);
   });
+
+  it("classifies Claude's effort/model cache-loss confirmations as settingConfirm choices, never tool permissions", () => {
+    const effortConfirm = [
+      RULE,
+      " Change effort level?",
+      " Your next response will be slower and",
+      " use more tokens",
+      " ❯ 1. Yes",
+      "   2. No",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+    const parsedEffort = parsePromptScreen(effortConfirm)!;
+    expect(parsedEffort).toMatchObject({ mode: "choice", settingConfirm: true, question: "Change effort level?" });
+    expect(parsedEffort.allow).toMatchObject({ keys: ["enter"], label: "Yes" });
+
+    const modelConfirm = [
+      " Switch model?",
+      " This conversation is cached for the current model. Switching to sonnet means the full history gets re-read.",
+      " Your next response will be slower and use more tokens",
+      " ❯ 1. No, keep current model",
+      "   2. Yes, switch to sonnet",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+    const parsedModel = parsePromptScreen(modelConfirm)!;
+    expect(parsedModel).toMatchObject({ mode: "choice", settingConfirm: true, question: "Switch model?" });
+    expect(parsedModel.allow).toMatchObject({ keys: ["down", "enter"], label: "Yes, switch to sonnet" });
+
+    const quotaSwitch = [
+      " You've reached your Fable limit for this week. Switch models?",
+      " ❯ 1. Yes, switch to Sonnet",
+      "   2. No",
+    ].join("\n");
+    expect(parsePromptScreen(quotaSwitch)?.settingConfirm).toBeUndefined();
+  });
 });
 
 describe("ScreenPrompts", () => {
@@ -531,6 +565,94 @@ describe("ScreenPrompts", () => {
     await prompts.scan();
     expect(emitted).toHaveLength(0);
     clock += 200;
+    await prompts.scan();
+    expect(emitted.filter((m) => m.type === "cli.request")).toHaveLength(1);
+  });
+
+  it("leaves manual cache confirmations to the user as choices", async () => {
+    const r = rig();
+    r.state.screen = [
+      " Change effort level?",
+      " Your next response will be slower and use more tokens",
+      " ❯ Yes",
+      "   No",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+    await r.prompts.scan();
+    expect(r.pressed).toEqual([]);
+    expect(r.requests()[0]).toMatchObject({ kind: "question", tool: TERMINAL_PROMPT_TOOL, summary: "Change effort level?" });
+  });
+
+  it("never re-inserts a failed approval card or stale unsent/cooldown state after clear() across scope switch (R4.04 / R5.04)", async () => {
+    const ref = "claude:01a24e52-9c92-77b1-8231-310183ef07aa" as CliSessionRef;
+    const ref2 = "claude:01a24e52-9c92-77b1-8231-310183ef07ab" as CliSessionRef;
+    let clock = 10_000;
+    let linked = true;
+    const emitted: DeviceCliMessage[] = [];
+    let failPress!: (err: Error) => void;
+    const pressGate = new Promise<void>((_, reject) => { failPress = reject; });
+    let pressEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => { pressEntered = resolve; });
+    const termA = { ref, engine: "claude" as const, address: "t-a", launchId: "launch-a", scopeKey: "scope-a", hcGeneration: 1 };
+    const termA2 = { ref: ref2, engine: "claude" as const, address: "t-a2", launchId: "launch-a2", scopeKey: "scope-a", hcGeneration: 1 };
+    let liveTerms = [termA, termA2];
+
+    const prompts = new ScreenPrompts({
+      terminals: () => liveTerms,
+      reported: () => false,
+      maybeWaiting: async () => true,
+      read: async () => CLAUDE_READ,
+      press: async () => {
+        pressEntered();
+        await pressGate;
+      },
+      emit: (m) => {
+        if (!linked) return false;
+        emitted.push(m);
+        return true;
+      },
+      linked: () => linked,
+      now: () => clock,
+      graceMs: () => 0,
+    });
+
+    await prompts.scan();
+    const cards = emitted.filter((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request");
+    expect(cards).toHaveLength(2);
+    const card = cards.find((c) => c.ref === ref)!;
+    const card2 = cards.find((c) => c.ref === ref2)!;
+    expect(prompts.owns(card.id)).toBe(true);
+    expect(prompts.owns(card2.id)).toBe(true);
+
+    // Queue a REAL unsent cli.request.resolved by closing card2 via noteAnswered while unlinked (R5.04),
+    // and hang answer() on card1 inside press()
+    emitted.length = 0;
+    linked = false;
+    prompts.noteAnswered(ref2, 2500);
+    expect(prompts.owns(card2.id)).toBe(false);
+    expect(emitted).toEqual([]); // delivery failed because linked=false -> queued in unsent!
+    linked = true;
+    const answerPromise = prompts.answer({ id: card.id, decision: "allow" });
+    await enteredPromise;
+
+    // Scope switches -> bridge calls clear() and replaces terminals
+    liveTerms = [];
+    prompts.clear();
+
+    // Now the stale press() rejects
+    failPress(new Error("scope changed"));
+    await expect(answerPromise).rejects.toThrow("scope changed");
+
+    // Old card must NOT be re-inserted, and relink() must emit ZERO old requests and ZERO stale unsent resolves
+    expect(prompts.owns(card.id)).toBe(false);
+    expect(prompts.openCount).toBe(0);
+    emitted.length = 0;
+    prompts.relink();
+    expect(emitted).toEqual([]);
+
+    // Cooldown from the cleared scope was also cleared
+    clock += 100;
+    liveTerms = [{ ref: ref2, engine: "claude", address: "t-b", launchId: "launch-b", scopeKey: "scope-b", hcGeneration: 2 }];
     await prompts.scan();
     expect(emitted.filter((m) => m.type === "cli.request")).toHaveLength(1);
   });

@@ -207,7 +207,7 @@ struct AgentSessionsView: View {
                         key: key,
                         openAssistant: openAssistant
                     ) { model.select($0) }
-                        .id(model.launchedFrom[key] ?? key)
+                        .id(model.logicalSessionIdentity(for: key))
                 } else {
                     VStack(spacing: 12) {
                         BrandMark(size: 40, agent: true)
@@ -246,7 +246,7 @@ struct AgentSessionsView: View {
                 pauseBanner
                 AgentSessionDetail(model: model, workspace: workspace, key: current, autoFocusComposer: autoFocusKey == current,
                                    openAssistant: openAssistant, onKeyChange: change)
-                    .id(model.launchedFrom[current] ?? current)
+                    .id(model.logicalSessionIdentity(for: current))
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             // The detail controls its own navigation bar, including the execution page.
@@ -2535,11 +2535,7 @@ struct AgentSessionList: View {
 
     @ViewBuilder
     private func directoryStack<Content: View>(spacing: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        #if os(iOS)
         LazyVStack(alignment: .leading, spacing: spacing, content: content)
-        #else
-        VStack(alignment: .leading, spacing: spacing, content: content)
-        #endif
     }
 
     private typealias TeamActivity = (working: Int, waiting: Int, paused: Bool)
@@ -3875,7 +3871,8 @@ struct AgentSessionList: View {
                             )
                             .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .animation(.easeOut(duration: 0.12), value: iconHovered)
@@ -4048,30 +4045,32 @@ struct AgentSessionList: View {
             let indent = lines.indent(depth)
             let isGroupEnd = guides.isEmpty && (!hasChildren || folded)
 
+            let rowHitShape = RoundedRectangle(cornerRadius: inFolderCard ? 0 : 10, style: .continuous)
+
             MacHoverScope { isHovered in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: depth > 0 ? .top : .center, spacing: 6) {
-                        iconButton.padding(.top, depth > 0 ? 2 : 0)
-
-                        Button(action: onSelectRow) {
-                            rowCopy(
-                                isError: isError,
-                                subline: subline,
-                                detail: detail,
-                                timeText: timeText,
-                                status: status,
-                                childFallbackStatus: childFallbackStatus
-                            )
-                            .padding(.vertical, 2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
+                        if isLaunch {
+                            iconButton
+                                .padding(.top, depth > 0 ? 2 : 0)
+                                .allowsHitTesting(false)
+                        } else {
+                            iconButton
+                                .padding(.top, depth > 0 ? 2 : 0)
                         }
-                        .buttonStyle(TonePressStyle(.row))
-                        .simultaneousGesture(TapGesture(count: 2).onEnded { onRenameRow() })
-                        .focusable(!isLaunch)
-                        .focusEffectDisabled()
-                        .focused(focusedListTarget, equals: .row(rowAnchor))
-                        .accessibilityLabel("\(title)，\(agentName(session.engine))，\(statusLabelForA11y)")
+
+                        rowCopy(
+                            isError: isError,
+                            subline: subline,
+                            detail: detail,
+                            timeText: timeText,
+                            status: status,
+                            childFallbackStatus: childFallbackStatus
+                        )
+                        .padding(.vertical, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
 
                         if hasChildren {
                             expandPill(waiting: hasChildWaiting)
@@ -4083,12 +4082,28 @@ struct AgentSessionList: View {
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(2)
                             .padding(.leading, depth == 0 ? 36 : 30)
+                            .allowsHitTesting(false)
                     }
                 }
                 .padding(.leading, depth > 0 ? indent : 5)
                 .padding(.trailing, 6)
                 .padding(.vertical, 4)
-                .frame(minHeight: depth == 0 ? 44 : 38)
+                .frame(maxWidth: .infinity, minHeight: depth == 0 ? 44 : 38, alignment: .leading)
+                .background {
+                    // Full-row hit target behind the interactive menu icon and branch toggle pill.
+                    Button(action: onSelectRow) {
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(rowHitShape)
+                    }
+                    .buttonStyle(.plain)
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { onRenameRow() })
+                    .focusable(!isLaunch)
+                    .focusEffectDisabled()
+                    .focused(focusedListTarget, equals: .row(rowAnchor))
+                    .accessibilityLabel("\(title)，\(agentName(session.engine))，\(statusLabelForA11y)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
                 .background {
                     if hasChildren || depth > 0 {
                         let topR: CGFloat = (!inFolderCard && depth == 0) ? 10 : 0
@@ -4125,7 +4140,7 @@ struct AgentSessionList: View {
                     }
                 }
                 .overlay { if depth > 0 { lines } }
-                .contentShape(RoundedRectangle(cornerRadius: inFolderCard ? 0 : 10, style: .continuous))
+                .contentShape(rowHitShape)
                 .toneGlideItem(id: rowAnchor, suppressed: isSelected || highlight || inFolderCard)
             }
             .padding(.top, (!inFolderCard && depth == 0) ? (hasChildren ? 4 : 2) : 0)
@@ -4276,6 +4291,7 @@ struct AgentEngineIcon: View {
                 .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(tileBorder, lineWidth: 0.75))
                 .overlay {
                     Image(assetName)
+                        .renderingMode(.original)
                         .resizable()
                         .scaledToFit()
                         .frame(width: glyphSize, height: glyphSize)

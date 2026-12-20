@@ -1,73 +1,108 @@
-// Selected words in a NexBot message get a small bar right under them (docs/plans/2026-12-16-tone-ui-redesign.md
-// §11, after beautifului.dev's Selection Actions): copy them, or quote just them in the reply. Mouse and pen
-// only; touch keeps the system's own selection menu. Styles in ../tool-steps.css (.selection-bar).
+// NexBot's copy/quote bar belongs to a single message, never the surrounding
+// transcript (author, time, document outline, attachments or message actions).
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Check, Copy, Quote } from "lucide-react";
+import { useCopyFeedback } from "../../lib/copy-text";
 
 interface Picked { text: string; messageId: string; left: number; top: number }
 
+function readSelection(host: HTMLElement): Picked | undefined {
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return;
+  const range = selection.getRangeAt(0);
+  const node = range.commonAncestorContainer;
+  const element = node instanceof Element ? node : node.parentElement;
+  const body = element?.closest(".bubble .markdown, .doc-body .markdown");
+  const message = body?.closest<HTMLElement>(".message[data-message-id]");
+  if (!message?.dataset.messageId || !host.contains(message)) return;
+  // The browser's rendered text preserves line breaks between Markdown blocks.
+  const text = selection.toString() || range.toString();
+  if (!text.trim()) return;
+  const rect = range.getBoundingClientRect();
+  const below = rect.bottom + 52 < window.innerHeight;
+  return {
+    text, messageId: message.dataset.messageId,
+    left: Math.max(12, Math.min(rect.left, window.innerWidth - 200)),
+    top: below ? rect.bottom + 8 : Math.max(8, rect.top - 48),
+  };
+}
+
+function CopySelection({ text }: { text: string }) {
+  const { state, copy } = useCopyFeedback(text);
+  return <button type="button" onClick={copy}>
+    {state === "copied" ? <Check size={14} aria-hidden="true"/> : <Copy size={14} aria-hidden="true"/>}
+    {state === "copied" ? "已复制" : state === "failed" ? "复制失败" : "复制"}
+  </button>;
+}
+
 export function SelectionBar({ root, onQuote }: {
-  /** the transcript; a selection must start and end inside one message bubble in it */
   root: RefObject<HTMLElement | null>;
   onQuote(text: string, messageId: string): void;
 }) {
   const [picked, setPicked] = useState<Picked>();
-  const [copied, setCopied] = useState(false);
   const bar = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const host = root.current;
     if (!host) return;
-    let frame = 0;
-    const read = (event: PointerEvent) => {
-      if (event.pointerType === "touch") return;
+    let frame = 0, dragging = false;
+    const dismiss = () => { cancelAnimationFrame(frame); setPicked(undefined); };
+    const read = () => {
+      if (dragging) return;
       cancelAnimationFrame(frame);
-      // after the browser settles the selection of this gesture
-      frame = requestAnimationFrame(() => {
-        const selection = document.getSelection();
-        if (!selection || selection.isCollapsed || !selection.rangeCount) return;
-        const range = selection.getRangeAt(0);
-        const text = (range.toString() || selection.toString()).trim();
-        if (!text) return;
-        const element = (node: Node) => node instanceof Element ? node : node.parentElement;
-        const start = element(range.startContainer)?.closest(".message .bubble"), end = element(range.endContainer)?.closest(".message .bubble");
-        const message = start?.closest<HTMLElement>("[data-message-id]");
-        if (!start || start !== end || !message || !host.contains(message)) return;
-        const rects = range.getClientRects(), last = rects[rects.length - 1] ?? range.getBoundingClientRect();
-        const below = last.bottom + 8 + 44 < window.innerHeight;
-        setCopied(false);
-        setPicked({ text, messageId: message.dataset.messageId ?? "", left: last.left, top: below ? last.bottom + 8 : last.top - 48 });
-      });
+      frame = requestAnimationFrame(() => setPicked(readSelection(host)));
     };
-    const changed = () => { const selection = document.getSelection(); if (!selection || selection.isCollapsed) setPicked(undefined); };
-    const away = (event: Event) => { if (!(event.target instanceof Node && bar.current?.contains(event.target))) setPicked(undefined); };
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setPicked(undefined); };
-    host.addEventListener("pointerup", read);
-    document.addEventListener("selectionchange", changed);
+    const down = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || bar.current?.contains(event.target)) return;
+      dismiss();
+      // Touch selection handles and keyboard selection can change the range
+      // without a corresponding pointerup in the transcript.
+      dragging = event.button === 0 && event.pointerType !== "touch" && host.contains(event.target);
+    };
+    const finish = () => {
+      if (!dragging) return;
+      dragging = false;
+      read();
+    };
+    const contextMenu = (event: MouseEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const message = event.target.closest(".markdown")?.closest<HTMLElement>(".message[data-message-id]");
+      if (!message) return;
+      const current = readSelection(host);
+      if (!current || message.dataset.messageId !== current.messageId) return;
+      event.preventDefault();
+      setPicked(current);
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") dismiss(); };
+    document.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointerup", finish, true);
+    window.addEventListener("pointercancel", finish, true);
+    document.addEventListener("selectionchange", read);
     document.addEventListener("keydown", escape);
-    host.addEventListener("scroll", away, true);
-    window.addEventListener("resize", away);
+    host.addEventListener("contextmenu", contextMenu);
+    host.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
     return () => {
       cancelAnimationFrame(frame);
-      host.removeEventListener("pointerup", read);
-      document.removeEventListener("selectionchange", changed);
+      document.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointerup", finish, true);
+      window.removeEventListener("pointercancel", finish, true);
+      document.removeEventListener("selectionchange", read);
       document.removeEventListener("keydown", escape);
-      host.removeEventListener("scroll", away, true);
-      window.removeEventListener("resize", away);
+      host.removeEventListener("contextmenu", contextMenu);
+      host.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
     };
   }, [root]);
 
   if (!picked) return null;
   const stage = root.current?.closest(".workspace-stage") ?? document.body;
-  const left = Math.max(12, Math.min(picked.left, window.innerWidth - 200));
   return createPortal(
-    <div ref={bar} className="selection-bar" role="toolbar" aria-label="选中文字" style={{ left, top: picked.top }}
+    <div ref={bar} className="selection-bar" role="toolbar" aria-label="选中文字" style={{ left: picked.left, top: picked.top }}
       onPointerDown={event => event.preventDefault()}>
-      <button type="button" onClick={() => void navigator.clipboard?.writeText(picked.text).then(() => setCopied(true))}>
-        {copied ? <Check size={14} aria-hidden="true"/> : <Copy size={14} aria-hidden="true"/>}{copied ? "已复制" : "复制"}
-      </button>
-      <button type="button" onClick={() => { onQuote(picked.text, picked.messageId); document.getSelection()?.removeAllRanges(); setPicked(undefined); }}>
+      <CopySelection key={picked.text} text={picked.text}/>
+      <button type="button" onClick={() => { document.getSelection()?.removeAllRanges(); setPicked(undefined); onQuote(picked.text, picked.messageId); }}>
         <Quote size={14} aria-hidden="true"/>引用
       </button>
     </div>,

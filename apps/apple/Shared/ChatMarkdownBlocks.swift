@@ -256,6 +256,56 @@ extension View {
     }
 }
 
+private struct MarkdownContainerWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    /// Known content-column width propagated from the enclosing transcript so tables compute
+    /// exact column widths and heights on the first layout pass without a 340pt fallback jump.
+    var markdownContainerWidth: CGFloat? {
+        get { self[MarkdownContainerWidthKey.self] }
+        set { self[MarkdownContainerWidthKey.self] = newValue }
+    }
+}
+
+/// Shared vertical rhythm rules for live (`Text`) and settled (`ChatSelectableProseRun`) blocks.
+enum ChatMarkdownLayout {
+    static let tableVerticalPadding: CGFloat = 6
+
+    static func blockSpacing(fontSize: CGFloat, inList: Bool) -> CGFloat {
+        inList ? max(5, fontSize * 0.42) : max(8, fontSize * 0.66)
+    }
+
+    static func headingTopPadding(level: Int, fontSize: CGFloat) -> CGFloat {
+        switch max(1, min(6, level)) {
+        case 1: return fontSize * 0.9
+        case 2: return fontSize * 0.8
+        default: return fontSize * 0.6
+        }
+    }
+
+    /// TextKit ignores `paragraphSpacingBefore` on paragraph 0, so a heading or nested list
+    /// starting a prose run right after a table/code/quote/rule needs explicit top padding
+    /// matching `headingView` / `listView`.
+    static func proseRunLeadingTopPadding(
+        firstBlock: ChatBlock?,
+        startsAfterBlock: Bool,
+        fontSize: CGFloat,
+        listDepth: Int
+    ) -> CGFloat {
+        guard startsAfterBlock, let firstBlock else { return 0 }
+        switch firstBlock {
+        case .heading(let level, _):
+            return headingTopPadding(level: level, fontSize: fontSize)
+        case .list:
+            return listDepth > 0 ? 2 : 0
+        default:
+            return 0
+        }
+    }
+}
+
 /// Separate recursive views keep quotes and list items as real block containers across Mac and iOS.
 struct ChatMarkdownBlocks: View {
     private enum Segment {
@@ -265,6 +315,7 @@ struct ChatMarkdownBlocks: View {
 
     let blocks: [ChatBlock]
     let fontSize: CGFloat
+    var hug = false
     var listDepth: Int = 0
     var unorderedDepth: Int = 0
     var inList: Bool = false
@@ -282,7 +333,7 @@ struct ChatMarkdownBlocks: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var blockSpacing: CGFloat {
-        inList ? max(5, fontSize * 0.42) : max(8, fontSize * 0.66)
+        ChatMarkdownLayout.blockSpacing(fontSize: fontSize, inList: inList)
     }
 
     private func segments() -> [Segment] {
@@ -346,7 +397,9 @@ struct ChatMarkdownBlocks: View {
                             messageID: messageID,
                             blockID: "\(selectionScope)r\(startIndex)",
                             blocks: runBlocks,
+                            startsAfterBlock: startIndex > 0,
                             fontSize: fontSize,
+                            hug: hug,
                             ink: ink,
                             onAccent: onAccent,
                             linkFiles: localFiles,
@@ -375,7 +428,9 @@ private struct ChatSelectableProseRun: View {
     let messageID: String
     let blockID: String
     let blocks: [ChatBlock]
+    let startsAfterBlock: Bool
     let fontSize: CGFloat
+    let hug: Bool
     let ink: Color
     let onAccent: Bool
     let linkFiles: Bool
@@ -394,8 +449,17 @@ private struct ChatSelectableProseRun: View {
         hasher.combine(listDepth)
         hasher.combine(unorderedDepth)
         hasher.combine(isDark)
-        hasher.combine(blocks.count)
+        hasher.combine(blocks)
         return hasher.finalize()
+    }
+
+    private var leadingTopPadding: CGFloat {
+        ChatMarkdownLayout.proseRunLeadingTopPadding(
+            firstBlock: blocks.first,
+            startsAfterBlock: startsAfterBlock,
+            fontSize: fontSize,
+            listDepth: listDepth
+        )
     }
 
     var body: some View {
@@ -414,9 +478,10 @@ private struct ChatSelectableProseRun: View {
             blockID: blockID,
             attributed: attributed,
             styleSignature: styleSignature,
-            hug: false,
+            hug: hug,
             coordinator: coordinator
         )
+        .padding(.top, leadingTopPadding)
     }
 }
 
@@ -435,6 +500,7 @@ private struct ChatMarkdownBlock: View, Equatable {
     @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
     @Environment(\.agentAnnotationMessageID) private var annotationMessageID
     @Environment(\.markdownIsLive) private var isLive
+    @Environment(\.markdownContainerWidth) private var containerWidth
     @Environment(\.colorScheme) private var colorScheme
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -482,6 +548,7 @@ private struct ChatMarkdownBlock: View, Equatable {
             #endif
             quoted
                 .environment(\.chatInk, onAccent ? ink.opacity(0.9) : Theme.muted)
+                .environment(\.markdownContainerWidth, containerWidth.map { max(120, $0 - 23) })
                 .padding(.leading, 13)
                 .padding(.trailing, 10)
                 .padding(.vertical, 7)
@@ -506,10 +573,10 @@ private struct ChatMarkdownBlock: View, Equatable {
                 selectionScope: "\(selectionScope)t\(index).",
                 blockKey: blockPath.isEmpty ? nil : MarkdownBlockKey(path: blockPath, subIndex: 0)
             )
-            .padding(.vertical, 4)
+            .padding(.vertical, ChatMarkdownLayout.tableVerticalPadding)
             #else
             ChatMarkdownTable(table: table, fontSize: fontSize, selectionScope: "\(selectionScope)t\(index).")
-                .padding(.vertical, 4)
+                .padding(.vertical, ChatMarkdownLayout.tableVerticalPadding)
             #endif
         case .rule:
             Rectangle()
@@ -552,15 +619,7 @@ private struct ChatMarkdownBlock: View, Equatable {
         case 3: 1.05
         default: 1.0
         }
-        let topPad: CGFloat = if index == 0 {
-            0
-        } else {
-            switch clamped {
-            case 1: fontSize * 0.9
-            case 2: fontSize * 0.8
-            default: fontSize * 0.6
-            }
-        }
+        let topPad: CGFloat = index == 0 ? 0 : ChatMarkdownLayout.headingTopPadding(level: clamped, fontSize: fontSize)
         VStack(alignment: .leading, spacing: clamped == 1 && !onAccent ? 6 : 0) {
             ChatMarkdownInline(
                 content: content,
@@ -597,6 +656,8 @@ private struct ChatMarkdownBlock: View, Equatable {
         VStack(alignment: .leading, spacing: itemSpacing) {
             ForEach(Array(items.enumerated()), id: \.offset) { itemIndex, item in
                 let alignBaseline = item.checked == nil && startsWithTextBlock(item.blocks.first)
+                let markerWidth: CGFloat = item.checked != nil ? (fontSize + 2) : (start != nil ? max(fontSize * 1.25, 18) : 12)
+                let listHorizontalInset: CGFloat = (listDepth == 0 ? 4 : 2) + markerWidth + 8
                 HStack(alignment: alignBaseline ? .firstTextBaseline : .top, spacing: 8) {
                     if let checked = item.checked {
                         Group {
@@ -636,6 +697,7 @@ private struct ChatMarkdownBlock: View, Equatable {
                         selectionScope: "\(selectionScope)l\(index).\(itemIndex).",
                         blockPath: blockPath.isEmpty ? [] : (blockPath + [itemIndex])
                     )
+                    .environment(\.markdownContainerWidth, containerWidth.map { max(120, $0 - listHorizontalInset) })
                     #else
                     ChatMarkdownBlocks(
                         blocks: item.blocks,
@@ -645,6 +707,7 @@ private struct ChatMarkdownBlock: View, Equatable {
                         inList: true,
                         selectionScope: "\(selectionScope)l\(index).\(itemIndex)."
                     )
+                    .environment(\.markdownContainerWidth, containerWidth.map { max(120, $0 - listHorizontalInset) })
                     #endif
                 }
             }
@@ -741,19 +804,27 @@ private struct ChatMarkdownCodeBlock: View {
     }
 }
 
-/// Deterministic content-aware table column sizing.
-/// Giving every cell a concrete width guarantees SwiftUI wraps text cleanly and sizes each row
-/// to its tallest cell, preventing vertical row overlap inside horizontal scroll views.
-private enum ChatTableLayout {
+/// Deterministic content-aware table column sizing and synchronous TextKit height measurement.
+/// Giving every cell a concrete width and measuring row heights synchronously guarantees SwiftUI
+/// wraps text cleanly, sizes each row to its tallest cell, and reserves full height for horizontal
+/// scroll containers on the very first layout pass—preventing overlap, clipping, and scroll jumps.
+enum ChatTableLayout {
     static let cellPaddingH: CGFloat = 12
+    static let headerCellPaddingV: CGFloat = 10
+    static let bodyCellPaddingV: CGFloat = 9
+    static let headerDividerHeight: CGFloat = 1
+    static let bodyDividerHeight: CGFloat = 0.5
+    static let lineSpacingFactor: CGFloat = 0.36
     private static let minNarrowWidth: CGFloat = 42
     #if os(macOS)
     static let defaultContainerWidth: CGFloat = 760
+    static let scrollBottomInset: CGFloat = 2
     private static let minProseWidth: CGFloat = 104
     private static let maxUnconstrainedColWidth: CGFloat = 320
     private static let maxScrollColWidth: CGFloat = 260
     #else
     static let defaultContainerWidth: CGFloat = 340
+    static let scrollBottomInset: CGFloat = 6
     private static let minProseWidth: CGFloat = 116
     private static let maxUnconstrainedColWidth: CGFloat = 240
     private static let maxScrollColWidth: CGFloat = 220
@@ -765,6 +836,30 @@ private enum ChatTableLayout {
     private struct MetricsKey: Hashable {
         let table: ChatTable
         let fontSizeBits: UInt64
+    }
+
+    private struct CellHeightKey: Hashable {
+        let content: [ChatInline]
+        let widthHalfPt: Int
+        let fontSizeHalfPt: Int
+        let isHeader: Bool
+        let usesSelectableText: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.widthHalfPt == rhs.widthHalfPt
+                && lhs.fontSizeHalfPt == rhs.fontSizeHalfPt
+                && lhs.isHeader == rhs.isHeader
+                && lhs.usesSelectableText == rhs.usesSelectableText
+                && ChatUTF8.inlinesEqual(lhs.content, rhs.content)
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(content)
+            hasher.combine(widthHalfPt)
+            hasher.combine(fontSizeHalfPt)
+            hasher.combine(isHeader)
+            hasher.combine(usesSelectableText)
+        }
     }
 
     struct Metrics {
@@ -779,9 +874,151 @@ private enum ChatTableLayout {
         maxTotalCost: 500_000
     )
 
+    @MainActor private static let cellHeightCache = BoundedValueCache<CellHeightKey, CGFloat>(
+        countLimit: 2048,
+        maxEntryCost: 20_000,
+        maxTotalCost: 1_000_000
+    )
+
     static func columnCount(for table: ChatTable) -> Int {
         // The GFM parser emits one alignment per column, including unaligned columns.
         max(table.header.count, table.alignments.count)
+    }
+
+    static func needsHorizontalScroll(totalWidth: CGFloat, availableWidth: CGFloat) -> Bool {
+        totalWidth > availableWidth + 0.5
+    }
+
+    static func contentHash(table: ChatTable, shownRows: Int) -> Int {
+        var hasher = Hasher()
+        hasher.combine(table.alignments)
+        hasher.combine(table.header)
+        let clamped = max(0, min(shownRows, table.rows.count))
+        hasher.combine(clamped)
+        for rowIndex in 0..<clamped {
+            hasher.combine(table.rows[rowIndex])
+        }
+        return hasher.finalize()
+    }
+
+    @MainActor static func measureCardHeight(
+        table: ChatTable,
+        columnWidths: [CGFloat],
+        fontSize: CGFloat,
+        shownRows: Int,
+        usesSelectableText: Bool
+    ) -> CGFloat {
+        guard !columnWidths.isEmpty else { return 0 }
+        let clampedRows = max(0, min(shownRows, table.rows.count))
+        var totalHeight: CGFloat = 0
+
+        if !table.header.isEmpty {
+            totalHeight += measureRowHeight(
+                cells: table.header,
+                columnWidths: columnWidths,
+                fontSize: fontSize,
+                isHeader: true,
+                usesSelectableText: usesSelectableText
+            )
+        }
+
+        for rowIndex in 0..<clampedRows {
+            if rowIndex > 0 || !table.header.isEmpty {
+                totalHeight += (rowIndex == 0 && !table.header.isEmpty) ? headerDividerHeight : bodyDividerHeight
+            }
+            totalHeight += measureRowHeight(
+                cells: table.rows[rowIndex],
+                columnWidths: columnWidths,
+                fontSize: fontSize,
+                isHeader: false,
+                usesSelectableText: usesSelectableText
+            )
+        }
+
+        return ceil(totalHeight)
+    }
+
+    @MainActor static func measureRowHeight(
+        cells: [[ChatInline]],
+        columnWidths: [CGFloat],
+        fontSize: CGFloat,
+        isHeader: Bool,
+        usesSelectableText: Bool
+    ) -> CGFloat {
+        let padV = isHeader ? headerCellPaddingV : bodyCellPaddingV
+        var maxCellHeight: CGFloat = 0
+        for column in 0..<columnWidths.count {
+            let content = column < cells.count ? cells[column] : []
+            let cellWidth = max(1, columnWidths[column] - cellPaddingH * 2)
+            let h = measureCellHeight(
+                content,
+                width: cellWidth,
+                fontSize: fontSize,
+                isHeader: isHeader,
+                usesSelectableText: usesSelectableText
+            )
+            if h > maxCellHeight { maxCellHeight = h }
+        }
+        return maxCellHeight + padV * 2
+    }
+
+    @MainActor static func measureCellHeight(
+        _ content: [ChatInline],
+        width: CGFloat,
+        fontSize: CGFloat,
+        isHeader: Bool,
+        usesSelectableText: Bool
+    ) -> CGFloat {
+        let widthHalfPt = max(2, Int((width * 2).rounded()))
+        let fontSizeHalfPt = max(2, Int((fontSize * 2).rounded()))
+        let key = CellHeightKey(
+            content: content,
+            widthHalfPt: widthHalfPt,
+            fontSizeHalfPt: fontSizeHalfPt,
+            isHeader: isHeader,
+            usesSelectableText: usesSelectableText
+        )
+        if let hit = cellHeightCache.get(key) {
+            return hit
+        }
+
+        let height: CGFloat
+        if content.isEmpty {
+            height = emptyCellHeight(fontSize: fontSize, isHeader: isHeader, usesSelectableText: usesSelectableText)
+        } else {
+            let attributed = AgentAttributedBuilder.inlineAttributed(
+                content,
+                fontSize: fontSize,
+                bold: isHeader,
+                boldWeight: .semibold,
+                ink: .primary,
+                onAccent: false,
+                linkFiles: false,
+                lineSpacingFactor: lineSpacingFactor,
+                alignment: .leading,
+                tracking: 0
+            )
+            if attributed.length == 0 {
+                height = emptyCellHeight(fontSize: fontSize, isHeader: isHeader, usesSelectableText: usesSelectableText)
+            } else {
+                let measured = AgentTextMeasurer.measure(attributed, proposedWidth: width, hug: false)
+                height = max(1, ceil(measured.height))
+            }
+        }
+
+        let cost = max(8, ChatMarkdownInline.plainText(content).utf8.count + 8)
+        cellHeightCache.set(height, for: key, cost: cost)
+        return height
+    }
+
+    @MainActor private static func emptyCellHeight(fontSize: CGFloat, isHeader: Bool, usesSelectableText: Bool) -> CGFloat {
+        if usesSelectableText { return 1 }
+        let platformFont = AgentAttributedBuilder.platformFont(fontSize, weight: isHeader ? .semibold : .regular)
+        #if os(macOS)
+        return max(1, ceil(platformFont.ascender - platformFont.descender + platformFont.leading))
+        #else
+        return max(1, ceil(platformFont.lineHeight))
+        #endif
     }
 
     @MainActor static func columnWidths(
@@ -976,6 +1213,21 @@ private enum ChatTableLayout {
     }
 }
 
+private struct ChatTableHeightSignature: Equatable, Sendable {
+    let contentHash: Int
+    let shownRows: Int
+    let widths: [CGFloat]
+    let fontSizeBits: UInt64
+    let isLive: Bool
+    let usesSelectableText: Bool
+    let scrollBottomInset: CGFloat
+}
+
+private struct ChatTableHeightObservation: Equatable, Sendable {
+    let signature: ChatTableHeightSignature
+    let height: CGFloat
+}
+
 private struct ChatMarkdownTable: View {
     #if os(macOS)
     private static let previewRowLimit = 80
@@ -993,14 +1245,20 @@ private struct ChatMarkdownTable: View {
     #endif
     @Environment(\.chatOnAccent) private var onAccent
     @Environment(\.markdownIsLive) private var isLive
+    @Environment(\.markdownContainerWidth) private var environmentContainerWidth
+    @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.agentAnnotationMessageID) private var annotationMessageID
     @State private var availableWidth: CGFloat = 0
+    @State private var measuredScrollHeight: ChatTableHeightObservation?
 
     private var tableFontSize: CGFloat {
         max(11.5, fontSize - 1)
     }
 
     private var effectiveWidth: CGFloat {
-        availableWidth > 120 ? availableWidth : ChatTableLayout.defaultContainerWidth
+        if availableWidth > 120 { return availableWidth }
+        if let env = environmentContainerWidth, env > 120 { return floor(env) }
+        return ChatTableLayout.defaultContainerWidth
     }
 
     var body: some View {
@@ -1019,29 +1277,63 @@ private struct ChatMarkdownTable: View {
             cacheable: !isLive && totalRows <= ChatTableLayout.maxCachedRowCount
         )
         let totalWidth = widths.reduce(0, +)
-        let needsScroll = totalWidth > effectiveWidth + 1
+        let needsScroll = ChatTableLayout.needsHorizontalScroll(totalWidth: totalWidth, availableWidth: effectiveWidth)
+        let scrollBottomInset = ChatTableLayout.scrollBottomInset
+        let usesSelectableText = selectionCoordinator != nil && annotationMessageID != nil && !isLive
 
         VStack(alignment: .leading, spacing: 0) {
             Color.clear
                 .frame(height: 0)
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear
-                            .onAppear { recordWidth(proxy.size.width) }
-                            .onChange(of: proxy.size.width) { _, width in recordWidth(width) }
-                    }
-                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    recordWidth(width)
+                }
 
             if !widths.isEmpty {
                 let card = tableCard(columnWidths: widths, totalWidth: totalWidth, shownRows: shownRows)
+                    .fixedSize(horizontal: false, vertical: true)
                 if needsScroll {
+                    let heightSignature = ChatTableHeightSignature(
+                        contentHash: ChatTableLayout.contentHash(table: table, shownRows: shownRows),
+                        shownRows: shownRows,
+                        widths: widths,
+                        fontSizeBits: Double(tableFontSize).bitPattern,
+                        isLive: isLive,
+                        usesSelectableText: usesSelectableText,
+                        scrollBottomInset: scrollBottomInset
+                    )
+                    let estimatedScrollHeight = max(
+                        1,
+                        ChatTableLayout.measureCardHeight(
+                            table: table,
+                            columnWidths: widths,
+                            fontSize: tableFontSize,
+                            shownRows: shownRows,
+                            usesSelectableText: usesSelectableText
+                        ) + scrollBottomInset
+                    )
+                    let resolvedScrollHeight: CGFloat = {
+                        if let measured = measuredScrollHeight,
+                           measured.signature == heightSignature,
+                           measured.height > 0 {
+                            return measured.height
+                        }
+                        return estimatedScrollHeight
+                    }()
+                    // Size the horizontal ScrollView synchronously from measured cell heights on pass 1,
+                    // then refine only if SwiftUI's actual rendered height differs for the same signature.
                     ScrollView(.horizontal, showsIndicators: true) {
                         card
-                            .padding(.bottom, 2)
+                            .padding(.bottom, scrollBottomInset)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: ChatTableHeightObservation.self) { proxy in
+                                ChatTableHeightObservation(signature: heightSignature, height: ceil(proxy.size.height))
+                            } action: { observed in
+                                recordMeasuredHeight(observed, currentHeight: resolvedScrollHeight)
+                            }
                     }
-                    #if os(macOS)
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                    #endif
+                    .frame(height: resolvedScrollHeight, alignment: .top)
+                    .clipped()
                 } else {
                     card
                 }
@@ -1088,6 +1380,11 @@ private struct ChatMarkdownTable: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: needsScroll) { _, scrolling in
+            if !scrolling && measuredScrollHeight != nil {
+                measuredScrollHeight = nil
+            }
+        }
         #if os(macOS)
         .onChange(of: totalRows) { _, count in
             if count <= Self.previewRowLimit && currentLimit != Self.previewRowLimit {
@@ -1101,8 +1398,19 @@ private struct ChatMarkdownTable: View {
 
     private func recordWidth(_ width: CGFloat) {
         let rounded = floor(width)
-        guard rounded > 120, abs(rounded - availableWidth) >= 2 else { return }
+        guard rounded > 120 else { return }
+        if availableWidth > 120 {
+            guard abs(rounded - availableWidth) >= 2 else { return }
+        } else if environmentContainerWidth != nil, abs(rounded - effectiveWidth) < 2 {
+            return
+        }
         availableWidth = rounded
+    }
+
+    private func recordMeasuredHeight(_ observed: ChatTableHeightObservation, currentHeight: CGFloat) {
+        guard observed.height > 0 else { return }
+        guard abs(observed.height - currentHeight) >= 0.5 else { return }
+        measuredScrollHeight = observed
     }
 
     private func tableCard(columnWidths: [CGFloat], totalWidth: CGFloat, shownRows: Int) -> some View {
@@ -1119,9 +1427,13 @@ private struct ChatMarkdownTable: View {
             ForEach(0..<shownRows, id: \.self) { rowIndex in
                 let cells = table.rows[rowIndex]
                 if rowIndex > 0 || !table.header.isEmpty {
+                    let isHeaderSeparator = rowIndex == 0 && !table.header.isEmpty
                     Rectangle()
-                        .fill(rowIndex == 0 && !table.header.isEmpty ? headerDivider : rowDivider)
-                        .frame(width: totalWidth, height: rowIndex == 0 && !table.header.isEmpty ? 1 : 0.5)
+                        .fill(isHeaderSeparator ? headerDivider : rowDivider)
+                        .frame(
+                            width: totalWidth,
+                            height: isHeaderSeparator ? ChatTableLayout.headerDividerHeight : ChatTableLayout.bodyDividerHeight
+                        )
                 }
                 tableRow(cells, columnWidths: columnWidths, isHeader: false, rowIndex: rowIndex)
             }
@@ -1153,7 +1465,7 @@ private struct ChatMarkdownTable: View {
 
     private func tableRow(_ cells: [[ChatInline]], columnWidths: [CGFloat], isHeader: Bool, rowIndex: Int) -> some View {
         let padH = ChatTableLayout.cellPaddingH
-        let padV: CGFloat = isHeader ? 10 : 9
+        let padV = isHeader ? ChatTableLayout.headerCellPaddingV : ChatTableLayout.bodyCellPaddingV
         let rowFill: Color = if isHeader {
             onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.secondary
         } else if rowIndex % 2 == 1 {
@@ -1171,7 +1483,7 @@ private struct ChatMarkdownTable: View {
                     fontSize: tableFontSize,
                     strong: isHeader,
                     boldWeight: .semibold,
-                    lineSpacingFactor: 0.36,
+                    lineSpacingFactor: ChatTableLayout.lineSpacingFactor,
                     alignment: textAlignment(column),
                     selectionBlockID: "\(selectionScope)r\(rowIndex)c\(column)"
                 )
@@ -1182,6 +1494,7 @@ private struct ChatMarkdownTable: View {
             }
         }
         .background(rowFill)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func alignment(_ column: Int) -> Alignment {
@@ -1276,6 +1589,7 @@ private struct ChatMarkdownInline: View {
         hasher.combine(colorScheme == .dark)
         hasher.combine(Double(tracking).bitPattern)
         hasher.combine(alignment == .center ? 1 : alignment == .trailing ? 2 : 0)
+        hasher.combine(content)
         return hasher.finalize()
     }
 

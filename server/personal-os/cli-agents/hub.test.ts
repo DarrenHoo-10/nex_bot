@@ -242,6 +242,25 @@ describe("session list", () => {
     expect(f.app.cliHub.list().devices[0]).toMatchObject({ id: device.id, online: false });
   });
 
+  it("publishes the terminal effort and pushes effort-only changes without assuming high for older executors", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "effort");
+    const key = keyOf(device, "worker");
+    const changes: (string | undefined)[] = [];
+    f.app.cliHub.onList(delta => {
+      for (const row of delta.upserts) if (row.key === key) changes.push(row.effort);
+    });
+    const row = wire("worker", { liveIn: "nexbot", terminal: "t1", model: "cpa/fixture" });
+    device.sessions([{ ...row, effort: "xhigh" }], { full: true });
+    await until(() => changes.length === 1, "worker listed");
+    expect((await f.call("cli-agents")).data.sessions[0]).toMatchObject({ model: "cpa/fixture", effort: "xhigh" });
+    device.sessions([{ ...row, effort: "medium" }]);
+    await until(() => changes.length === 2, "effort changed");
+    device.sessions([row]);
+    await until(() => changes.length === 3, "effort cleared");
+    expect(changes).toEqual(["xhigh", "medium", undefined]);
+  });
+
   it("shows how a session takes messages, follows the device's rows, and forgets it on removal and disconnect", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "via");
@@ -1740,7 +1759,7 @@ describe("search, launch options and attachments", () => {
     expect(device.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj", model: "auto/claude-opus-5-5[1m]" });
   });
 
-  it("sends the permission mode only to an executor that takes it, and drops it for an older one", async () => {
+  it("normalizes legacy automatic mode to ask and never drops ask on older executors", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "perm", { cap: { ...FULL, features: [...FULL.features, "permissions"] } });
     const old = await connectDevice(f, "perm-old", { cap: FULL });
@@ -1754,8 +1773,12 @@ describe("search, launch options and attachments", () => {
     // nothing chosen: the executor applies its own default (full for a new session)
     expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj" })).status).toBe(200);
     expect(device.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj" });
-    expect((await f.call("cli-agents/start", { deviceId: old.id, engine: "claude", cwd: "C:/proj", permissions: "ask" })).status).toBe(200);
-    expect(old.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj" });
+    expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", permissions: "auto" })).status).toBe(200);
+    expect(device.ops("start").at(-1)!.args.permissions).toBe("ask");
+    for (const permissions of ["ask", "auto"]) {
+      expect((await f.call("cli-agents/start", { deviceId: old.id, engine: "claude", cwd: "C:/proj", permissions })).status).toBe(400);
+    }
+    expect(old.ops("start")).toHaveLength(0);
     expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", permissions: "root" })).status).toBe(400);
   });
 

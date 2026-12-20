@@ -1132,7 +1132,7 @@ public enum CliTranscript {
                 // the line Claude Code records when the user stops a turn is not the user's words
                 if isInterruptRecord(item.text) { blocks.append(.notice(id: item.id, level: .info, text: "你已中断本次请求")); continue }
                 var shown = item
-                shown.text = unwrapPastedContent(item.text)
+                if item.pasteRanges == nil { shown.text = unwrapPastedContent(item.text) }
                 blocks.append(.user(shown))
             case .assistant: blocks.append(.assistant(item))
             case .tool, .thinking:
@@ -1800,6 +1800,12 @@ public struct CliRequestStore: Sendable, Equatable {
 
 public enum CliNotify {
     static let bodyMax = 80
+
+    /// Lock-screen titles must come from Core's sanitized projection, never the session row.
+    public static func mobileTitle(_ value: String?) -> String {
+        guard let title = value?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return "Agent 会话" }
+        return title
+    }
 
     /// Sessions waiting now that were not before. Nothing on the first list (`previous` nil).
     public static func newlyWaiting(previous: [CliSessionKey: CliSessionState]?, sessions: [CliSession]) -> [CliSession] {

@@ -1196,6 +1196,10 @@ export class HerdrCore extends EventEmitter<HcEvents> {
   /** A key RPC can wait on local input. Drop its own socket on timeout or loss
    * of the main connection. Only a receipt can establish whether it landed. */
   async enterGuarded(terminal: string, deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
+    return this.keysGuarded(terminal, ["enter"], deadline, allow, signal);
+  }
+
+  async keysGuarded(terminal: string, keys: string[], deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
     const connection = this.connection;
     const budget = deadline - Date.now();
     if (signal?.aborted || !connection || this.current.status !== "ready" || budget <= 0) return;
@@ -1216,7 +1220,7 @@ export class HerdrCore extends EventEmitter<HcEvents> {
       if (!screen.complete || Date.now() >= deadline || !allow(current, screen.text)) return;
       const remaining = deadline - Date.now();
       if (remaining <= 0 || signal?.aborted || this.connection !== connection || connection.socket.destroyed) return;
-      await side.request("terminal.keys", { terminal, keys: ["enter"] }, remaining);
+      await side.request("terminal.keys", { terminal, keys }, remaining);
     } finally {
       signal?.removeEventListener("abort", abort);
       this.off("state", abort);

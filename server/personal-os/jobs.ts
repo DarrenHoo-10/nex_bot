@@ -94,9 +94,8 @@ export class JobModule {
       const conversation = this.store.createConversation(botId, `后台任务：${title}`), jobId = id(), clientId = `job:${jobId}:1`;
       this.store.insert("agent_jobs", { id: jobId, bot_id: botId, conversation_id: conversation, origin_task_id: input.originTaskId ?? null, todo_id: input.todoId ?? null, title, brief_json: JSON.stringify({ sources: sources.map((row) => `message:${row.id}`), note, deviceId }), source_key: sourceKey, created_at: now() });
       if(input.originTaskId) this.runtime.inheritTopic(input.originTaskId,conversation);
-      const inherited=input.originTaskId?this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',input.originTaskId):undefined;
-      const taskId = this.store.accept(conversation, brief, clientId, sessionId,inherited?JSON.parse(String(inherited.selection_json)):undefined);
-      if(input.originTaskId)this.runtime.inheritTaskModel(input.originTaskId,taskId);
+      const inherited = input.originTaskId ? this.store.taskModelOverride(input.originTaskId) : undefined;
+      const taskId = this.store.accept(conversation, brief, clientId, sessionId, inherited);
       // accept names the conversation after its first input; the job keeps its title.
       this.store.run("UPDATE conversations SET title=? WHERE id=?", `后台任务：${title}`, conversation);
       this.store.insert("agent_task_links", { task_id: taskId, bot_id: botId, origin: "job", source_key: `job-task:${taskId}` });
@@ -211,17 +210,17 @@ export class JobModule {
     const task = this.store.get("SELECT t.* FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE t.id=? AND l.origin='job' AND t.ended_at IS NOT NULL", taskId);
     const job = task && this.jobOfTask(taskId);
     if (!task || !job || this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", taskId)) return;
-    this.store.transaction(() => {
+    const settled = this.store.transaction(() => {
       const todo = job.todo_id ? String(job.todo_id) : undefined;
       const moveTodo = (status: string, label: string) => { if (todo && this.store.run("UPDATE todos SET status=?,version=version+1,updated_at=? WHERE id=? AND status='running' AND task_id=?", status, now(), todo, taskId).changes) this.todoEvent(todo, label); };
-      if (task.status === "cancelled") { this.markStopped(job); return; }
+      if (task.status === "cancelled") { this.markStopped(job); return true; }
       const existing = this.store.get("SELECT * FROM agent_job_reports WHERE task_id=?", taskId);
-      if (existing?.message_id) return;
+      if (existing?.message_id) return false;
       if (task.status === "failed") this.writeReport(job, taskId, { state: "failed", summary: clip(publicModelFailure(String(task.result_summary || "执行失败")), SUMMARY_LIMIT) }, true);
       else if (!existing) this.writeReport(job, taskId, { state: "ready", summary: clip(String(task.result_summary || "已完成"), SUMMARY_LIMIT) }, true);
       const report = this.store.get("SELECT * FROM agent_job_reports WHERE task_id=?", taskId)!;
       const state = String(report.state);
-      if (state === "dropped" && !todo) return;
+      if (state === "dropped" && !todo) return false;
       const summary = reportSummary(report);
       // Generated files are results too: published with the report and bound to it, as routine reports do.
       const content = [`后台任务「${job.title}」\n${summary}${report.question ? "\n\n" + report.question : ""}`, ...this.agents.reportImages(taskId, summary)].join("\n\n");
@@ -232,7 +231,9 @@ export class JobModule {
       if (state === "ready" || state === "dropped") moveTodo("review", "AI 已交付，等待验收");
       else if (state === "question") { if (todo && this.store.get("SELECT id FROM todos WHERE id=? AND status='running' AND task_id=?", todo, taskId)) this.todoEvent(todo, "等待你回答"); }
       else moveTodo("todo", "执行未完成，可重试");
+      return true;
     });
+    if (settled) this.runtime.changed();
     // This round may have been a woken waiter that never took the resource, or the holder may have finished before
     // this job reported that it waits: whoever waits next on a free resource goes now.
     setImmediate(() => this.wakeAll());

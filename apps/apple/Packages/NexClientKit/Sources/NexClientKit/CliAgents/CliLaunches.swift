@@ -58,7 +58,7 @@ public struct CliModelCatalog: Sendable, Hashable, Decodable {
 
 /// How a launched CLI asks before it acts: each CLI's own permission modes, passed through (same as the web client).
 /// "full" skips every prompt; "ask" keeps the CLI's prompts (they arrive as cards); "edits" lets file edits through
-/// (Claude `acceptEdits`, Antigravity `auto_edit`); "plan" is Claude's plan mode; "auto" Claude's own reviewer;
+/// (Claude `acceptEdits`, Antigravity `auto_edit`); "plan" is Claude's plan mode; "auto" is a legacy wire value;
 /// "readonly" Codex's read-only sandbox.
 public enum CliPermissionMode: String, Codable, Sendable, Hashable, CaseIterable { case full, ask, edits, plan, auto, readonly }
 
@@ -68,7 +68,7 @@ public enum CliPermissions {
     public static func modes(engine: CliEngine, features: [String]) -> [CliPermissionMode] {
         guard features.contains("permissions") else { return [] }
         let all: [CliPermissionMode] = switch engine {
-        case .claude: [.plan, .ask, .edits, .auto, .full]
+        case .claude: [.plan, .ask, .edits, .full]
         case .codex: [.readonly, .ask, .full]
         case .zcode: [.plan, .ask, .edits, .full]
         case .agy: [.ask, .edits, .full]
@@ -140,11 +140,12 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var accountId: String?
     public var images: [CliImageUpload]
     public var files: [CliLaunchFile]
+    public var pasteRanges: [CliPasteRange]?
     /// Preserve leading/trailing whitespace verbatim even on single-line messages (e.g. pasted text cards); when false, multi-line messages keep the existing newline heuristic.
     public var preserveWhitespace: Bool
     public init(deviceId: String, engine: CliEngine, cwd: String, repoRoot: String? = nil, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
                 permissions: CliPermissionMode? = nil, accountId: String? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false,
-                files: [CliLaunchFile] = [], preserveWhitespace: Bool = false) {
+                files: [CliLaunchFile] = [], preserveWhitespace: Bool = false, pasteRanges: [CliPasteRange]? = nil) {
         self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.repoRoot = repoRoot
         self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
@@ -152,6 +153,7 @@ public struct CliLaunchRequest: Sendable, Hashable {
         self.accountId = accountId
         self.images = images
         self.files = files
+        self.pasteRanges = pasteRanges
         self.preserveWhitespace = preserveWhitespace
     }
 }
@@ -183,8 +185,8 @@ public enum CliLaunches {
 
     public static let keyPrefix = "launch-"
 
-    public static func messagePreview(_ text: String, images: [CliImageUpload]) -> String {
-        ([text.trimmingCharacters(in: .whitespacesAndNewlines)] + images.filter(\.isVideo).map { "视频：" + $0.name })
+    public static func messagePreview(_ text: String, images: [CliImageUpload], preserveWhitespace: Bool = false) -> String {
+        ([preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)] + images.filter(\.isVideo).map { "视频：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
     public static let efforts: [CliEngine: [String]] = [
@@ -199,6 +201,12 @@ public enum CliLaunches {
         .codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"].map { CliModelOption(id: $0, label: $0) },
     ]
     public static let reasoningLevels = ["low", "medium", "high", "xhigh", "max"]
+
+    public static func sessionEffort(reported: String?, chosen: String?, applied: String?) -> String {
+        let pending = chosen != nil && chosen != applied
+        guard let level = pending ? chosen : (reported ?? chosen), !level.isEmpty else { return "" }
+        return reasoningChoice(level)
+    }
 
     public static func reasoningChoice(_ value: String?) -> String {
         if value == "minimal" { return "low" }

@@ -166,6 +166,7 @@ struct MessageRow: View {
             }
             if !split.body.isEmpty {
                 ChatMarkdown(source: split.body, hug: true)
+                    .environment(\.agentAnnotationMessageID, message.id)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .foregroundStyle(Theme.onUserBubble)
                     .padding(.horizontal, 16).padding(.vertical, 9)
@@ -208,7 +209,9 @@ struct MessageRow: View {
             let conversation = workspace.conversation(for: message.botID)
             let pictures = AttachmentLink.embeddedImages(message.content)
             let body = AttachmentLink.stripped(message.content)
-            if !body.isEmpty { reply(body) }
+            if !body.isEmpty {
+                reply(body).environment(\.agentAnnotationMessageID, message.id)
+            }
             if !pictures.isEmpty {
                 AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id, onOpenImage: onOpenImage)
             }

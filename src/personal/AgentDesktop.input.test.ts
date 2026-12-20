@@ -86,6 +86,45 @@ async function enter(options: KeyboardEventInit = {}) {
   return event;
 }
 
+it("keeps the chat mounted across a Core restart and call expiry, but drops it on a privacy change", async () => {
+  vi.useFakeTimers();
+  try {
+    const field = composer();
+    await type("未发送草稿");
+    field.focus();
+    const transcript = container.querySelector(".transcript");
+    let rows = [{ id: "reply", seq: 1, role: "assistant", kind: "message", content: "已保存的回答", task_id: "old", stream_progress: "历史调用详情" }];
+    fixture.api.mockImplementation(async (url: string) => {
+      if (url.startsWith("state?")) return state;
+      if (url.startsWith("agents/messages")) return { sync: state.sync, streaming: [], messages: rows, hasMore: false };
+      return {};
+    });
+    const change = async (next: State["sync"]) => {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+    };
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await change({ ...sync, bootId: "second", revision: 1 });
+    expect(composer()).toBe(field);
+    await settle();
+    expect(container.textContent).toContain("已保存的回答");
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    rows = [{ ...rows[0], stream_progress: "" }];
+    await change({ ...state.sync, privacyEpoch: 2, revision: 2, callRetention: { since: 1, tasks: ["old"] } });
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(container.textContent).toContain("已保存的回答");
+    await settle();
+    expect(composer()).toBe(field);
+    expect(composer().value).toBe("未发送草稿");
+    expect(document.activeElement).toBe(field);
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    await change({ ...sync, bootId: "second", privacyEpoch: 3 });
+    expect(container.textContent).not.toContain("已保存的回答");
+    expect(composer()).not.toBe(field);
+  } finally { vi.useRealTimers(); }
+});
+
 it("opens the shelf, document and verified sources on demand and keeps reading and book revisions separate", async () => {
   const fallback = fixture.api.getMockImplementation()!;
   const chapter = { id: "first", revision: "edition", title: "工程约定", saved: false, unread: false, contributors: ["伙伴"], updatedAt: 10 };
@@ -1381,8 +1420,8 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     const unreadTopic = {
       conversationId: "topic-unread",
       title: "更新卡住排查",
-      audience: "public",
-      sourceContext: { channel: "feishu", chatName: "反馈群" },
+      audience: "private",
+      sourceContext: { channel: "feishu", chatType: "p2p" },
       last_activity_at: 300,
       message_count: 3,
       messages: [{ id: "tm-2", role: "assistant", content: "查到了。**NexBot macOS** 已定位" }],
@@ -1448,6 +1487,648 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
   } finally {
     Element.prototype.scrollIntoView = origScrollIntoView;
   }
+});
+
+it("keeps external group chats out of the main transcript and opens them silently from the right inspector", async () => {
+  const topics = [
+    {
+      conversationId: "group-feedback",
+      title: "键盘收回去的bug还没修复",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_feedback", chatName: "nex_bot问题反馈群", inline: true },
+      last_activity_at: 400,
+      message_count: 22,
+      unread_count: 0,
+      activeTask: null,
+    },
+    {
+      conversationId: "group-product-t1",
+      title: "iOS 侧边栏动效",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_product", chatName: "产品需求讨论群" },
+      last_activity_at: 350,
+      message_count: 6,
+      unread_count: 0,
+      activeTask: null,
+    },
+    {
+      conversationId: "group-product-t2",
+      title: "审批策略梳理",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_product", chatName: "产品需求讨论群" },
+      last_activity_at: 300,
+      message_count: 4,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const groupBotState: State = {
+    ...state,
+    bots: [
+      { id: "agent", name: "开发专家", instructions: "", read_seq: 1, last_message: "私聊最新回复", topic_count: 3, topic_unread_count: 0, unread_count: 0 },
+      { id: "peer", name: "个人助理", instructions: "", read_seq: 0, topic_count: 0, topic_unread_count: 0, unread_count: 0 },
+    ],
+    tasks: [
+      { id: "t-group-run", bot_id: "agent", conversation_id: "group-feedback", root_conversation_id: "group-feedback", origin: "owner", status: "running", objective: "处理群反馈", computer_device_id: "dev-mac", computer_device_name: "Mac Studio", external_group: 1 },
+      { id: "t-group-peer", bot_id: "peer", conversation_id: "child-peer-conv", root_conversation_id: "group-feedback", origin: "delegated", status: "awaiting_approval", objective: "子任务排查", external_group: 1 },
+    ],
+    delegations: [
+      { id: "d-group-peer", parent_task_id: "t-group-run", child_task_id: "t-group-peer", sender_bot_id: "agent", receiver_bot_id: "peer" },
+    ],
+    devices: [
+      { id: "dev-mac", name: "Mac Studio", platform: "macos" },
+    ],
+    approvals: [
+      { id: "ap-group", bot_id: "agent", root_bot_id: "agent", conversation_id: "group-feedback", root_conversation_id: "group-feedback", task_id: "t-group-run", tool_name: "skill.delete", argument_hash: "h1", arguments_json: "{}", external_group: 1 },
+      { id: "ap-group-peer", bot_id: "peer", root_bot_id: "agent", conversation_id: "child-peer-conv", root_conversation_id: "group-feedback", task_id: "t-group-peer", tool_name: "skill.delete", argument_hash: "h-peer", arguments_json: "{}", external_group: 1 },
+    ],
+    jobs: [
+      {
+        id: "job-from-group", botId: "agent", title: "群聊后台排查", stage: "running", taskId: "t-jg",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: null, createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let resolvePeerState: (() => void) | undefined;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) {
+      if (route.includes("bot=peer")) {
+        await new Promise<void>((resolve) => { resolvePeerState = resolve; });
+      }
+      return groupBotState;
+    }
+    if (route.startsWith("agents/topics?")) {
+      const params = new URLSearchParams(route.split("?")[1] ?? "");
+      if (params.get("bot") !== "agent") return { topics: [] };
+      const singleId = params.get("conversationId");
+      return { topics: singleId ? topics.filter((item) => item.conversationId === singleId) : topics };
+    }
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-feedback")) {
+        return { messages: [{ id: "gf-1", seq: 1, role: "assistant", kind: "message", content: "群内回复", conversation_id: "group-feedback", created_at: 400 }], sync, streaming: [], hasMore: false };
+      }
+      if (route.includes("conversationId=group-product-t1")) {
+        return { messages: [{ id: "gp-1", seq: 1, role: "assistant", kind: "message", content: "话题 1 回复", conversation_id: "group-product-t1", created_at: 350 }], sync, streaming: [], hasMore: false };
+      }
+      if (route.includes("conversationId=group-product-t2")) {
+        return { messages: [{ id: "gp-2", seq: 1, role: "assistant", kind: "message", content: "话题 2 回复", conversation_id: "group-product-t2", created_at: 300 }], sync, streaming: [], hasMore: false };
+      }
+      return { messages: [{ id: "mm-1", seq: 1, role: "assistant", kind: "message", content: "主对话保持干净", created_at: 100 }], sync, streaming: [], hasMore: false };
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "external-group-inspector" })); });
+
+  // Main chat shows only the private message, zero external group bubbles/approvals/computer preview, and keeps contact preview silent.
+  expect(container.querySelectorAll(".transcript-inner .topic-bubble")).toHaveLength(0);
+  expect(container.querySelectorAll(".approval")).toHaveLength(0);
+  expect(container.querySelectorAll(".task-status")).toHaveLength(0);
+  expect(container.querySelector(".cpv-entry")).toBeNull();
+  const agentRow = container.querySelector<HTMLButtonElement>('button.contact-item[data-agent="agent"]');
+  expect(agentRow?.textContent).toContain("私聊最新回复");
+  expect(agentRow?.textContent).not.toContain("群聊后台排查");
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  expect(toggle?.getAttribute("data-jobs")).toBeNull();
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+
+  // Right inspector groups the 3 external topics into 2 group entries without unread badges.
+  const groupRows = container.querySelectorAll<HTMLButtonElement>(".group-chat-row");
+  expect(groupRows).toHaveLength(2);
+  expect(groupRows[0].textContent).toContain("nex_bot问题反馈群");
+  expect(groupRows[0].textContent).toContain("飞书 · 22 条消息");
+  expect(groupRows[1].textContent).toContain("产品需求讨论群");
+  expect(groupRows[1].textContent).toContain("飞书 · 2 个话题");
+  expect(container.querySelector(".group-chats-section")?.textContent).not.toContain("未读");
+
+  // Clicking single-conversation normal group opens it directly, shows BOTH root and cross-bot delegated approvals with actual executing Bot labels, zero dead-end waiting-peer links, and the group's computer preview.
+  await act(async () => { groupRows[0].click(); });
+  expect(container.querySelector(".topic-context strong")?.textContent).toBe("nex_bot问题反馈群");
+  expect(container.querySelector(".topic-context small")?.textContent).toBe("回复到飞书群");
+  expect(container.querySelector(".group-topic-switcher")).toBeNull();
+  expect(container.querySelector(".cpv-entry-subtitle")?.textContent).toBe("处理群反馈");
+  const groupApprovals = container.querySelectorAll<HTMLElement>(".approval");
+  expect(groupApprovals).toHaveLength(2);
+  expect(groupApprovals[0].querySelector("strong")?.textContent).toContain("开发专家 需要你的批准");
+  expect(groupApprovals[1].querySelector("strong")?.textContent).toContain("个人助理 需要你的批准");
+  expect(container.querySelectorAll(".task-status")).toHaveLength(0);
+  await act(async () => { groupApprovals[1].querySelector<HTMLButtonElement>('[data-decision="once"]')!.click(); });
+  expect(fixture.api).toHaveBeenCalledWith("approvals", { id: "ap-group-peer", hash: "h-peer", allow: true });
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(2);
+
+  // Clicking multi-topic group expands its subtopics; clicking a subtopic opens it with sibling pills and hides unrelated group approvals.
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-chat-row")[1].click(); });
+  const subtopics = container.querySelectorAll<HTMLButtonElement>(".group-chat-subtopic");
+  expect(subtopics).toHaveLength(2);
+  await act(async () => { subtopics[0].click(); });
+  expect(container.querySelector(".topic-context strong")?.textContent).toBe("iOS 侧边栏动效");
+  expect(container.querySelector(".topic-context small")?.textContent).toBe("回复到飞书话题 · 产品需求讨论群");
+  expect(container.querySelectorAll(".approval")).toHaveLength(0);
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(2);
+  const pills = container.querySelectorAll<HTMLButtonElement>(".group-topic-pill");
+  expect(pills).toHaveLength(2);
+  await act(async () => { pills[1].click(); });
+  expect(container.querySelector(".topic-context strong")?.textContent).toBe("审批策略梳理");
+  expect(container.querySelectorAll(".group-topic-pill")).toHaveLength(2);
+  expect(fixture.api.mock.calls.some(([route]) => typeof route === "string" && route.startsWith("agents/topics?") && route.includes("conversationId="))).toBe(false);
+
+  // Switching to another Bot immediately isolates the group directory BEFORE the new Bot's state response resolves.
+  const peerButton = container.querySelector<HTMLButtonElement>('button.contact-item[data-agent="peer"]');
+  expect(peerButton).toBeTruthy();
+  await act(async () => { peerButton!.click(); });
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(0);
+  await act(async () => { resolvePeerState?.(); });
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(0);
+});
+
+it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts and sibling topic sends", async () => {
+  const topics = [
+    {
+      conversationId: "group-t1",
+      title: "话题 A",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_edit", chatName: "编辑测试群" },
+      last_activity_at: 400,
+      message_count: 2,
+      unread_count: 0,
+      activeTask: null,
+    },
+    {
+      conversationId: "group-t2",
+      title: "话题 B",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_edit", chatName: "编辑测试群" },
+      last_activity_at: 300,
+      message_count: 1,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const editState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 2, topic_unread_count: 0, unread_count: 0 }],
+  };
+  let editAttempt = 0;
+  const editBodies: Array<{ messageId?: string; clientId?: string; text?: string }> = [];
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
+    if (route.startsWith("state?view=workspace")) return editState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-t1")) {
+        return {
+          messages: [
+            { id: "q-1", seq: 1, role: "user", kind: "message", content: "原排队内容", input_status: "pending", conversation_id: "group-t1", created_at: 400 },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      if (route.includes("conversationId=group-t2")) {
+        return {
+          messages: [{ id: "m-2", seq: 1, role: "assistant", kind: "message", content: "话题 B 内容", conversation_id: "group-t2", created_at: 300 }],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [], sync, streaming: [], hasMore: false };
+    }
+    if (route === "agents/edit") {
+      editAttempt++;
+      editBodies.push(body as { messageId?: string; clientId?: string; text?: string });
+      if (editAttempt === 1) throw Object.assign(new Error("服务响应超时"), { status: 408 });
+      if (editAttempt === 3) throw Object.assign(new Error("原消息已开始执行"), { status: 409 });
+      return { conversationId: "group-t1" };
+    }
+    if (route === "agents/input") return { conversationId: "group-t2" };
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "topic-edit-retry" })); });
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-chat-subtopic")[0].click(); });
+
+  // Start editing queued message q-1 and hit HTTP 408 timeout: edit mode & clientId must stay intact.
+  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
+  await act(async () => { editBtn.click(); });
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  await type("修订后内容");
+  await enter();
+  expect(editBodies).toHaveLength(1);
+  expect(editBodies[0].messageId).toBe("q-1");
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  expect(composer().value).toBe("修订后内容");
+
+  // Send a message in sibling topic B: must not clobber topic A's saved edit or retry clientId.
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[1].click(); });
+  expect(container.querySelector(".quote-bar")).toBeNull();
+  await type("话题B消息");
+  await enter();
+
+  // Return to topic A and retry: must still call agents/edit with the SAME messageId and clientId.
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[0].click(); });
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  expect(composer().value).toBe("修订后内容");
+  await enter();
+  expect(editBodies).toHaveLength(2);
+  expect(editBodies[1].messageId).toBe("q-1");
+  expect(editBodies[1].clientId).toBe(editBodies[0].clientId);
+
+  // Definite HTTP 409 rejection must exit edit mode while keeping draft text editable.
+  const editBtnAgain = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
+  await act(async () => { editBtnAgain.click(); });
+  await type("第二次修订");
+  await enter();
+  expect(editBodies).toHaveLength(3);
+  expect(container.querySelector(".quote-bar")).toBeNull();
+  expect(composer().value).toBe("第二次修订");
+});
+
+it("keeps group job reply failures scoped to the group conversation without leaking into the main chat draft", async () => {
+  const topics = [
+    {
+      conversationId: "group-job",
+      title: "群聊任务讨论",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_job", chatName: "群聊任务测试群", inline: true },
+      last_activity_at: 400,
+      message_count: 1,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const jobState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 1, topic_unread_count: 0, unread_count: 0 }],
+    jobs: [
+      {
+        id: "job-q", botId: "agent", title: "群聊排查任务", stage: "question", taskId: "t-job-q",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: { id: "rep-1", state: "question", summary: "请确认群内参数", question: "请确认群内参数", messageId: "m-job-q", createdAt: 400 },
+        createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let rejectJobInput: ((reason?: unknown) => void) | undefined;
+  const postedRoutes: Array<[string, unknown]> = [];
+  fixture.api.mockImplementation(async (route: string, body?: unknown) => {
+    if (route.startsWith("state?view=workspace")) return jobState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-job")) {
+        return {
+          messages: [
+            {
+              id: "m-job-q", seq: 1, role: "assistant", kind: "message",
+              content: "后台任务「群聊排查任务」\n请确认群内参数",
+              task_id: "t-job-q", job_id: "job-q", job_title: "群聊排查任务", job_state: "question",
+              conversation_id: "group-job", created_at: 400,
+            },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [{ id: "m-priv", seq: 1, role: "assistant", kind: "message", content: "主聊内容", created_at: 100 }], sync, streaming: [], hasMore: false };
+    }
+    if (route === "jobs/input") {
+      postedRoutes.push([route, body]);
+      return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
+    }
+    if (route === "agents/input") {
+      postedRoutes.push([route, body]);
+      return { ok: true };
+    }
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "group-job-reply-isolation" })); });
+  // Save a private main-chat draft before entering the external group.
+  await type("私聊未发送草稿");
+  expect(composer().value).toBe("私聊未发送草稿");
+
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(composer().value).toBe("");
+
+  // Start replying to the group's job question card and submit while keeping jobs/input pending.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
+  await type("群任务回答");
+  await enter();
+  expect(postedRoutes).toHaveLength(1);
+  expect(postedRoutes[0][0]).toBe("jobs/input");
+  expect(composer().value).toBe("");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  // Return to main chat BEFORE jobs/input rejects: main draft must remain untouched and never inherit the failed group job reply.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  expect(composer().value).toBe("私聊未发送草稿");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  await act(async () => { rejectJobInput?.(new Error("网络中断")); });
+  expect(composer().value).toBe("私聊未发送草稿");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  // Submitting in main chat must send to agents/input, never jobs/input.
+  await enter();
+  expect(postedRoutes).toHaveLength(2);
+  expect(postedRoutes[1][0]).toBe("agents/input");
+  expect(postedRoutes[1][1]).toEqual(expect.objectContaining({ botId: "agent", text: "私聊未发送草稿" }));
+
+  // Re-opening the group conversation restores its failed reply text and replyJob target in-place.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(composer().value).toBe("群任务回答");
+  expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
+});
+
+it("does not reattach a failed job reply target to a newer draft or edit, and restores card-only job replies with the same clientId", async () => {
+  const topics = [
+    {
+      conversationId: "group-job-rev",
+      title: "群聊任务讨论",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_job_rev", chatName: "群聊草稿版本群", inline: true },
+      last_activity_at: 400,
+      message_count: 2,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const jobState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 1, topic_unread_count: 0, unread_count: 0 }],
+    jobs: [
+      {
+        id: "job-rev", botId: "agent", title: "群聊排查任务", stage: "question", taskId: "t-job-rev",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: { id: "rep-rev", state: "question", summary: "请确认群内参数", question: "请确认群内参数", messageId: "m-job-rev", createdAt: 400 },
+        createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let rejectJobInput: ((reason?: unknown) => void) | undefined;
+  let jobInputAttempt = 0;
+  const calls: Array<{ route: string; body: Record<string, unknown> }> = [];
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
+    if (route.startsWith("state?view=workspace")) return jobState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-job-rev")) {
+        return {
+          messages: [
+            {
+              id: "m-job-rev", seq: 1, role: "assistant", kind: "message",
+              content: "后台任务「群聊排查任务」\n请确认群内参数",
+              task_id: "t-job-rev", job_id: "job-rev", job_title: "群聊排查任务", job_state: "question",
+              conversation_id: "group-job-rev", created_at: 400,
+            },
+            {
+              id: "q-pending-1", seq: 2, role: "user", kind: "message",
+              content: "原排队消息", input_status: "pending",
+              conversation_id: "group-job-rev", created_at: 410,
+            },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [], sync, streaming: [], hasMore: false };
+    }
+    if (route === "jobs/input") {
+      jobInputAttempt++;
+      calls.push({ route, body: body ?? {} });
+      if (jobInputAttempt <= 3) {
+        return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
+      }
+      return { ok: true };
+    }
+    if (route === "agents/input" || route === "agents/edit") {
+      calls.push({ route, body: body ?? {} });
+      return { conversationId: "group-job-rev" };
+    }
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "group-job-draft-revision" })); });
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+
+  // Case 1: Submit job reply A, then before jobs/input rejects, type normal message B and return to main chat.
+  // Rejection must NOT attach job A onto message B; returning to the group and submitting B must go to agents/input.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务回答 A");
+  await enter();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].route).toBe("jobs/input");
+  await type("新普通消息 B");
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(composer().value).toBe("新普通消息 B");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  await enter();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].route).toBe("agents/input");
+  expect(calls[1].body).toEqual(expect.objectContaining({ text: "新普通消息 B", conversationId: "group-job-rev" }));
+
+  // Case 2: Submit job reply A2, then start editing a queued message before jobs/input rejects.
+  // Rejection must NOT overwrite edit mode; submitting must go to agents/edit.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务回答 A2");
+  await enter();
+  expect(calls).toHaveLength(3);
+  expect(calls[2].route).toBe("jobs/input");
+  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
+  await act(async () => { editBtn.click(); });
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  await enter();
+  expect(calls).toHaveLength(4);
+  expect(calls[3].route).toBe("agents/edit");
+  expect(calls[3].body).toEqual(expect.objectContaining({ messageId: "q-pending-1", text: "原排队消息" }));
+
+  // Case 3: Card-only (>200 chars) job reply fails after returning to main chat; re-opening group restores the paste card & replyJob,
+  // and retrying sends the exact full pasted text with the SAME clientId.
+  const longText = "群聊长文本排查日志".repeat(30);
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  const paste = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, "clipboardData", {
+    value: { items: [], files: [], getData: (kind: string) => (kind === "text/plain" ? longText : "") },
+  });
+  await act(async () => { composer().dispatchEvent(paste); });
+  expect(paste.defaultPrevented).toBe(true);
+  expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
+  expect(composer().value).toBe("");
+  await enter();
+  expect(calls).toHaveLength(5);
+  expect(calls[4].route).toBe("jobs/input");
+  expect(calls[4].body.text).toBe(longText);
+  expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(0);
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("连接中断")); });
+
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
+  expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
+  await enter();
+  expect(calls).toHaveLength(6);
+  expect(calls[5].route).toBe("jobs/input");
+  expect(calls[5].body.text).toBe(longText);
+  expect(calls[5].body.clientId).toBe(calls[4].body.clientId);
+});
+
+it("does not restore a failed job reply target after attaching a screenshot or quoting a message in the same group", async () => {
+  const topics = [
+    {
+      conversationId: "group-job-media",
+      title: "群聊附件与引用",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_job_media", chatName: "群聊附件引用群", inline: true },
+      last_activity_at: 400,
+      message_count: 2,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const mediaState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 1, topic_unread_count: 0, unread_count: 0 }],
+    jobs: [
+      {
+        id: "job-media", botId: "agent", title: "群聊排查任务", stage: "question", taskId: "t-job-media",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: { id: "rep-media", state: "question", summary: "请确认群内参数", question: "请确认群内参数", messageId: "m-job-media", createdAt: 400 },
+        createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let rejectJobInput: ((reason?: unknown) => void) | undefined;
+  const calls: Array<{ route: string; body: Record<string, unknown> }> = [];
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
+    if (route.startsWith("state?view=workspace")) return mediaState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-job-media")) {
+        return {
+          messages: [
+            {
+              id: "m-job-media", seq: 1, role: "assistant", kind: "message",
+              content: "后台任务「群聊排查任务」\n请确认群内参数",
+              task_id: "t-job-media", job_id: "job-media", job_title: "群聊排查任务", job_state: "question",
+              conversation_id: "group-job-media", created_at: 400,
+            },
+            {
+              id: "m-normal-1", seq: 2, role: "assistant", kind: "message",
+              content: "群内参考消息",
+              conversation_id: "group-job-media", created_at: 410,
+            },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [], sync, streaming: [], hasMore: false };
+    }
+    if (route === "attachments") return { id: "file-shot", name: "shot.png", mime: "image/png", size: 4 };
+    if (route === "jobs/input") {
+      calls.push({ route, body: body ?? {} });
+      return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
+    }
+    if (route === "agents/input") {
+      calls.push({ route, body: body ?? {} });
+      return { conversationId: "group-job-media" };
+    }
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "group-job-media-quote-rev" })); });
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+
+  // Sub-case A: Pasting a screenshot while jobs/input is in-flight bumps draftRevision so rejection never restores old job reply.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务截图前回答");
+  await enter();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].route).toBe("jobs/input");
+
+  const png = new File([Uint8Array.from([1, 2, 3, 4])], "shot.png", { type: "image/png" });
+  const pasteShot = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(pasteShot, "clipboardData", {
+    value: { items: [{ kind: "file", type: "image/png", getAsFile: () => png }], files: [] },
+  });
+  await act(async () => { composer().dispatchEvent(pasteShot); });
+  await act(async () => {
+    for (let i = 0; i < 50 && !container.querySelector(".attachment-image-draft:not(.is-uploading)"); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  });
+  expect(container.querySelector(".attachment-image-draft:not(.is-uploading)")).not.toBeNull();
+
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(container.querySelector(".attachment-image-draft:not(.is-uploading)")).not.toBeNull();
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(composer().value).toBe("");
+  await enter();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].route).toBe("agents/input");
+  expect(calls[1].body).toEqual(expect.objectContaining({
+    botId: "agent",
+    conversationId: "group-job-media",
+    attachments: ["file-shot"],
+  }));
+
+  // Sub-case B: Quoting a message while jobs/input is in-flight bumps draftRevision so rejection never restores old job reply.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务引用前回答");
+  await enter();
+  expect(calls).toHaveLength(3);
+  expect(calls[2].route).toBe("jobs/input");
+
+  await act(async () => { container.querySelector<HTMLElement>('[data-message-id="m-normal-1"] .bubble p')!.click(); });
+  await act(async () => { container.querySelector<HTMLButtonElement>('[data-message-id="m-normal-1"] [title="引用回复"]')!.click(); });
+  expect(container.querySelector(".quote-bar")?.textContent).toContain("群内参考消息");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  expect(container.querySelector(".quote-bar")?.textContent).toContain("群内参考消息");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(composer().value).toBe("");
+
+  await type("引用后的新回复");
+  await enter();
+  expect(calls).toHaveLength(4);
+  expect(calls[3].route).toBe("agents/input");
+  expect(calls[3].body).toEqual(expect.objectContaining({
+    botId: "agent",
+    conversationId: "group-job-media",
+    text: "> 开发专家：群内参考消息\n\n引用后的新回复",
+  }));
 });
 
 it("scrolls to the latest message by default when there are no unread messages, including when returning from settings", async () => {
@@ -1672,6 +2353,19 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     await clickTab("agent");
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);
+
+    const directory = container.querySelector(".contact-sidebar .agent-session-groups");
+    for (const next of [
+      { ...sync, bootId: "restarted" },
+      { ...sync, bootId: "restarted", privacyEpoch: 2, callRetention: { since: 1, tasks: ["historic"] } },
+    ]) {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 240)); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      expect(directoryReads()).toBe(1);
+    }
 
     // Settings from the account row keeps the NexAgent session list beside it and returns cleanly to NexAgent.
     await openSettingsFromAccount();
@@ -1980,4 +2674,66 @@ it("reopens the mention menu and resets its index on repeated identical drafts a
   await enter({ key: "Tab" });
   expect(composer().value).toBe("@Beta ");
   expect(container.querySelector(".at-menu")).toBeNull();
+});
+
+it("hides composer companions via right-click menu with undo and syncs with General settings and 10-device cap badge", async () => {
+  const future = Date.now() + 86_400_000;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+    if (route === "clients") {
+      return {
+        currentSessionId: "s-1",
+        maxSessions: 10,
+        sessions: [
+          { session_id: "s-1", name: "MacBook Air", last_seen_at: Date.now(), expires_at: future },
+          { session_id: "s-2", name: "iPhone", last_seen_at: Date.now() - 1000, expires_at: future },
+        ],
+      };
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "companions-general-settings" })); });
+
+  const pets = container.querySelector<HTMLDivElement>(".na-pets")!;
+  expect(pets).toBeTruthy();
+
+  await act(async () => {
+    pets.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 600, clientY: 500 }));
+  });
+  const menu = container.querySelector<HTMLDivElement>(".na-pet-ctx-menu")!;
+  expect(menu).toBeTruthy();
+  expect(menu.textContent).toContain("隐藏桌宠");
+  expect(menu.textContent).toContain("通用设置…");
+
+  const hideBtn = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("隐藏桌宠"))!;
+  await act(async () => { hideBtn.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("0");
+  expect(container.querySelector(".na-pets")).toBeNull();
+  const toast = container.querySelector<HTMLDivElement>(".na-pet-undo-toast")!;
+  expect(toast).toBeTruthy();
+
+  await act(async () => { toast.querySelector<HTMLButtonElement>(".na-pet-toast-undo")!.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("1");
+  expect(container.querySelector(".na-pets")).toBeTruthy();
+  expect(container.querySelector(".na-pet-undo-toast")).toBeNull();
+
+  await act(async () => {
+    container.querySelector<HTMLDivElement>(".na-pets")!.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 600, clientY: 500 }),
+    );
+  });
+  const openGeneralBtn = [...container.querySelectorAll<HTMLButtonElement>(".na-pet-ctx-menu button")].find((b) => b.textContent?.includes("通用设置"))!;
+  await act(async () => { openGeneralBtn.click(); });
+  expect(container.querySelector(".preferences-panel-general h2")?.textContent).toBe("通用");
+
+  const companionSwitch = container.querySelector<HTMLInputElement>('[role="switch"][aria-label="输入框桌宠"]')!;
+  expect(companionSwitch.checked).toBe(true);
+  await act(async () => { companionSwitch.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("0");
+  expect(companionSwitch.checked).toBe(false);
+
+  const accountNav = [...container.querySelectorAll<HTMLButtonElement>(".preferences-nav button")].find((el) => el.textContent === "账号与登录设备")!;
+  await act(async () => { accountNav.click(); });
+  expect(container.querySelector(".preferences-section-heading .preferences-status")?.textContent).toBe("2 / 10");
 });

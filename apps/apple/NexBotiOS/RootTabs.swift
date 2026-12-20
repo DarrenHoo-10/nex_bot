@@ -213,7 +213,7 @@ struct BotDetailButton: View {
     let action: () -> Void
 
     var body: some View {
-        let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+        let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
         Button(action: action) {
             Image(systemName: "sidebar.right")
                 .font(.system(size: 16, weight: .medium))
@@ -267,6 +267,7 @@ struct AssistantTitleButton: View {
                 AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                     switchingAssistant = false
                     if id != botID { nav.openChat(id) }
+                    else { nav.closeTopic(botID: id) }
                 }
                 .frame(minWidth: 260, minHeight: 220)
                 .presentationCompactAdaptation(.popover)
@@ -308,6 +309,7 @@ struct PhoneAssistantMenu: ViewModifier {
                         AssistantSwitcher(workspace: workspace, selectedID: botID, compact: true) { id in
                             isPresented = false
                             if id != botID { nav.openChat(id) }
+                            else { nav.closeTopic(botID: id) }
                         }
                         .frame(width: min(width, max(0, proxy.size.width - 24)),
                                height: min(height, max(0, proxy.size.height - 16)))

@@ -28,26 +28,28 @@ final class RemoteNotifications {
     @ObservationIgnored private weak var workspace: WorkspaceStore?
     private var preferenceKey = ""
     private var cliEnabled = false
+    private var liveActivityEnabled = true
     private var token: String?
+    private var activityToken: String?
     private var upload: Task<Void, Never>?
     private var authorized = false
 
-    func connect(_ store: WorkspaceStore, cliEnabled: Bool) {
+    func connect(_ store: WorkspaceStore, cliEnabled: Bool, liveActivityEnabled: Bool = true) {
         guard let state = store.state else { return }
-        guard let topic = state.apnsTopic, topic == Bundle.main.bundleIdentifier else {
-            if enabled { stop() }
-            return
-        }
+        let supportsPush = state.apnsTopic != nil && state.apnsTopic == Bundle.main.bundleIdentifier
+        if enabled && !supportsPush { stop() }
         workspace = store
         self.cliEnabled = cliEnabled
+        self.liveActivityEnabled = liveActivityEnabled
+        if !liveActivityEnabled { activityToken = nil }
         preferenceKey = "nexbot.apns.replies." + state.sync.coreId
         replyBotIDs = Set(UserDefaults.standard.stringArray(forKey: preferenceKey) ?? [])
-        enabled = true
-        refreshAuthorization()
+        enabled = supportsPush
+        if enabled { refreshAuthorization() }
     }
 
     func refreshAuthorization() {
-        guard let workspace else { return }
+        guard enabled, let workspace else { return }
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             let status = settings.authorizationStatus
             Task { @MainActor in
@@ -58,6 +60,7 @@ final class RemoteNotifications {
                 } else if status == .denied {
                     AgentNotifier.shared.remoteRegistered = false
                     self.token = nil
+                    self.activityToken = nil
                     await self.upload?.value
                     guard self.workspace === workspace, !self.authorized else { return }
                     try? await workspace.client.unregisterPush()
@@ -72,8 +75,23 @@ final class RemoteNotifications {
         sync()
     }
 
+    func setActivityToken(_ data: Data?) {
+        let value = data?.map { String(format: "%02x", $0) }.joined()
+        guard value != activityToken else { return }
+        activityToken = value
+        sync()
+    }
+
     func setCliEnabled(_ on: Bool) {
         cliEnabled = on
+        if on && !authorized { refreshAuthorization() }
+        sync()
+    }
+
+    func setLiveActivityEnabled(_ on: Bool) {
+        guard liveActivityEnabled != on else { return }
+        liveActivityEnabled = on
+        if !on { activityToken = nil }
         if on && !authorized { refreshAuthorization() }
         sync()
     }
@@ -85,17 +103,25 @@ final class RemoteNotifications {
     }
 
     private func sync() {
-        guard authorized, let workspace, let token, let bundleID = Bundle.main.bundleIdentifier,
+        guard enabled, authorized, let workspace, let token, let bundleID = Bundle.main.bundleIdentifier,
               let aps = Bundle.main.object(forInfoDictionaryKey: "NexBotAPNsEnvironment") as? String,
               aps == "development" || aps == "production" else { return }
-        // Serialize changes so a slow registration cannot overwrite a newer token or bell setting.
+        // Serialize changes so a slow registration cannot overwrite a newer token or switch.
         let prior = upload
+        let liveToken = liveActivityEnabled ? activityToken : nil
+        let botLive = liveActivityEnabled
         upload = Task {
             await prior?.value
             guard !Task.isCancelled, self.workspace === workspace, self.token == token, authorized else { return }
-            let registered = try? await workspace.client.registerPush(token: token,
-                environment: aps == "development" ? "sandbox" : "production", bundleID: bundleID,
-                cliEnabled: cliEnabled, replyBotIDs: replyBotIDs.sorted())
+            let registered = try? await workspace.client.registerPush(
+                token: token,
+                environment: aps == "development" ? "sandbox" : "production",
+                bundleID: bundleID,
+                cliEnabled: cliEnabled,
+                replyBotIDs: replyBotIDs.sorted(),
+                activityToken: liveToken,
+                activityBotEnabled: botLive
+            )
             guard !Task.isCancelled, self.workspace === workspace, self.token == token, authorized else { return }
             if let registered { AgentNotifier.shared.remoteRegistered = registered }
         }
@@ -109,6 +135,7 @@ final class RemoteNotifications {
         enabled = false
         authorized = false
         token = nil
+        activityToken = nil
         replyBotIDs = []
         AgentNotifier.shared.remoteRegistered = false
     }

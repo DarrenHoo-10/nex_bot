@@ -145,7 +145,8 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
   }
   function receive(event, action, data) {
     if (!accepts(event)) return;
-    if (action === "expired") { close(); showMain(); expired(); return; }
+    // Route floating-window 401/expired through main-window Daemon authority check instead of tearing down immediately (S2.34).
+    if (action === "expired") { expired(data); return; }
     if (action === "ready" && !ready) {
       ready = true;
       register("Alt+Q", "toggle");

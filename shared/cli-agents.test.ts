@@ -50,6 +50,7 @@ import {
   parseCoreCliMessage,
   parseDeviceCliMessage,
   parseSentAnnotations,
+  splitCliPastes,
   parseServerMessage,
   summarizeUserMessage,
   SUMMARY_MAX,
@@ -310,6 +311,13 @@ describe("parseCliSessionWire", () => {
       archived: true,
     });
     expect(parseCliSessionWire(full)).toEqual(full);
+  });
+
+  it("retains reported session effort and ignores unknown levels without inventing a default", () => {
+    expect(parseCliSessionWire(wire({ effort: "xhigh" }))?.effort).toBe("xhigh");
+    expect(parseCliSessionView(view({ effort: "xhigh" }))?.effort).toBe("xhigh");
+    expect(parseCliSessionView(view({ effort: "ultra" }))).toEqual(view());
+    expect(parseCliSessionWire(wire({ effort: 1 }))).toEqual(wire());
   });
 
   it("carries repoRoot and forkOf, and validates them", () => {
@@ -577,6 +585,16 @@ describe("parseCliOpArgs", () => {
     expect(parseCliOpArgs("delete", { ref })).toEqual({ ref });
   });
 
+  it("limits pre-send settings to validated Claude model and effort selections", () => {
+    const send = { ref: `claude:${UUID}`, text: "继续", claudeSettings: { model: "auto/claude-opus-5-5[1m]", effort: "max" } };
+    expect(parseCliOpArgs("send", send)).toEqual(send);
+    expect(parseCliOpArgs("send", { ...send, ref: `codex:${UUID}` })).toBeNull();
+    expect(parseCliOpArgs("send", { ...send, regenerateFrom: "old" })).toBeNull();
+    for (const claudeSettings of [{}, { model: "opus\n/clear" }, { effort: "ultra" }, { effort: "high", permissions: "full" }]) {
+      expect(parseCliOpArgs("send", { ...send, claudeSettings })).toBeNull();
+    }
+  });
+
   it("rejects invalid args", () => {
     const ref = `claude:${UUID}`;
     expect(parseCliOpArgs("archive", { ref })).toBeNull();
@@ -682,6 +700,27 @@ describe("parseDeviceCliMessage", () => {
       { type: "cli.term.error", sid: 2, code: "read_only" },
     ];
     for (const message of messages) expect(parseDeviceCliMessage(message), message.type).toEqual(message);
+  });
+
+  it("preserves valid requestId and filters invalid requestId on all 5 device call types", () => {
+    const maxId = "r".repeat(CLI_LIMITS.requestId);
+    const validCalls = [
+      { type: "cli.team.call", callId: "c1", requestId: "req-team-1", ref, command: "start", args: { title: "t" } },
+      { type: "cli.team.call", callId: "c2", requestId: maxId, ref: null, command: "open", args: { sourceCwd: "C:/repo", agent: "codex" } },
+      { type: "cli.secret.call", callId: "c3", requestId: "req-sec-1", ref, command: "request", args: { scene: "api" } },
+      { type: "cli.todo.call", callId: "c4", requestId: "req-todo-1", ref, command: "list", args: {} },
+      { type: "cli.memory.call", callId: "c5", requestId: "req-mem-1", ref, command: "search", args: { query: "q" } },
+      { type: "cli.kb.call", callId: "c6", requestId: "req-kb-1", ref, command: "search", args: { query: "q" } },
+    ] as const;
+    for (const msg of validCalls) {
+      expect(parseDeviceCliMessage(msg), msg.type).toEqual(msg);
+      expect(parseDeviceCliMessage({ ...msg, requestId: `  ${msg.requestId}  ` }), `${msg.type}:trim`).toEqual(msg);
+      for (const badReqId of ["", "   ", "x".repeat(CLI_LIMITS.requestId + 1), 123, null, { id: "x" }]) {
+        const parsed = parseDeviceCliMessage({ ...msg, requestId: badReqId });
+        expect(parsed, `${msg.type}:${JSON.stringify(badReqId)}`).not.toBeNull();
+        expect(parsed).not.toHaveProperty("requestId");
+      }
+    }
   });
 
   it("rejects invalid input", () => {
@@ -824,8 +863,68 @@ describe("parseCoreCliMessage", () => {
       { type: "cli.term.credit", sid: 3, bytes: 32_768 },
       { type: "cli.term.close", sid: 3 },
       { type: "cli.resync" },
+      {
+        type: "cli.team.result",
+        callId: "c1",
+        ok: true,
+        text: "ok",
+        data: {
+          unread: 0,
+          run: {
+            id: "team_1",
+            workers: [
+              {
+                id: "w1",
+                stats: {
+                  elapsedMs: 1000,
+                  changes: {
+                    files: 2,
+                    added: 10,
+                    removed: 3,
+                    committed: { files: 1, added: 5, removed: 1 },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
     ];
     for (const message of messages) expect(parseCoreCliMessage(message), message.type).toEqual(message);
+  });
+
+  it("preserves valid status and requestId on cli.team.result and filters invalid values", () => {
+    const unknownResult = {
+      type: "cli.team.result",
+      callId: "c-unk",
+      ok: false,
+      status: "unknown",
+      uncertain: true,
+      requestId: "req-team-unk-1",
+      error: "状态未确认",
+    } as const;
+    expect(parseCoreCliMessage(unknownResult)).toEqual(unknownResult);
+    expect(parseCoreCliMessage({ ...unknownResult, requestId: "  req-team-unk-1  " })).toEqual(unknownResult);
+
+    const okWithReqId = {
+      type: "cli.team.result",
+      callId: "c-ok",
+      ok: true,
+      requestId: "r".repeat(CLI_LIMITS.requestId),
+      text: "done",
+    } as const;
+    expect(parseCoreCliMessage(okWithReqId)).toEqual(okWithReqId);
+
+    for (const badStatus of ["ok", "error", "pending", "", 123, null]) {
+      const parsed = parseCoreCliMessage({ type: "cli.team.result", callId: "c-s", ok: true, status: badStatus, text: "ok" });
+      expect(parsed).toEqual({ type: "cli.team.result", callId: "c-s", ok: true, text: "ok" });
+      expect(parsed).not.toHaveProperty("status");
+    }
+    for (const badReqId of ["", "   ", "x".repeat(CLI_LIMITS.requestId + 1), 42, null, ["r"]]) {
+      const parsed = parseCoreCliMessage({ type: "cli.team.result", callId: "c-r", ok: true, requestId: badReqId, text: "ok" });
+      expect(parsed).toEqual({ type: "cli.team.result", callId: "c-r", ok: true, text: "ok" });
+      expect(parsed).not.toHaveProperty("requestId");
+    }
   });
 
   it("rejects invalid input", () => {
@@ -1261,7 +1360,7 @@ describe("records and permission modes", () => {
   });
 
   it("offers each CLI its own permission modes, and an older executor only full access and asking", () => {
-    expect(cliPermissionModes("claude")).toEqual(["plan", "ask", "edits", "auto", "full"]);
+    expect(cliPermissionModes("claude")).toEqual(["plan", "ask", "edits", "full"]);
     expect(cliPermissionModes("codex")).toEqual(["readonly", "ask", "full"]);
     expect(cliPermissionModes("agy")).toEqual(["ask", "edits", "full"]);
     expect(cliPermissionModes("zcode")).toEqual(["plan", "ask", "edits", "full"]);
@@ -1270,6 +1369,20 @@ describe("records and permission modes", () => {
     expect(cliPermissionModes("claude", [])).toEqual([]);
     expect(cliPermissionLabel("codex", "ask")).toBe("默认");
     expect(cliPermissionLabel("claude", "plan")).toBe("计划模式");
+  });
+});
+
+describe("sent paste ranges", () => {
+  it("accepts UTF-16 ranges and leaves the full text visible for invalid metadata", () => {
+    const text = "🙂\n\n正文";
+    const item = { id: "a", kind: "user", ts: 1, text };
+    const pasteRanges = [{ start: 0, length: 2 }];
+    expect(parseCliItem({ ...item, pasteRanges })).toEqual({ ...item, pasteRanges });
+    expect(splitCliPastes(text, pasteRanges)).toEqual({ text: "正文", pastes: ["🙂"] });
+    for (const bad of [[{ start: 1, length: 2 }], [...pasteRanges, ...pasteRanges], [{ start: 2, length: 100 }]]) {
+      expect(parseCliItem({ ...item, pasteRanges: bad })).toEqual(item);
+      expect(splitCliPastes(text, bad)).toEqual({ text, pastes: [] });
+    }
   });
 });
 
