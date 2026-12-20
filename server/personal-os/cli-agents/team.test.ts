@@ -7,14 +7,22 @@
 // & `workbench` streaming, and cascade archive/restore.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { CLI_ENGINES, CLI_FEATURES, MAX_SEND_TEXT, parseCliOpArgs, parseCoreCliMessage, parseDeviceCliMessage, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
-import { buildTeamReportBrief, formatWorkerStats, isPureNexCommand, parseTeamWorker, summarizeFindingCounts } from "../../../shared/cli-team.ts";
+import {
+  buildTeamReportBrief,
+  detectDirectAgentCliBypass,
+  formatWorkerStats,
+  isPureNexCommand,
+  isSafeDirectAgentCliArgs,
+  parseTeamWorker,
+  summarizeFindingCounts,
+} from "../../../shared/cli-team.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
@@ -23,8 +31,10 @@ import {
   CODEX_NEX_MCP_SERVER,
   codexMcpArgs,
   ensureTeamBin,
+  ensureTeamGuard,
   isSafeAutoApproveNexCommand,
   leadInstruction,
+  writeTeamGuardMode,
 } from "../cli-agents-node/team-cli.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -323,6 +333,7 @@ describe("pure nex command validator & worktree trust fixes", () => {
   it("allows only standalone pure nex commands and rejects all shell chaining/metacharacters", () => {
     expect(isPureNexCommand("nex status")).toBe(true);
     expect(isPureNexCommand("nex start agy --role 实现 --title \"登录限流\" --file C:\\tmp\\plan.md")).toBe(true);
+    expect(isPureNexCommand("nex start agy --cwd D:\\work\\other --title \"跨仓评审\" --file .nex-team\\review.md")).toBe(true);
     expect(isPureNexCommand("nex.cmd report --outcome=succeeded --file report.md")).toBe(true);
     expect(isPureNexCommand("nex --help")).toBe(true);
 
@@ -342,6 +353,104 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(isPureNexCommand("echo hi && nex status")).toBe(false);
     expect(isPureNexCommand("nex evil_subcommand")).toBe(false);
     expect(isPureNexCommand("nex start agy --title \"unclosed")).toBe(false);
+  });
+
+  it("detects direct agent CLI bypasses while allowing safe inspection/protocol commands", () => {
+    expect(detectDirectAgentCliBypass('agy "review this"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('cd D:\\proj && agy -p "check"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('& "C:\\Users\\jay\\AppData\\Local\\Programs\\agy.exe" "review"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('codex exec "review diff"')).toEqual({ engine: "codex" });
+    expect(detectDirectAgentCliBypass('claude -p "review"')).toEqual({ engine: "claude" });
+    expect(detectDirectAgentCliBypass("bash -c 'agy \"review\"'")).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('powershell -Command "agy \'review\'"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('echo x & agy "review"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass("eval 'agy \"review\"'")).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass("iex \"agy 'review'\"")).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('sudo -u bob agy "review"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('>/dev/null agy "review"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('echo $(agy "review")')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('echo "$(agy \'review\')"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('cmd /c agy "review"')).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass("Start-Process -FilePath agy -ArgumentList review")).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass("Start-Process powershell -ArgumentList '-Command', 'C:\\path\\agy.exe review'")).toEqual({ engine: "agy" });
+    expect(detectDirectAgentCliBypass('Start-Process -FilePath "C:\\Windows\\System32\\cmd.exe" -ArgumentList "/c", "C:\\path\\codex.exe exec hi"')).toEqual({ engine: "codex" });
+    expect(detectDirectAgentCliBypass("saps pwsh -Args '-NoProfile', '-Command', 'agy review'")).toEqual({ engine: "agy" });
+    // Inline env override cannot trivially bypass Claude PreToolUse guard
+    expect(detectDirectAgentCliBypass('NEX_ALLOW_DIRECT_CLI=1 agy "debug"')).toEqual({ engine: "agy" });
+    // Unclosed trailing quote (as produced when a long command is truncated) is still caught
+    expect(detectDirectAgentCliBypass('agy "truncated prompt without closing quote')).toEqual({ engine: "agy" });
+
+    // Safe inspection, protocol, and non-bypass invocations are allowed
+    expect(detectDirectAgentCliBypass("nex start agy --cwd /other --title t --file f.md")).toBeNull();
+    expect(detectDirectAgentCliBypass("agy --version")).toBeNull();
+    expect(detectDirectAgentCliBypass("agy acp")).toBeNull();
+    expect(detectDirectAgentCliBypass("cmd /c agy --version")).toBeNull();
+    expect(detectDirectAgentCliBypass("Start-Process powershell -ArgumentList '-Command', 'C:\\path\\agy.exe --version'")).toBeNull();
+    expect(detectDirectAgentCliBypass("echo ok 2>&1")).toBeNull();
+    expect(detectDirectAgentCliBypass("codex app-server")).toBeNull();
+    expect(detectDirectAgentCliBypass("codex mcp list")).toBeNull();
+    expect(detectDirectAgentCliBypass("claude mcp list")).toBeNull();
+    expect(detectDirectAgentCliBypass("claude auth status")).toBeNull();
+    expect(detectDirectAgentCliBypass("which agy")).toBeNull();
+    expect(detectDirectAgentCliBypass('git commit -m "fix agy bypass"')).toBeNull();
+
+    expect(isSafeDirectAgentCliArgs("agy", ["--version"])).toBe(true);
+    expect(isSafeDirectAgentCliArgs("agy", ["acp"])).toBe(true);
+    expect(isSafeDirectAgentCliArgs("agy", ["review this"])).toBe(false);
+    expect(isSafeDirectAgentCliArgs("codex", ["exec", "review"])).toBe(false);
+  });
+
+  it("enforces direct CLI guard shims in managed sessions and delegates safe/off/override calls", async () => {
+    const dir = tempDir("nex-guard-");
+    const realBin = tempDir("nex-realbin-");
+    const fakeName = process.platform === "win32" ? "agy.cmd" : "agy";
+    const fakeBin = path.join(realBin, fakeName);
+    if (process.platform === "win32") {
+      writeFileSync(fakeBin, "@echo off\r\necho REAL_AGY:%*\r\n", "utf8");
+    } else {
+      writeFileSync(fakeBin, "#!/usr/bin/env sh\necho \"REAL_AGY:$*\"\n", "utf8");
+      chmodSync(fakeBin, 0o755);
+    }
+
+    const { guardDir, guardScript } = ensureTeamGuard(dir, process.execPath, "prompt");
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: [guardDir, realBin, process.env.PATH ?? ""].filter(Boolean).join(path.delimiter),
+      NEX_SESSION: "tok.claude:1",
+      NEX_TEAM_ROLE: "lead",
+    };
+
+    const blocked = await runNode(guardScript, ["agy", "review this"], baseEnv);
+    expect(blocked.code).toBe(126);
+    expect(blocked.stderr).toContain("nex start agy");
+    expect(blocked.stderr).toContain("--cwd");
+
+    const blockedWorker = await runNode(guardScript, ["codex", "exec", "hi"], { ...baseEnv, NEX_TEAM_ROLE: "worker" });
+    expect(blockedWorker.code).toBe(126);
+    expect(blockedWorker.stderr).toContain("协作工人");
+
+    // Safe inspection flag delegates to real binary (stripping guardDir from PATH)
+    const version = await runNode(guardScript, ["agy", "--version"], baseEnv);
+    expect(version.code).toBe(0);
+    expect(version.stdout).toContain("REAL_AGY:--version");
+
+    // Explicit escape hatch delegates
+    const override = await runNode(guardScript, ["agy", "debug"], { ...baseEnv, NEX_ALLOW_DIRECT_CLI: "1" });
+    expect(override.code).toBe(0);
+    expect(override.stdout).toContain("REAL_AGY:debug");
+
+    // Unmanaged session (no NEX_SESSION) delegates
+    const unmanagedEnv = { ...baseEnv };
+    delete unmanagedEnv.NEX_SESSION;
+    const unmanaged = await runNode(guardScript, ["agy", "plain"], unmanagedEnv);
+    expect(unmanaged.code).toBe(0);
+    expect(unmanaged.stdout).toContain("REAL_AGY:plain");
+
+    // Live dispatchMode=off delegates without restarting terminals
+    writeTeamGuardMode(dir, "off");
+    const whenOff = await runNode(guardScript, ["agy", "review"], baseEnv);
+    expect(whenOff.code).toBe(0);
+    expect(whenOff.stdout).toContain("REAL_AGY:review");
   });
 
   it("checks file paths separately from quoted inline report findings", () => {
@@ -366,6 +475,12 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(approve("--findings [1]")).toBe(false);
     expect(approve("--findings '[\"$HOME\"]'")).toBe(false);
     expect(approve("--file '[]'")).toBe(false);
+
+    // Ask-mode auto-approve must also confine `nex start --cwd` to `sessionCwd`
+    const outsideDir = path.dirname(outside);
+    expect(isSafeAutoApproveNexCommand(`nex start agy --cwd "${dir}" --title "t" --file "${report}"`, dir)).toBe(true);
+    expect(isSafeAutoApproveNexCommand(`nex start agy --cwd "${outsideDir}" --title "t" --file "${report}"`, dir)).toBe(false);
+    expect(isSafeAutoApproveNexCommand(`nex start agy --cwd="${outsideDir}" --title "t" --file "${report}"`, dir)).toBe(false);
   });
 
   it("rejects Codex Folder access dialog in codexEmptyComposer and parses trust dialogs in screen-prompts", () => {
@@ -444,7 +559,7 @@ describe("pure nex command validator & worktree trust fixes", () => {
       allowInAsk: true,
     });
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_models.approval_mode="approve"`);
-    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_start.approval_mode="approve"`);
+    expect(args).not.toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_start.approval_mode="approve"`);
     expect(args).not.toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_open.approval_mode="approve"`);
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_report.approval_mode="approve"`);
     expect(args.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
@@ -457,7 +572,8 @@ describe("pure nex command validator & worktree trust fixes", () => {
       allowInAsk: true,
       takenServerNames: new Set(["nex", CODEX_NEX_MCP_SERVER]),
     });
-    expect(collided).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}_openmausbot.tools.nex_start.approval_mode="approve"`);
+    expect(collided).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}_openmausbot.tools.nex_report.approval_mode="approve"`);
+    expect(collided).not.toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}_openmausbot.tools.nex_start.approval_mode="approve"`);
     expect(collided.some((arg) => arg.startsWith(`mcp_servers.${CODEX_NEX_MCP_SERVER}.`))).toBe(false);
   });
 });
@@ -501,11 +617,12 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     server.aliasSession(pendingRef, "agy:real-agy-1");
     const pipeRun = await runNode(
       path.join(binDir, "nex.mjs"),
-      ["start", "codex", "--title", "测试", "--file", specFile],
+      ["start", "codex", "--title", "测试", "--cwd", dir, "--file", specFile],
       { ...process.env, NEX_PIPE: server.pipe, NEX_SESSION: agyToken },
     );
     expect(pipeRun.code).toBe(0);
     expect(pipeRun.stdout).toContain("OK:agy:real-agy-1:start:中文任务说明 100% \"quoted\"");
+    expect(seen.at(-1)).toMatchObject({ command: "start", args: { agent: "codex", cwd: dir } });
 
     const findings = [{ severity: "P1", file: "src/app.ts", line: 42, issue: "检查退出状态" }];
     const findingsFile = path.join(dir, "findings.json");
@@ -775,6 +892,74 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "检查", body: "检查" })).ok).toBe(true);
     expect((await dev.teamCall(dev.started[0].ref as CliSessionRef, "open", { agent: "agy" })).ok).toBe(false);
     expect(dev.started).toHaveLength(1);
+  });
+
+  it("supports nex start --cwd for cross-repo/worktree tasks without inheriting the lead repo git branch", async () => {
+    const { dev, leadRef } = await launchFixture();
+    const baseOnOp = dev.onOp;
+    let gitProbes = 0;
+    dev.onOp = (m) => {
+      if (m.op === "git") {
+        gitProbes++;
+        return { ok: true, result: { source: "worktree", head: "lead-sha", branch: "lead-feature" } };
+      }
+      return baseOnOp(m);
+    };
+
+    const guide = await dev.teamCall(leadRef, "guide");
+    expect(guide.ok).toBe(true);
+    expect(guide.text).toContain("--cwd");
+    expect(guide.text).toContain("严禁绕过协作模式");
+    expect(guide.text).toContain("nex send");
+
+    // Reject relative --cwd
+    const badRel = await dev.teamCall(leadRef, "start", { agent: "agy", title: "评审", body: "审查", cwd: "relative/path" });
+    expect(badRel.ok).toBe(false);
+    expect(badRel.error).toContain("--cwd");
+
+    // Start cross-repo worker in worktree: must NOT probe lead git or inherit lead-feature baseBranch
+    const cross = await dev.teamCall(leadRef, "start", {
+      agent: "agy",
+      title: "跨仓审查",
+      body: "审查另一个仓库",
+      cwd: "C:/other-repo",
+      in: "worktree",
+    });
+    expect(cross.ok).toBe(true);
+    expect(gitProbes).toBe(0);
+    expect(dev.started).toHaveLength(1);
+    expect(dev.started[0]).toMatchObject({
+      engine: "agy",
+      cwd: "C:/other-repo/.wt/w-1",
+    });
+    expect(dev.started[0].worktree?.baseBranch).toBeUndefined();
+    await until(
+      () => dev.msgs.some((m) => m.type === "cli.team.config" && Array.isArray(m.config?.activeWorkerRefs) && m.config.activeWorkerRefs.includes("agy:w-1")),
+      "activeWorkerRefs pushed",
+    );
+
+    // Explicit --cwd equal to lead's run.cwd still skips lead git branch/base_ref inheritance
+    const sameExplicit = await dev.teamCall(leadRef, "start", {
+      agent: "codex",
+      title: "显式同目录",
+      body: "审查显式目录",
+      cwd: "C:/repo",
+      in: "worktree",
+    });
+    expect(sameExplicit.ok).toBe(true);
+    expect(gitProbes).toBe(0);
+    expect(dev.started[1]?.worktree?.baseBranch).toBeUndefined();
+
+    // Reject combining --cwd with --in <worker>
+    const badCombo = await dev.teamCall(leadRef, "start", {
+      agent: "codex",
+      title: "冲突",
+      body: "说明",
+      cwd: "C:/other-repo",
+      in: "agy-1",
+    });
+    expect(badCombo.ok).toBe(false);
+    expect(badCombo.error).toContain("--cwd");
   });
 
   it.each([

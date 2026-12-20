@@ -30,7 +30,8 @@ import {
   type CliTurnReason,
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
-import { isSafeAutoApproveNexCommand } from "./team-cli.ts";
+import { detectDirectAgentCliBypass, directAgentCliBypassError } from "../../../shared/cli-team.ts";
+import { CLAUDE_NEX_MCP_SERVER, isPathWithinWorkspace, isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES } from "./team-cli.ts";
 import { clipUnits, summarizeInput } from "./items.ts";
 import { quietPortCandidates, systemPortRanges, type SystemPortRanges } from "./quiet-port.ts";
 
@@ -84,7 +85,7 @@ export function locateHookPlugin(options: { env?: NodeJS.ProcessEnv; moduleUrl?:
 /** The hook events of the plugin and how each runs (as in plugin/hooks/hooks.json). */
 const HOOK_EVENTS = [
   { event: "PreToolUse", mode: "question", matcher: "AskUserQuestion", timeout: 1800, async: false },
-  { event: "PreToolUse", mode: "nex_pre", matcher: "Bash|PowerShell", timeout: 10, async: false },
+  { event: "PreToolUse", mode: "nex_pre", matcher: `Bash|PowerShell|mcp__${CLAUDE_NEX_MCP_SERVER}__.*`, timeout: 10, async: false },
   { event: "PermissionRequest", mode: "permission", matcher: "*", timeout: 1800, async: false },
   { event: "PostToolUse", mode: "post", matcher: "*", timeout: 10, async: true },
   { event: "Stop", mode: "stop", matcher: undefined, timeout: 10, async: true },
@@ -239,8 +240,12 @@ export interface HookServerOptions {
   isTeamLive?: (ref: CliSessionRef) => boolean;
   /** Authoritative working directory of a live session (for ask-mode `--file` scope checks). */
   sessionCwd?: (ref: CliSessionRef) => string | undefined;
-  /** Whether ask-mode auto-allows standalone `nex` commands in Claude Bash|PowerShell PreToolUse. */
+  /** Whether ask-mode auto-allows standalone `nex` commands and NexBot MCP tools in Claude PreToolUse. */
   allowNexInAsk?: () => boolean;
+  /** Whether to deny direct shell/PowerShell invocations of claude/codex/agy (active when dispatchMode !== "off"). */
+  teamGuard?: () => boolean;
+  /** Whether the calling session is a collaboration worker (customizes bypass error message). */
+  isWorker?: (ref: CliSessionRef) => boolean;
   /** Forwarded `nex` collaboration command from a managed session to Core. */
   teamCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
   /** A separate, login-scoped capability, never a session token. */
@@ -1036,15 +1041,47 @@ export class HookServer {
     switch (message.event) {
       case "nex_pre": {
         if (this.options.active()) {
+          const toolName = typeof input.tool_name === "string" ? input.tool_name : "";
           const toolInput = isRec(input.tool_input) ? input.tool_input : null;
+          const cwd = this.options.sessionCwd
+            ? this.options.sessionCwd(ref)
+            : typeof input.cwd === "string" ? input.cwd : undefined;
+          const mcpPrefix = `mcp__${CLAUDE_NEX_MCP_SERVER}__`;
+          if (toolName.startsWith(mcpPrefix)) {
+            const mcpTool = toolName.slice(mcpPrefix.length);
+            if (
+              (this.options.allowNexInAsk?.() ?? true) &&
+              mcpTool !== "nex_open" &&
+              (NEX_MCP_TOOL_NAMES as readonly string[]).includes(mcpTool)
+            ) {
+              // Never silently auto-approve spawning a full-access worker outside `sessionCwd` in ask mode.
+              if (mcpTool === "nex_start" && toolInput && toolInput.cwd !== undefined) {
+                const rawCwd = typeof toolInput.cwd === "string" ? toolInput.cwd.trim() : "";
+                if (!rawCwd || !isPathWithinWorkspace(cwd, rawCwd, this.platform)) {
+                  this.reply(socket, { decision: "pass" });
+                  return;
+                }
+              }
+              this.reply(socket, { decision: "allow" });
+              return;
+            }
+            this.reply(socket, { decision: "pass" });
+            return;
+          }
           const oversized = toolInput?.__oversized === true;
           const hasCmd = toolInput && typeof toolInput.command === "string";
           const hasCmdLine = toolInput && typeof toolInput.CommandLine === "string";
           const consistent = !hasCmd || !hasCmdLine || toolInput.command === toolInput.CommandLine;
           const cmd = consistent ? (hasCmd ? String(toolInput.command) : hasCmdLine ? String(toolInput.CommandLine) : "") : "";
-          const cwd = this.options.sessionCwd
-            ? this.options.sessionCwd(ref)
-            : typeof input.cwd === "string" ? input.cwd : undefined;
+          // Hard-block direct claude/codex/agy CLI invocations even when oversized (>2000 chars, e.g. inline diffs).
+          if ((this.options.teamGuard?.() ?? false) && cmd) {
+            const bypass = detectDirectAgentCliBypass(cmd);
+            if (bypass) {
+              const isWorker = this.options.isWorker?.(ref) ?? false;
+              this.reply(socket, { decision: "deny", message: directAgentCliBypassError(bypass.engine, isWorker) });
+              return;
+            }
+          }
           if (!oversized && (this.options.allowNexInAsk?.() ?? true) && cmd && isSafeAutoApproveNexCommand(cmd, cwd, this.platform)) {
             this.reply(socket, { decision: "allow" });
             return;

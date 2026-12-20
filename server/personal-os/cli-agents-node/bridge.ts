@@ -122,7 +122,17 @@ import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexConfigMcpServerNames } from "../../drivers/codex-mcp-names.ts";
 import { publishNativeOpen } from "./native-open.ts";
-import { codexMcpArgs, ensureTeamBin, prependPath, sessionInstruction, type TeamBinPaths } from "./team-cli.ts";
+import {
+  claudeMcpConfigJson,
+  codexMcpArgs,
+  ensureTeamBin,
+  ensureTeamGuard,
+  prependPath,
+  sessionInstruction,
+  writeTeamGuardMode,
+  type TeamBinPaths,
+  type TeamGuardPaths,
+} from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
 import { TurnLedger } from "./turn-ledger.ts";
@@ -617,6 +627,8 @@ export class CliAgentBridge {
   private sweepingIdle = false;
   private herdrCoresSwept = false;
   private teamBin: TeamBinPaths | null = null;
+  private teamGuard: TeamGuardPaths | null = null;
+  private readonly workerRefs = new Set<CliSessionRef>();
   private revokeNativeOpen?: () => void;
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout; requestId?: string }>();
   private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
@@ -756,9 +768,16 @@ export class CliAgentBridge {
         this.streamObserver.finishExternalStream(cliRef("agy", id), { model: info.model, persistToDisk: true });
       },
       teamConfig: () => this.teamConfig,
-      teamEnv: (sessionId) => this.teamSessionEnv(cliRef("agy", sessionId)),
+      isWorker: (sessionId) => this.isWorkerSession(cliRef("agy", sessionId)),
+      teamEnv: (sessionId, isWorker) => this.teamSessionEnv(cliRef("agy", sessionId), isWorker),
       onTeamBound: (pendingId, realId) => {
-        this.hooks?.aliasSession(cliRef("agy", pendingId), cliRef("agy", realId));
+        const pendingRef = cliRef("agy", pendingId);
+        const realRef = cliRef("agy", realId);
+        if (this.workerRefs.has(pendingRef)) {
+          this.workerRefs.delete(pendingRef);
+          this.workerRefs.add(realRef);
+        }
+        this.hooks?.aliasSession(pendingRef, realRef);
       },
       onProcessSpawned: (pid) => { this.recordOwnedRuntimeProcess("agy", pid); },
       onProcessExited: (pid) => { this.markOwnedRuntimeProcessExited("agy", pid); },
@@ -2050,6 +2069,7 @@ export class CliAgentBridge {
         return;
       case "cli.team.config":
         this.teamConfig = message.config;
+        try { writeTeamGuardMode(this.options.dir, this.teamConfig.dispatchMode); } catch { /* best effort */ }
         if (message.config.activeLeadRefs !== undefined) {
           this.activeLeadRefs.clear();
           for (const ref of message.config.activeLeadRefs) this.activeLeadRefs.add(ref);
@@ -2431,21 +2451,42 @@ export class CliAgentBridge {
     return this.teamBin;
   }
 
-  private async teamSessionEnv(ref: CliSessionRef): Promise<Record<string, string>> {
+  private ensureTeamGuardPaths(): TeamGuardPaths {
+    this.teamGuard ??= ensureTeamGuard(
+      this.options.dir,
+      this.options.hookNode ?? process.execPath,
+      this.teamConfig.dispatchMode,
+      this.platform,
+    );
+    return this.teamGuard;
+  }
+
+  private isWorkerSession(ref: CliSessionRef): boolean {
+    if (this.workerRefs.has(ref) || this.activeWorkerRefs.has(ref)) return true;
+    const addr = this.addressFor(ref);
+    return Boolean(addr && this.terminals.get(addr)?.teamRun);
+  }
+
+  private async teamSessionEnv(ref: CliSessionRef, isWorker = false): Promise<Record<string, string>> {
     const server = await this.ensureHooks();
     if (!server) return {};
     const { binDir } = this.ensureTeamBinPaths();
+    const { guardDir } = this.ensureTeamGuardPaths();
+    const worker = isWorker || this.isWorkerSession(ref);
+    if (worker) this.workerRefs.add(ref);
     const baseEnv = this.options.env ?? process.env;
     const pathKey = this.platform === "win32"
       ? (Object.keys(baseEnv).find((k) => k.toLowerCase() === "path") ?? "PATH")
       : "PATH";
     const node = this.options.hookNode ?? process.execPath;
+    const withBin = prependPath(binDir, baseEnv[pathKey], this.platform);
     return {
-      [pathKey]: prependPath(binDir, baseEnv[pathKey], this.platform),
+      [pathKey]: prependPath(guardDir, withBin, this.platform),
       NEXBOT_HOOK_NODE: node,
       NEX_PIPE: server.pipe,
       ...(server.httpUrl ? { NEX_HTTP: server.httpUrl } : {}),
       NEX_SESSION: server.sessionTokenFor(ref),
+      NEX_TEAM_ROLE: worker ? "worker" : "lead",
     };
   }
 
@@ -2830,6 +2871,8 @@ export class CliAgentBridge {
             return (addr ? this.terminals.get(addr)?.cwd : undefined) ?? this.discovery.get(ref)?.cwd;
           },
           allowNexInAsk: () => this.teamConfig.allowNexInAsk,
+          teamGuard: () => this.teamConfig.dispatchMode !== "off",
+          isWorker: (ref) => this.isWorkerSession(ref),
           teamCall: (ref, command, args, requestId) => this.callCoreTeam(ref, command, args, requestId),
           nativeOpen: (command, args, requestId) => this.nativeOpen(command, args, requestId),
           secretCall: (ref, command, args, requestId) => this.callCoreSecret(ref, command, args, requestId),
@@ -3313,6 +3356,9 @@ export class CliAgentBridge {
       };
       this.lostTerminals.delete(terminal.address);
       this.terminals.set(terminal.address, info);
+      if (nativeId && terminal.labels[TEAM_RUN_LABEL]) {
+        this.workerRefs.add(cliRef(engine, nativeId));
+      }
       if (!provenLaunched) {
         // Scanned/legacy/unverified terminals remain read-only and never overwrite launched provenance.
         this.store.upsertScannedTerminal({
@@ -5503,6 +5549,42 @@ export class CliAgentBridge {
     plan.argv.push("--settings", file);
   }
 
+  /** Attaches NexBot collaboration system instructions and stdio MCP config to a managed
+   * Claude Code session. Both live in private 0600 files so neither Windows argv limits
+   * nor `ps` exposure are triggered. */
+  private async writeClaudeTeamArgs(
+    plan: { argv: string[] },
+    ref: CliSessionRef,
+    teamEnv: Record<string, string>,
+    isWorker: boolean,
+  ): Promise<void> {
+    if (!isWorker) {
+      const prompt = sessionInstruction(this.teamConfig.dispatchMode);
+      if (prompt) {
+        const key = createHash("sha256").update(prompt).digest("hex").slice(0, 16);
+        const file = path.join(this.options.dir, `claude-prompt-${key}.txt`);
+        await mkdir(this.options.dir, { recursive: true });
+        writeFileAtomicIfChanged(file, prompt, { mode: 0o600, durable: false });
+        plan.argv.push("--append-system-prompt-file", file);
+      }
+    }
+    if (teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {
+      const { mcpScript } = this.ensureTeamBinPaths();
+      const config = claudeMcpConfigJson({
+        node: this.options.hookNode ?? process.execPath,
+        mcpScript,
+        pipe: teamEnv.NEX_PIPE,
+        httpUrl: teamEnv.NEX_HTTP,
+        sessionToken: teamEnv.NEX_SESSION,
+      });
+      const key = createHash("sha256").update(ref).digest("hex").slice(0, 16);
+      const file = path.join(this.options.dir, `claude-mcp-${key}.json`);
+      await mkdir(this.options.dir, { recursive: true });
+      writeFileAtomicIfChanged(file, config, { mode: 0o600, durable: false });
+      plan.argv.push("--mcp-config", file);
+    }
+  }
+
   private launchEnvironment(engine: CliEngine, configDir: string | undefined): Record<string, string> {
     const homedir = this.options.homedir ?? os.homedir();
     const env = launchEnv(engine, { platform: this.platform, homedir, ...(this.options.env ? { env: this.options.env } : {}) });
@@ -5757,6 +5839,9 @@ export class CliAgentBridge {
       ...(terminal.labels[RELAY_LABEL] ? { relay: terminal.labels[RELAY_LABEL] } : {}),
     };
     this.terminals.set(terminal.address, info);
+    if (nativeId && terminal.labels[TEAM_RUN_LABEL]) {
+      this.workerRefs.add(cliRef(engine, nativeId));
+    }
     this.store.upsertTerminal({
       address: terminal.address,
       instance: info.instance,
@@ -6181,8 +6266,12 @@ export class CliAgentBridge {
     const overrides = await this.applyLaunchOverrides(plan);
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
-      const teamEnv = await this.teamSessionEnv(ref);
+      const isWorker = Boolean(args.team);
+      const teamEnv = await this.teamSessionEnv(ref, isWorker);
       plan.env = { ...plan.env, ...teamEnv };
+      if (args.engine === "claude") {
+        await this.writeClaudeTeamArgs(plan, ref, teamEnv, isWorker);
+      }
       // Codex single-launch overrides: lead instructions + out-of-sandbox MCP bridge (Phase 0 verified).
       if (args.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable))) {
         if (!args.team) {
@@ -6423,7 +6512,8 @@ export class CliAgentBridge {
       { engine: parsed.engine, mode: "resume", nativeId: parsed.nativeId, key: parsed.nativeId, cwd: row.cwd, executable, ...(hooks ? { hooks } : {}), scopeKey, launchId, ...launchOptions },
       { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.homedir ? { homedir: this.options.homedir } : {}) },
     );
-    const teamEnv = await this.teamSessionEnv(args.ref);
+    const isWorker = this.isWorkerSession(args.ref);
+    const teamEnv = await this.teamSessionEnv(args.ref, isWorker);
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, effectiveConfigDir), ...extraEnv, ...teamEnv };
     if (resolvedContinueAccount) {
       this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount);
@@ -6444,6 +6534,9 @@ export class CliAgentBridge {
       plan.argv.push(...observer.argv);
     } else {
       await this.writeClaudeLaunchSettings(parsed.engine, plan, overrides);
+    }
+    if (parsed.engine === "claude") {
+      await this.writeClaudeTeamArgs(plan, args.ref, teamEnv, isWorker);
     }
     if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable)) && teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {
       const { mcpScript } = this.ensureTeamBinPaths();

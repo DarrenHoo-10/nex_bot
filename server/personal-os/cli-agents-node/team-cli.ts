@@ -7,7 +7,12 @@
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { mountedMcpServerName } from "../../drivers/codex-mcp-names.ts";
-import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
+import {
+  GUARDED_TEAM_ENGINES,
+  parsePureNexCommand,
+  type CliTeamDispatchMode,
+  type GuardedTeamEngine,
+} from "../../../shared/cli-team.ts";
 import { parseNexFindingsArg } from "../../../shared/cli-findings-arg.mjs";
 import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
@@ -22,19 +27,14 @@ export function isInsideDir(root: string, target: string, platform: NodeJS.Platf
   return rel === "" || (!rel.startsWith("..") && !pathApi.isAbsolute(rel));
 }
 
-/** Validates a pure standalone `nex` command for ask-mode auto-approval, and
- * ensures any `--file`/`--findings` paths resolve strictly inside `sessionCwd`
- * (including after symlink resolution) so ask mode cannot silently exfiltrate
- * out-of-workspace files without prompting the user. */
-export function isSafeAutoApproveNexCommand(
-  command: unknown,
+/** Returns true when `rawPath` exists and resolves (including symlinks) strictly inside `sessionCwd`. */
+export function isPathWithinWorkspace(
   sessionCwd: string | undefined,
+  rawPath: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const parsed = parsePureNexCommand(command);
-  if (!parsed) return false;
-  if (parsed.fileArgs.length === 0) return true;
   if (!sessionCwd) return false;
+  if (!rawPath || rawPath.startsWith("~") || /^[\\/]{2}/.test(rawPath) || rawPath.includes("\0")) return false;
   const pathApi = platform === "win32" ? path.win32 : path.posix;
   if (!pathApi.isAbsolute(sessionCwd)) return false;
   let rootReal: string;
@@ -43,16 +43,32 @@ export function isSafeAutoApproveNexCommand(
   } catch {
     return false;
   }
-  for (const rawPath of parsed.fileArgs) {
-    if (!rawPath || rawPath.startsWith("~") || /^[\\/]{2}/.test(rawPath) || rawPath.includes("\0")) return false;
-    const candidate = pathApi.resolve(sessionCwd, rawPath);
-    if (!isInsideDir(sessionCwd, candidate, platform)) return false;
-    try {
-      const targetReal = realpathSync(candidate);
-      if (!isInsideDir(rootReal, targetReal, platform)) return false;
-    } catch {
-      return false;
-    }
+  const candidate = pathApi.resolve(sessionCwd, rawPath);
+  if (!isInsideDir(sessionCwd, candidate, platform)) return false;
+  try {
+    const targetReal = realpathSync(candidate);
+    return isInsideDir(rootReal, targetReal, platform);
+  } catch {
+    return false;
+  }
+}
+
+/** Validates a pure standalone `nex` command for ask-mode auto-approval, and
+ * ensures any `--file`/`--findings` and `nex start --cwd` paths resolve strictly
+ * inside `sessionCwd` (including after symlink resolution) so ask mode cannot
+ * silently exfiltrate out-of-workspace files or spawn full-access workers outside
+ * the workspace without prompting the user. */
+export function isSafeAutoApproveNexCommand(
+  command: unknown,
+  sessionCwd: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const parsed = parsePureNexCommand(command);
+  if (!parsed) return false;
+  const scopedPaths = parsed.cwdArg !== undefined ? [...parsed.fileArgs, parsed.cwdArg] : parsed.fileArgs;
+  if (scopedPaths.length === 0) return true;
+  for (const rawPath of scopedPaths) {
+    if (!isPathWithinWorkspace(sessionCwd, rawPath, platform)) return false;
   }
   return true;
 }
@@ -60,6 +76,12 @@ export function isSafeAutoApproveNexCommand(
 export interface TeamBinPaths {
   binDir: string;
   mcpScript: string;
+}
+
+export interface TeamGuardPaths {
+  guardDir: string;
+  guardScript: string;
+  modeFile: string;
 }
 
 export const NEX_MCP_TOOL_NAMES = [
@@ -109,16 +131,18 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_kb_links",
 ] as const;
 
-/** Restrained, static lead-session trigger injected ONLY on new sessions
- * (AGY `systemPrompt.append` and Codex `-c developer_instructions=...`; never
- * mutated on resume to preserve KV prefix cache). Detailed rules live in
- * `nex guide` on demand. Empty when dispatch is off. */
+/** Restrained, static lead-session trigger injected on managed sessions
+ * (Claude `--append-system-prompt-file`, AGY `systemPrompt.append`, and Codex
+ * `-c developer_instructions=...`). Detailed rules live in `nex guide` on demand.
+ * Empty when dispatch is off. */
 export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
+  const guard =
+    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作，也不要用 `nex open` 替代协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，多轮评审优先用 `nex send <工人名>` 复用已有工人。";
   if (mode === "auto") {
-    return "支持 NexAgent 协作模式（`nex` / `nex_*`）：用户要求协作或适合并行/独立审查时，先执行 `nex guide`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。";
+    return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
   }
-  return "支持 NexAgent 协作模式（`nex` / `nex_*`）：仅在用户要求多 Agent 协作或独立审查时，先执行 `nex guide`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。";
+  return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：仅在用户要求多 Agent 协作或独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
 }
 
 const NEX_TODO_INSTRUCTION =
@@ -127,19 +151,44 @@ const NEX_TODO_INSTRUCTION =
   "读写项目与工作区记忆用 `nex memory recall|create|update|delete|list|show|status`（或 `nex_memory_*`）；" +
   "维护多页互链知识库用 `nex kb list|toc|read|search|create-book|create|update|delete|links`（或 `nex_kb_*`，大块知识请按 LLM Wiki 思路拆成多页并用 `[[页标识]]` 互链；删除操作会弹审批确认）。";
 
-/** Static session prompt injected ONLY on new AGY / Codex sessions (never
- * mutated on resume to preserve KV prefix cache): combines collaboration lead
- * instructions (when dispatch is enabled) with always-on read-only `nex` tools. */
+/** Static session prompt injected on managed Claude / AGY / Codex lead sessions:
+ * combines collaboration lead instructions (when dispatch is enabled) with
+ * always-on read-only `nex` tools. */
 export function sessionInstruction(mode: CliTeamDispatchMode): string {
   const lead = leadInstruction(mode);
-  return lead ? `${lead}\n仅在用户明确要求时，用 nex open <agent> [--text <首条消息>]（或 nex_open）以最高权限（full）另开独立会话，不等待回报。默认本机当前项目；跨设备先用 nex devices（nex_devices）查看在线电脑与可用工具，再加 --device <设备ID或唯一名称> --cwd "目标目录"，不要猜测远端路径。\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
+  return lead ? `${lead}\n仅在用户明确要求「另开一个不关联的独立会话」或「在另一台电脑开启会话」时，才用 nex open <agent> [--text <首条消息>]（或 nex_open）以最高权限（full）开启，不等待回报；协作/评审请用 nex start。默认本机当前项目；跨设备先用 nex devices（nex_devices）查看在线电脑与可用工具，再加 --device <设备ID或唯一名称> --cwd "目标目录"，不要猜测远端路径。\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
 }
 
-/** Default Codex `[mcp_servers.<name>]` key for the single-launch NexBot CLI MCP bridge.
+/** Default Codex/Claude MCP server name for the single-launch NexBot CLI MCP bridge.
  * Must stay distinct from generic user-configured servers like `[mcp_servers.nex]` (e.g.
  * the Nex MCP gateway), because Codex merges `-c mcp_servers.<name>.*` onto any same-named
  * table in `config.toml` — laying stdio `command` over an HTTP `url` entry aborts startup. */
 export const CODEX_NEX_MCP_SERVER = "nexbot_cli";
+export const CLAUDE_NEX_MCP_SERVER = CODEX_NEX_MCP_SERVER;
+
+/** Builds a Claude Code `--mcp-config` JSON payload mounting the NexBot CLI stdio MCP server. */
+export function claudeMcpConfigJson(input: {
+  node: string;
+  mcpScript: string;
+  pipe: string;
+  httpUrl?: string | null;
+  sessionToken: string;
+}): string {
+  return JSON.stringify({
+    mcpServers: {
+      [CLAUDE_NEX_MCP_SERVER]: {
+        command: input.node,
+        args: [input.mcpScript],
+        env: {
+          ELECTRON_RUN_AS_NODE: "1",
+          NEX_PIPE: input.pipe,
+          NEX_SESSION: input.sessionToken,
+          ...(input.httpUrl ? { NEX_HTTP: input.httpUrl } : {}),
+        },
+      },
+    },
+  });
+}
 
 /** Single-launch Codex `-c` overrides to mount the out-of-sandbox MCP bridge
  * without modifying `~/.codex/config.toml` (Phase 0 verified). */
@@ -170,7 +219,9 @@ export function codexMcpArgs(input: {
   ];
   if (input.allowInAsk) {
     for (const tool of NEX_MCP_TOOL_NAMES) {
-      if (tool === "nex_open") continue;
+      // `nex_open` and `nex_start` spawn full-access sessions and accept cross-directory `cwd`;
+      // Codex's static per-tool `approval_mode` cannot inspect arguments, so ask mode must confirm them.
+      if (tool === "nex_open" || tool === "nex_start") continue;
       args.push("-c", `mcp_servers.${serverName}.tools.${tool}.approval_mode="approve"`);
     }
   }
@@ -200,6 +251,37 @@ export function ensureTeamBin(dataDir: string, nodePath: string, platform: NodeJ
     writeIfChanged(path.join(binDir, "nex.cmd"), windowsCmdWrapper(nodePath));
   }
   return { binDir, mcpScript };
+}
+
+/** Writes the per-data-dir `cli-agents-guard/` PATH shims (`claude`, `codex`, `agy` + `.cmd`
+ * on Windows) backed by `nex-guard.mjs`. Kept separate from `cli-agents-bin/` so only managed
+ * NexBot sessions receive the guard on PATH (never ZCode or native harnesses). */
+export function ensureTeamGuard(
+  dataDir: string,
+  nodePath: string,
+  dispatchMode: CliTeamDispatchMode,
+  platform: NodeJS.Platform = process.platform,
+): TeamGuardPaths {
+  const guardDir = path.join(dataDir, "cli-agents-guard");
+  mkdirSync(guardDir, { recursive: true });
+  const guardScript = path.join(guardDir, "nex-guard.mjs");
+  const modeFile = path.join(guardDir, "mode.json");
+  writeIfChanged(guardScript, NEX_GUARD_SOURCE);
+  writeTeamGuardMode(dataDir, dispatchMode);
+  for (const engine of GUARDED_TEAM_ENGINES) {
+    writeIfChanged(path.join(guardDir, engine), guardPosixWrapper(nodePath, engine), 0o755, platform);
+    if (platform === "win32") {
+      writeIfChanged(path.join(guardDir, `${engine}.cmd`), guardWindowsCmdWrapper(nodePath, engine));
+    }
+  }
+  return { guardDir, guardScript, modeFile };
+}
+
+/** Updates the live collaboration dispatch mode read by `nex-guard.mjs` without restarting terminals. */
+export function writeTeamGuardMode(dataDir: string, dispatchMode: CliTeamDispatchMode): void {
+  const guardDir = path.join(dataDir, "cli-agents-guard");
+  mkdirSync(guardDir, { recursive: true });
+  writeIfChanged(path.join(guardDir, "mode.json"), JSON.stringify({ dispatchMode }) + "\n");
 }
 
 function writeIfChanged(file: string, content: string, mode?: number, platform: NodeJS.Platform = process.platform): void {
@@ -283,6 +365,191 @@ export function buildCollabUnknownReply(requestId: string, customError?: string)
       : `${customError ? `${customError}（` : "操作结果未知（"}requestId: ${requestId}），可能已送达服务端，严禁自动重复提交；请运行 \`nex status\` 或 \`nex inbox\` 核对实际状态。`;
   return { ok: false, status: "unknown", uncertain: true, requestId, error: hint };
 }
+
+export function guardWindowsCmdWrapper(nodePath: string, engine: GuardedTeamEngine): string {
+  const safeNode = nodePath.replace(/%/g, "%%");
+  return [
+    "@echo off",
+    "setlocal DisableDelayedExpansion",
+    'set "NEX_NODE=%NEXBOT_HOOK_NODE%"',
+    `if "%NEX_NODE%"=="" set "NEX_NODE=${safeNode}"`,
+    'set "ELECTRON_RUN_AS_NODE=1"',
+    `"%NEX_NODE%" "%~dp0nex-guard.mjs" ${engine} %*`,
+    "exit /b %ERRORLEVEL%",
+    "",
+  ].join("\r\n");
+}
+
+export function guardPosixWrapper(nodePath: string, engine: GuardedTeamEngine): string {
+  const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  return [
+    "#!/usr/bin/env sh",
+    'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+    'SCRIPT="$DIR/nex-guard.mjs"',
+    "if command -v cygpath >/dev/null 2>&1; then",
+    '  SCRIPT="$(cygpath -w "$SCRIPT")"',
+    "fi",
+    `NODE_BIN=${quote(nodePath)}`,
+    'NODE_BIN="${NEXBOT_HOOK_NODE:-$NODE_BIN}"',
+    `ELECTRON_RUN_AS_NODE=1 exec "$NODE_BIN" "$SCRIPT" ${engine} "$@"`,
+    "",
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency `nex-guard.mjs` PATH shim (blocks direct CLI bypass in managed sessions)
+
+export const NEX_GUARD_SOURCE = `// NexBot managed-session guard shim for claude / codex / agy.
+// Blocks direct prompt/exec/review CLI bypasses when collaboration mode is enabled,
+// while transparently delegating inspection/protocol/admin calls (or dispatchMode=off)
+// to the real executable further down PATH.
+import { spawnSync } from "node:child_process";
+import { accessSync, constants as fsConstants, readFileSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Inline guard logic (must stay behaviour-identical to shared/cli-team.ts).
+const SAFE_DIRECT_COMMON_FIRST = new Set(["--version", "-V", "--help", "-h", "help", "version"]);
+const SAFE_DIRECT_SUBCOMMANDS = {
+  claude: new Set(["-v", "mcp", "plugin", "plugins", "doctor", "config", "update", "install", "setup-token", "auth", "login", "logout", "migrate-installer"]),
+  codex: new Set(["login", "logout", "auth", "mcp", "mcp-server", "app-server", "completion", "features", "debug"]),
+  agy: new Set(["-v", "acp", "auth", "login", "logout", "account", "accounts", "models", "config", "doctor", "mcp", "update", "version"]),
+};
+
+function isSafeDirectAgentCliArgs(engine, args) {
+  if (!args || args.length === 0) return false;
+  const first = args[0];
+  if (SAFE_DIRECT_COMMON_FIRST.has(first)) return true;
+  const allowed = SAFE_DIRECT_SUBCOMMANDS[engine];
+  return Boolean(allowed && allowed.has(String(first).toLowerCase()));
+}
+
+function directAgentCliBypassError(engine, isWorker) {
+  if (isWorker) {
+    return \`[NexBot] 当前会话是协作工人，禁止在终端直接调用 \${engine} CLI。请只完成分配给你的任务；如需主会话协助，请运行 \\\`nex ask\\\` 或 \\\`nex escalate\\\`。\`;
+  }
+  return \`[NexBot] 当前在 NexBot 托管会话中，禁止绕过协作模式直接调用 \${engine} CLI（直接调用不会建立父子关联，也不会自动回传结果）。请先运行 \\\`nex guide\\\`，再使用 \\\`nex start \${engine}\\\`（或 MCP 工具 \\\`nex_start\\\`）派发协作工人；跨仓库或已有工作树可用 \\\`--cwd <绝对路径>\\\`，多轮评审请用 \\\`nex send <工人名>\\\` 复用已有工人。\`;
+}
+
+const guardFile = fileURLToPath(import.meta.url);
+const guardDir = path.dirname(guardFile);
+const isWin = process.platform === "win32";
+
+function normDir(dir) {
+  let resolved = path.resolve(dir);
+  try { resolved = realpathSync(resolved); } catch { /* best effort */ }
+  return isWin ? resolved.toLowerCase() : resolved;
+}
+
+function readDispatchMode() {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(guardDir, "mode.json"), "utf8"));
+    if (raw && (raw.dispatchMode === "prompt" || raw.dispatchMode === "auto" || raw.dispatchMode === "off")) {
+      return raw.dispatchMode;
+    }
+  } catch {
+    // default to guarded in managed sessions
+  }
+  return "prompt";
+}
+
+function isExecutableFile(file) {
+  try {
+    const st = statSync(file);
+    if (!st.isFile()) return false;
+    if (!isWin) accessSync(file, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findRealExecutable(engine, env) {
+  const pathKey = isWin ? (Object.keys(env).find((k) => k.toLowerCase() === "path") || "PATH") : "PATH";
+  const sep = isWin ? ";" : ":";
+  const guardNorm = normDir(guardDir);
+  const dirs = String(env[pathKey] || "")
+    .split(sep)
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  const cleanDirs = dirs.filter((d) => {
+    try { return normDir(d) !== guardNorm; } catch { return true; }
+  });
+  const nextEnv = { ...env, [pathKey]: cleanDirs.join(sep) };
+  delete nextEnv.ELECTRON_RUN_AS_NODE;
+
+  const exts = isWin
+    ? String(env.PATHEXT || env.PathExt || ".COM;.EXE;.BAT;.CMD")
+        .split(";")
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+    : [""];
+
+  for (const dir of cleanDirs) {
+    if (isWin) {
+      const exeFirst = path.join(dir, engine + ".exe");
+      if (isExecutableFile(exeFirst)) return { bin: exeFirst, env: nextEnv };
+      for (const ext of exts) {
+        const candidate = path.join(dir, engine + ext);
+        if (isExecutableFile(candidate)) return { bin: candidate, env: nextEnv };
+      }
+    } else {
+      const candidate = path.join(dir, engine);
+      if (isExecutableFile(candidate)) return { bin: candidate, env: nextEnv };
+    }
+  }
+  return { bin: null, env: nextEnv };
+}
+
+function quoteCmdArg(arg) {
+  if (!arg) return '""';
+  if (!/[\\s"&|<>^%]/.test(arg)) return arg;
+  return '"' + arg.replace(/"/g, '""') + '"';
+}
+
+const engine = process.argv[2];
+const args = process.argv.slice(3);
+
+if (engine !== "claude" && engine !== "codex" && engine !== "agy") {
+  process.stderr.write("Invalid guarded engine.\\n");
+  process.exit(2);
+}
+
+const inManagedSession = Boolean(process.env.NEX_SESSION);
+const allowOverride = process.env.NEX_ALLOW_DIRECT_CLI === "1";
+const dispatchMode = readDispatchMode();
+
+if (inManagedSession && !allowOverride && dispatchMode !== "off" && !isSafeDirectAgentCliArgs(engine, args)) {
+  const isWorker = process.env.NEX_TEAM_ROLE === "worker";
+  process.stderr.write(directAgentCliBypassError(engine, isWorker) + "\\n");
+  process.exit(126);
+}
+
+const { bin, env } = findRealExecutable(engine, process.env);
+if (!bin) {
+  process.stderr.write(\`\${engine}: command not found\\n\`);
+  process.exit(127);
+}
+
+let res;
+if (isWin && /\\.(cmd|bat)$/i.test(bin)) {
+  const comSpec = env.ComSpec || env.COMSPEC || "cmd.exe";
+  const line = '""' + bin + '" ' + args.map(quoteCmdArg).join(" ") + '"';
+  res = spawnSync(comSpec, ["/d", "/s", "/c", line], { stdio: "inherit", env, windowsVerbatimArguments: true });
+} else {
+  res = spawnSync(bin, args, { stdio: "inherit", env });
+}
+
+if (res.error) {
+  process.stderr.write(\`Failed to execute \${bin}: \${res.error.message}\\n\`);
+  process.exit(126);
+}
+if (res.signal) {
+  try { process.kill(process.pid, res.signal); } catch { /* ignore */ }
+  process.exit(1);
+}
+process.exit(typeof res.status === "number" ? res.status : 0);
+`;
 
 // ---------------------------------------------------------------------------
 // Zero-dependency `nex.mjs` CLI source (executed via ELECTRON_RUN_AS_NODE=1)
@@ -418,7 +685,7 @@ function usage() {
     "可用设备:   nex devices | nex open --list [--device <设备名或ID>]",
     "独立会话（完全访问）: nex open <claude|codex|agy|zcode> [--device <设备名或ID> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]",
     "跨设备时，--cwd 需为目标电脑上的绝对路径或带引号的 ~/ 路径。",
-    "主会话命令: agents | models | start | status | inbox | send | reply | approve | read | stop | done | guide",
+    "主会话命令: agents | models | start [--cwd <绝对目录>] | status | inbox | send | reply | approve | read | stop | done | guide",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "审查汇报:   nex report --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
@@ -516,7 +783,7 @@ function parseCliArgs(argv) {
         flags[name] = true;
         continue;
       }
-      const target = positional[0] === "open" && (name === "device" || name === "cwd");
+      const target = (positional[0] === "open" && (name === "device" || name === "cwd")) || (positional[0] === "start" && name === "cwd");
       if (valueFlags.has(name) || target) {
         if (target && flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
         const value = eq > 2 ? arg.slice(eq + 1) : argv[++i];
@@ -550,6 +817,7 @@ function buildPayload(command, positional, flags) {
     args.agent = positional[0];
   } else if (command === "start" || command === "models") {
     if (positional[0]) args.agent = positional[0];
+    if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
   } else if (command === "send" || command === "read" || command === "stop") {
     if (positional[0]) args.worker = positional[0];
   } else if (command === "reply") {
@@ -1416,7 +1684,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用）；指定 model 时请先从 nex_agents / nex_models 获取准确模型 ID。",
+    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy）。跨仓库或已有工作树可传 cwd，多轮评审优先用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1425,6 +1693,7 @@ const TOOLS = [
         body: { type: "string", description: "任务说明正文（直接传 UTF-8 字符串）" },
         role: { type: "string" },
         in: { type: "string", description: "here | worktree | <工人名>" },
+        cwd: { type: "string", description: "可选：本机其他已存在的绝对工作目录（跨仓库或已有工作树时使用；不能与 in=<工人名> 同时使用）" },
         after: { type: "string", description: "逗号分隔的依赖工人名" },
         model: { type: "string", description: "来自 nex_agents / nex_models 的精确模型 ID" },
         effort: { type: "string" },
@@ -1437,7 +1706,7 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
-    name: "nex_open", command: "open", description: "仅在用户要求时以最高权限（full）另开独立 NexAgent 会话。默认使用本机当前项目。跨设备先用 nex_devices 确认设备，再指定 device 和目标 cwd。传 list=true 仅查看可用工具。",
+    name: "nex_open", command: "open", description: "仅在用户明确要求「另开一个不关联的独立会话」或「跨设备开启会话」时使用，以最高权限（full）创建，不挂载父子关联也不等待回报。需要协作、评审或等结果时必须改用 nex_start，不要用 nex_open。跨设备先用 nex_devices 确认设备，再指定 device 和目标 cwd。传 list=true 仅查看可用工具。",
     inputSchema: {
       type: "object",
       properties: {

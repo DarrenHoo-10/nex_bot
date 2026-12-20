@@ -149,6 +149,9 @@ describe("native nex open", () => {
     const existing = path.join(home, ".claude", "skills", "nex-open");
     mkdirSync(existing, { recursive: true });
     writeFileSync(path.join(existing, "SKILL.md"), "user skill");
+    const staleManaged = path.join(home, ".codex", "skills", "nex-open");
+    mkdirSync(staleManaged, { recursive: true });
+    writeFileSync(path.join(staleManaged, "SKILL.md"), "<!-- NexBot managed nex-open launcher -->\nstale skill\n");
     workDir = realpathSync(workDir);
     liveClaude(501, CID(1), "idle");
     liveClaude(502, CID(2), "idle");
@@ -160,6 +163,8 @@ describe("native nex open", () => {
     if (process.platform !== "win32") expect(statSync(endpoint).mode & 0o077).toBe(0);
     expect(readFileSync(launcher, "utf8")).not.toContain(credentials.token);
     expect(readFileSync(skill, "utf8")).toContain("open --list");
+    expect(readFileSync(skill, "utf8")).toContain("nex start");
+    expect(readFileSync(path.join(staleManaged, "SKILL.md"), "utf8")).toContain("nex start");
     expect(readFileSync(path.join(existing, "SKILL.md"), "utf8")).toBe("user skill");
     const invoke = (cwd: string) => promisify(execFile)(
       process.platform === "win32" ? process.execPath : launcher,

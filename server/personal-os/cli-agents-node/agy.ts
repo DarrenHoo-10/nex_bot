@@ -69,7 +69,8 @@ interface AgyOptions {
   emit: (message: DeviceCliMessage) => void;
   ended: (id: string, turn: number, reason: CliTurnReason, error?: string) => void;
   teamConfig?: () => CliTeamDeviceConfig;
-  teamEnv?: (sessionId: string) => Promise<Record<string, string>>;
+  isWorker?: (sessionId: string) => boolean;
+  teamEnv?: (sessionId: string, isWorker?: boolean) => Promise<Record<string, string>>;
   onTeamBound?: (pendingId: string, realId: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
   onStreamDone?: (id: string, info: { model?: string }) => void;
@@ -707,6 +708,7 @@ export class AgyRuntime {
     if (!isAgyId(row.nativeId)) throw new AgyError("not_found", "找不到 Antigravity CLI 会话");
     const known = this.sessions.get(row.nativeId);
     if (known) {
+      if (!known.isWorker && this.options.isWorker?.(row.nativeId)) known.isWorker = true;
       if (!Object.keys(settings).length) return;
       if (known.active) throw new AgyError("busy", "等当前轮结束后再更改 Antigravity 设置");
       const acp = await this.connect(known, true);
@@ -728,7 +730,7 @@ export class AgyRuntime {
       row.cwd,
       settings,
       target?.dir || row.configDir,
-      false,
+      Boolean(this.options.isWorker?.(row.nativeId)),
       target?.builtIn,
       target?.accountId,
     );
@@ -930,7 +932,7 @@ export class AgyRuntime {
       const [executable, proxy, teamEnv] = await Promise.all([
         this.options.executable(),
         this.proxyEnvironment(),
-        this.options.teamEnv ? this.options.teamEnv(pendingId).catch(() => ({})) : Promise.resolve({}),
+        this.options.teamEnv ? this.options.teamEnv(pendingId, session.isWorker).catch(() => ({})) : Promise.resolve({}),
       ]);
       if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
       let launchDir = session.dir;

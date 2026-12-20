@@ -191,6 +191,8 @@ function matchHarnessModel(
 interface PlannedLaunchSpec {
   engine: CliEngine;
   inTarget: string;
+  /** Optional explicit working directory on the same device (cross-repo or existing worktree). */
+  cwd?: string;
   /** Freeze the first worktree request, including the device-default base, for retries. */
   worktree?: CliOpArgs["start"]["worktree"];
   permissions?: CliPermissionMode;
@@ -651,6 +653,7 @@ export class CliAgentTeamScheduler {
     return refs;
   }
 
+  /** Active worker session refs on this device (used for draining ownership and preserving worker role across restarts). */
   private activeWorkerRefsForDevice(deviceId: string): CliSessionRef[] {
     const rows = this.store.all(
       `SELECT DISTINCT w.session_key FROM cli_team_workers w
@@ -1033,7 +1036,7 @@ export class CliAgentTeamScheduler {
     const result = await this.cmdStart(lead.deviceId, lead.ref, String(run.lead_key) as CliSessionKey, {
       ...link,
       engine, model, effort, title: task.title, body: followUp?.body ?? this.decryptText(task.spec), role: task.role ?? worker.role,
-      in: launch.inTarget, after: this.parseJson<string[]>(task.after_json),
+      in: launch.inTarget, ...(launch.cwd ? { cwd: launch.cwd } : {}), after: this.parseJson<string[]>(task.after_json),
       goal: followUp ? followUp.goal : launch.goal, brief: followUp ? followUp.brief : launch.brief,
     }, {
       actor, runId, requestId, taskId, sourceName: workerName, sourceTaskId: String(task.id), sourceDispatchId: String(task.assignment_id),
@@ -1414,15 +1417,14 @@ export class CliAgentTeamScheduler {
       ...(scriptBlock ? [scriptBlock, ""] : []),
       "## 核心角色边界（开启协作模式时）",
       "- 主会话以规划、派发、决策和审查闭环为主。实现工作和审查发现的问题通常交给工人。需要时，主会话可以直接修改文件，例如更新方案、文档或记忆，或做小幅修正。",
-      "- 建议用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者。收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请审查员复审。通过后用 `nex done` 收尾。对仍有分歧的问题，主会话可以决定接受或询问用户。",
+      "- **凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）派发，严禁在终端/PowerShell 直接调用 `claude`/`codex`/`agy` CLI 绕过协作，也不要用 `nex open` 替代协作。**",
+      "- **多轮评审/修复优先复用已有工人**：用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者；收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请同一审查员复审，不要每轮重新 `nex start` 消耗工人名额。通过后用 `nex done` 收尾；对仍有分歧的问题，主会话可以决定接受或询问用户。",
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
-      "- 用户要求另开独立会话时，用 `nex open <agent> [--text <首条消息> | --file <本机文件>] [--model <模型ID>] [--effort <强度>]`。以最高权限（full）启动，不继承来源会话的权限限制。默认本机当前项目，不派工人、不自动回报。",
-      "- 跨设备先用 `nex devices` 查看同账号电脑，`nex open --list --device <ID或唯一名称>` 确认可用工具。创建时加 `--device <ID或唯一名称> --cwd \"目标电脑上的绝对路径或 ~/ 路径\"`，不要猜测路径。",
       "- `nex agents` — 查看本机可派活的 Agent 与各引擎当前可用模型 ID",
       "- `nex models [agent]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
-      "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--in here|worktree|<工人>] [--after <工人,...>] [--model <模型ID>] [--effort <强度>]`",
+      "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--in here|worktree|<工人>] [--cwd <本机绝对目录>] [--after <工人,...>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用）",
       "- `nex status` — 查看所有工人状态、最近汇报摘要和未读消息数",
       "- `nex inbox` — 读取新消息并标记已读",
       "- `nex send <工人> --file <正文文件>` — 给工人补充说明、派回修复或请审查员复审",
@@ -1431,6 +1433,7 @@ export class CliAgentTeamScheduler {
       "- `nex read <工人> [--limit n]` — 读取工人最近对话记录",
       "- `nex stop <工人> [--reason <原因>]` — 停止工人",
       "- `nex done --file <交付摘要文件>` — 所有工人结算且闭环完成后声明协作完成",
+      "- 仅在用户明确要求「另开独立会话」或「在另一台电脑开启会话」时，才用 `nex open <agent> [--text <首条消息> | --file <本机文件>] [--model <模型ID>] [--effort <强度>]`（以最高权限 full 启动，不建立父子关联、不自动回报；跨设备先用 `nex devices` 与 `nex open --list --device <ID或唯一名称>` 确认设备与工具，再加 `--device <ID或唯一名称> --cwd \"目标电脑上的绝对路径或 ~/ 路径\"`，不要猜测路径）。",
       "",
       "## 常见组合示例（并非固定流程，按用户要求灵活安排）",
       "1. 实现 → 审查 → 修复 → 复审闭环：先 `nex agents` 或 `nex models agy` 拿到准确模型 ID，再 `nex start agy --role 实现 --model <精确ID> --title \"...\" --in worktree --file .nex-team/plan.md` → 汇报后 `nex start codex --role 审查 --in agy-1 --title \"...\" --file .nex-team/review.md` → 若发现问题，`nex send agy-1 --file .nex-team/fixes.md` 派回修复 → 修复汇报后 `nex send codex-1 --file .nex-team/recheck.md` 复审 → 通过后 `nex done --file .nex-team/summary.md`。",
@@ -1439,7 +1442,8 @@ export class CliAgentTeamScheduler {
       "",
       "## 规则",
       triggerRule,
-      `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）。`,
+      `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）；多轮评审请用 \`nex send <工人>\` 复用已有工人。`,
+      "- **严禁绕过协作模式**：不要在终端/PowerShell 直接执行 `claude`/`codex`/`agy` CLI 来做评审或协作，也不要用 `nex open` 替代协作；跨仓库或已有工作树请传 `--cwd <本机绝对目录>`。",
       "- 所有协作工人均以最高权限（full）启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则软约束为只读，仅阅读与分析代码，不得修改代码。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       "- 派完或发完消息后立即结束本轮，不要轮询；工人汇报后会自动叫醒你。",
@@ -1714,12 +1718,19 @@ export class CliAgentTeamScheduler {
 
     const role = asStr(args.role, 40).trim() || undefined;
     const inTarget = asStr(args.in, 120).trim() || "here";
+    const explicitCwd = asStr(args.cwd, 4096).trim() || undefined;
     const afterNames = parseStringList(args.after, 20);
     const requestedModel = asStr(args.model, 200).trim() || undefined;
     const effort = asStr(args.effort, 32).trim() || undefined;
     const explicitGoal = asStr(args.goal, 400).trim() || undefined;
     const explicitBrief = asStr(args.brief ?? args.summary, 2000).trim() || undefined;
 
+    if (explicitCwd) {
+      if (!isAbsoluteCwd(explicitCwd)) return { ok: false, error: "`--cwd` 须为本机已存在的绝对目录路径" };
+      if (inTarget !== "here" && inTarget !== "worktree") {
+        return { ok: false, error: "`--cwd` 不能与 `--in <工人名>` 同时使用" };
+      }
+    }
     if (effort && !isCliEffort(engine, effort)) return { ok: false, error: `${ENGINE_DISPLAY[engine]} 不支持推理强度：${effort}` };
 
     // Validate/resolve `--model` against this harness's live model catalog BEFORE creating any worker row,
@@ -1814,6 +1825,7 @@ export class CliAgentTeamScheduler {
     const launchSpec: PlannedLaunchSpec = {
       engine,
       inTarget,
+      ...(explicitCwd ? { cwd: explicitCwd } : {}),
       permissions: effectivePermissions,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
@@ -1870,7 +1882,7 @@ export class CliAgentTeamScheduler {
         if (depStatus !== "succeeded") pendingDeps.push(depName);
       }
 
-      let initialCwd = leadSession.cwd;
+      let initialCwd = explicitCwd ?? leadSession.cwd;
       if (inTarget !== "here" && inTarget !== "worktree") {
         const refWorker = existingWorkers.find((w) => String(w.name) === inTarget);
         if (!refWorker) {
@@ -1953,6 +1965,7 @@ export class CliAgentTeamScheduler {
       engine,
       role,
       inTarget,
+      ...(explicitCwd ? { cwd: explicitCwd } : {}),
       permissions: effectivePermissions,
       after: afterNames,
     });
@@ -2103,7 +2116,7 @@ export class CliAgentTeamScheduler {
       }
 
       const launchSpec = this.parseLaunchSpec(task.launch_json, worker);
-      let targetCwd = String(run.cwd);
+      let targetCwd = launchSpec.cwd ?? String(run.cwd);
       let baseRef: string | null = null;
       if (launchSpec.inTarget !== "here" && launchSpec.inTarget !== "worktree") {
         const refWorker = this.store.get("SELECT cwd, base_ref, session_key FROM cli_team_workers WHERE run_id=? AND name=?", runId, launchSpec.inTarget);
@@ -2160,7 +2173,7 @@ export class CliAgentTeamScheduler {
     let leadBranch = previousTree?.baseBranch;
     if (previousTree) {
       baseRef = worker.base_ref ? String(worker.base_ref) : null;
-    } else if (!baseRef) {
+    } else if (!baseRef && !launchSpec.cwd && targetCwd === String(run.cwd)) {
       const git = await this.hub.git(`team:${runId}:lead`, leadKey).catch(() => null);
       if (git?.head) baseRef = git.head;
       if (git?.source === "worktree") leadBranch = git.branch;
@@ -4468,6 +4481,8 @@ export class CliAgentTeamScheduler {
   }
 
   private workerStarted(runId: string, key: CliSessionKey): void {
+    const parsed = parseCliKey(key);
+    if (parsed) this.pushConfigToDevice(parsed.deviceId);
     // Startup dialogs can arrive before the start receipt binds the session to its worker.
     const requests = this.hub.requests(key);
     if (requests.length) this.onRequestEvent({ type: "requests", key, requests });
@@ -4700,6 +4715,7 @@ export class CliAgentTeamScheduler {
     return {
       engine: (parsed?.engine && isCliEngine(parsed.engine) ? parsed.engine : String(worker.engine)) as CliEngine,
       inTarget: typeof parsed?.inTarget === "string" && parsed.inTarget ? parsed.inTarget : "here",
+      ...(typeof parsed?.cwd === "string" && parsed.cwd.trim() ? { cwd: parsed.cwd.trim() } : {}),
       ...(parsed?.inTarget === "worktree" && parsed.worktree ? { worktree: parsed.worktree } : {}),
       ...(permissions ? { permissions } : {}),
       ...(parsed?.model ? { model: parsed.model } : worker.model ? { model: String(worker.model) } : {}),

@@ -48,7 +48,14 @@ interface Rig {
   turns: TurnTracker;
 }
 
-function rig(options: { ttlMs?: number; dir?: string } = {}): Rig {
+function rig(options: {
+  ttlMs?: number;
+  dir?: string;
+  allowNexInAsk?: () => boolean;
+  teamGuard?: () => boolean;
+  isWorker?: (ref: string) => boolean;
+  sessionCwd?: (ref: string) => string | undefined;
+} = {}): Rig {
   const messages: DeviceCliMessage[] = [];
   const state = { active: true, link: true, live: new Set([REF]) };
   const emit = (message: DeviceCliMessage) => (state.link ? (messages.push(message), true) : false);
@@ -62,6 +69,10 @@ function rig(options: { ttlMs?: number; dir?: string } = {}): Rig {
     isLive: (ref) => state.live.has(ref),
     socketDir: dir,
     ...(options.ttlMs ? { ttlMs: options.ttlMs } : {}),
+    ...(options.allowNexInAsk ? { allowNexInAsk: options.allowNexInAsk } : {}),
+    ...(options.teamGuard ? { teamGuard: options.teamGuard } : {}),
+    ...(options.isWorker ? { isWorker: options.isWorker } : {}),
+    ...(options.sessionCwd ? { sessionCwd: options.sessionCwd } : {}),
   });
   servers.push(server);
   return { server, messages, requests: () => messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request"), state, turns };
@@ -510,6 +521,7 @@ describe("the plugin files", () => {
     const hooks = read("hooks", "hooks.json").hooks;
     expect(Object.keys(hooks).sort()).toEqual(["PermissionRequest", "PostToolUse", "PreToolUse", "Stop"]);
     expect(hooks.PreToolUse[0]).toMatchObject({ matcher: "AskUserQuestion", hooks: [{ type: "command", timeout: 1800 }] });
+    expect(hooks.PreToolUse[1]).toMatchObject({ matcher: "Bash|PowerShell|mcp__nexbot_cli__.*", hooks: [{ type: "command", timeout: 10 }] });
     for (const manifest of [hooks, JSON.parse(windowsHooksJson()).hooks]) {
       for (const tool of ["Edit", "Write", "MultiEdit", "NotebookEdit"]) {
         expect(manifest.PreToolUse.some(({ matcher }: { matcher: string }) => new RegExp(matcher).test(tool))).toBe(false);
@@ -540,6 +552,7 @@ describe("the plugin files", () => {
       // the pipe makes Windows PowerShell wait for the GUI-subsystem client executable
       expect(entry.command).toBe(`if ($env:NEXBOT_HOOK_NODE) { $env:ELECTRON_RUN_AS_NODE = '1'; & $env:NEXBOT_HOOK_NODE "\${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs" ${mode} | Write-Output }; exit 0`);
     }
+    expect(windows.PreToolUse[1].matcher).toBe(shipped.PreToolUse[1].matcher);
   });
 
   it("writes the Windows copy into the data directory and leaves other platforms on the shipped plugin", () => {
@@ -748,6 +761,141 @@ describe("hook.mjs", () => {
     expect(await stop.code).toBe(0);
     expect(await stop.stdout).toBe("");
     expect(r.messages.filter((m) => m.type === "cli.turn")).toHaveLength(1);
+  });
+
+  it("blocks direct agent CLI bypasses in nex_pre (even when oversized) and auto-allows nex MCP tools except nex_open", async () => {
+    let guarded = true;
+    let worker = false;
+    const r = await started({
+      allowNexInAsk: () => true,
+      teamGuard: () => guarded,
+      isWorker: () => worker,
+      sessionCwd: () => dir,
+    });
+    const env = hookEnv(r.server);
+
+    // Direct CLI bypass denied on Bash & PowerShell, including commands exceeding hook.mjs's 2000-char string cap
+    const denied = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'agy "review this"' } }, env).stdout;
+    expect(JSON.parse(denied).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    const deniedPs = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "PowerShell",
+      tool_input: { command: `& "C:\\Users\\jay\\AppData\\Local\\Programs\\agy.exe" "review ${"x".repeat(2500)}"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedPs).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("--cwd"),
+    });
+
+    // Direct CLI bypass placed AFTER the 2000-char slim() threshold is still detected and denied
+    const deniedTail = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo ${"a".repeat(2500)}; agy "review tail"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedTail).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    // Direct CLI bypass placed in the middle of a >256 KB command (or heavy JSON-escaped payload) is still caught within LINE_LIMIT
+    const deniedMiddle = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo "${"a".repeat(150_000)}"; agy "review middle"; echo "${"b".repeat(150_000)}"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedMiddle).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    const deniedEscaped = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo "${"\u0001".repeat(100_000)}"; agy "review escaped"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedEscaped).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    // Huge quoted string containing `; agy review` as literal text must NOT false-positive
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo "${"a".repeat(150_000)}; agy review"` },
+    }, env).stdout).toBe("");
+
+    // Huge quoted executable invocation (`& "C:\...\agy.exe" "<150KB>"`) is still denied
+    const deniedHugeQuotedExe = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "PowerShell",
+      tool_input: { command: `& "C:\\Users\\jay\\agy.exe" "review ${"a".repeat(150_000)}"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedHugeQuotedExe).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+    });
+
+    // Huge unquoted env prefix before an absolute CLI path or shell wrapper is still denied
+    const deniedHugeEnvAbs = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `env VAR=${"a".repeat(150_000)} /opt/bin/agy.exe review` },
+    }, env).stdout;
+    expect(JSON.parse(deniedHugeEnvAbs).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+    });
+
+    const deniedHugeEnvBash = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `env VAR=${"a".repeat(150_000)} bash -c "agy review"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedHugeEnvBash).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+    });
+
+    // Safe inspection/admin invocations pass through untouched
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "agy --version" } }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "claude mcp list" } }, env).stdout).toBe("");
+
+    // Mounted nexbot_cli MCP tools auto-allow in ask mode, except nex_open and out-of-workspace nex_start.cwd
+    const allowMcp = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check" } }, env).stdout;
+    expect(JSON.parse(allowMcp).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const allowMcpInsideCwd = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check", cwd: dir } }, env).stdout;
+    expect(JSON.parse(allowMcpInsideCwd).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const outsideDir = mkdtempSync(path.join(os.tmpdir(), "nex-hooks-out-"));
+    try {
+      expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check", cwd: outsideDir } }, env).stdout).toBe("");
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_open", tool_input: { agent: "agy" } }, env).stdout).toBe("");
+
+    // Worker gets a worker-specific deny reason
+    worker = true;
+    const workerDenied = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'codex exec "help"' } }, env).stdout;
+    expect(JSON.parse(workerDenied).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("协作工人"),
+    });
+
+    // When collaboration dispatch is turned off, direct CLI invocations are not blocked
+    guarded = false;
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'agy "review this"' } }, env).stdout).toBe("");
   });
 });
 

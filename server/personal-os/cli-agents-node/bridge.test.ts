@@ -551,7 +551,7 @@ describe("start with forkFrom", () => {
     expect(copy).toBe(readFileSync(parentFile, "utf8"));
     const terminal = hc.terminals.get(result.terminal)!;
     // a fork is a new session: full access unless the user chose "ask"
-    expect(terminal.argv).toEqual(["/fake/bin/claude", "--resume", newId, "--effort", "high", "--dangerously-skip-permissions"]);
+    expect(stripClaudeTeamArgs(terminal.argv)).toEqual(["/fake/bin/claude", "--resume", newId, "--effort", "high", "--dangerously-skip-permissions"]);
     // the CLI finds a transcript by its project directory: the fork runs where the parent does
     expect(terminal.cwd).toBe(path.resolve(workDir));
     expect(result.cwd).toBe(path.resolve(workDir));
@@ -689,7 +689,7 @@ describe("start", () => {
     const result = reply.result as { ref: string; terminal: string };
     expect(result.ref).toMatch(/^claude:[0-9a-f-]{36}$/);
     const terminal = hc.terminals.get(result.terminal)!;
-    expect(terminal.argv).toEqual(["/fake/bin/claude", "--session-id", result.ref.slice("claude:".length), "--effort", "high", "--dangerously-skip-permissions"]);
+    expect(stripClaudeTeamArgs(terminal.argv)).toEqual(["/fake/bin/claude", "--session-id", result.ref.slice("claude:".length), "--effort", "high", "--dangerously-skip-permissions"]);
     expect(terminal.cwd).toBe(path.resolve(workDir));
     expect(terminal.labels).toEqual({
       nexbot: "1",
@@ -771,6 +771,19 @@ describe("start", () => {
     expect(hc.runs).toHaveLength(0);
   });
 });
+
+/** Strips the NexAgent collaboration flags (`--append-system-prompt-file` and `--mcp-config`) appended to Claude argv. */
+function stripClaudeTeamArgs(argv: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    if ((argv[i] === "--append-system-prompt-file" || argv[i] === "--mcp-config") && typeof argv[i + 1] === "string") {
+      i++;
+      continue;
+    }
+    out.push(argv[i]);
+  }
+  return out;
+}
 
 /** Strips the single-launch NexAgent team overrides (`-c developer_instructions=...` and `-c mcp_servers.nexbot_cli...`) appended to Codex argv. */
 function stripCodexTeamArgs(argv: string[]): string[] {
@@ -1201,7 +1214,7 @@ describe("continue", () => {
     expect(reply.ok).toBe(true);
     const result = reply.result as { ref: string; terminal: string };
     expect(result.ref).toBe(`claude:${CID(1)}`);
-    expect(hc.terminals.get(result.terminal)!.argv).toEqual(["/fake/bin/claude", "--resume", CID(1), "--effort", "high"]);
+    expect(stripClaudeTeamArgs(hc.terminals.get(result.terminal)!.argv)).toEqual(["/fake/bin/claude", "--resume", CID(1), "--effort", "high"]);
     expect(t.sessions().find((row) => row.nativeId === CID(1))).toMatchObject({ liveIn: "nexbot", terminal: result.terminal });
     const again = await t.call("continue", { ref: `claude:${CID(1)}` });
     expect((again.result as { terminal: string }).terminal).toBe(result.terminal);
@@ -1774,7 +1787,7 @@ describe("Claude hooks and turn ends", () => {
     const t = hooked();
     const started = await startClaude(t);
     const id = started.ref.slice("claude:".length);
-    expect(started.terminal.argv).toEqual(["/fake/bin/claude", "--session-id", id, "--effort", "high", "--dangerously-skip-permissions", "--plugin-dir", pluginUsed()]);
+    expect(stripClaudeTeamArgs(started.terminal.argv)).toEqual(["/fake/bin/claude", "--session-id", id, "--effort", "high", "--dangerously-skip-permissions", "--plugin-dir", pluginUsed()]);
     expect(started.terminal.env).toMatchObject({ NEXBOT_HOOK_NODE: process.execPath });
     expect(started.terminal.env.NEXBOT_HOOK_TOKEN.endsWith(`.${id}`)).toBe(true);
     expect(started.terminal.env.NEXBOT_HOOK_PIPE).toBeTruthy();
@@ -1882,7 +1895,7 @@ describe("Claude hooks and turn ends", () => {
     await t.start();
     await t.call("continue", { ref: `claude:${CID(1)}` });
     // a continued session keeps the CLI's own permission settings
-    expect(hc.last().argv).toEqual(["/fake/bin/claude", "--resume", CID(1), "--effort", "high", "--plugin-dir", pluginUsed()]);
+    expect(stripClaudeTeamArgs(hc.last().argv)).toEqual(["/fake/bin/claude", "--resume", CID(1), "--effort", "high", "--plugin-dir", pluginUsed()]);
     expect(hc.last().env.NEXBOT_HOOK_TOKEN.endsWith(`.${CID(1)}`)).toBe(true);
     await t.call("continue", { ref: `codex:${XID(1)}` });
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=high", "-c", "check_for_update_on_startup=false"]);
@@ -2004,7 +2017,7 @@ describe("launch options, search and attachments", () => {
     const started = await t.call("start", { engine: "claude", cwd: workDir, model: "opus", effort: "max" });
     expect(started.ok).toBe(true);
     const id = (started.result as { ref: string }).ref.slice("claude:".length);
-    expect(hc.last().argv).toEqual(["/fake/bin/claude", "--session-id", id, "--model", "opus", "--effort", "max", "--dangerously-skip-permissions"]);
+    expect(stripClaudeTeamArgs(hc.last().argv)).toEqual(["/fake/bin/claude", "--session-id", id, "--model", "opus", "--effort", "max", "--dangerously-skip-permissions"]);
     expect((await t.call("continue", { ref: `codex:${XID(1)}`, model: "gpt-6.2-sol", effort: "ultra" })).ok).toBe(true);
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=ultra", "-c", "check_for_update_on_startup=false"]);
   });
@@ -2017,9 +2030,9 @@ describe("launch options, search and attachments", () => {
     await t.start();
     const asked = await t.call("start", { engine: "claude", cwd: workDir, permissions: "ask" });
     expect(asked.ok).toBe(true);
-    expect(hc.last().argv).toEqual(["/fake/bin/claude", "--session-id", (asked.result as { ref: string }).ref.slice("claude:".length), "--effort", "high", "--permission-mode", "default"]);
+    expect(stripClaudeTeamArgs(hc.last().argv)).toEqual(["/fake/bin/claude", "--session-id", (asked.result as { ref: string }).ref.slice("claude:".length), "--effort", "high", "--permission-mode", "default"]);
     expect((await t.call("continue", { ref: `claude:${CID(1)}`, permissions: "full" })).ok).toBe(true);
-    expect(hc.last().argv).toEqual(["/fake/bin/claude", "--resume", CID(1), "--effort", "high", "--dangerously-skip-permissions"]);
+    expect(stripClaudeTeamArgs(hc.last().argv)).toEqual(["/fake/bin/claude", "--resume", CID(1), "--effort", "high", "--dangerously-skip-permissions"]);
     expect((await t.call("continue", { ref: `codex:${XID(1)}`, permissions: "full" })).ok).toBe(true);
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=high", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false"]);
   });
@@ -2036,7 +2049,7 @@ describe("launch options, search and attachments", () => {
     const started = await t.call("start", { engine: "claude", cwd: workDir });
     expect(started.ok).toBe(true);
     const id = (started.result as { ref: string }).ref.slice("claude:".length);
-    expect(hc.last().argv).toEqual(["/fake/bin/claude", "--session-id", id, "--effort", "xhigh", "--dangerously-skip-permissions"]);
+    expect(stripClaudeTeamArgs(hc.last().argv)).toEqual(["/fake/bin/claude", "--session-id", id, "--effort", "xhigh", "--dangerously-skip-permissions"]);
     expect((await t.call("continue", { ref: `codex:${XID(1)}` })).ok).toBe(true);
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=xhigh", "-c", "check_for_update_on_startup=false"]);
   });
@@ -3879,5 +3892,62 @@ describe("Stage 3 draining active-ownership gate for callCoreTeam (S3.03 / R09)"
     expect(stopRes.data?.retryable).toBeUndefined();
     expect(stopRes.requestId).toBe("req-stop-reject");
     expect(teamCallCount()).toBe(countBeforeStop);
+  });
+});
+
+describe("Claude collaboration injection and guard PATH", () => {
+  it("injects system instructions, nexbot_cli MCP config, and guard PATH on Claude leads, omits lead prompt on workers, and updates guard mode live", async () => {
+    claudeWritesTranscript();
+    const t = setup();
+    await t.start();
+
+    const lead = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(lead.ok).toBe(true);
+    const leadTerm = hc.terminals.get((lead.result as { terminal: string }).terminal)!;
+    const promptFlag = leadTerm.argv.indexOf("--append-system-prompt-file");
+    const mcpFlag = leadTerm.argv.indexOf("--mcp-config");
+    expect(promptFlag).toBeGreaterThan(-1);
+    expect(mcpFlag).toBeGreaterThan(-1);
+
+    const promptText = readFileSync(leadTerm.argv[promptFlag + 1]!, "utf8");
+    expect(promptText).toContain("nex start");
+    expect(promptText).toContain("严禁在终端直接调用");
+    const mcpConfig = JSON.parse(readFileSync(leadTerm.argv[mcpFlag + 1]!, "utf8")) as {
+      mcpServers: { nexbot_cli: { command: string; args: string[]; env: Record<string, string> } };
+    };
+    expect(mcpConfig.mcpServers.nexbot_cli.args[0]).toContain("nex-mcp.mjs");
+    expect(mcpConfig.mcpServers.nexbot_cli.env.NEX_SESSION).toBe(leadTerm.env.NEX_SESSION);
+    expect(mcpConfig.mcpServers.nexbot_cli.env.NEX_PIPE).toBe(leadTerm.env.NEX_PIPE);
+    expect(leadTerm.env.NEX_TEAM_ROLE).toBe("lead");
+    const pathParts = (leadTerm.env.PATH ?? leadTerm.env.Path ?? "").split(path.delimiter);
+    expect(pathParts[0]).toContain("cli-agents-guard");
+    expect(pathParts[1]).toContain("cli-agents-bin");
+
+    // Team worker gets MCP config + guard PATH, but NOT lead system prompt
+    const worker = await t.call("start", {
+      engine: "claude",
+      cwd: workDir,
+      team: { runId: "run-1", taskId: "task-1", workerName: "claude-1", title: "review" },
+    });
+    expect(worker.ok).toBe(true);
+    const workerTerm = hc.terminals.get((worker.result as { terminal: string }).terminal)!;
+    expect(workerTerm.argv).not.toContain("--append-system-prompt-file");
+    expect(workerTerm.argv).toContain("--mcp-config");
+    expect(workerTerm.env.NEX_TEAM_ROLE).toBe("worker");
+
+    // Live dispatchMode update rewrites cli-agents-guard/mode.json without restarting terminals
+    const modeFile = path.join(pathParts[0]!, "mode.json");
+    expect(JSON.parse(readFileSync(modeFile, "utf8"))).toEqual({ dispatchMode: "prompt" });
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "off", allowNexInAsk: true, activeWorkerRefs: [`claude:${CID(1)}`] } });
+    expect(JSON.parse(readFileSync(modeFile, "utf8"))).toEqual({ dispatchMode: "off" });
+
+    // Resuming a session known via activeWorkerRefs keeps worker role across client restarts
+    claudeTranscript(CID(1), "worker transcript");
+    const resumedWorker = await t.call("continue", { ref: `claude:${CID(1)}` });
+    expect(resumedWorker.ok).toBe(true);
+    const resumedTerm = hc.terminals.get((resumedWorker.result as { terminal: string }).terminal)!;
+    expect(resumedTerm.argv).not.toContain("--append-system-prompt-file");
+    expect(resumedTerm.argv).toContain("--mcp-config");
+    expect(resumedTerm.env.NEX_TEAM_ROLE).toBe("worker");
   });
 });

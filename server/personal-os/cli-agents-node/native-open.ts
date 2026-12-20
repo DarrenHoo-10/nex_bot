@@ -9,11 +9,13 @@ function skill(windows: boolean): string {
   const command = windows ? '& "$HOME\\.nexbot\\bin\\nex.cmd"' : '"$HOME/.nexbot/bin/nex"';
   return `---
 name: nex-open
-description: 用户要求查看 NexAgent 设备，或在本机、其他电脑上另开独立 Claude Code、Codex、Antigravity 或 ZCode 会话时使用。
+description: 仅在原生终端/IDE 会话中，或用户明确要求在本机/其他电脑另开不关联的独立 Claude Code、Codex、Antigravity 或 ZCode 会话时使用（NexBot 托管会话内的协作与评审请用 nex start，不要用本技能）。
 ---
 <!-- ${MARKER} -->
 
-Only on an explicit user request, from this session's project directory, run${windows ? " in PowerShell" : ""}:
+Important: If this session is running inside NexBot (the environment variable \`NEX_SESSION\` is set) and the user wants multi-agent collaboration, code review, discussion, or delegated work that reports back, do NOT use \`nex open\` — run \`nex guide\` and use \`nex start\` (or MCP tool \`nex_start\`) instead.
+
+Only on an explicit user request to open a separate unlinked session (or a session on another computer), from this session's project directory, run${windows ? " in PowerShell" : ""}:
 
     ${command} devices
     ${command} open --list [--device <ID or unique name>]
@@ -49,8 +51,11 @@ function install(home: string, parts: string[], text: string, executable = false
     if (!stat.isFile() || stat.size > 16_384) return;
     const previous = readFileSync(file, "utf8");
     if (previous !== text) {
-      if (!executable || !previous.split(/\r?\n/, 2)[1]?.endsWith(MARKER)) return;
-      atomicWrite(file, text, 0o700);
+      const owned = executable
+        ? previous.split(/\r?\n/, 2)[1]?.endsWith(MARKER)
+        : previous.includes(`<!-- ${MARKER} -->`);
+      if (!owned) return;
+      atomicWrite(file, text, executable ? 0o700 : 0o600);
     }
   } else {
     writeFileSync(file, text, { flag: "wx", mode: executable ? 0o700 : 0o600 });
