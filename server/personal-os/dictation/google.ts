@@ -50,11 +50,22 @@ export function googleFromEnv(env: NodeJS.ProcessEnv, hotwords: string[]): Dicta
   function getTransport() {
     return connection ??= connect().catch(error => { connection = undefined; throw error; });
   }
+  function invalidateTransport(transport: GoogleTransport) {
+    const current = connection;
+    if (!current || shutdown) return;
+    void current.then(candidate => {
+      if (candidate !== transport || connection !== current || shutdown) return;
+      connection = undefined;
+      return candidate.client.close().catch(() => {});
+    }).catch(() => {
+      if (connection === current) connection = undefined;
+    });
+  }
   async function warmChannel() {
     if (shutdown) return;
-    const { channel } = await getTransport();
+    const transport = await getTransport();
     // grpc-js checks local state and wakes an idle channel. This sends no recognition request.
-    if (!shutdown) channel.getConnectivityState(true);
+    if (!shutdown && transport.channel.getConnectivityState(true) === 4) invalidateTransport(transport);
   }
   return {
     warmup() {
@@ -64,7 +75,7 @@ export function googleFromEnv(env: NodeJS.ProcessEnv, hotwords: string[]): Dicta
     },
     open(events) {
       if (shutdown) throw new Error("Dictation provider closed");
-      const session = new GoogleSession(events);
+      const session = new GoogleSession(events, invalidateTransport);
       void session.start(getTransport(), request);
       return session;
     },
@@ -80,6 +91,7 @@ export function googleFromEnv(env: NodeJS.ProcessEnv, hotwords: string[]): Dicta
 }
 
 class GoogleSession implements RecognitionSession {
+  private transport?: GoogleTransport;
   private stream?: GoogleStream;
   private cutoff?: NodeJS.Timeout;
   private closed = false;
@@ -87,11 +99,13 @@ class GoogleSession implements RecognitionSession {
   private queued = 0;
   private committed = "";
 
-  constructor(private readonly events: RecognitionEvents) {}
+  constructor(private readonly events: RecognitionEvents, private readonly transportFailed: (transport: GoogleTransport) => void) {}
 
   async start(connection: Promise<GoogleTransport>, request: GoogleRequest) {
     try {
-      const { client } = await connection;
+      const transport = await connection;
+      this.transport = transport;
+      const { client } = transport;
       if (this.closed) return;
       // The v2 bidi RPC takes a recognizer on the first message and audio on subsequent messages.
       const stream = client._streamingRecognize({
@@ -105,22 +119,22 @@ class GoogleSession implements RecognitionSession {
         this.close();
         this.events.transcript(this.committed, true);
       };
-      stream.on("error", () => this.fail());
+      stream.on("error", () => this.fail(true));
       stream.on("data", (message: GoogleResponse) => this.update(message));
       stream.on("end", () => { ended = true; deliverFinal(); });
       stream.on("status", (status: { code: number }) => {
-        if (status.code !== 0) return this.fail();
+        if (status.code !== 0) return this.fail(true);
         ok = true;
         deliverFinal();
       });
-      stream.on("close", () => { if (!ended) this.fail(); });
+      stream.on("close", () => { if (!ended) this.fail(true); });
       // Half-close before Google's five-minute RPC limit so the final words have time to arrive.
       this.cutoff = setTimeout(() => this.finish(), DICTATION_MAX_MS - 5_000).unref();
       stream.write(request, (error?: Error | null) => {
-        if (error) return this.fail();
+        if (error) return this.fail(true);
         if (!this.closed) this.events.ready();
       });
-    } catch { this.fail(); }
+    } catch { this.fail(true); }
   }
 
   private update(message: GoogleResponse) {
@@ -141,13 +155,13 @@ class GoogleSession implements RecognitionSession {
   write(pcm: Buffer) {
     if (this.closed || this.finishing) return;
     const stream = this.stream;
-    if (!stream || this.queued + pcm.length > MAX_QUEUED_BYTES) return this.fail();
+    if (!stream || this.queued + pcm.length > MAX_QUEUED_BYTES) return this.fail(true);
     for (let offset = 0; offset < pcm.length && !this.closed; offset += PACKET_BYTES) {
       const audio = pcm.subarray(offset, offset + PACKET_BYTES);
       this.queued += audio.length;
       stream.write({ audio } satisfies GoogleRequest, (error?: Error | null) => {
         this.queued -= audio.length;
-        if (error) this.fail();
+        if (error) this.fail(true);
       });
     }
   }
@@ -156,11 +170,12 @@ class GoogleSession implements RecognitionSession {
     if (this.closed || this.finishing) return;
     this.finishing = true;
     clearTimeout(this.cutoff);
-    try { this.stream?.end(); } catch { this.fail(); }
+    try { this.stream?.end(); } catch { this.fail(true); }
   }
 
-  private fail() {
+  private fail(transportFailure = false) {
     if (this.closed) return;
+    if (transportFailure && this.transport) this.transportFailed(this.transport);
     this.close();
     this.events.failed();
   }
