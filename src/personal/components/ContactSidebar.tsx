@@ -170,7 +170,7 @@ export function ContactSidebar(props: Props) {
             </label>
             <button type="button" className="phone-inline-search-cancel" onClick={closeSearch}>取消</button>
           </> : <>
-            <button type="button" className={`phone-dir-pill ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
+            <button type="button" className={`phone-dir-pill todo-entry ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
               <ListTodo size={15}/><span>待办</span>
               {summary && summary.total > 0 && <span className={summary.attention ? "contact-unread todo-count" : "todo-count"}>{summary.total > 99 ? "99+" : summary.total}</span>}
               <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>

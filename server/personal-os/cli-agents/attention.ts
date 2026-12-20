@@ -506,7 +506,10 @@ export class CliAttention {
 
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
-    const visible = this.hub.directoryVisibleSessions(false);
+    // Keep child sessions in the attention input. Ordinary worker results are
+    // filtered by `child` below, while worker failures and questions still
+    // need to reach the lead inbox.
+    const visible = this.hub.directoryVisibleSessions(true);
     const { dispatches } = this.botLinks.attentionData();
     const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 

@@ -2800,7 +2800,10 @@ export function AgentDesktop() {
   const selectTab = (tab: WorkspaceTab) => {
     if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
     else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
-    else setMeSheetOpen((open) => !open);
+    else {
+      setPage("me");
+      setMeSheetOpen((open) => !open);
+    }
   };
   const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
   // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.

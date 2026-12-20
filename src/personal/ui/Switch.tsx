@@ -16,7 +16,7 @@ export function Switch({ size = "md", className, title, ...props }: SwitchProps)
         className,
       )}
     >
-      <input type="checkbox" role="switch" className="peer sr-only" {...props} />
+      <input type="checkbox" role="switch" className="peer sr-only" {...props} aria-checked={props.checked} />
       <span
         aria-hidden="true"
         className={cn(
