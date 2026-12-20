@@ -134,6 +134,7 @@ struct ComposerView: View {
                     PastedTextCardStrip(
                         cards: textCards,
                         surface: .chat,
+                        style: .compact,
                         selectedID: previewingPastedCard?.id,
                         disabled: conversation.isSending,
                         onPreview: { previewingPastedCard = $0 },

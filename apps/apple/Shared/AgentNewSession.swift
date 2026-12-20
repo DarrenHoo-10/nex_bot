@@ -2102,11 +2102,7 @@ struct AgentNewSessionPage: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        #if os(iOS)
-        .minimal
-        #else
-        .detailed
-        #endif
+        .compact
     }
 
     private func box(canStart: Bool) -> some View {

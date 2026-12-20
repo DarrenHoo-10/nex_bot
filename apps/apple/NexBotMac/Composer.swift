@@ -86,6 +86,7 @@ struct Composer: View {
                 PastedTextCardStrip(
                     cards: pastedCards,
                     surface: .chat,
+                    style: .compact,
                     selectedID: agentUI.pastedTextPreview?.botID == botID ? agentUI.pastedTextPreview?.cardID : nil,
                     disabled: conversation.isSending,
                     onPreview: { card in agentUI.previewPastedText(card.id, botID: botID) },
@@ -120,7 +121,7 @@ struct Composer: View {
                         plusButton
                         Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
                             .buttonStyle(TonePressStyle(.button)).disabled(controlsDisabled)
-                            .popover(isPresented: modelMenuOpen, arrowEdge: .top) { modelMenu }
+                            .popover(isPresented: modelMenuOpen, arrowEdge: .bottom) { modelMenu }
                         Spacer(minLength: 8)
                         ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                         DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
@@ -186,7 +187,7 @@ struct Composer: View {
         }
         .buttonStyle(TonePressStyle(.icon)).disabled(controlsDisabled)
         .help("添加文件或指令").accessibilityLabel("添加文件或指令")
-        .popover(isPresented: addMenuOpen, arrowEdge: .top) { menuContent }
+        .popover(isPresented: addMenuOpen, arrowEdge: .bottom) { menuContent }
     }
 
     /// Three-state morphing send button: disabled (grey), ready (ink), stop (square).

@@ -129,6 +129,10 @@ final class AgentNotifier: NSObject, CliNotifying {
 
     private var delegateInstalled = false
 
+    // UserNotifications invokes completion handlers on its own callback queue.
+    // Keep this callback outside the MainActor to avoid a Swift isolation trap.
+    private nonisolated static func ignoreNotificationError(_: Error?) {}
+
     func installDelegate() {
         guard !delegateInstalled else { return }
         delegateInstalled = true
@@ -164,7 +168,7 @@ final class AgentNotifier: NSObject, CliNotifying {
         configure(content, thread: "cli:" + key, style: kind == .reply ? .silentActive : .timely)
         #endif
         let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { _ in }
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
     }
 
     func notifyBot(title: String, body: String, botID: String, kind: BotNotificationKind) {
@@ -194,7 +198,7 @@ final class AgentNotifier: NSObject, CliNotifying {
             id = "nexbot-reply-\(botID)"
         }
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { _ in }
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
     }
 }
 

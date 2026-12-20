@@ -12,10 +12,10 @@ enum PastedTextSurface {
     case chat
 }
 
-/// Visual layout for `PastedTextCardStrip`. `.detailed` keeps the legacy Bot/desktop rows.
+/// Visual layout for `PastedTextCardStrip`. The compact layout is shared by NexBot and NexAgent.
 enum PastedTextCardStyle: Equatable, Sendable {
     case detailed
-    case minimal
+    case compact
 }
 
 /// A long plain-text paste (> 200 Unicode scalar values) held as a compact card above the composer.
@@ -118,7 +118,9 @@ struct PastedTextCard: Identifiable, Equatable, Hashable, Sendable {
     var previewLine: String {
         for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty { return trimmed }
+            if !trimmed.isEmpty {
+                return trimmed.count > 36 ? String(trimmed.prefix(35)) + "…" : trimmed
+            }
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -182,7 +184,7 @@ struct PastedTextCard: Identifiable, Equatable, Hashable, Sendable {
 struct PastedTextCardStrip: View {
     let cards: [PastedTextCard]
     var surface: PastedTextSurface = .nexAgent
-    var style: PastedTextCardStyle = .detailed
+    var style: PastedTextCardStyle = .compact
     var selectedID: UUID? = nil
     var disabled: Bool = false
     let onPreview: (PastedTextCard) -> Void
@@ -197,7 +199,7 @@ struct PastedTextCardStrip: View {
 
     var body: some View {
         if !cards.isEmpty {
-            if style == .minimal {
+            if style == .compact {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
@@ -219,24 +221,30 @@ struct PastedTextCardStrip: View {
 
     private func minimalCard(_ card: PastedTextCard, index: Int, total: Int) -> some View {
         let active = selectedID == card.id
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let previewLabel = total > 1 ? "查看第 \(index + 1) 段\(PastedTextCard.minimalLabel)" : "查看\(PastedTextCard.minimalLabel)"
         let removeLabel = total > 1 ? "移除第 \(index + 1) 段\(PastedTextCard.minimalLabel)" : "移除\(PastedTextCard.minimalLabel)"
-        return HStack(spacing: 2) {
+        return HStack(spacing: 10) {
             Button { onPreview(card) } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 12) {
                     Image(systemName: "doc.text")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 23, weight: .medium))
                         .foregroundStyle(accent)
-                    Text(PastedTextCard.minimalLabel)
-                        .font(Theme.font(12.5, weight: .medium))
-                        .foregroundStyle(ink)
-                        .lineLimit(1)
-                        .fixedSize()
+                        .frame(width: 56, height: 56)
+                        .background(fill.opacity(0.72), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(card.previewLine)
+                            .font(Theme.font(14, weight: .medium))
+                            .foregroundStyle(ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text(PastedTextCard.minimalLabel)
+                            .font(Theme.font(13))
+                            .foregroundStyle(muted)
+                            .lineLimit(1)
+                    }
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 4)
-                .frame(minHeight: 34)
+                .frame(minWidth: 260, idealWidth: 360, maxWidth: 448, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(TonePressStyle(.button))
@@ -246,7 +254,7 @@ struct PastedTextCardStrip: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(muted)
-                    .frame(width: 28, height: 34)
+                    .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
             .buttonStyle(TonePressStyle(.icon))
@@ -254,12 +262,14 @@ struct PastedTextCardStrip: View {
             .opacity(disabled ? 0.45 : 1)
             .accessibilityLabel(removeLabel)
         }
-        .padding(.trailing, 2)
+        .padding(.vertical, 8)
+        .padding(.leading, 8)
+        .padding(.trailing, 6)
         .background(fill, in: shape)
         .overlay(
             shape.strokeBorder(active ? accent : border, lineWidth: active ? 1.5 : 1)
         )
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func detailedCard(_ card: PastedTextCard) -> some View {

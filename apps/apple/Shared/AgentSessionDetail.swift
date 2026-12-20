@@ -8868,11 +8868,7 @@ private struct AgentComposer: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        #if os(iOS)
-        .minimal
-        #else
-        .detailed
-        #endif
+        .compact
     }
 
     private func skillPrefix() -> String? {

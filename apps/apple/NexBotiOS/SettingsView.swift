@@ -110,7 +110,7 @@ struct SettingsDetailView: View {
                     case .team: AgentTeamSettingsView(workspace: workspace)
                     case .stats: EmptyView() // Owns its scroll view and refresh action.
                     case .connectors: ConnectorsView(workspace: workspace)
-                    case .secrets: SecretsManagementView(workspace: workspace)
+                    case .secrets: SecretsManagementView(workspace: workspace, focusItemID: nav.secretFocusItemID, focusNonce: nav.secretFocusNonce)
                     case .devices: DevicesView(workspace: workspace)
                     case .about: AboutSettingsView(workspace: workspace)
                     }

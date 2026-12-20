@@ -35,6 +35,7 @@ struct ChatView: View {
     /// iPad: the file open beside the chat, as on Web; iPhone pushes the file page.
     @State private var reader: ChatFileTarget?
     @State private var messageSelection: Set<String>?
+    @State private var inlineCardInputFocused = false
 
     private var openTopicID: String? { nav.openTopics[botID] }
     @State private var imagePreview: ImagePreview?
@@ -491,7 +492,7 @@ struct ChatView: View {
             }
             if messageSelection != nil {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
-            } else {
+            } else if !(isPhone && inlineCardInputFocused) {
                 let scrollPillVisible = (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent",
                              quote: $quote, notes: $notes, menu: $composerMenu, composerFocused: $composerFocused,
@@ -525,6 +526,7 @@ struct ChatView: View {
         }
         .onChange(of: botID) { _, next in
             messageSelection = nil
+            inlineCardInputFocused = false
             quote = nil
             notes = IOSChatNoteDrafts.notes[next] ?? []
             dismissedPromptIDs = []
@@ -538,13 +540,17 @@ struct ChatView: View {
             if !visible {
                 computerPreviewTarget = nil
                 switchingAssistant = false
+                inlineCardInputFocused = false
             }
         }
         .onChange(of: workspace.agentWorkspaceScope) { old, _ in
             if old != nil { closeChatOverlays() }
         }
         .onChange(of: workspace.state == nil) { _, isNil in if isNil { closeChatOverlays() } }
-        .onChange(of: openTopicID) { messageSelection = nil }
+        .onChange(of: openTopicID) {
+            messageSelection = nil
+            inlineCardInputFocused = false
+        }
     }
 
     private func closeChatOverlays() {
@@ -888,16 +894,24 @@ struct ChatView: View {
                            onOpenFile: { path in openFile(path) },
                            onOpenPeer: { nav.openChat($0) },
                            onOpenJob: { jobSheet = JobSheetItem(id: $0) },
-                           onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) })
-                row
+                           onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) },
+                           onOpenSecretVault: { nav.openSecretsVault($0) },
+                           onInlineInputFocusChange: { inlineCardInputFocused = $0 })
+                let decoratedRow = row
                     .overlay {
                         if message.id == focusedID {
                             RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous).strokeBorder(Theme.brand, lineWidth: 2)
                                 .padding(-6).allowsHitTesting(false)
                         }
                     }
-                    .chatSelectable(message.id, selection: $messageSelection) { row.messageActions }
-                    .padding(.top, MessageGrouping.joins(previousMsg, message) ? 4 : 14)
+                Group {
+                    if message.secretCard != nil {
+                        decoratedRow
+                    } else {
+                        decoratedRow.chatSelectable(message.id, selection: $messageSelection) { row.messageActions }
+                    }
+                }
+                .padding(.top, MessageGrouping.joins(previousMsg, message) ? 4 : 14)
             }
         case .topic(let topic):
             VStack(alignment: .leading, spacing: 0) {
@@ -939,7 +953,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil {
+        if !(isPhone && inlineCardInputFocused) && ((follow.showJump && !conv.timelineIsEmpty) || focusedID != nil) {
             let showBadge = focusedID == nil && follow.unseen > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }

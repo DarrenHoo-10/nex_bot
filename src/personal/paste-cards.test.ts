@@ -9,6 +9,7 @@ import {
   hasClipboardFiles,
   insertPasteCardIntoText,
   isLongTextPaste,
+  pastedTextPreview,
   trimmedBounds,
 } from "./paste-cards";
 
@@ -47,6 +48,8 @@ describe("paste-cards Unicode threshold", () => {
     expect(card.content).toBe(raw);
     expect(Object.keys(card).sort()).toEqual(["content", "id"]);
     expect(PASTE_CARD_LABEL).toBe("粘贴文本");
+    expect(pastedTextPreview("----------------------------------------\nsecond line")).toBe("-----------------------------------…");
+    expect(pastedTextPreview("\n  second line\nthird line")).toBe("second line");
   });
 });
 

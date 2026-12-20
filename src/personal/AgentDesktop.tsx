@@ -9,7 +9,8 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent as ReactFocusEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { isTextInput } from "./ui/keep-keyboard";
 import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -98,7 +99,7 @@ import { MessageReferences, type ReferenceActions } from "./components/MessageRe
 import type { TaskReferences } from "../../shared/task-references";
 import { companionState, companionLabels, type CompanionState } from "./avatars/appearance";
 import { BrandMark, LaunchMascot } from "./components/BrandMark";
-import { SecretCard } from "./components/SecretCards";
+import { OPEN_SECRETS_VAULT_EVENT, SecretCard } from "./components/SecretCards";
 import type { SecretCardView } from "../../shared/secrets";
 import { DictationButton } from "./dictation/DictationButton";
 import { ComposerControls } from "./components/ComposerControls";
@@ -519,6 +520,7 @@ export function AgentDesktop() {
   const [settingsReturnSidebar, setSettingsReturnSidebar] = useState(false);
   const [meSheetOpen, setMeSheetOpen] = useState(false);
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
+  const [secretFocusTarget, setSecretFocusTarget] = useState<{ itemId: string | null; nonce: number }>({ itemId: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
     // A heatmap date belongs to this navigation, not the next visit to Settings.
     setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
@@ -541,10 +543,26 @@ export function AgentDesktop() {
   const openStatsDate = (date: string) => openSettings("stats", date);
   const openGeneralRef = useRef(() => {});
   openGeneralRef.current = () => openSettings("general");
+  const openSecretsVaultRef = useRef<(itemId?: string | null) => void>(() => {});
+  openSecretsVaultRef.current = (itemId?: string | null) => {
+    setSecretFocusTarget((current) => ({ itemId: itemId ?? null, nonce: current.nonce + 1 }));
+    openSettings("secrets");
+  };
+  const openSecretsVault = useCallback((itemId?: string | null) => {
+    openSecretsVaultRef.current(itemId);
+  }, []);
   useEffect(() => {
     const onOpenGeneral = () => openGeneralRef.current();
+    const onOpenSecretsVault = (event: Event) => {
+      const itemId = (event as CustomEvent<{ itemId?: string | null }>).detail?.itemId ?? null;
+      openSecretsVaultRef.current(itemId);
+    };
     window.addEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
-    return () => window.removeEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
+    window.addEventListener(OPEN_SECRETS_VAULT_EVENT, onOpenSecretsVault);
+    return () => {
+      window.removeEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
+      window.removeEventListener(OPEN_SECRETS_VAULT_EVENT, onOpenSecretsVault);
+    };
   }, []);
   const closeSettings = useCallback(() => {
     const nextPage = settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage;
@@ -2483,9 +2501,92 @@ export function AgentDesktop() {
   const bots = state?.bots;
   const showingChat = page === "agent" && !!bot && !jobView;
   const [messageSelection, setMessageSelection] = useState<Set<string> | null>(null);
+  const [inlineInputFocused, setInlineInputFocused] = useState(false);
+  const inlineInputBlurTimer = useRef<number | undefined>(undefined);
   const [chatGallery, setChatGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   const { active: actionMessage, toggle: toggleActions } = useMessageActions(draftKey, !!messageSelection || !showingChat);
-  useEffect(() => { setMessageSelection(null); setChatGallery(null); }, [draftKey, showingChat]);
+  useEffect(() => {
+    setMessageSelection(null);
+    setChatGallery(null);
+    setInlineInputFocused(false);
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+  }, [draftKey, showingChat]);
+  useEffect(() => () => {
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+  }, []);
+  const keepInlineFieldVisible = useCallback(() => {
+    const container = scroll.current;
+    const active = document.activeElement;
+    if (!container || !(active instanceof HTMLElement) || !container.contains(active) || !isTextInput(active)) return;
+    const target = active.closest<HTMLElement>(".secret-field") ?? active;
+    if (typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, []);
+  const handleTranscriptFocusCapture = useCallback((event: ReactFocusEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!isTextInput(target)) return;
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+    transcriptScroll.detach();
+    setInlineInputFocused(true);
+    requestAnimationFrame(() => keepInlineFieldVisible());
+  }, [keepInlineFieldVisible, transcriptScroll.detach]);
+  const handleTranscriptBlurCapture = useCallback((event: ReactFocusEvent<HTMLDivElement>) => {
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+    const related = event.relatedTarget instanceof Element ? event.relatedTarget : null;
+    const container = scroll.current;
+    if (related && container?.contains(related)) {
+      if (isTextInput(related)) return;
+      if (related.closest(".secret-card")) {
+        // Keep composer hidden briefly while a card button (save/cancel/eye) finishes its tap without shifting layout.
+        inlineInputBlurTimer.current = window.setTimeout(() => {
+          inlineInputBlurTimer.current = undefined;
+          const active = document.activeElement;
+          if (!container || !(active instanceof Element) || !container.contains(active) || !isTextInput(active)) {
+            setInlineInputFocused(false);
+          }
+        }, 180);
+        return;
+      }
+    }
+    requestAnimationFrame(() => {
+      const currentContainer = scroll.current;
+      const active = document.activeElement;
+      if (!currentContainer || !(active instanceof Element) || !currentContainer.contains(active) || !isTextInput(active)) {
+        setInlineInputFocused(false);
+      }
+    });
+  }, []);
+  useEffect(() => {
+    if (!inlineInputFocused) return;
+    const onResize = () => requestAnimationFrame(() => keepInlineFieldVisible());
+    window.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("resize", onResize);
+    };
+  }, [inlineInputFocused, keepInlineFieldVisible]);
+  useEffect(() => {
+    if (!inlineInputFocused) return;
+    const container = scroll.current;
+    const active = document.activeElement;
+    if (!container || !(active instanceof Element) || !container.contains(active) || (!isTextInput(active) && !active.closest(".secret-card"))) {
+      setInlineInputFocused(false);
+    }
+  }, [inlineInputFocused, messages]);
   const toggleSelected = useCallback((id: string) => setMessageSelection(current => {
     const next = new Set(current);
     if (next.has(id)) next.delete(id); else next.add(id);
@@ -2594,7 +2695,10 @@ export function AgentDesktop() {
     return () => cancelAnimationFrame(raf);
   }, [showingChat, chatFindOpen, chatFindQuery, chatFindMatches, chatFindMatchedIds, activeChatFindMatch, chatFindNavNonce, setFollowing]);
 
-  const handleSecretChanged = useCallback(() => { void reload(); }, [reload]);
+  const handleSecretChanged = useCallback(() => {
+    setInlineInputFocused(false);
+    void reload(true);
+  }, [reload]);
   const galleryDataRef = useRef({ messages, optimisticMediaById, deleteMessageImage });
   galleryDataRef.current = { messages, optimisticMediaById, deleteMessageImage };
   const chatGalleryController = useMemo<ImageGalleryController>(() => ({
@@ -2697,11 +2801,11 @@ export function AgentDesktop() {
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
         {planRow}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} onOpenSecretVault={openSecretsVault} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { bumpDraftRevision(draftKey); replyJobDrafts.current.delete(draftKey); setReplyJob(undefined); editDrafts.current.set(draftKey, str(m.id)); setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions, notes, updateNotes]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, openSecretsVault, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions, notes, updateNotes]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -2865,7 +2969,7 @@ export function AgentDesktop() {
           : null
     )}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} secretFocusItemId={secretFocusTarget.itemId} secretFocusNonce={secretFocusTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
   </> : undefined;
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
@@ -2886,7 +2990,7 @@ export function AgentDesktop() {
       sidebar={!hideSidebar && sidebarNode} collapsed={railClosed} resizable={wide && !hideSidebar}
       data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
 
-    <main inert={!!preview && !wide}>
+    <main inert={!!preview && !wide} data-inline-input={inlineInputFocused ? "1" : undefined}>
       {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} dark={dark} initialItem={libraryItem}
         account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
           onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
@@ -2955,7 +3059,7 @@ export function AgentDesktop() {
           />
         ) : null}
         <ImageGalleryContext.Provider value={chatGalleryController}>
-        <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll}>
+        <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll} onFocusCapture={handleTranscriptFocusCapture} onBlurCapture={handleTranscriptBlurCapture}>
           <div className="transcript-inner" ref={transcriptInner}>
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
           {!focusedMessage && !olderEnd && Number(rawMessages[0]?.seq) > 1 ? <button className="older" onClick={() => void loadOlder().catch((failure: unknown) => setError(userErrorText(failure, "加载失败")))}>加载更早的消息</button> : null}
@@ -3312,7 +3416,7 @@ function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key:
     {detail ? <p className="cli-dispatch-detail">{detail}</p> : null}
   </div>;
 }
-const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
+const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
   const parsedAnn = useMemo(() => (m.role === "user" && parsed.text ? parseSentAnnotations(parsed.text) : { text: parsed.text, annotations: [] }), [m.role, parsed.text]);
@@ -3332,7 +3436,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
   const cards = todoNavigation && (m.todos ?? (m.todo ? [m.todo] : [])).map(link =>
     <TodoCard key={link.id} link={link} bots={bots} {...todoNavigation}/>);
   const secretCard = m.secret;
-  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged} onOpenVault={onOpenSecretVault}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
   if (jobId && str(m.source_key).startsWith("job-start:")) return <><JobMarker message={m} job={job} open={jobActions.open}/>{cards}</>;
   if (str(m.cli_session_key) && str(m.source_key).startsWith("cli-dispatch")) return <><CliDispatchMarker message={m} open={onOpenCliSession}/>{cards}</>;
   if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={value} onPreviewFile={onPreviewFile}/></AnnotatedMessage>} onDeleteImage={(image) => onDeleteImage(msgId, image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;

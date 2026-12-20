@@ -23,6 +23,9 @@ final class Navigation {
     var composerFocusBotID: String?
     /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
     var libraryItemID: String?
+    /// Optional secret item deep-link when opening Settings -> 密钥 from a saved card.
+    var secretFocusItemID: String?
+    var secretFocusNonce = 0
     /// Active in-place topic / external group conversation per Bot, shared between `ChatView` and `AgentDetailView`.
     var openTopics: [String: String] = [:]
     var path: [Route] = []
@@ -226,6 +229,11 @@ final class Navigation {
         case .devices: openSettings(.devices)
         case .connectors: openSettings(.connectors)
         }
+    }
+    func openSecretsVault(_ itemID: String? = nil) {
+        secretFocusItemID = itemID
+        secretFocusNonce += 1
+        openSettings(.secrets, direct: true)
     }
     /// Pushes the agent detail screen at the requested tab.
     func openAgentDetail(_ botID: String, tab: AgentDetailTab = .work) { detailTab = tab; push(.agentDetail(botID)) }

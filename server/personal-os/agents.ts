@@ -25,10 +25,10 @@ export type PublishedMessage = { botId: string; messageId: string; conversationI
 // Keep receipts and referenced rows in storage while excluding removed conversations from inbox reads.
 const withoutTopics = " AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=agent_messages_scope.conversation_id)";
 export const agentMessageColumns = "id,bot_id,workspace_id,owner_user_id,seq,role,kind,sender_bot_id,task_id,content,source_key,created_at,conversation_id";
-const visibleInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages)`;
+const visibleInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages WHERE source_key NOT LIKE 'secret-submit:%' AND source_key NOT LIKE 'secret-dismiss:%')`;
 // Dispatch wakeups are durable input for the reviewing Bot. Keep them in the
 // transcript without a second human badge or a reply push from the inbox.
-const humanUnread = "m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.source_key NOT LIKE 'cli-dispatch:%' AND m.source_key NOT LIKE 'cli-dispatch-start:%' AND m.source_key NOT LIKE 'cli-dispatch-approval:%' AND m.source_key NOT LIKE 'cli-approval:%'";
+const humanUnread = "m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.source_key NOT LIKE 'cli-dispatch:%' AND m.source_key NOT LIKE 'cli-dispatch-start:%' AND m.source_key NOT LIKE 'cli-dispatch-approval:%' AND m.source_key NOT LIKE 'cli-approval:%' AND m.source_key NOT LIKE 'secret-submit:%' AND m.source_key NOT LIKE 'secret-dismiss:%'";
 // External group chats (Feishu / WeCom groups) live in the right-hand inspector and stay silent.
 const externalGroupTopic = externalGroupTopicSql("p");
 function parseSourceContext(raw: unknown): Record<string, unknown> {
@@ -268,8 +268,8 @@ export class AgentModule {
     });
   }
   /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card).
-   * `display` is what the chat shows when the model needs more than the user should read. */
-  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string): { taskId: string; conversationId: string } | null {
+   * `display` is what the chat shows when the model needs more than the user should read; pass `null` to wake silently without adding a chat bubble. */
+  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string | null): { taskId: string; conversationId: string } | null {
     content = text(content);
     sourceKey = text(sourceKey, 200);
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, this.store.workspace, this.store.owner)) {
@@ -294,7 +294,9 @@ export class AgentModule {
       if (!this.store.get("SELECT conversation_id FROM agent_topics WHERE conversation_id=?", targetConv)) {
         this.store.run("UPDATE agent_inboxes SET active_task_id=? WHERE bot_id=?", acceptedTaskId, botId);
       }
-      this.publish(botId, "system", "activity", display ? text(display) : content, sourceKey, acceptedTaskId, null, now(), targetConv);
+      if (display !== null) {
+        this.publish(botId, "system", "activity", display ? text(display) : content, sourceKey, acceptedTaskId, null, now(), targetConv);
+      }
       return acceptedTaskId;
     });
     this.runtime.input(targetConv, content, sourceKey, sessionId, "system");
@@ -932,7 +934,7 @@ export class AgentModule {
     const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id))`;
     const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND NOT ${externalGroupTopic} AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
-    const previewInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages m WHERE NOT ${isExternalGroupConversationSql("m.conversation_id", "p")})`;
+    const previewInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages m WHERE m.source_key NOT LIKE 'secret-submit:%' AND m.source_key NOT LIKE 'secret-dismiss:%' AND NOT ${isExternalGroupConversationSql("m.conversation_id", "p")})`;
     return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + previewInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
       .map((row): Row => {
         if (row.last_message_kind === "error") row.last_message = publicModelFailure(String(row.last_message ?? ""));
