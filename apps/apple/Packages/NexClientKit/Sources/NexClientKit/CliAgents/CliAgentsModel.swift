@@ -116,6 +116,7 @@ public final class CliAgentsModel {
     public private(set) var attentionNeedsYou: Int?
     public private(set) var attentionUnread = 0
     public private(set) var attentionCountedKeys: Set<CliSessionKey> = []
+    public private(set) var attentionUnreadKeys: Set<CliSessionKey> = []
     public private(set) var publishedWaitingCount = 0
     public private(set) var publishedOpenTaskCount = 0
     public private(set) var publishedPendingCounts: [CliSessionKey: Int] = [:]
@@ -686,6 +687,8 @@ public final class CliAgentsModel {
         if attentionUnread != nextUnread { attentionUnread = nextUnread }
         let nextCounted = Set(nextByKey.values.filter(\.counted).map(\.key))
         if attentionCountedKeys != nextCounted { attentionCountedKeys = nextCounted }
+        let nextUnreadKeys = Set(nextByKey.values.filter { $0.phase.isUnreadResult }.map(\.key))
+        if attentionUnreadKeys != nextUnreadKeys { attentionUnreadKeys = nextUnreadKeys }
         for (key, box) in attentionBoxes {
             let next = nextByKey[key]
             if box.value != next { box.value = next }

@@ -1247,13 +1247,15 @@ struct AgentSessionList: View {
     }
     #endif
 
-    /// Splits a recent-activity outline into live branches (`进行中`, waiting first then fixed order)
-    /// and remaining branches (`最近`, recency order), preserving collapsed branches whose descendants are still active.
+    /// Splits a recent-activity outline into live (`进行中`, waiting first then fixed order),
+    /// unread (`未读`, recency order), and read (`已读`, recency order) sections, preserving
+    /// collapsed branches whose descendants are still active or unread.
     private func splitRecentOutline(
         _ outline: [CliSessionOutline],
         sessions: [CliSessionKey: CliSession],
         pending: [CliSessionKey: Int],
-        countedKeys: Set<CliSessionKey>
+        countedKeys: Set<CliSessionKey>,
+        unreadKeys: Set<CliSessionKey>
     ) -> PhoneSplitOutline? {
         func isWaiting(_ key: CliSessionKey) -> Bool {
             guard let s = sessions[key] else { return false }
@@ -1311,6 +1313,7 @@ struct AgentSessionList: View {
             outline,
             isLive: { branchMatches($0, predicate: isLive) },
             isWaiting: { branchMatches($0, predicate: isWaiting) },
+            isUnread: { branchMatches($0, predicate: { unreadKeys.contains($0) }) },
             precedes: { a, b in
                 if let sa = sessions[a], let sb = sessions[b] {
                     return CliSessions.fixedOrderPrecedes(sa, sb)
@@ -1320,7 +1323,14 @@ struct AgentSessionList: View {
         ) else {
             return nil
         }
-        return PhoneSplitOutline(pinned: split.pinned, rest: split.rest, pinnedRoots: split.pinnedRoots, restRoots: split.restRoots)
+        return PhoneSplitOutline(
+            pinned: split.pinned,
+            unread: split.unread,
+            rest: split.rest,
+            pinnedRoots: split.pinnedRoots,
+            unreadRoots: split.unreadRoots,
+            restRoots: split.restRoots
+        )
     }
 
     /// Ancestors that have at least one descendant needing user attention or errored.
@@ -1498,12 +1508,20 @@ struct AgentSessionList: View {
                     #if os(iOS)
                     let showDev = !single && activeDeviceID == nil
                     if let split = phoneSplit {
-                        Text("进行中 · \(split.pinnedRoots)")
-                            .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
-                            .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
-                        phoneOutline(split.pinned, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                        if split.pinnedRoots > 0 {
+                            Text("进行中 · \(split.pinnedRoots)")
+                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
+                            phoneOutline(split.pinned, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                        }
+                        if split.unreadRoots > 0 {
+                            Text("未读 · \(split.unreadRoots)")
+                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 8).padding(.top, split.pinnedRoots > 0 ? 10 : 8).padding(.bottom, 2)
+                            phoneOutline(split.unread, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                        }
                         if split.restRoots > 0 {
-                            Text("最近 · \(split.restRoots)")
+                            Text("已读 · \(split.restRoots)")
                                 .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 2)
                             phoneOutline(split.rest, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
@@ -1515,12 +1533,20 @@ struct AgentSessionList: View {
                     let showDev = !single && activeDeviceID == nil
                     let childWaiting = childWaitingAncestors(sessions: sessionsByKey, pending: pending)
                     if let split = phoneSplit {
-                        Text("进行中 · \(split.pinnedRoots)")
-                            .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
-                            .padding(.horizontal, 6).padding(.top, 2).padding(.bottom, 2)
-                        macOutline(split.pinned, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
+                        if split.pinnedRoots > 0 {
+                            Text("进行中 · \(split.pinnedRoots)")
+                                .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
+                                .padding(.horizontal, 6).padding(.top, 2).padding(.bottom, 2)
+                            macOutline(split.pinned, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
+                        }
+                        if split.unreadRoots > 0 {
+                            Text("未读 · \(split.unreadRoots)")
+                                .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
+                                .padding(.horizontal, 6).padding(.top, split.pinnedRoots > 0 ? 8 : 2).padding(.bottom, 2)
+                            macOutline(split.unread, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
+                        }
                         if split.restRoots > 0 {
-                            Text("最近 · \(split.restRoots)")
+                            Text("已读 · \(split.restRoots)")
                                 .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
                                 .padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 2)
                             macOutline(split.rest, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
@@ -1609,6 +1635,7 @@ struct AgentSessionList: View {
         let deleted: Set<CliSessionKey>
         let attention: CliAttentionSnapshot?
         let countedKeys: Set<CliSessionKey>
+        let unreadKeys: Set<CliSessionKey>
         let selected: CliSessionKey?
         let selectionPin: CliAttentionPin?
         let attentionFilter: CliAttentionFilter?
@@ -1634,8 +1661,10 @@ struct AgentSessionList: View {
 
     fileprivate struct PhoneSplitOutline: Equatable {
         let pinned: [CliSessionOutline]
+        let unread: [CliSessionOutline]
         let rest: [CliSessionOutline]
         let pinnedRoots: Int
+        let unreadRoots: Int
         let restRoots: Int
     }
 
@@ -1675,11 +1704,12 @@ struct AgentSessionList: View {
         let showActive = !byTime && !archivedMode
         let attention: CliAttentionSnapshot? = showActive ? model.attention : nil
         let countedKeys: Set<CliSessionKey> = (byTime && !archivedMode && query.isEmpty) ? model.attentionCountedKeys : []
+        let unreadKeys: Set<CliSessionKey> = (byTime && !archivedMode && query.isEmpty) ? model.attentionUnreadKeys : []
         // Omit fields that cannot change the computed directory in recent/archived modes so
         // tapping a session or receiving attention updates does not re-sort the recent list.
         let input = DirectoryKey(
             source: source, meta: model.workbenchMeta, teams: model.teams, deleted: model.deletedKeys,
-            attention: attention, countedKeys: countedKeys, selected: showActive ? selected : nil,
+            attention: attention, countedKeys: countedKeys, unreadKeys: unreadKeys, selected: showActive ? selected : nil,
             selectionPin: showActive ? selectionPin : nil, attentionFilter: showActive ? attentionFilter : nil,
             activeFolded: showActive ? activeFolded : false, byTime: byTime, selectedDeviceID: selectedDeviceID,
             archived: archivedMode, query: query, contentHits: contentHits, closed: closedNodes,
@@ -1838,7 +1868,7 @@ struct AgentSessionList: View {
             )
             : []
         let phoneSplit: PhoneSplitOutline? = (byTime && query.isEmpty && !archivedMode)
-            ? splitRecentOutline(outline, sessions: sessionsByKey, pending: pending, countedKeys: countedKeys)
+            ? splitRecentOutline(outline, sessions: sessionsByKey, pending: pending, countedKeys: countedKeys, unreadKeys: unreadKeys)
             : nil
         let visibleAnchors: [PeekAnchor] = {
             var anchors: [PeekAnchor] = []
@@ -1852,6 +1882,7 @@ struct AgentSessionList: View {
             if byTime {
                 if let split = phoneSplit {
                     for item in split.pinned { add(item.id, section: "flat") }
+                    for item in split.unread { add(item.id, section: "flat") }
                     for item in split.rest { add(item.id, section: "flat") }
                 } else {
                     for item in outline { add(item.id, section: "flat") }
@@ -1877,7 +1908,7 @@ struct AgentSessionList: View {
             orderChildren: byTime ? orderKids : nil
         )
         let phoneSplit: PhoneSplitOutline? = (byTime && query.isEmpty && !archivedMode)
-            ? splitRecentOutline(outline, sessions: sessionsByKey, pending: pending, countedKeys: countedKeys)
+            ? splitRecentOutline(outline, sessions: sessionsByKey, pending: pending, countedKeys: countedKeys, unreadKeys: unreadKeys)
             : nil
         let visibleOrder: [CliSessionKey] = {
             var keys: [CliSessionKey] = []
@@ -1887,6 +1918,7 @@ struct AgentSessionList: View {
             }
             if let split = phoneSplit {
                 for item in split.pinned { add(item.id) }
+                for item in split.unread { add(item.id) }
                 for item in split.rest { add(item.id) }
             } else {
                 for item in outline { add(item.id) }

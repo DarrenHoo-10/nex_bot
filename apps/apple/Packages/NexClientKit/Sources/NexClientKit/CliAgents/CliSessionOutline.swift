@@ -55,17 +55,20 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
         return rows
     }
 
-    /// Splits a recent-activity outline into live (`进行中`) and remaining (`最近`) sections.
+    /// Splits a recent-activity outline into live (`进行中`), unread (`未读`), and read (`已读`) sections.
     /// Live branches are fixed in order: branches needing user attention (`isWaiting`) first,
-    /// then `precedes` (fixed order ignoring mutable `lastActivityAt`). Remaining branches keep `outline` order.
+    /// then `precedes` (fixed order ignoring mutable `lastActivityAt`). Unread and read branches keep `outline` order.
     public static func splitLive(
         _ outline: [Self],
         isLive: (ArraySlice<Self>) -> Bool,
         isWaiting: (ArraySlice<Self>) -> Bool,
+        isUnread: (ArraySlice<Self>) -> Bool = { _ in false },
         precedes: (CliSessionKey, CliSessionKey) -> Bool
-    ) -> (pinned: [Self], rest: [Self], pinnedRoots: Int, restRoots: Int)? {
+    ) -> (pinned: [Self], unread: [Self], rest: [Self], pinnedRoots: Int, unreadRoots: Int, restRoots: Int)? {
         var pinnedBranches: [(rootKey: CliSessionKey, waiting: Bool, entries: ArraySlice<Self>)] = []
+        var unread: [Self] = []
         var rest: [Self] = []
+        var unreadRoots = 0
         var restRoots = 0
         var i = 0
         while i < outline.count {
@@ -74,20 +77,30 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
             let branch = outline[i..<end]
             if isLive(branch) {
                 pinnedBranches.append((rootKey: branch[i].id, waiting: isWaiting(branch), entries: branch))
+            } else if isUnread(branch) {
+                unread.append(contentsOf: branch)
+                unreadRoots += 1
             } else {
                 rest.append(contentsOf: branch)
                 restRoots += 1
             }
             i = end
         }
-        guard !pinnedBranches.isEmpty else { return nil }
+        guard !pinnedBranches.isEmpty || unreadRoots > 0 else { return nil }
         if pinnedBranches.count > 1 {
             pinnedBranches.sort { a, b in
                 if a.waiting != b.waiting { return a.waiting }
                 return precedes(a.rootKey, b.rootKey)
             }
         }
-        return (pinned: pinnedBranches.flatMap(\.entries), rest: rest, pinnedRoots: pinnedBranches.count, restRoots: restRoots)
+        return (
+            pinned: pinnedBranches.flatMap(\.entries),
+            unread: unread,
+            rest: rest,
+            pinnedRoots: pinnedBranches.count,
+            unreadRoots: unreadRoots,
+            restRoots: restRoots
+        )
     }
 }
 

@@ -135,10 +135,41 @@ final class CliSessionOutlineTests: XCTestCase {
         )
 
         XCTAssertEqual(split?.pinnedRoots, 3)
+        XCTAssertEqual(split?.unreadRoots, 0)
         XCTAssertEqual(split?.restRoots, 2)
         // Waiting first, then running by createdAt descending (ignoring runOlder's higher lastActivityAt).
         XCTAssertEqual(split?.pinned.map(\.id), ["d1:claude:w-old", "d1:claude:r-new", "d1:claude:r-old"])
         // Remaining idle sessions keep recency order from outline.
         XCTAssertEqual(split?.rest.map(\.id), ["d1:claude:i-rec", "d1:claude:i-old"])
+    }
+
+    func testSplitLiveSeparatesUnreadBetweenPinnedAndRead() {
+        let running = CliSession(key: "d1:claude:run", deviceId: "d1", nativeId: "run", cwd: "/w", state: .running, lastActivityAt: 5000, createdAt: 100)
+        let unreadNew = CliSession(key: "d1:claude:u-new", deviceId: "d1", nativeId: "u-new", cwd: "/w", state: .idle, lastActivityAt: 9000, createdAt: 50)
+        let unreadOld = CliSession(key: "d1:claude:u-old", deviceId: "d1", nativeId: "u-old", cwd: "/w", state: .idle, lastActivityAt: 4000, createdAt: 200)
+        let read = CliSession(key: "d1:claude:read", deviceId: "d1", nativeId: "read", cwd: "/w", state: .idle, lastActivityAt: 8000, createdAt: 300)
+        let sessions = Dictionary([running, unreadNew, unreadOld, read].map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        let unreadKeys: Set<String> = [running.key, unreadNew.key, unreadOld.key]
+        let outline = CliSessionOutline.rows(
+            ranked: [unreadNew, read, running, unreadOld].map(\.key),
+            eligible: Set(sessions.keys),
+            parent: { _ in nil },
+            closed: { _ in false }
+        )
+
+        let split = CliSessionOutline.splitLive(
+            outline,
+            isLive: { branch in branch.contains { sessions[$0.id]?.state == .running } },
+            isWaiting: { _ in false },
+            isUnread: { branch in branch.contains { unreadKeys.contains($0.id) } },
+            precedes: { a, b in CliSessions.fixedOrderPrecedes(sessions[a]!, sessions[b]!) }
+        )
+
+        XCTAssertEqual(split?.pinnedRoots, 1)
+        XCTAssertEqual(split?.unreadRoots, 2)
+        XCTAssertEqual(split?.restRoots, 1)
+        XCTAssertEqual(split?.pinned.map(\.id), [running.key])
+        XCTAssertEqual(split?.unread.map(\.id), [unreadNew.key, unreadOld.key])
+        XCTAssertEqual(split?.rest.map(\.id), [read.key])
     }
 }

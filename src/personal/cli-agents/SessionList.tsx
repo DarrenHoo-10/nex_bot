@@ -1081,8 +1081,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const splitOutline=useMemo(()=>{
     if(!outline||filter||archived)return null;
     const pinnedBranches: Array<{ root: CliSessionView; waiting: boolean; entries: typeof outline }> = [];
-    const rest:typeof outline=[];
-    let restRoots=0;
+    const unread:typeof outline=[], rest:typeof outline=[];
+    let unreadRoots=0, restRoots=0;
     const isLive=(s:CliSessionView)=>{
       if(attention?.byKey.get(s.key)?.counted || workerLiveNow(s,workerBinding(s.key)))return true;
       const activeRun=teams?.activeRunByLead.get(s.key);
@@ -1092,6 +1092,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       }
       return false;
     };
+    const isUnread=(s:CliSessionView)=>isUnreadResult(attention?.byKey.get(s.key)?.phase);
     const byParent=new Map<CliSessionKey,CliSessionView[]>();
     for(const session of allListedSessions){
       const parent=allParents.get(session.key);
@@ -1100,7 +1101,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       if(kids)kids.push(session);
       else byParent.set(parent,[session]);
     }
-    const hasLiveDescendant=(rootKey:CliSessionKey)=>{
+    const hasDescendant=(rootKey:CliSessionKey,predicate:(s:CliSessionView)=>boolean)=>{
       const stack=[rootKey];
       const seen=new Set<CliSessionKey>();
       while(stack.length){
@@ -1110,7 +1111,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         const kids=byParent.get(key);
         if(!kids)continue;
         for(const kid of kids){
-          if(isLive(kid))return true;
+          if(predicate(kid))return true;
           stack.push(kid.key);
         }
       }
@@ -1121,10 +1122,15 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       while(end<outline.length&&outline[end]!.depth>0)end++;
       const branch=outline.slice(i,end);
       const root=branch[0]!.session;
-      if(branch.some(entry=>isLive(entry.session))||hasLiveDescendant(root.key)){
+      if(branch.some(entry=>isLive(entry.session))||hasDescendant(root.key,isLive)){
         pinnedBranches.push({ root, waiting: branchWaitingKeys.has(root.key), entries: branch });
+      } else if(branch.some(entry=>isUnread(entry.session))||hasDescendant(root.key,isUnread)){
+        unread.push(...branch);
+        unreadRoots++;
+      } else {
+        rest.push(...branch);
+        restRoots++;
       }
-      else{rest.push(...branch);restRoots++}
       i=end;
     }
     if(pinnedBranches.length>1){
@@ -1134,9 +1140,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     }
     const pinned=pinnedBranches.flatMap(branch=>branch.entries);
     const pinnedRoots=pinnedBranches.length;
-    return pinnedRoots>0?{pinned,rest,pinnedRoots,restRoots}:null;
+    return pinnedRoots>0||unreadRoots>0?{pinned,unread,rest,pinnedRoots,unreadRoots,restRoots}:null;
   },[outline,filter,archived,allListedSessions,allParents,attention,workerLiveNow,workerBinding,teams,listedByKey,pending,branchWaitingKeys,pendingOrders]);
-  sectionSigRef.current = `${byTime ? (splitOutline ? `split:${splitOutline.pinnedRoots}:${splitOutline.restRoots}` : "flat") : "dir"}:${Number(showDeviceBar)}:${Number(searchOpen)}:${filterPills.length}`;
+  sectionSigRef.current = `${byTime ? (splitOutline ? `split:${splitOutline.pinnedRoots}:${splitOutline.unreadRoots}:${splitOutline.restRoots}` : "flat") : "dir"}:${Number(showDeviceBar)}:${Number(searchOpen)}:${filterPills.length}`;
   // Keep latest session lookup & callbacks fresh for memoized SessionRow handlers.
   const allSessionsByKey = useMemo(() => new Map(allListedSessions.map(s => [s.key, s] as const)), [allListedSessions]);
   sessionsByKeyRef.current = allSessionsByKey;
@@ -1241,7 +1247,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const add = (key: CliSessionKey) => { if (!seen.has(key)) seen.add(key); };
     if (byTime) {
       if (!outline) return [];
-      const source = splitOutline ? [...splitOutline.pinned, ...splitOutline.rest] : outline;
+      const source = splitOutline ? [...splitOutline.pinned, ...splitOutline.unread, ...splitOutline.rest] : outline;
       for (const entry of source) add(entry.session.key);
       return [...seen];
     }
@@ -1455,10 +1461,16 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{outline && recentPagination ? (() => {
       const flatNodes: ReactNode[] = [];
       if (splitOutline) {
-        flatNodes.push(<div key="__sec:live" className="na-section-label">进行中 · {splitOutline.pinnedRoots}</div>);
-        flatNodes.push(...renderOutlineNodes(splitOutline.pinned));
+        if (splitOutline.pinnedRoots > 0) {
+          flatNodes.push(<div key="__sec:live" className="na-section-label">进行中 · {splitOutline.pinnedRoots}</div>);
+          flatNodes.push(...renderOutlineNodes(splitOutline.pinned));
+        }
+        if (splitOutline.unreadRoots > 0) {
+          flatNodes.push(<div key="__sec:unread" className="na-section-label">未读 · {splitOutline.unreadRoots}</div>);
+          flatNodes.push(...renderOutlineNodes(splitOutline.unread));
+        }
         if (splitOutline.restRoots > 0) {
-          flatNodes.push(<div key="__sec:recent" className="na-section-label">最近 · {splitOutline.restRoots}</div>);
+          flatNodes.push(<div key="__sec:recent" className="na-section-label">已读 · {splitOutline.restRoots}</div>);
           flatNodes.push(...renderOutlineNodes(recentPagination.restItems));
         }
       } else {

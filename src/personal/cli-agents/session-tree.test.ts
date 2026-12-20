@@ -481,7 +481,7 @@ describe("time view", () => {
           reloadSessions: async () => {},
         }));
       });
-      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
       expect(titles()).toEqual(["运行中任务", "普通会话"]);
       expect([...container.querySelectorAll(".na-row-sub")].map((el) => el.textContent)).toEqual(["nex_bot · Mac Air", "nex_bot · Windows"]);
       const pills = () => [...container.querySelectorAll<HTMLButtonElement>(".na-device-pills button")];
@@ -555,14 +555,14 @@ describe("time view", () => {
     const child = forked("p", { nativeId: "c", title: "子任务等你", cwd: String.raw`D:\work\alpha`, state: "waiting", lastActivityAt: recent(2) });
     const idle = session({ nativeId: "i", title: "普通会话", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(1) });
     await mount([parent, child, idle]);
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["父任务", "子任务等你", "普通会话"]);
     const parentRow = () => container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
     expect(parentRow()?.getAttribute("data-child-waiting")).toBe("1");
     expect(parentRow()?.querySelector("button.na-child-count")?.getAttribute("aria-label")).toContain("有待处理");
     // Collapsing the parent keeps its branch in 进行中 and retains the amber child-waiting pill state.
     await click(parentRow()!.querySelector("button.na-child-count"));
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["父任务", "普通会话"]);
     expect(parentRow()?.getAttribute("data-child-waiting")).toBe("1");
     expect(parentRow()?.querySelector("button.na-child-count")?.getAttribute("aria-label")).toContain("有待处理");
@@ -648,7 +648,7 @@ describe("time view", () => {
       },
     ];
     await mount([lead, worker, startingLead, oldLead, oldWorker], { teams: indexTeams(runs) });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
     expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务", "历史工人"]);
     // A historical run's stale waiting status does not leak live waiting UI onto an idle worker row.
     const oldWorkerRow = container.querySelector<HTMLElement>('.na-flat .cli-row-main[title="历史工人"]')?.closest<HTMLElement>(".cli-row");
@@ -658,10 +658,10 @@ describe("time view", () => {
     // Collapsing the active lead keeps it in 进行中.
     const activeLeadRow = container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
     await click(activeLeadRow!.querySelector("button.na-child-count"));
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
   });
 
-  it("fixes 进行中 root order (waiting first, then fixed order ignoring lastActivityAt) while keeping 最近 ordered by activity", async () => {
+  it("fixes 进行中 root order (waiting first, then fixed order ignoring lastActivityAt) while keeping 已读 ordered by activity", async () => {
     localStorage.removeItem("nexagent.timeSort");
     const runOlder = session({ nativeId: "r-old", title: "先创建运行中", cwd: String.raw`D:\work\alpha`, state: "running", createdAt: recent(30), lastActivityAt: recent(1) });
     const runNewer = session({ nativeId: "r-new", title: "后创建运行中", cwd: String.raw`D:\work\beta`, state: "running", createdAt: recent(10), lastActivityAt: recent(5) });
@@ -669,7 +669,7 @@ describe("time view", () => {
     const idleNew = session({ nativeId: "i-new", title: "最近活跃空闲", cwd: String.raw`D:\work\delta`, state: "idle", createdAt: recent(60), lastActivityAt: recent(2) });
     const idleOld = session({ nativeId: "i-old", title: "较早活跃空闲", cwd: String.raw`D:\work\epsilon`, state: "idle", createdAt: recent(5), lastActivityAt: recent(15) });
     await mount([runOlder, runNewer, waitOlder, idleNew, idleOld]);
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 3", "最近 · 2"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 3", "已读 · 2"]);
     expect(titles()).toEqual(["等待处理", "后创建运行中", "先创建运行中", "最近活跃空闲", "较早活跃空闲"]);
 
     // Updating lastActivityAt on running sessions must not reorder 进行中.
@@ -681,6 +681,33 @@ describe("time view", () => {
       idleOld,
     ]);
     expect(titles()).toEqual(["等待处理", "后创建运行中", "先创建运行中", "最近活跃空闲", "较早活跃空闲"]);
+  });
+
+  it("splits non-live unread branches into 未读 between 进行中 and 已读 (including collapsed unread children)", async () => {
+    localStorage.removeItem("nexagent.timeSort");
+    const running = session({ nativeId: "run", title: "运行中任务", cwd: String.raw`D:\work\alpha`, state: "running", createdAt: recent(10), lastActivityAt: recent(5) });
+    const unreadA = session({ nativeId: "u1", title: "未读新结果", cwd: String.raw`D:\work\beta`, state: "idle", createdAt: recent(20), lastActivityAt: recent(2) });
+    const unreadParent = session({ nativeId: "up", title: "父会话", cwd: String.raw`D:\work\gamma`, state: "idle", createdAt: recent(30), lastActivityAt: recent(8) });
+    const unreadChild = forked("up", { nativeId: "uc", title: "未读子会话", cwd: String.raw`D:\work\gamma`, state: "idle", createdAt: recent(25), lastActivityAt: recent(4) });
+    const read = session({ nativeId: "read", title: "已读旧会话", cwd: String.raw`D:\work\delta`, state: "idle", createdAt: recent(5), lastActivityAt: recent(1) });
+    const attention: AttentionSnapshot = {
+      byKey: new Map<CliSessionKey, CliAttentionView>([
+        [running.key, { key: running.key, phase: "done", rank: 20, since: recent(3), counted: false }],
+        [unreadA.key, { key: unreadA.key, phase: "done", rank: 20, since: recent(2), counted: false }],
+        [unreadChild.key, { key: unreadChild.key, phase: "asked", rank: 20, since: recent(4), counted: false }],
+      ]),
+      needsYou: 0,
+      unread: 3,
+    };
+    await mount([running, unreadA, unreadParent, unreadChild, read], { attention });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "未读 · 2", "已读 · 1"]);
+    // Live session stays only in 进行中 (not duplicated into 未读); unread branches stay ordered by recency.
+    expect(titles()).toEqual(["运行中任务", "未读新结果", "父会话", "已读旧会话"]);
+
+    // When no sessions are running, 未读 and 已读 still render without a 进行中 header.
+    await mount([unreadA, read], { attention });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["未读 · 1", "已读 · 1"]);
+    expect(titles()).toEqual(["未读新结果", "已读旧会话"]);
   });
 
   it("reuses DOM nodes, preserves focus, and repositions an open SessionPeek when a session moves from 进行中 to 最近", async () => {
@@ -731,7 +758,7 @@ describe("time view", () => {
       const finishedA = { ...taskA, state: "idle" as const };
       before.focus();
       await renderWithPeek([finishedA, taskB, idle], { session: finishedA, anchor: before });
-      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 2"]);
+      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 2"]);
       expect(mainBtn("将完成的任务")).toBe(before);
       expect(before.isConnected).toBe(true);
       expect(document.activeElement).toBe(before);
