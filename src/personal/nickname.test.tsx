@@ -418,4 +418,14 @@ describe("inline nickname display and editing", () => {
     expect(triggerSource).toContain("tapCount: 1");
     expect(triggerSource).not.toContain("Color.clear");
   });
+
+  it("avoids negative horizontal margin on sidebar editable nickname that triggers premature ellipsis", () => {
+    const cssPath = path.resolve(process.cwd(), "src/personal/motion.css");
+    const css = readFileSync(cssPath, "utf8").replace(/\r\n/g, "\n");
+    const copyRule = css.match(/\.rk-workspace\s+\.workspace-account-copy\s*\{[^}]*\}/)?.[0] ?? "";
+    const editableRule = css.match(/\.rk-workspace\s+\.workspace-account-copy\s+strong\.is-editable\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(copyRule).toContain("grid-template-columns: minmax(0, 1fr)");
+    expect(editableRule).toContain("padding: 2px 5px");
+    expect(editableRule).not.toMatch(/margin\s*:[^;]*-/);
+  });
 });
