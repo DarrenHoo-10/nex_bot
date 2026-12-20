@@ -12,10 +12,11 @@ extension RowBacked {
 }
 
 public enum BotNotificationKind: String, Sendable {
-    case approval, reply, urgentReply
+    case approval, reply, report, urgentReply
 
     public var requiresReplyOptIn: Bool { self != .approval }
     public var passive: Bool { self == .reply }
+    public var silentActive: Bool { self == .report }
 }
 
 /// An agent contact (`bots[]` of `/api/state`, merged with the contact summary).
@@ -29,13 +30,30 @@ public struct Bot: RowBacked {
         let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty ? "助手" : title
     }
+    /// Safe lock-screen title for a job/routine completion report, falling back to `notificationTitle`.
+    var notificationReportTitle: String {
+        if case .string(let value) = row["notification_report_title"] {
+            let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+        }
+        return notificationTitle
+    }
     /// Explicit null excludes internal receipts; missing preview means an older Core.
-    func mobileReply(after prior: Bot) -> (body: String, kind: BotNotificationKind)? {
-        if let seq = row.int("notification_seq"), seq <= (prior.row.int("notification_seq") ?? 0) { return nil }
+    func mobileReply(after prior: Bot?) -> (title: String, body: String, kind: BotNotificationKind, seq: Int?)? {
+        let seq = row.int("notification_seq")
+        if let seq {
+            if seq <= 0 || seq <= (prior?.row.int("notification_seq") ?? 0) { return nil }
+        } else if unreadCount <= (prior?.unreadCount ?? 0) {
+            return nil
+        }
         let preview = row["notification_preview"] ?? .string("")
         guard case .string(let text) = preview else { return nil }
         let urgent = row["notification_urgent"] == .bool(true)
-        return (text.isEmpty ? "发来新消息" : text, urgent ? .urgentReply : .reply)
+        let report = row["notification_report"] == .bool(true)
+        let kind: BotNotificationKind = urgent ? .urgentReply : report ? .report : .reply
+        let title = report ? notificationReportTitle : notificationTitle
+        let fallback = report ? "查看最新回复" : "发来新消息"
+        return (title, text.isEmpty ? fallback : text, kind, seq)
     }
     public var instructions: String { row.string("instructions") ?? "" }
     /// Highest message seq the owner has read in the main conversation.

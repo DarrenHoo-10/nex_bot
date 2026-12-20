@@ -5,9 +5,16 @@ import { sessionTitle } from "./session-model";
 
 const STORE_KEY = "nexbot.cliNotify";
 
+export interface AndroidNotificationState {
+  enabled: boolean;
+  permission: boolean;
+  explicit?: boolean;
+}
+
 interface AndroidNotifyBridge {
   platform?: string;
   setCliNotifyPreference?(enabled: boolean): Promise<unknown>;
+  notificationState?(): Promise<AndroidNotificationState>;
 }
 
 function androidBridge(): AndroidNotifyBridge | undefined {
@@ -20,16 +27,65 @@ export function isAndroidPlatform(): boolean {
   return androidBridge() !== undefined;
 }
 
+export function supportsUnifiedAndroidNotifications(state: AndroidNotificationState | undefined): boolean {
+  return typeof state?.explicit === "boolean";
+}
+
 /** On Android, the OS notification permission gates delivery; respect an explicit "0" opt-out. */
 export function isAndroidCliNotifyEnabled(): boolean {
   try { return localStorage.getItem(STORE_KEY) !== "0"; } catch { return true; }
 }
 
-/** Syncs the stored CLI notification toggle to the Android native layer. */
-export function syncAndroidCliNotifyPreference(): void {
+/** Reconciles stored WebView preference with Android's per-account native preference.
+ * - New APK (`typeof state.explicit === "boolean"`): native persistence wins once explicitly set;
+ *   an untouched account migrates a legacy `localStorage` `"0"` opt-out once.
+ * - Legacy APK (missing `explicit` or `notificationState` unsupported): preserves legacy sync by
+ *   pushing `isAndroidCliNotifyEnabled()` whenever native is unset or disagrees. */
+export async function reconcileAndroidNotifyPreference(): Promise<void> {
   const bridge = androidBridge();
   if (!bridge?.setCliNotifyPreference) return;
-  void bridge.setCliNotifyPreference(isAndroidCliNotifyEnabled()).catch(() => undefined);
+  const desired = isAndroidCliNotifyEnabled();
+  if (!bridge.notificationState) {
+    await bridge.setCliNotifyPreference(desired).catch(() => undefined);
+    return;
+  }
+  let state: AndroidNotificationState | undefined;
+  try {
+    state = await bridge.notificationState();
+  } catch {
+    await bridge.setCliNotifyPreference(desired).catch(() => undefined);
+    return;
+  }
+  if (!supportsUnifiedAndroidNotifications(state)) {
+    if (!state || state.enabled !== desired) {
+      await bridge.setCliNotifyPreference(desired).catch(() => undefined);
+    }
+    return;
+  }
+  if (state?.explicit) {
+    try { localStorage.setItem(STORE_KEY, state.enabled ? "1" : "0"); } catch { /* storage unavailable */ }
+    return;
+  }
+  let stored: string | null = null;
+  try { stored = localStorage.getItem(STORE_KEY); } catch { /* storage unavailable */ }
+  if (stored === "0") {
+    await bridge.setCliNotifyPreference(false).catch(() => undefined);
+  } else if (state && !state.enabled) {
+    await bridge.setCliNotifyPreference(true).catch(() => undefined);
+  }
+}
+
+export function syncAndroidCliNotifyPreference(): void {
+  void reconcileAndroidNotifyPreference();
+}
+
+/** Updates the Android notification preference and writes `localStorage` only after native confirms. */
+export async function setAndroidNotificationsEnabled(enabled: boolean): Promise<void> {
+  const bridge = androidBridge();
+  if (bridge?.setCliNotifyPreference) {
+    await bridge.setCliNotifyPreference(enabled);
+  }
+  try { localStorage.setItem(STORE_KEY, enabled ? "1" : "0"); } catch { /* storage unavailable */ }
 }
 
 export function notificationsSupported(): boolean {
@@ -45,9 +101,12 @@ export function notificationsEnabled(): boolean {
 /** Call from a click only: this is what asks the browser for permission. */
 export async function enableNotifications(): Promise<boolean> {
   if (isAndroidPlatform()) {
-    try { localStorage.setItem(STORE_KEY, "1"); } catch { /* storage unavailable */ }
-    syncAndroidCliNotifyPreference();
-    return true;
+    try {
+      await setAndroidNotificationsEnabled(true);
+      return true;
+    } catch {
+      return false;
+    }
   }
   if (!notificationsSupported()) return false;
   let permission = Notification.permission;
@@ -59,7 +118,10 @@ export async function enableNotifications(): Promise<boolean> {
 
 export function disableNotifications(): void {
   try { localStorage.setItem(STORE_KEY, "0"); } catch { /* storage unavailable */ }
-  if (isAndroidPlatform()) syncAndroidCliNotifyPreference();
+  const bridge = androidBridge();
+  if (bridge?.setCliNotifyPreference) {
+    void bridge.setCliNotifyPreference(false).catch(() => undefined);
+  }
 }
 
 export function sessionStates(sessions: readonly CliSessionView[]): Map<string, CliSessionState> {

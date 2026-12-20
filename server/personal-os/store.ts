@@ -1138,6 +1138,15 @@ CREATE TABLE personal_connector_deliveries (
       applyCliAdditions(activityBotSchema);
       this.insert("schema_migrations", { version: 113, checksum: hash(activityBotSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=114")) this.transaction(() => {
+      const schema = `ALTER TABLE apns_devices ADD COLUMN alerts_enabled INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE apns_devices ADD COLUMN reply_all_bots INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE apns_devices ADD COLUMN muted_bot_ids TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE apns_devices ADD COLUMN activity_cli_enabled INTEGER NOT NULL DEFAULT 0;`;
+      applyCliAdditions(schema);
+      this.run("UPDATE apns_devices SET activity_cli_enabled = cli_enabled");
+      this.insert("schema_migrations", { version: 114, checksum: hash(schema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }

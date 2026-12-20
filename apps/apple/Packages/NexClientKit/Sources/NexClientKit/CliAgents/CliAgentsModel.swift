@@ -267,6 +267,8 @@ public final class CliAgentsModel {
     @ObservationIgnored private var opened = false
     @ObservationIgnored private var previousStates: [CliSessionKey: CliSessionState]?
     @ObservationIgnored private var previousRequestIds: Set<String>?
+    @ObservationIgnored private var notifiedAttentionEvents: Set<String> = []
+    @ObservationIgnored private var notifiedAttentionOrder: [String] = []
     @ObservationIgnored private var subscribed: [CliSessionKey: Int] = [:]
     private static let hotSessionLimit = 20
     private static let directoryCacheKey = "cli-dir"
@@ -1106,6 +1108,7 @@ public final class CliAgentsModel {
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll(); suggestions.removeAll()
         previousRequestIds = nil; previousStates = nil
+        notifiedAttentionEvents.removeAll(); notifiedAttentionOrder.removeAll()
         deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
         attention = nil
@@ -2963,9 +2966,20 @@ public final class CliAgentsModel {
     // MARK: Notifications
 
     /// The bell. Turning it on is the caller's job after the system permission was granted.
-    public func setNotifications(_ on: Bool) {
+    public func setNotifications(_ on: Bool, persist: Bool = true) {
         notificationsOn = on
-        defaults.set(on ? "1" : "0", forKey: Self.notifyDefault)
+        if persist {
+            defaults.set(on ? "1" : "0", forKey: Self.notifyDefault)
+        }
+    }
+
+    private func rememberAttentionEvent(_ eventID: String) -> Bool {
+        guard notifiedAttentionEvents.insert(eventID).inserted else { return false }
+        notifiedAttentionOrder.append(eventID)
+        if notifiedAttentionOrder.count > 1024 {
+            notifiedAttentionEvents.remove(notifiedAttentionOrder.removeFirst())
+        }
+        return true
     }
 
     /// Fail closed until Core has classified the session, including historical team members.
@@ -3353,12 +3367,19 @@ public final class CliAgentsModel {
             #endif
             if attention != next { attention = next }
             #if os(iOS)
+            if previous == nil {
+                for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
+                    _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
+                }
+            }
             if notificationsOn, !isForeground(), let previous, let notifier {
                 let errorReasonCues = ["未完成", "未能", "出错", "失败", "异常", "中断", "超时", "不足", "无效", "拒绝", "断开", "过期", "受限", "无法"]
                 for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
                     let old = previous.byKey[view.key]
+                    let eventID = "\(view.key):\(view.phase.rawValue):\(view.since)"
                     guard old?.phase != view.phase || old?.since != view.since,
-                          let row = mobileRoot(view.key) else { continue }
+                          let row = mobileRoot(view.key),
+                          rememberAttentionEvent(eventID) else { continue }
                     let text = view.phase == .error ? "运行出错" : view.phase == .asked ? "有个问题等你确认" : "查看最新回复"
                     let detail = view.mobilePreview.map { preview -> String in
                         guard view.phase == .error else { return preview }

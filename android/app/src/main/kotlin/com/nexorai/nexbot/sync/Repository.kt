@@ -173,10 +173,12 @@ class Repository(
     @Volatile private var foreground = true
     private val _liveStreamActive = MutableStateFlow(false)
     val liveStreamActive: StateFlow<Boolean> = _liveStreamActive.asStateFlow()
-    private val _cliNotificationsEnabled = MutableStateFlow(false) // Wait for the current workspace preference.
+    private val _cliNotificationsEnabled = MutableStateFlow(false) // Wait for the signed-in workspace preference.
     val cliNotificationsEnabled: StateFlow<Boolean> = _cliNotificationsEnabled.asStateFlow()
+    @Volatile private var notificationPreferenceExplicit = false
     @Volatile private var activeTarget: NotificationTarget? = null
     @Volatile private var botsAnnounceSeeded = false
+    private val announcedBotSeq = mutableMapOf<String, Long>()
     @Volatile private var refreshInFlight = false
     private var refreshDeferred: CompletableDeferred<Unit>? = null
     private val logoutBarrierCounts = mutableMapOf<String, Int>()
@@ -671,7 +673,9 @@ class Repository(
             pendingNotificationOpen = null
             activeTarget = null
             botsAnnounceSeeded = false
+            announcedBotSeq.clear()
             _cliNotificationsEnabled.value = false
+            notificationPreferenceExplicit = false
             _liveStreamActive.value = false
             notifier.cancelAllMessageNotifications()
             val prevNamespaces = workspaceCleanupNamespaces(previous)
@@ -869,6 +873,8 @@ class Repository(
     private suspend fun enterReady(expectedClient: CoreClient) {
         if (client !== expectedClient) return
         botsAnnounceSeeded = false
+        announcedBotSeq.clear()
+        restoreNotificationPreference(_state.value.connection)
         synchronized(syncLock) { syncGeneration++ }
         _state.update {
             if (client === expectedClient) it.copy(connected = false, error = null) else it
@@ -1504,7 +1510,9 @@ class Repository(
         pendingNotificationOpen = null
         activeTarget = null
         botsAnnounceSeeded = false
+        announcedBotSeq.clear()
         _cliNotificationsEnabled.value = false
+        notificationPreferenceExplicit = false
         _liveStreamActive.value = false
         notifier.cancelAllMessageNotifications()
         scheduleWorkspaceCleanup(cleanupNamespaces, failedStoreCommit = failedStoreCommit)
@@ -1710,6 +1718,40 @@ class Repository(
 
     fun setCliNotificationsEnabled(enabled: Boolean) {
         _cliNotificationsEnabled.value = enabled
+        notificationPreferenceExplicit = true
+        synchronized(persistenceLock) {
+            notificationPreferenceScope(_state.value.connection)?.let { scopeKey ->
+                store.saveNotificationPreference(scopeKey, enabled)
+            }
+        }
+    }
+
+    fun isNotificationPreferenceExplicit(): Boolean = notificationPreferenceExplicit
+
+    private fun notificationPreferenceScope(conn: StoredConnection?): String? {
+        if (conn == null || conn.origin.isBlank() || conn.workspaceCoreId.isBlank()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("${conn.origin}\n${conn.publicCoreId}\n${conn.workspaceCoreId}".toByteArray())
+        return digest.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun restoreNotificationPreference(conn: StoredConnection?) {
+        synchronized(persistenceLock) {
+            val scopeKey = notificationPreferenceScope(conn)
+            if (scopeKey == null) {
+                if (!notificationPreferenceExplicit) {
+                    _cliNotificationsEnabled.value = true
+                }
+                return
+            }
+            if (notificationPreferenceExplicit) {
+                store.saveNotificationPreference(scopeKey, _cliNotificationsEnabled.value)
+                return
+            }
+            val saved = store.loadNotificationPreference(scopeKey)
+            _cliNotificationsEnabled.value = saved ?: true
+            notificationPreferenceExplicit = saved != null
+        }
     }
 
     fun areSystemNotificationsEnabled(): Boolean = notifier.isSystemEnabled()
@@ -2164,6 +2206,7 @@ class Repository(
                 }
                 if (outcome.applied) {
                     outcome.connectionToSave?.let { saved ->
+                        restoreNotificationPreference(saved)
                         val expectedGeneration = outcome.persistenceGeneration
                         scope.launch(persistDispatcher) {
                             saveConnectionIfCurrent(saved, expectedGeneration)
@@ -2406,13 +2449,28 @@ class Repository(
     private fun announce(previous: UiState, next: UiState, invalid: Boolean) {
         if (invalid) {
             botsAnnounceSeeded = false
+            announcedBotSeq.clear()
             return
         }
         if (!botsAnnounceSeeded) {
             botsAnnounceSeeded = true
+            announcedBotSeq.clear()
+            for (bot in next.bots) {
+                val seq = bot.notificationSeq
+                if (seq != null && seq > 0L) announcedBotSeq[bot.id] = seq
+            }
             return
         }
         val accountDigest = currentAccountDigest() ?: return
+        if (!_cliNotificationsEnabled.value) {
+            for (bot in next.bots) {
+                val seq = bot.notificationSeq
+                if (seq != null && seq > 0L) {
+                    announcedBotSeq[bot.id] = maxOf(announcedBotSeq[bot.id] ?: 0L, seq)
+                }
+            }
+            return
+        }
         val suppressedBotId = if (foreground) {
             (activeTarget as? NotificationTarget.Bot)?.botId ?: next.selectedBotId.takeIf { nativeChatVisible }
         } else {
@@ -2447,20 +2505,42 @@ class Repository(
             )
         }
         for (bot in next.bots) {
-            if (bot.id == suppressedBotId || bot.id in approvedBots) continue
-            val prior = previous.bots.firstOrNull { it.id == bot.id }
             val seq = bot.notificationSeq
-            if (seq != null && seq <= (prior?.notificationSeq ?: 0L)) continue
-            if (bot.unreadCount > (prior?.unreadCount ?: 0L)) {
-                notifier.reply(
-                    botId = bot.id,
-                    botName = notificationName(bot),
-                    accountDigest = accountDigest,
-                    preview = bot.notificationPreview,
-                    urgent = bot.notificationUrgent == true,
-                    eventId = "bot-reply:${bot.id}:${bot.unreadCount}:${bot.lastMessageAt ?: 0L}",
-                )
+            if (bot.id == suppressedBotId || bot.id in approvedBots) {
+                if (seq != null && seq > 0L) {
+                    announcedBotSeq[bot.id] = maxOf(announcedBotSeq[bot.id] ?: 0L, seq)
+                }
+                continue
             }
+            val prior = previous.bots.firstOrNull { it.id == bot.id }
+            if (seq != null) {
+                if (seq <= 0L || bot.unreadCount <= 0L) continue
+                val lastSeq = maxOf(prior?.notificationSeq ?: 0L, announcedBotSeq[bot.id] ?: 0L)
+                if (seq <= lastSeq) continue
+                announcedBotSeq[bot.id] = seq
+            } else if (bot.unreadCount <= (prior?.unreadCount ?: 0L)) {
+                continue
+            }
+            val isReport = bot.notificationReport == true
+            val title = if (isReport) {
+                bot.notificationReportTitle?.takeIf { it.isNotBlank() } ?: notificationName(bot)
+            } else {
+                notificationName(bot)
+            }
+            val preview = bot.notificationPreview ?: if (isReport) "查看最新回复" else null
+            val eventId = if (seq != null) {
+                "bot-reply:${bot.id}:seq:$seq"
+            } else {
+                "bot-reply:${bot.id}:${bot.unreadCount}:${bot.lastMessageAt ?: 0L}"
+            }
+            notifier.reply(
+                botId = bot.id,
+                botName = title,
+                accountDigest = accountDigest,
+                preview = preview,
+                urgent = bot.notificationUrgent == true,
+                eventId = eventId,
+            )
         }
     }
 

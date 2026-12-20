@@ -192,7 +192,8 @@ type Bridge = {
   workspaceReady?(): Promise<unknown>;
   setActiveView?(view: { kind: "bot"; id: string } | { kind: "cli"; key: string } | { kind: "none" }): Promise<unknown>;
   setCliNotifyPreference?(enabled: boolean): Promise<unknown>;
-  notificationState?(): Promise<{ enabled: boolean; permission: boolean }>;
+  notificationState?(): Promise<{ enabled: boolean; permission: boolean; explicit?: boolean }>;
+  openNotificationSettings?(): Promise<unknown>;
   ensureMicrophone?(): Promise<string>;
   phoneState?(): Promise<{ status: string; count: number; review: boolean }>;
   phoneSettings?(): Promise<void>;

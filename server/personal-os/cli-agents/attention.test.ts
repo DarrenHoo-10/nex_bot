@@ -1641,4 +1641,67 @@ describe("review fixes (#4, #5, #7, #14)", () => {
     expect(pushes).toBeGreaterThanOrEqual(1);
     off();
   });
+
+  it("prefers workbench titles and full cached replies over head-truncated ledger tails for mobile projections", async () => {
+    const f = await fixture();
+    const { cliAttention: attention, cliHub: hub } = f.app;
+    const device = await f.connect("mac-mobile-proj", [
+      wire("s-full", "/w/app", { title: "我想让你看一下为什么还要回到bot里面开启回复提醒啊，其次是锁屏通知" }),
+      wire("s-tail", "/w/app", { title: "我想让你看一下为什么通知摘要从中间截断了" }),
+      wire("s-380", "/w/app", { title: "380 字完整答复测试" }),
+    ]);
+    fakeTime(attention);
+    const fullKey = device.key("s-full");
+    const tailKey = device.key("s-tail");
+    const complete380Key = device.key("s-380");
+    f.app.store.run(
+      "INSERT INTO cli_agent_workbench(id,session_key,kind,title,created_at,updated_at) VALUES('wb-full',?,'main','移动端通知总开关',1,1)",
+      fullKey,
+    );
+
+    const longBody = "已完成。\n\n" + "先检查了推送注册与本地兜底路径。".repeat(30) + "\n\n结论：已统一消息通知总开关并独立展示完成结果。";
+    const tailSlice = Array.from(longBody).slice(-400).join("");
+    const send = (ref: string, message: object) => hub.fromDevice(device.id, { ref, ...message });
+
+    // Watched session with full recent item matching the 400-char ledger tail uses the clean full reply + workbench title.
+    send("claude:s-full", { type: "cli.items", items: [{ kind: "assistant", id: "m-full", ts: 1995, text: longBody, replyPhase: "final" }] });
+    send("claude:s-full", { type: "cli.turn", turn: 1, reason: "end", endedAt: 2000 });
+    send("claude:s-full", { type: "cli.turns", deviceNow: 2010, turns: [{
+      turnId: "t-full", startedAt: 1500, endedAt: 2000, outcome: "end", prompt: "检查", reply: tailSlice,
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    }] });
+
+    // Unwatched session with only a 400-char tail-sliced ledger drops the chopped head cleanly and strips title lead-in.
+    const choppedTail = "半截上下文被截断在这里。\n" + "排查详情。".repeat(75) + "\n结论：锁屏摘要不再从中间截断。";
+    send("claude:s-tail", { type: "cli.turn", turn: 1, reason: "end", endedAt: 2000 });
+    send("claude:s-tail", { type: "cli.turns", deviceNow: 2010, turns: [{
+      turnId: "t-tail", startedAt: 1500, endedAt: 2000, outcome: "end", prompt: "检查", reply: Array.from(choppedTail).slice(-400).join(""),
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    }] });
+
+    // Unwatched session with a complete 380-codepoint reply (strictly below the 400-cp ledger limit) must NOT drop line 0.
+    const complete380FirstLine = "第一句是完整结果，共核对 12 项配置全部通过。";
+    const complete380Reply = `${complete380FirstLine}\n${"补充说明。".repeat(70)}`;
+    expect(Array.from(complete380Reply).length).toBeGreaterThan(360);
+    expect(Array.from(complete380Reply).length).toBeLessThan(400);
+    send("claude:s-380", { type: "cli.turn", turn: 1, reason: "end", endedAt: 2000 });
+    send("claude:s-380", { type: "cli.turns", deviceNow: 2010, turns: [{
+      turnId: "t-380", startedAt: 1500, endedAt: 2000, outcome: "end", prompt: "检查", reply: complete380Reply,
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    }] });
+
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    const byKey = new Map(attention.snapshot().sessions.map(s => [s.key, s]));
+    expect(byKey.get(fullKey)).toMatchObject({
+      phase: "done",
+      mobileTitle: "移动端通知总开关",
+      mobilePreview: "结论：已统一消息通知总开关并独立展示完成结果。",
+    });
+    expect(byKey.get(tailKey)).toMatchObject({
+      phase: "done",
+      mobileTitle: "为什么通知摘要从中间截断了",
+      mobilePreview: "结论：锁屏摘要不再从中间截断。",
+    });
+    expect(byKey.get(complete380Key)?.mobilePreview?.startsWith(complete380FirstLine)).toBe(true);
+  });
 });

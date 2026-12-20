@@ -97,6 +97,7 @@ final class ProtocolTests: XCTestCase {
         let prior = Bot(row: ["id": "b", "unread_count": 0])
         let old = try decode(Bot.self, #"{"id":"b","name":"raw name","unread_count":1,"last_message":"raw reply"}"#)
         XCTAssertEqual(old.notificationTitle, "助手")
+        XCTAssertEqual(old.mobileReply(after: prior)?.title, "助手")
         XCTAssertEqual(old.mobileReply(after: prior)?.body, "发来新消息")
         XCTAssertEqual(old.mobileReply(after: prior)?.kind, .reply)
         let bot = try decode(Bot.self, """
@@ -105,15 +106,215 @@ final class ProtocolTests: XCTestCase {
         """)
         let report = try XCTUnwrap(bot.mobileReply(after: old))
         XCTAssertEqual(bot.notificationTitle, "安全名称")
+        XCTAssertEqual(report.title, "安全名称")
         XCTAssertEqual(report.body, "任务暂时受阻")
         XCTAssertTrue(report.kind.requiresReplyOptIn)
         XCTAssertFalse(report.kind.passive)
+        XCTAssertFalse(report.kind.silentActive)
         XCTAssertTrue(BotNotificationKind.reply.requiresReplyOptIn)
         XCTAssertTrue(BotNotificationKind.reply.passive)
+        XCTAssertTrue(BotNotificationKind.report.requiresReplyOptIn)
+        XCTAssertFalse(BotNotificationKind.report.passive)
+        XCTAssertTrue(BotNotificationKind.report.silentActive)
         XCTAssertFalse(BotNotificationKind.approval.requiresReplyOptIn)
         XCTAssertNil(bot.mobileReply(after: bot), "an unchanged eligible seq is not a new reply")
+
+        // Normal job/routine completion report carries report title and uses silentActive delivery.
+        let completion = try decode(Bot.self, """
+        {"id":"b","name":"raw name","unread_count":2,"notification_title":"财务助理","notification_seq":6,
+         "notification_preview":"本月 18 笔账单已核对一致","notification_urgent":false,
+         "notification_report":true,"notification_report_title":"财务助理 · 月度对账"}
+        """)
+        let completionReply = try XCTUnwrap(completion.mobileReply(after: bot))
+        XCTAssertEqual(completionReply.title, "财务助理 · 月度对账")
+        XCTAssertEqual(completionReply.body, "本月 18 笔账单已核对一致")
+        XCTAssertEqual(completionReply.kind, .report)
+        XCTAssertTrue(completionReply.kind.silentActive)
+
+        let zeroSeqReceipt = Bot(row: ["unread_count": 3, "notification_seq": 0, "notification_preview": .null])
+        XCTAssertNil(zeroSeqReceipt.mobileReply(after: bot))
         let receipt = Bot(row: ["notification_preview": .null, "notification_urgent": true])
         XCTAssertNil(receipt.mobileReply(after: bot))
+    }
+
+    func testMobileNotificationPreferenceMigrationMuteAndIsolation() {
+        let suite = "nexbot-notify-pref-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1. Fresh install / untouched upgrade defaults to ALL Bots (including future ones) + Agent main sessions ON.
+        let fresh = MobileNotificationPreference.loadOrMigrate(coreID: "ws-fresh", defaults: defaults)
+        XCTAssertTrue(fresh.enabled)
+        XCTAssertTrue(fresh.effectiveCliEnabled)
+        XCTAssertEqual(fresh.replyScope, .all)
+        XCTAssertFalse(fresh.legacyCustomScope)
+        XCTAssertTrue(fresh.allowsBotNotification(botID: "future-bot", kind: .reply))
+        XCTAssertTrue(fresh.allowsBotNotification(botID: "future-bot", kind: .report))
+        XCTAssertTrue(fresh.allowsBotNotification(botID: "future-bot", kind: .approval))
+        let freshPayload = fresh.registrationPayload(currentBotIDs: ["b1", "b2"], liveActivityEnabled: true)
+        XCTAssertEqual(freshPayload.notificationsEnabled, true)
+        XCTAssertEqual(freshPayload.cliEnabled, true)
+        XCTAssertEqual(freshPayload.replyMode, "all")
+        XCTAssertEqual(freshPayload.mutedBotIDs, [])
+        XCTAssertEqual(freshPayload.replyBotIDs, ["b1", "b2"])
+        XCTAssertEqual(freshPayload.activityBotEnabled, true)
+        XCTAssertEqual(freshPayload.activityCliEnabled, true)
+
+        // 2. Per-bot mute/restore in all mode keeps future bots enabled and approvals active; master OFF stops approvals too.
+        var mutated = fresh
+        mutated.toggleBotReply("b1")
+        XCTAssertFalse(mutated.allowsBotNotification(botID: "b1", kind: .reply))
+        XCTAssertFalse(mutated.allowsBotNotification(botID: "b1", kind: .report))
+        XCTAssertTrue(mutated.allowsBotNotification(botID: "b1", kind: .approval))
+        XCTAssertTrue(mutated.allowsBotNotification(botID: "brand-new-bot", kind: .reply))
+        mutated.setEnabled(false)
+        XCTAssertFalse(mutated.effectiveCliEnabled)
+        XCTAssertFalse(mutated.allowsBotNotification(botID: "b1", kind: .approval))
+        XCTAssertFalse(mutated.allowsBotNotification(botID: "b2", kind: .reply))
+        let offPayload = mutated.registrationPayload(currentBotIDs: ["b1", "b2"], liveActivityEnabled: true)
+        XCTAssertEqual(offPayload.notificationsEnabled, false)
+        XCTAssertEqual(offPayload.cliEnabled, false)
+        XCTAssertEqual(offPayload.replyBotIDs, [])
+        XCTAssertEqual(offPayload.activityBotEnabled, true)
+        XCTAssertEqual(offPayload.activityCliEnabled, true)
+        mutated.save(coreID: "ws-fresh", defaults: defaults)
+        // Restart keeps the saved choice without resetting to defaults.
+        let reloaded = MobileNotificationPreference.loadOrMigrate(coreID: "ws-fresh", defaults: defaults)
+        XCTAssertEqual(reloaded, mutated)
+
+        // 3. Explicit legacy opt-out ("0" without allowlist) stays OFF and does not bleed into another workspace.
+        defaults.set("0", forKey: MobileNotificationPreference.legacyCliNotifyKey)
+        let optedOut = MobileNotificationPreference.loadOrMigrate(coreID: "ws-off", defaults: defaults)
+        XCTAssertFalse(optedOut.enabled)
+        XCTAssertFalse(optedOut.legacyCustomScope)
+        let otherAccount = MobileNotificationPreference.loadOrMigrate(coreID: "ws-other", defaults: defaults)
+        XCTAssertTrue(otherAccount.enabled)
+        XCTAssertEqual(otherAccount.replyScope, .all)
+
+        // 4. Legacy allowlist is preserved without widening scope, and switchToAll moves to full mode in one tap.
+        defaults.set("0", forKey: MobileNotificationPreference.legacyCliNotifyKey)
+        defaults.set(["bot-a"], forKey: MobileNotificationPreference.legacyReplyKeyPrefix + "ws-custom")
+        var custom = MobileNotificationPreference.loadOrMigrate(coreID: "ws-custom", defaults: defaults)
+        XCTAssertTrue(custom.enabled)
+        XCTAssertTrue(custom.legacyCustomScope)
+        XCTAssertFalse(custom.effectiveCliEnabled)
+        XCTAssertFalse(custom.allowsActivityCli)
+        XCTAssertTrue(custom.allowsBotNotification(botID: "bot-a", kind: .reply))
+        XCTAssertFalse(custom.allowsBotNotification(botID: "bot-b", kind: .reply))
+        let customPayload = custom.registrationPayload(currentBotIDs: ["bot-a", "bot-b"], liveActivityEnabled: true)
+        XCTAssertEqual(customPayload.replyMode, "selected")
+        XCTAssertEqual(customPayload.replyBotIDs, ["bot-a"])
+        XCTAssertEqual(customPayload.activityCliEnabled, false)
+
+        custom.switchToAll()
+        XCTAssertTrue(custom.enabled)
+        XCTAssertFalse(custom.legacyCustomScope)
+        XCTAssertTrue(custom.effectiveCliEnabled)
+        XCTAssertTrue(custom.allowsActivityCli)
+        XCTAssertTrue(custom.allowsBotNotification(botID: "bot-b", kind: .reply))
+    }
+
+    func testMobilePushSyncStateConvergesABAAndCoalescesDuplicates() throws {
+        var state = MobilePushSyncState<String>()
+
+        // 1. A succeeds -> B starts -> user switches back to A while B is in flight -> final write converges to A.
+        let jobA1 = try XCTUnwrap(state.enqueue("A"))
+        XCTAssertEqual(jobA1.target, "A")
+        let doneA1 = state.complete(jobA1, registered: true)
+        XCTAssertTrue(doneA1.accepted)
+        XCTAssertNil(doneA1.next)
+        XCTAssertEqual(state.acknowledged, "A")
+        XCTAssertNil(state.enqueue("A"), "already acknowledged target is a no-op")
+
+        let jobB = try XCTUnwrap(state.enqueue("B"))
+        XCTAssertEqual(jobB.target, "B")
+        XCTAssertNil(state.enqueue("A"), "queues A behind in-flight B rather than skipping because lastUploaded == A")
+        let doneB = state.complete(jobB, registered: true)
+        XCTAssertTrue(doneB.accepted)
+        let jobA2 = try XCTUnwrap(doneB.next)
+        XCTAssertEqual(jobA2.target, "A")
+        let doneA2 = state.complete(jobA2, registered: true)
+        XCTAssertTrue(doneA2.accepted)
+        XCTAssertNil(doneA2.next)
+        XCTAssertEqual(state.acknowledged, "A")
+
+        // 2. Slow network burst collapses repeated targets into at most one follow-up for the latest desired target.
+        let slowB = try XCTUnwrap(state.enqueue("B"))
+        XCTAssertNil(state.enqueue("B"))
+        XCTAssertNil(state.enqueue("C"))
+        XCTAssertNil(state.enqueue("C"))
+        XCTAssertNil(state.enqueue("D"))
+        XCTAssertNil(state.enqueue("C"))
+        let afterSlowB = state.complete(slowB, registered: true)
+        let nextC = try XCTUnwrap(afterSlowB.next)
+        XCTAssertEqual(nextC.target, "C")
+        // If desired returns to C while C is in flight, no extra write is queued after C finishes.
+        XCTAssertNil(state.enqueue("D"))
+        XCTAssertNil(state.enqueue("C"))
+        XCTAssertNil(state.complete(nextC, registered: true).next)
+        XCTAssertEqual(state.acknowledged, "C")
+
+        // 3. Failure clears acknowledged without busy-looping; a later sync retries cleanly.
+        let failD = try XCTUnwrap(state.enqueue("D"))
+        let failed = state.complete(failD, registered: nil)
+        XCTAssertTrue(failed.accepted)
+        XCTAssertNil(failed.next, "must not busy-loop on failure when target did not move")
+        XCTAssertNil(state.acknowledged)
+        let retryD = try XCTUnwrap(state.enqueue("D"), "next sync retries after failure")
+        XCTAssertEqual(retryD.target, "D")
+
+        // 4. If desired moved from D -> E while D failed, immediately advances to E.
+        XCTAssertNil(state.enqueue("E"))
+        let retryFailed = state.complete(retryD, registered: nil)
+        XCTAssertTrue(retryFailed.accepted)
+        let advanceE = try XCTUnwrap(retryFailed.next)
+        XCTAssertEqual(advanceE.target, "E")
+
+        // 5. Reset (logout/workspace switch) rejects stale in-flight completions and never backfills acknowledged.
+        state.reset()
+        let stale = state.complete(advanceE, registered: true)
+        XCTAssertFalse(stale.accepted)
+        XCTAssertNil(stale.next)
+        XCTAssertNil(state.acknowledged)
+        XCTAssertNil(state.inFlight)
+
+        // 6. Invalidate (reboot/token rotation) rejects stale completions and forces the next target to upload.
+        let fresh = try XCTUnwrap(state.enqueue("F"))
+        XCTAssertTrue(state.complete(fresh, registered: true).accepted)
+        XCTAssertEqual(state.acknowledged, "F")
+        let pendingG = try XCTUnwrap(state.enqueue("G"))
+        state.invalidate()
+        XCTAssertFalse(state.complete(pendingG, registered: true).accepted)
+        XCTAssertNil(state.acknowledged)
+        let reuploadF = try XCTUnwrap(state.enqueue("F"))
+        XCTAssertEqual(reuploadF.target, "F")
+    }
+
+    func testMobilePreferenceAuthGuardRejectsWorkspaceSwitchAndNewerMutations() {
+        var guardState = MobilePreferenceAuthGuard()
+        guardState.switchScope("ws-1:core-a")
+        let openPrompt = guardState.recordMutation()
+        XCTAssertTrue(guardState.isSameScope(openPrompt))
+        XCTAssertTrue(guardState.isCurrent(openPrompt))
+
+        // Another user action (e.g. turning master off or toggling a bot) supersedes the pending prompt.
+        let newer = guardState.recordMutation()
+        XCTAssertTrue(guardState.isSameScope(openPrompt))
+        XCTAssertFalse(guardState.isCurrent(openPrompt))
+        XCTAssertTrue(guardState.isCurrent(newer))
+
+        // Switching workspace invalidates both scope and currency.
+        guardState.switchScope("ws-2:core-b")
+        XCTAssertFalse(guardState.isSameScope(openPrompt))
+        XCTAssertFalse(guardState.isCurrent(openPrompt))
+        XCTAssertFalse(guardState.isSameScope(newer))
+
+        // Logging out resets scope so no prior ticket matches.
+        let ws2Ticket = guardState.recordMutation()
+        XCTAssertTrue(guardState.isCurrent(ws2Ticket))
+        guardState.reset()
+        XCTAssertFalse(guardState.isSameScope(ws2Ticket))
+        XCTAssertFalse(guardState.isCurrent(ws2Ticket))
     }
 
     func testActivityItemsDecoding() throws {

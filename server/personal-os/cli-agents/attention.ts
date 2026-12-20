@@ -7,7 +7,6 @@ import {
   type CliAttentionView,
 } from "../../../shared/cli-agents.ts";
 import type { TurnDigest } from "../../../shared/cli-timeline.ts";
-import { mobileSessionTitle } from "../notification-preview.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
 import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
@@ -27,6 +26,12 @@ const SQL_IN_CHUNK = 500;
 // Stop hooks and the idle fallback can trail the last transcript item. Without
 // a previous turn boundary, don't borrow a reply from an old cached session.
 const FIRST_TURN_TAIL_MS = 30_000;
+/** Exact reply tail cap in `cli-agents-node/turn-ledger.ts` (`[...text].slice(-400)`). */
+const LEDGER_REPLY_LIMIT = 400;
+
+function ledgerReply(text: string): { text: string; truncatedHead: boolean } {
+  return { text, truncatedHead: Array.from(text).length >= LEDGER_REPLY_LIMIT };
+}
 
 const PHASE_RANK: Record<CliAttentionPhase, number> = {
   error: 0,
@@ -434,7 +439,7 @@ export class CliAttention {
     return result;
   }
 
-  private cachedTurnReply(key: string, row: Row, previousEnd?: number): string {
+  private cachedTurnReply(key: string, row: Row, previousEnd?: number): { text: string; truncatedHead: boolean } {
     const end = Number(row.turn_device_ended_at);
     const after = previousEnd ?? end - FIRST_TURN_TAIL_MS;
     // The ledger covers unwatched sessions and keeps the real tail of long
@@ -445,6 +450,7 @@ export class CliAttention {
       key,
     );
     let fallback: TurnDigest | undefined;
+    let exactLedgerReply: string | undefined;
     if (latest) {
       const digest = JSON.parse(this.store.decrypt(String(latest.digest_json))) as TurnDigest;
       // Some harnesses don't close a ledger turn until the next prompt.
@@ -452,31 +458,43 @@ export class CliAttention {
         ? digest.startedAt > (previousEnd ?? 0) && digest.startedAt <= end
           && Number(latest.updated_at) >= Number(row.turn_ended_at) - FIRST_TURN_TAIL_MS
         : digest.endedAt > after && digest.endedAt <= end;
-      if (matches && digest.endedAt === end && digest.reply) return digest.reply;
+      if (matches && digest.endedAt === end && digest.reply) exactLedgerReply = digest.reply;
       if (matches) fallback = digest;
     }
-    // A newer cached reply or prompt supersedes a lagging ledger. Never
-    // search through another prompt or a native turn start for a question.
+    // Prefer the full untruncated assistant reply when cached in recentItems and consistent
+    // with the closed ledger tail (avoiding `slice(-400)` mid-sentence truncation).
     for (const item of this.hub.recentItems(key)) {
       if (item.ts > end) continue;
       if (item.ts <= after || (fallback && item.ts < fallback.startedAt)) break;
-      if (fallback?.endedAt && item.ts <= fallback.endedAt && fallback.reply) return fallback.reply;
+      if (!exactLedgerReply && fallback?.endedAt && item.ts <= fallback.endedAt && fallback.reply) {
+        return ledgerReply(fallback.reply);
+      }
       if ((item.kind === "user" && !item.queued) || (item.kind === "turn" && item.phase === "started")) {
-        if (fallback && item.ts > fallback.startedAt) return "";
+        if (exactLedgerReply) return ledgerReply(exactLedgerReply);
+        if (fallback && item.ts > fallback.startedAt) return { text: "", truncatedHead: false };
         break;
       }
-      if (item.kind === "assistant" && item.replyPhase !== "commentary" && item.replyPhase !== "artifact") return item.text;
+      if (item.kind === "assistant" && item.replyPhase !== "commentary" && item.replyPhase !== "artifact") {
+        if (!exactLedgerReply) return { text: item.text, truncatedHead: false };
+        if (item.text.length >= exactLedgerReply.length && item.text.trimEnd().endsWith(exactLedgerReply.trimEnd())) {
+          return { text: item.text, truncatedHead: false };
+        }
+        return ledgerReply(exactLedgerReply);
+      }
     }
-    return fallback?.reply ?? "";
+    return ledgerReply(exactLedgerReply ?? fallback?.reply ?? "");
   }
 
   private turnAsked(key: string, row: Row): boolean {
     const cached = this.questions.get(key) ?? {};
     if (cached.asked === undefined) {
       try {
-        const reply = this.cachedTurnReply(key, row, cached.previousEnd);
+        const { text: reply, truncatedHead } = this.cachedTurnReply(key, row, cached.previousEnd);
         cached.asked = isCliReplyQuestion(reply);
-        cached.preview = this.hub.notificationText?.(reply, cached.asked);
+        cached.preview = this.hub.notificationText?.(reply, cached.asked, {
+          truncatedHead,
+          skipHollow: !cached.asked,
+        });
       } catch {
         // An unreadable cached transcript must not break the attention list.
         cached.asked = false;
@@ -619,11 +637,12 @@ export class CliAttention {
     if (clean && views.length) {
       const candidates = views.filter(v => !v.dispatch && v.phase !== "idle");
       const roots = this.hub.mobileRoots(candidates.map(v => v.key));
-      const titles = new Map(visible.map(s => [s.key, s.title]));
+      const rootKeys = candidates.filter(v => roots.has(v.key)).map(v => v.key);
+      const titles = this.hub.mobileTitles(rootKeys, new Map(visible.map(s => [s.key, s.title])));
       const cards = pendingRequests.size ? this.hub.requestsByKey() : undefined;
       for (const view of candidates) {
         if (!roots.has(view.key)) continue;
-        view.mobileTitle = mobileSessionTitle(titles.get(view.key) ?? "", clean);
+        view.mobileTitle = titles.get(view.key) ?? "Agent 会话";
         const detail = view.phase === "error" ? clean(view.error ?? "")
           : view.phase === "needs_you" ? cards?.get(view.key)?.[0]?.mobilePreview
           : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;

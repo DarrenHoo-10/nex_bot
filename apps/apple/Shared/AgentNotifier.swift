@@ -53,13 +53,33 @@ final class AgentNotifier: NSObject, CliNotifying {
         if let sessionID { ready(session: sessionID) }
     }
 
-    private func configure(_ content: UNMutableNotificationContent, thread: String, passive: Bool) {
+    private enum DeliveryStyle {
+        case timely
+        case silentActive
+        case passive
+    }
+
+    private func configure(_ content: UNMutableNotificationContent, thread: String, style: DeliveryStyle) {
         content.threadIdentifier = thread
-        lastSound = lastSound.filter { $0.value.timeIntervalSinceNow > -30 }
-        if passive || lastSound[thread] != nil {
+        switch style {
+        case .silentActive:
+            // Completion results stay visible on the lock screen without sound or consuming urgent cooldown.
+            content.interruptionLevel = .active
+            content.sound = nil
+        case .passive:
             content.interruptionLevel = .passive
             content.sound = nil
-        } else { lastSound[thread] = Date() }
+        case .timely:
+            lastSound = lastSound.filter { $0.value.timeIntervalSinceNow > -30 }
+            if lastSound[thread] != nil {
+                content.interruptionLevel = .passive
+                content.sound = nil
+            } else {
+                content.interruptionLevel = .active
+                content.sound = .default
+                lastSound[thread] = Date()
+            }
+        }
     }
     private var pending: (session: String, cliKey: String?, botID: String?)?
 
@@ -141,7 +161,7 @@ final class AgentNotifier: NSObject, CliNotifying {
         #if os(iOS)
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
-        configure(content, thread: "cli:" + key, passive: kind == .reply)
+        configure(content, thread: "cli:" + key, style: kind == .reply ? .silentActive : .timely)
         #endif
         let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in }
@@ -161,9 +181,18 @@ final class AgentNotifier: NSObject, CliNotifying {
         #if os(iOS)
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
-        configure(content, thread: "bot:" + botID, passive: kind.passive)
+        let style: DeliveryStyle = kind.silentActive ? .silentActive : kind.passive ? .passive : .timely
+        configure(content, thread: "bot:" + botID, style: style)
         #endif
-        let id = kind == .approval ? "nexbot-approval-\(botID)-\(Int(Date().timeIntervalSince1970))" : "nexbot-reply-\(botID)"
+        let id: String
+        switch kind {
+        case .approval:
+            id = "nexbot-approval-\(botID)-\(UUID().uuidString)"
+        case .report:
+            id = "nexbot-report-\(botID)-\(UUID().uuidString)"
+        case .reply, .urgentReply:
+            id = "nexbot-reply-\(botID)"
+        }
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in }
     }

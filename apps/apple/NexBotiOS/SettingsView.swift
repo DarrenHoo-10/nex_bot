@@ -206,22 +206,9 @@ struct SettingsDetailView: View {
                         Divider().overlay(Theme.hairline).padding(.leading, 16)
                     }
 
-                    Toggle(isOn: Binding(
-                        get: { agents.notificationsOn },
-                        set: { next in
-                            Task {
-                                if !next { agents.setNotifications(false) }
-                                else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
-                            }
-                        }
-                    )) {
-                        Text("会话通知")
-                            .font(.body)
-                            .foregroundStyle(Theme.foreground)
-                    }
-                    .tint(Theme.nexAgentAccent)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
+                    MessageNotificationsControl(showIcon: false)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
                 }
                 .cardStyle()
             }

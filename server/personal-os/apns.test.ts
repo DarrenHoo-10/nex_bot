@@ -8,7 +8,7 @@ import { apnsFromEnvironment, providerToken, type ApnsProvider, type ApnsRequest
 import { ClientIdentity } from "./clients.ts";
 import { createPersonalApp } from "./index.ts";
 import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
-import { formatErrorLine, notificationText, requestPreview } from "./notification-preview.ts";
+import { formatErrorLine, mobileSessionTitle, notificationText, requestPreview } from "./notification-preview.ts";
 import { activityState, botActivityItems, type LiveActivityItem } from "./live-activity.ts";
 import { pushLine } from "./push.ts";
 import { CoreStore, hash, id } from "./store.ts";
@@ -63,7 +63,39 @@ describe("APNs", () => {
     store = new CoreStore(dir, key, "synthetic");
     expect(history()).toEqual(expected);
     expect(store.get("SELECT layout FROM cli_agent_pastes WHERE op_id='prior'")?.layout).toBe(source === "main" ? "saved" : undefined);
-    expect(store.all("SELECT activity_token,activity_hash,activity_bot_enabled FROM apns_devices")).toEqual([]);
+    expect(store.all("SELECT activity_token,activity_hash,activity_bot_enabled,alerts_enabled,reply_all_bots,muted_bot_ids,activity_cli_enabled FROM apns_devices")).toEqual([]);
+  });
+
+  it("migrates legacy apns_devices rows in migration 114 without widening old scopes", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-apns-m114-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const key = randomBytes(32);
+    let store = new CoreStore(dir, key, "synthetic");
+    cleanup.push(() => store.close());
+    const clients = new ClientIdentity(store);
+    const cli = clients.login(clients.invite("Old iPhone").code, "Old iPhone");
+    store.db.exec(`ALTER TABLE apns_devices DROP COLUMN activity_cli_enabled;
+      ALTER TABLE apns_devices DROP COLUMN muted_bot_ids;
+      ALTER TABLE apns_devices DROP COLUMN reply_all_bots;
+      ALTER TABLE apns_devices DROP COLUMN alerts_enabled;
+      DELETE FROM schema_migrations WHERE version = 114;`);
+    store.run(`INSERT INTO apns_devices(token_hash,token_ciphertext,workspace_id,owner_user_id,session_id,device_id,
+      platform,environment,bundle_id,cli_enabled,reply_bot_ids,created_at,updated_at,activity_bot_enabled)
+      VALUES(?,?,?,?,?,?,'ios','sandbox',?,1,'["only-one"]',1,1,0)`,
+      hash("legacy-token"), store.encrypt("ab".repeat(32)), store.workspace, store.owner, cli.sessionId, "dev-legacy", topic);
+    store.close();
+
+    store = new CoreStore(dir, key, "synthetic");
+    const row = store.get("SELECT alerts_enabled,cli_enabled,reply_all_bots,reply_bot_ids,muted_bot_ids,activity_cli_enabled,activity_bot_enabled FROM apns_devices");
+    expect(row).toEqual({
+      alerts_enabled: 1,
+      cli_enabled: 1,
+      reply_all_bots: 0,
+      reply_bot_ids: '["only-one"]',
+      muted_bot_ids: "[]",
+      activity_cli_enabled: 1,
+      activity_bot_enabled: 0,
+    });
   });
 
   it("reassigns a token across accounts even when the old installation id is unavailable", async () => {
@@ -308,6 +340,39 @@ describe("APNs", () => {
     expect(requestPreview({ ...card, kind: "secret-reveal" }, clean)).toBe("允许使用密钥吗？");
     expect(formatErrorLine("云盘空间不足，备份未完成。")).toBe("云盘空间不足，备份未完成。");
     expect(formatErrorLine("HTTP 502")).toBe("出错：HTTP 502");
+    expect(mobileSessionTitle("我想让你看一下移动端通知为什么不弹锁屏？还有灵动岛", clean)).toBe("移动端通知为什么不弹锁屏？");
+    expect(mobileSessionTitle("Why does lock screen fail? Also check Live Activity", clean)).toBe("Why does lock screen fail?");
+    expect(mobileSessionTitle("核对 /api/state?view=1", clean)).toBe("核对 /api/state?view=1");
+    expect(mobileSessionTitle("帮我看一下修复重复推送的问题", clean)).toBe("修复重复推送的问题");
+    expect(mobileSessionTitle("帮我看下", clean)).toBe("帮我看下");
+    expect(notificationText(vault, "已完成。\n\n本次已将双端默认提醒改为全开，完成结果独立上锁屏。", false, { skipHollow: true }))
+      .toBe("本次已将双端默认提醒改为全开，完成结果独立上锁屏。");
+    expect(notificationText(vault, "已完成", false, { skipHollow: true })).toBe("");
+    // Truncated head with conservative fence handling: never leak code/commands or indeterminate bare fences.
+    expect(notificationText(vault, "```sh\nrm -rf /tmp/secret\necho done", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("");
+    expect(notificationText(vault, "普通文字\n```\nrm -rf /tmp/secret", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("");
+    expect(notificationText(vault, "const a = 1;\n```\n结论：已完成通知总开关与锁屏适配。", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("");
+    expect(notificationText(vault, "``sh\nrm -rf /tmp/secret\necho done", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("");
+    // Complete typed fence right at line 0 must not drop the opening fence or leak commands, while keeping prose after closing fence.
+    expect(notificationText(vault, "```sh\nrm -rf /tmp/secret\n```\n结论：已完成通知总开关与锁屏适配。", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("结论：已完成通知总开关与锁屏适配。");
+    expect(notificationText(vault, "半截文字\n```ts\nconst count = 1;\n```\n结论：已完成通知总开关与锁屏适配。\n```sh\nrm -rf /tmp", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("结论：已完成通知总开关与锁屏适配。");
+    // Unanchored 400-cp tail without newline or complete sentence boundary is withheld instead of pushed verbatim.
+    expect(notificationText(vault, "持续排查移动端通知链路和设备状态同步边界条件".repeat(20), false, { truncatedHead: true, skipHollow: true }))
+      .toBe("");
+    expect(notificationText(vault, "前面是一段很长的说明被截断了。结论：双端消息通知总开关与锁屏完成提醒已生效。", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("结论：双端消息通知总开关与锁屏完成提醒已生效。");
+    expect(notificationText(vault, "半截句子被截断了。\n最终结果：3 项检查全部通过。", false, { truncatedHead: true, skipHollow: true }))
+      .toBe("最终结果：3 项检查全部通过。");
+    // Long single-paragraph summary prefers its conclusion and still redacts markdown-obfuscated secrets anywhere.
+    expect(notificationText(vault, "先排查了双端推送与桥接链路的全部边界条件，".repeat(10) + "结束排查。结论：双端通知改造已完成。"))
+      .toBe("结论：双端通知改造已完成。");
+    expect(notificationText(vault, "前文包含 private-**example**-value。\n结论：已完成。")).toBe("");
   });
 
   it("never uses a credential-bearing session or bot name as the mobile title", async () => {
@@ -337,7 +402,7 @@ describe("APNs", () => {
     expect(sounds(secondToken)).toEqual(["default"]);
   });
 
-  it("aggregates only public status, prioritizes questions and keeps ordinary completions passive", async () => {
+  it("aggregates only public status, prioritizes questions and delivers completions as silent active lock-screen alerts", async () => {
     const sent: ApnsRequest[] = [];
     const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
     const view: CliAttentionView = { key: "d:codex:s", phase: "working", counted: false, rank: 30, since: 1 };
@@ -348,13 +413,15 @@ describe("APNs", () => {
       key: "d:codex:q", phase: "asked", waiting: 1, working: 1, unread: 1,
     });
     await post("register", registration);
-    const cli = { event: "done:1", title: "开发", body: "有新回复", cliSessionKey: view.key };
+    const cli = { event: "done:1", title: "开发", body: "已修复重复提醒", cliSessionKey: view.key };
     await app.push!.deliver({ ...cli, completedAt: 1 });
     await app.push!.deliver({ ...cli, event: "ask:1" });
     await app.push!.deliver({ ...cli, event: "ask:2" });
     expect(sent.map(r => JSON.parse(r.payload).aps.sound)).toEqual([undefined, "default", undefined]);
     expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
-    expect(JSON.parse(sent[0].payload).aps["interruption-level"]).toBe("passive");
+    expect(JSON.parse(sent[0].payload).aps["interruption-level"]).toBe("active");
+    expect(JSON.parse(sent[1].payload).aps["interruption-level"]).toBe("active");
+    expect(JSON.parse(sent[2].payload).aps["interruption-level"]).toBe("passive");
   });
 
   it("skips the initial snapshot and deduplicates waiting, repeated cards and unchanged attention", async () => {
@@ -406,70 +473,113 @@ describe("APNs", () => {
     expect(devices()[0].token_ciphertext).toBeTruthy();
   });
 
-  it.each(["omitted", "disabled", "rotated", "unsubscribed", "logged-out"])("rechecks unread reports and the same installation before fallback: %s", async scenario => {
+  it("supports replyMode=all including future bots, per-bot mutes, master off blocking approvals, and old client compatibility", async () => {
     const sent: ApnsRequest[] = [];
-    const { app, client, clients } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
-    const botId = app.store.createBot("助手");
-    const options = { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [botId] };
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    cleanup.push(() => { vi.useRealTimers(); });
-    app.push!.register(client.sessionId, options);
-    app.push!.observeBots(() => []);
-    const messageId = app.agents.publish(botId, "assistant", "result", "月报已整理", "routine-report:one")!;
-    app.push!.published(messageId);
-    const rotated = "ac".repeat(32);
-    if (scenario === "logged-out") clients.revoke(client.sessionId);
-    if (scenario === "disabled") app.push!.register(client.sessionId, { ...options, activityBotEnabled: false, activityToken: undefined });
-    if (scenario === "rotated") app.push!.register(client.sessionId, { ...options, token: rotated, activityToken: "cb".repeat(32) });
-    if (scenario === "unsubscribed") app.push!.register(client.sessionId, { ...options, replyBotIds: [] });
-    await vi.advanceTimersByTimeAsync(1500);
-    const alerts = sent.filter(request => !request.activity);
-    if (scenario === "logged-out" || scenario === "unsubscribed") {
-      expect(alerts).toEqual([]);
-    } else {
-      expect(alerts.map(r => r.token)).toEqual([scenario === "rotated" ? rotated : registration.token]);
-      expect(JSON.parse(alerts[0].payload).aps).toMatchObject({ alert: { body: "月报已整理" }, "interruption-level": "passive" });
-    }
+    const { app, post, login, devices } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const mutedBot = app.store.createBot("低频助手");
+    const legacyClient = login();
+
+    // Old client omitting new fields keeps allowlist-only scope and is never widened.
+    expect((await post("register", { ...registration, token: "11".repeat(32), cliEnabled: false, replyBotIds: [] }, legacyClient.token)).status).toBe(200);
+    // New client in all-bot mode with one muted bot.
+    expect((await post("register", {
+      ...registration,
+      notificationsEnabled: true,
+      cliEnabled: true,
+      replyMode: "all",
+      replyBotIds: [],
+      mutedBotIds: [mutedBot],
+      activityBotEnabled: true,
+      activityCliEnabled: true,
+      activityToken: "de".repeat(32),
+    })).status).toBe(200);
+
+    // A bot created AFTER registration is automatically covered by replyMode=all.
+    const newlyCreatedBot = app.store.createBot("新助手");
+    app.agents.publish(newlyCreatedBot, "assistant", "message", "刚建好就能收到回复", "answer:new-bot-1");
+    app.agents.publish(mutedBot, "assistant", "message", "这条应被单 Bot 静音", "answer:muted-bot-1");
+    await vi.waitFor(() => expect(sent.filter(r => !r.activity)).toHaveLength(1));
+    expect(sent.filter(r => !r.activity).map(r => ({ token: r.token, body: JSON.parse(r.payload).aps.alert.body, level: JSON.parse(r.payload).aps["interruption-level"] })))
+      .toEqual([{ token: registration.token, body: "刚建好就能收到回复", level: "passive" }]);
+
+    // Approvals still arrive for a muted bot while master switch is ON.
+    await app.push!.deliver({ event: "approval:muted", title: "低频助手", body: "有一项操作待你批准", botID: mutedBot, kind: "approval" });
+    expect(sent.filter(r => !r.activity && r.token === registration.token)).toHaveLength(2);
+
+    // Master switch OFF silences EVERYTHING (approvals, replies, reports, CLI) while keeping standalone Live Activity active.
+    sent.length = 0;
+    expect((await post("register", {
+      ...registration,
+      notificationsEnabled: false,
+      cliEnabled: false,
+      replyMode: "selected",
+      replyBotIds: [],
+      mutedBotIds: [],
+      activityBotEnabled: true,
+      activityCliEnabled: true,
+      activityToken: "de".repeat(32),
+    })).status).toBe(200);
+    expect(devices().find(d => d.token_hash === hash(registration.token))).toMatchObject({
+      alerts_enabled: 0,
+      cli_enabled: 0,
+      reply_all_bots: 0,
+      activity_bot_enabled: 1,
+      activity_cli_enabled: 1,
+    });
+    await app.push!.deliver({ event: "approval:off", title: "新助手", body: "有一项操作待你批准", botID: newlyCreatedBot, kind: "approval" });
+    await app.push!.deliver({ event: "cli:off", cliSessionKey: "d:codex:main", title: "主会话", body: "需要你确认一下" });
+    await app.push!.deliver({ event: "reply:off", title: "新助手", body: "完成汇报", botID: newlyCreatedBot, kind: "reply", report: true });
+    expect(sent.filter(r => !r.activity && r.token === registration.token)).toEqual([]);
   });
 
-  it("falls back only for the current unread Agent turn when ActivityKit rejects an update", async () => {
+  it("delivers one independent active silent lock-screen notification alongside Live Activity without duplicate fallback", async () => {
     const sent: ApnsRequest[] = [];
     const { app, client } = await fixture({ topic, send: async request => {
       sent.push(request);
       return { status: request.activity ? 410 : 200 };
     } });
-    const view: CliAttentionView = { key: "d:codex:s", phase: "done", since: 2, rank: 20, counted: false };
+    const botId = app.store.createBot("日报助手");
+    const view: CliAttentionView = { key: "d:codex:s", phase: "done", since: 2, rank: 20, counted: false, mobileTitle: "通知重构", mobilePreview: "双端总开关已完成" };
     app.push!.observe({
       mobileRoots: () => new Set([view.key]), session: () => null, requests: () => [], onRequests: () => () => {},
     }, { snapshot: () => ({ sessions: [view], needsYou: 0, unread: 1 }), onChange: () => () => {} });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     cleanup.push(() => { vi.useRealTimers(); });
-    app.push!.register(client.sessionId, { ...registration, activityToken: "de".repeat(32) });
-    for (const since of [1, 2]) {
-      await app.push!.deliver({ cliSessionKey: view.key, event: `turn:${since}`, title: "开发", body: `第 ${since} 轮`, completedAt: since });
-    }
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(sent.filter(r => !r.activity).map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["第 2 轮"]);
-  });
+    app.push!.register(client.sessionId, {
+      ...registration,
+      notificationsEnabled: true,
+      replyMode: "all",
+      activityBotEnabled: true,
+      activityCliEnabled: true,
+      activityToken: "de".repeat(32),
+    });
 
-  it("does not fall back for a message read while its Live Activity update was in flight", async () => {
-    const sent: ApnsRequest[] = [];
-    let finish!: (value: { status: number }) => void;
-    const { app, client } = await fixture({ topic, send: request => {
-      sent.push(request);
-      return new Promise(resolve => { finish = resolve; });
-    } });
-    const botId = app.store.createBot("助手");
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    cleanup.push(() => { vi.useRealTimers(); });
-    app.push!.register(client.sessionId, { ...registration, activityBotEnabled: true, activityToken: "de".repeat(32), replyBotIds: [botId] });
-    app.agents.publish(botId, "assistant", "result", "完成", "routine-report:one");
+    // Agent completion sends immediately as active without sound; ActivityKit failure (410) must never send a second alert.
+    await app.push!.deliver({ cliSessionKey: view.key, event: "turn:2", title: "通知重构", body: "双端总开关已完成", completedAt: 2 });
+    // Duplicate delivery of same event is ignored.
+    await app.push!.deliver({ cliSessionKey: view.key, event: "turn:2", title: "通知重构", body: "双端总开关已完成", completedAt: 2 });
+    // Routine completion report also sends once as active without sound even when Live Activity updates or fails.
+    const reportMsg = app.agents.publish(botId, "assistant", "result", "定时任务「每日巡检」\n所有服务运行正常。", "routine-report:daily-1")!;
+    app.push!.published(reportMsg);
     await vi.advanceTimersByTimeAsync(1500);
-    expect(sent.map(r => r.activity)).toEqual([true]);
-    app.agents.read(botId, 100);
-    finish({ status: 503 });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(sent).toHaveLength(1);
+
+    const alerts = sent.filter(r => !r.activity);
+    expect(alerts).toHaveLength(2);
+    expect(alerts.map(r => JSON.parse(r.payload).aps)).toEqual([
+      expect.objectContaining({
+        alert: { title: "通知重构", body: "双端总开关已完成" },
+        "interruption-level": "active",
+      }),
+      expect.objectContaining({
+        alert: { title: "日报助手 · 每日巡检", body: "所有服务运行正常。" },
+        "interruption-level": "active",
+      }),
+    ]);
+    for (const req of alerts) {
+      expect(JSON.parse(req.payload).aps.sound).toBeUndefined();
+    }
+    // Live Activity still received its own update independently.
+    expect(sent.some(r => r.activity)).toBe(true);
   });
 
   it("serializes A-B-A updates and rechecks an expired empty timer against the newest unread state", async () => {
@@ -633,7 +743,7 @@ describe("APNs", () => {
     expect(afterRead.map(b => b.phase)).toEqual(["needs_you", "working"]);
   });
 
-  it("delivers system/error job reports to opted-in bots and suppresses duplicate passive reports shown on Live Activity", async () => {
+  it("delivers system/error job reports with sound, ready job reports as active silent lock-screen alerts alongside Live Activity, and ordinary chat as passive", async () => {
     const sent: ApnsRequest[] = [];
     const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
     app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
@@ -660,13 +770,19 @@ describe("APNs", () => {
     const errAlert = sent.find(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "表格格式不兼容，未能导出。")!;
     expect(JSON.parse(errAlert.payload).aps.sound).toBe("default");
     const snapshot = app.stateBody({ user_id: app.store.owner }, "summary", app.origin);
-    expect(snapshot.bots).toContainEqual(expect.objectContaining({ id: botId, notification_title: "财务助理", notification_urgent: true }));
+    expect(snapshot.bots).toContainEqual(expect.objectContaining({
+      id: botId,
+      notification_title: "财务助理",
+      notification_report: true,
+      notification_report_title: "财务助理 · 导出账单",
+      notification_urgent: true,
+    }));
 
     // Mark the error read so a subsequent ready report fits inside the top-2 Live Activity items.
     const errSeq = Number(app.store.get("SELECT MAX(seq) seq FROM agent_messages WHERE bot_id=?", botId)?.seq ?? 0);
     app.agents.read(botId, errSeq);
 
-    // Normal ready job-report with active Bot Live Activity is deferred to Live Activity instead of double-notifying immediately.
+    // Normal ready job-report updates Live Activity AND sends one independent active silent lock-screen notification.
     const convOk = app.store.createConversation(botId, "后台任务：月度对账");
     const taskOk = app.store.accept(convOk, "月度对账", "job:ok:1");
     app.store.run("UPDATE tasks SET status='succeeded',ended_at=? WHERE id=?", Date.now(), taskOk);
@@ -680,11 +796,20 @@ describe("APNs", () => {
       summary: "本月 18 笔账单已全部核对一致。", question: null, waiting_for: null, automatic: 0,
       message_id: okMsg, created_at: Date.now(),
     });
-    // Ordinary chat (`answer:*`) still sends passive APNs immediately even while Live Activity is active.
+    // Ordinary chat (`answer:*`) stays passive and off Live Activity.
     app.agents.publish(botId, "assistant", "message", "好的，有需要随时叫我。", "answer:chat-after");
     await vi.waitFor(() => expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "好的，有需要随时叫我。")).toBe(true));
     await vi.waitFor(() => expect(sent.some(r => r.activity && JSON.parse(r.payload).aps["content-state"].items
       .some((item: { key: string }) => item.key === `bot:${botId}:report:${okMsg}`))).toBe(true), { timeout: 4000 });
-    expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "本月 18 笔账单已全部核对一致。")).toBe(false);
+    const okAlerts = sent.filter(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "本月 18 笔账单已全部核对一致。");
+    expect(okAlerts).toHaveLength(1);
+    expect(JSON.parse(okAlerts[0].payload).aps).toMatchObject({
+      alert: { title: "财务助理 · 月度对账", body: "本月 18 笔账单已全部核对一致。" },
+      "interruption-level": "active",
+    });
+    expect(JSON.parse(okAlerts[0].payload).aps.sound).toBeUndefined();
+    const chatAlert = sent.find(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "好的，有需要随时叫我。")!;
+    expect(JSON.parse(chatAlert.payload).aps["interruption-level"]).toBe("passive");
+    expect(okAlerts[0].collapseId).not.toBe(chatAlert.collapseId);
   });
 });
