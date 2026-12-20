@@ -58,7 +58,7 @@ public struct CliModelCatalog: Sendable, Hashable, Decodable {
 
 /// How a launched CLI asks before it acts: each CLI's own permission modes, passed through (same as the web client).
 /// "full" skips every prompt; "ask" keeps the CLI's prompts (they arrive as cards); "edits" lets file edits through
-/// (Claude `acceptEdits`, Antigravity `auto_edit`); "plan" is Claude's plan mode; "auto" Claude's own reviewer;
+/// (Claude `acceptEdits`, Antigravity `auto_edit`); "plan" is Claude's plan mode; "auto" is a legacy wire value;
 /// "readonly" Codex's read-only sandbox.
 public enum CliPermissionMode: String, Codable, Sendable, Hashable, CaseIterable { case full, ask, edits, plan, auto, readonly }
 
@@ -68,7 +68,7 @@ public enum CliPermissions {
     public static func modes(engine: CliEngine, features: [String]) -> [CliPermissionMode] {
         guard features.contains("permissions") else { return [] }
         let all: [CliPermissionMode] = switch engine {
-        case .claude: [.plan, .ask, .edits, .auto, .full]
+        case .claude: [.plan, .ask, .edits, .full]
         case .codex: [.readonly, .ask, .full]
         case .zcode: [.plan, .ask, .edits, .full]
         case .agy: [.ask, .edits, .full]

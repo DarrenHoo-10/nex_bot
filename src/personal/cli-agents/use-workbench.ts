@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { getSessionAuthVersion, reportSuspectedAuthFailure } from "../api";
 import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, markSeen, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
@@ -238,11 +239,21 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
 
   useEffect(() => {
     setAttention(undefined);
+    let streamVersion = getSessionAuthVersion();
+    const onRotated = () => {
+      streamVersion = getSessionAuthVersion();
+      stream.reopenAfterAuthRefresh();
+      void reload();
+    };
+    window.addEventListener("nex-session-rotated", onRotated);
     const off = stream.on((event) => {
       if (event.type === "status") {
         if (event.status !== "open") setAttention(undefined);
+        if (event.status === "connecting" || event.status === "open") {
+          streamVersion = getSessionAuthVersion();
+        }
         setStatus(event.status === "closed" && event.code === undefined ? "idle" : event.status);
-        if (event.code === CLOSE_UNAUTHORIZED) window.dispatchEvent(new Event("nex-session-expired"));
+        if (event.code === CLOSE_UNAUTHORIZED) reportSuspectedAuthFailure(streamVersion);
         return;
       }
       if (event.type !== "message") return;
@@ -301,6 +312,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     return () => {
       changing.current = new Set();
       currentRead.current?.abort();
+      window.removeEventListener("nex-session-rotated", onRotated);
       off();
       release();
       stream.stop();

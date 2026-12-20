@@ -488,7 +488,7 @@ export class CliAttention {
 
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
-    const visible = this.hub.directoryVisibleSessions();
+    const visible = this.hub.directoryVisibleSessions(false);
     const { dispatches } = this.botLinks.attentionData();
     const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 

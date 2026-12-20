@@ -461,6 +461,23 @@ export class CodexQuestions {
     for (const card of this.open.values()) this.options.emit(card.message);
   }
 
+  /** Resolves all open Codex question cards as `gone` and returns closed request IDs (S2.35). */
+  resolveAllAsGoneIds(): string[] {
+    const ids: string[] = [];
+    for (const card of Array.from(this.open.values())) {
+      this.close(card, "gone");
+      ids.push(card.id);
+    }
+    this.open.clear();
+    this.reading.clear();
+    return ids;
+  }
+
+  /** Resolves all open Codex question cards as `gone` and clears state (R06/F01). */
+  resolveAllAsGone(): number {
+    return this.resolveAllAsGoneIds().length;
+  }
+
   clear(): void {
     this.open.clear();
     this.reading.clear();

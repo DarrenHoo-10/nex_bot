@@ -230,6 +230,10 @@ export class CliAgentWorkbench {
   /** Queues whose dispatched message started a turn: the next entry waits for
    * that turn's end, whatever the session rows say in between. */
   private readonly awaitingTurnEnd = new Map<string, number | null>();
+  /** Turn-end events received while a syncProtocol=2 device is still syncing; preserved across mid-sync disconnects
+   * until that device completes `synced`, bound to `(workbenchId, sessionKey, deviceId)` so switched/deleted
+   * sessions are never polluted (S1.04). */
+  private readonly deferredTurnEnds = new Map<string, Array<{ event: CliTurnEvent; workbenchId: string; sessionKey: string; deviceId: string }>>();
   private readonly accountLocks = new Map<string, Promise<unknown>>();
   private readonly detach = new Set<() => void>();
 
@@ -323,6 +327,7 @@ export class CliAgentWorkbench {
     for (const timer of this.preSendRetryTimers.values()) clearTimeout(timer);
     this.preSendRetryTimers.clear();
     this.preSendRetries.clear();
+    this.deferredTurnEnds.clear();
     for (const off of this.detach) off();
     this.detach.clear();
     this.hub.workbench = null;
@@ -345,6 +350,7 @@ export class CliAgentWorkbench {
     if (existing) return existing;
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     const at = now();
     this.store.insert("cli_agent_workbench", {
       id: id(), session_key: key, device_id: session.deviceId, engine: session.engine, cwd: session.cwd,
@@ -1231,6 +1237,7 @@ export class CliAgentWorkbench {
         }
       }
       if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
       if (!this.hub.isDeviceOnline(session.deviceId)) throw new CliOpError("device_offline");
       this.hub.requireFeature(session.deviceId, "accounts");
       const accounts = this.hub.accounts(session.deviceId);
@@ -1628,6 +1635,10 @@ export class CliAgentWorkbench {
       }
       const wb = this.rowOf(workbenchId);
       if (!wb || typeof wb.pending_handoff_json !== "string" || !wb.pending_handoff_json) return null;
+      const handoffDeviceId = typeof wb.device_id === "string" ? wb.device_id : "";
+      if (handoffDeviceId && this.hub.isDeviceSyncing(handoffDeviceId)) {
+        throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
+      }
       let parsed = this.decodePendingHandoff(wb.pending_handoff_json);
       if (!parsed) return null;
       let launchChanged = false;
@@ -2014,6 +2025,7 @@ export class CliAgentWorkbench {
     const pendingHandoff = typeof row.pending_handoff_json === "string" && row.pending_handoff_json.length > 0;
     const session = this.hub.session(activeKey) ?? (pendingHandoff ? this.syntheticStoppedSession(row, activeKey) : null);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     this.clearStaleStoppedPause(workbenchId);
     const queueState = this.queueState(workbenchId);
     const outside = isOutsideChannel(session);
@@ -2064,10 +2076,13 @@ export class CliAgentWorkbench {
       this.images?.publish(input.text, session.deviceId);
       return this.insertEntry(workbenchId, activeKey, input, { status: input.regenerate ? "claimed" : "pending", actor, fingerprintKey: key, recoverTerminal });
     });
-    if (input.delivery === "queue" || waitForSettings || endedGuide || (input.delivery === "send" && afterCompact)) {
+    if (input.delivery === "queue" || waitForSettings || endedGuide || (input.delivery === "send" && afterCompact) || (input.delivery !== "steer" && this.hub.isDeviceSyncing(session.deviceId))) {
       this.pushQueue(workbenchId);
-      this.pump(workbenchId);
+      if (!this.hub.isDeviceSyncing(session.deviceId)) this.pump(workbenchId);
       return this.submitResult(this.entryRow(entryId), null);
+    }
+    if (this.hub.isDeviceSyncing(session.deviceId)) {
+      throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     }
     const op = input.delivery === "steer" ? ("steer" as const) : ("send" as const);
     if (!input.regenerate && (input.delivery === "steer" || !outside)) {
@@ -2390,6 +2405,7 @@ export class CliAgentWorkbench {
   compact(key: string, requestId: string, instructions?: string, retry?: WorkbenchEntryInput): CliQueueView {
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     if (!session.online) throw new CliOpError("device_offline");
     this.hub.requireFeature(session.deviceId, "compact");
     if (!this.hub.canCompact(session)) throw new CliOpError("not_in_terminal");
@@ -2494,6 +2510,7 @@ export class CliAgentWorkbench {
     const key = String(wb?.session_key ?? row.session_key);
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     if (this.compactEntry(workbenchId)?.status === "claimed") throw new CliOpError("busy");
     const queue = this.queueState(workbenchId);
     if (queue.paused && queue.pauseReason === "stopped") throw new CliOpError("busy", "停止受理中，引导已拒绝");
@@ -2757,6 +2774,9 @@ export class CliAgentWorkbench {
     if (this.awaitingTurnEnd.has(workbenchId) && this.hub.session(key)?.state !== "stopped") return;
     const head = this.headEntry(workbenchId);
     if (!head) return;
+    const wbDeviceId = typeof wb.device_id === "string" && wb.device_id ? wb.device_id : (parseCliKey(key)?.deviceId ?? "");
+    // Gate all queue claims, pauses, and handoff materialization while the device is still completing syncProtocol=2 (S1.04).
+    if (wbDeviceId && this.hub.isDeviceSyncing(wbDeviceId)) return;
     const hasHandoff = typeof wb.pending_handoff_json === "string" && wb.pending_handoff_json.length > 0;
     const session = this.hub.session(key) ?? (hasHandoff ? this.syntheticStoppedSession(wb, key) : null);
     if (!session) {
@@ -2843,21 +2863,48 @@ export class CliAgentWorkbench {
     this.pushQueue(workbenchId);
   }
 
-  /** A turn ended on the device: the next queued message may go. */
-  private onTurnEnd(event: CliTurnEvent) {
+  private applyTurnEnd(event: CliTurnEvent, shouldPump: boolean) {
     const row = this.store.get("SELECT id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", event.key);
     if (!row) return;
     const id = String(row.id);
     const expected = this.awaitingTurnEnd.get(id);
     if (typeof expected === "number" && expected !== event.turn) return;
     this.awaitingTurnEnd.delete(id);
-    const engine = this.hub.session(event.key)?.engine;
+    const engine = this.hub.session(event.key)?.engine ?? parseCliKey(event.key)?.engine;
     if (event.reason === "error" && (engine === "agy" || engine === "zcode") && this.headEntry(id)) {
       this.pause(id, "failed");
       this.pushQueue(id);
       return;
     }
-    this.pump(id);
+    if (shouldPump) this.pump(id);
+  }
+
+  /** A turn ended on the device: the next queued message may go. */
+  private onTurnEnd(event: CliTurnEvent) {
+    if (this.hub.isDeviceSyncing(event.deviceId)) {
+      // Defer turn-end handling (including AGY/ZCode error pause) until sync completes, bound strictly to the
+      // current `(workbenchId, sessionKey, deviceId)` so mid-sync disconnects preserve failures without polluting
+      // switched or deleted sessions (S1.04).
+      const row = this.store.get("SELECT id, device_id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", event.key);
+      if (!row || String(row.device_id ?? "") !== event.deviceId) return;
+      const workbenchId = String(row.id);
+      let bucket = this.deferredTurnEnds.get(event.deviceId);
+      if (!bucket) {
+        bucket = [];
+        this.deferredTurnEnds.set(event.deviceId, bucket);
+      }
+      if (bucket.some((item) =>
+        item.workbenchId === workbenchId &&
+        item.sessionKey === event.key &&
+        item.event.turn === event.turn &&
+        item.event.endedAt === event.endedAt,
+      )) {
+        return;
+      }
+      bucket.push({ event, workbenchId, sessionKey: event.key, deviceId: event.deviceId });
+      return;
+    }
+    this.applyTurnEnd(event, true);
   }
 
   /** A device came back: uncertain outcomes reconcile against the op rows the
@@ -2968,7 +3015,10 @@ export class CliAgentWorkbench {
   }
 
   private onDeviceOnline(deviceId: string) {
+    if (this.hub.isDeviceSyncing(deviceId)) return;
     this.reconcileAllPendingStarts(deviceId);
+    const deferred = this.deferredTurnEnds.get(deviceId);
+    this.deferredTurnEnds.delete(deviceId);
     for (const row of this.store.all("SELECT id FROM cli_agent_workbench WHERE device_id=? AND deleted_at IS NULL", deviceId)) {
       const workbenchId = String(row.id);
       // a restart lost the turn the last dispatch opened: reconnect ends the wait
@@ -2979,7 +3029,37 @@ export class CliAgentWorkbench {
         this.store.run("UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=? WHERE workbench_id=?", now(), workbenchId);
       }
       if (reconciled) this.pushQueue(workbenchId);
-      this.pump(workbenchId);
+    }
+    // Replay ALL preserved deferred turn-end events without intermediate pumping so multi-event sequences
+    // and mid-sync disconnects (even when the node does not re-emit `cli.turn` on reconnect) pause cleanly
+    // before any dispatch, while verifying `(workbenchId, deviceId, sessionKey)` still matches (S1.04).
+    if (deferred) {
+      for (const item of deferred) {
+        const current = this.store.get(
+          "SELECT id, device_id, session_key FROM cli_agent_workbench WHERE id=? AND deleted_at IS NULL",
+          item.workbenchId,
+        );
+        if (!current || String(current.device_id ?? "") !== item.deviceId || String(current.session_key ?? "") !== item.sessionKey) {
+          continue;
+        }
+        if (
+          item.event.reason === "error" &&
+          deferred.some(
+            (other) =>
+              other !== item &&
+              other.workbenchId === item.workbenchId &&
+              other.sessionKey === item.sessionKey &&
+              other.event.reason !== "error" &&
+              (other.event.turn > item.event.turn || other.event.endedAt > item.event.endedAt),
+          )
+        ) {
+          continue;
+        }
+        this.applyTurnEnd(item.event, false);
+      }
+    }
+    for (const row of this.store.all("SELECT id FROM cli_agent_workbench WHERE device_id=? AND deleted_at IS NULL", deviceId)) {
+      this.pump(String(row.id));
     }
   }
 
@@ -3110,7 +3190,17 @@ export class CliAgentWorkbench {
   /** Harnesses without turn events still end turns: their session row flips to
    * idle, which is a list delta. Also mirrors native archive state back into
    * existing workbench rows when the device supports `sessionManage`. */
-  private onListDelta(delta: { upserts: { key: string; deviceId: string; state: string; archived?: boolean }[] }) {
+  private onListDelta(delta: { upserts: { key: string; deviceId: string; state: string; archived?: boolean }[]; removes?: readonly string[]; devices?: { id: string; online: boolean }[] }) {
+    // Preserve unconsumed deferred turn-end events across transient mid-sync disconnects (AGY/ZCode do not re-emit
+    // `cli.turn` on reconnect), pruning only sessions explicitly removed or revoked (S1.04).
+    if (delta.removes?.length && this.deferredTurnEnds.size > 0) {
+      const removed = new Set(delta.removes);
+      for (const [devId, bucket] of this.deferredTurnEnds.entries()) {
+        const kept = bucket.filter((item) => !removed.has(item.sessionKey));
+        if (kept.length === 0) this.deferredTurnEnds.delete(devId);
+        else if (kept.length !== bucket.length) this.deferredTurnEnds.set(devId, kept);
+      }
+    }
     let workbenchChanged = false;
     for (const upsert of delta.upserts) {
       const row = this.store.get("SELECT id,archived FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", upsert.key);
@@ -3123,7 +3213,7 @@ export class CliAgentWorkbench {
             workbenchChanged = true;
           }
         }
-        if (upsert.state === "idle" || (upsert.state === "stopped" && this.headEntry(workbenchId))) this.pump(workbenchId);
+        if ((upsert.state === "idle" || (upsert.state === "stopped" && this.headEntry(workbenchId))) && !this.hub.isDeviceSyncing(upsert.deviceId)) this.pump(workbenchId);
       }
     }
     if (workbenchChanged) this.pushWorkbench();

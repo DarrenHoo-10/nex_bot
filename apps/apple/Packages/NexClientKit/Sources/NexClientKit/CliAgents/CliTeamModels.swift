@@ -805,7 +805,6 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
     public var maxWorkers: Int
     public var allowNexInAsk: Bool
     public var networkProxy: CliNetworkProxyMode
-    public var claudeAutoModeModel: String = ""
     public var enabledEngines: [CliEngine]
     public var installedEngines: [CliEngine]
     public var defaultPermissions: [String: String]
@@ -845,7 +844,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case dispatchMode, maxWorkers, allowNexInAsk, allowNexagentInAsk, networkProxy, claudeAutoModeModel, enabledEngines, installedEngines, defaultPermissions, script, limits
+        case dispatchMode, maxWorkers, allowNexInAsk, allowNexagentInAsk, networkProxy, enabledEngines, installedEngines, defaultPermissions, script, limits
     }
 
     public init(from decoder: Decoder) throws {
@@ -861,7 +860,6 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
             allowNexInAsk = d.allowNexInAsk
         }
         networkProxy = (try? c.decodeIfPresent(CliNetworkProxyMode.self, forKey: .networkProxy)) ?? d.networkProxy
-        claudeAutoModeModel = (try? c.decode(String.self, forKey: .claudeAutoModeModel)) ?? ""
         let installed = (try? c.decodeIfPresent(LossyList<CliEngine>.self, forKey: .installedEngines))?.values ?? d.installedEngines
         installedEngines = installed
         enabledEngines = (try? c.decodeIfPresent(LossyList<CliEngine>.self, forKey: .enabledEngines))?.values ?? installed
@@ -876,18 +874,16 @@ public struct CliTeamSettingsPatch: Encodable, Sendable {
     public var maxWorkers: Int?
     public var allowNexInAsk: Bool?
     public var networkProxy: CliNetworkProxyMode?
-    public var claudeAutoModeModel: String?
     public var enabledEngines: [CliEngine]?
     public var script: String?
 
     public init(dispatchMode: CliTeamDispatchMode? = nil, maxWorkers: Int? = nil, allowNexInAsk: Bool? = nil,
-                networkProxy: CliNetworkProxyMode? = nil, claudeAutoModeModel: String? = nil,
+                networkProxy: CliNetworkProxyMode? = nil,
                 enabledEngines: [CliEngine]? = nil, script: String? = nil) {
         self.dispatchMode = dispatchMode
         self.maxWorkers = maxWorkers
         self.allowNexInAsk = allowNexInAsk
         self.networkProxy = networkProxy
-        self.claudeAutoModeModel = claudeAutoModeModel
         self.enabledEngines = enabledEngines
         self.script = script
     }

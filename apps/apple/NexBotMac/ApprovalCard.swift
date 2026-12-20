@@ -55,6 +55,9 @@ struct ApprovalCard: View {
             Text(approval.rememberLabel ?? approval.title)
                 .font(Theme.font(13))
                 .foregroundStyle(Theme.muted)
+            if let reason = approval.reviewReason {
+                Text("转人工：\(reason)").font(Theme.font(13)).foregroundStyle(Theme.muted)
+            }
             Button {
                 withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
                     showArguments.toggle()

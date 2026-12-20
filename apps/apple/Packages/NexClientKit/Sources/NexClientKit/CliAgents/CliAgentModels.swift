@@ -543,6 +543,7 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var kind: CliRequestKind
     public var tool: String
     public var summary: String
+    public var reviewReason: String?
     public var mobileTitle: String?
     public var mobilePreview: String?
     /// The tool's arguments in full, when the computer sent them.

@@ -6,6 +6,7 @@ import { PREVIEW_JPEG_QUALITY, PREVIEW_MAX_DIMENSION } from "../../shared/comput
 import { secretRefsIn } from "../../shared/secrets.ts";
 import { NexComputerDriver, type NexComputerTarget } from "./computer-native.ts";
 import { WindowsComputerPreviewDriver, type WindowsComputerPreviewOptions } from "./computer-windows-preview.ts";
+import { sameProcessStart } from "./cli-agents-node/liveness.ts";
 import { phoneReads } from "./phone.ts";
 
 // Both NexComputer and cua-driver use the same operation and permission boundary.
@@ -178,7 +179,7 @@ export interface Driver {
 }
 
 type ComputerTarget = NexComputerTarget | { provider: "cua"; lib: string } | { provider: "none" };
-export interface ComputerOptions {
+export interface ComputerOptions extends ComputerExecutorOptions {
   platform?: NodeJS.Platform;
   executorRoot?: string;
   home?: string;
@@ -196,6 +197,20 @@ interface ResolvedTarget {
   pid?: number;
   windowId?: number;
   windowKey?: string;
+  /** Snapshot ID when resolved via `element_token`, used to verify observation createTime did not change (P0.02). */
+  snapshotId?: string;
+}
+
+interface ObservedEntry {
+  at: number;
+  processCreateTime?: string;
+}
+
+interface SnapshotEntry {
+  pid: number;
+  windowId: number;
+  windowKey: string;
+  processCreateTime?: string;
 }
 
 interface RunStepsValidation {
@@ -607,6 +622,147 @@ function extractWindowMeta(obj: unknown): { app?: string; title?: string } {
   return { ...(app ? { app } : {}), ...(title ? { title } : {}) };
 }
 
+export type DesktopLockState = "unlocked" | "locked" | "unknown";
+
+export interface ProtectedProcessIdentity {
+  pid?: number;
+  processCreateTime?: string | null;
+  executablePath?: string;
+  bundleId?: string;
+  label?: string;
+}
+
+export interface WindowInspection {
+  pid?: number;
+  windowId?: number;
+  processCreateTime?: string | null;
+  executablePath?: string;
+  bundleId?: string;
+}
+
+export interface DesktopFocusSnapshot {
+  hitWindow?: WindowInspection | null;
+  /** Optional second hit point (e.g., drag destination endpoint). */
+  secondaryHitWindow?: WindowInspection | null;
+  focusedWindow?: WindowInspection | null;
+}
+
+export interface ComputerExecutorOptions {
+  /** Initial protected local app/GUI identities (PID, create time, executable path, bundle ID). */
+  protectedIdentities?: readonly ProtectedProcessIdentity[];
+  /** Live provider for protected identities (e.g. Electron main + app metrics, Swift app + helpers, or Daemon IPC). */
+  getProtectedIdentities?: () => readonly ProtectedProcessIdentity[];
+  /** Initial screen lock state. Defaults to "unlocked" when no desktop lock provider is attached (Core built-in / Linux). */
+  initialLockState?: DesktopLockState;
+  /** Inspects a live PID's process creation time, executable path, and bundle ID for self-window & PID-reuse checks. */
+  inspectProcess?: (pid: number) => Promise<WindowInspection | null> | WindowInspection | null;
+  /** Inspects the live OS window owner for a specific windowId (HWND / CGWindowNumber) to verify window->PID attribution (P0.02). */
+  inspectWindowOwner?: (windowId: number) => Promise<WindowInspection | null> | WindowInspection | null;
+  /** Real-time verifier for single-step desktop writes: returns the window hit by pointer and keyboard-focused window.
+   * Default nodes without this probe reject global desktop writes while keeping window-scoped calls available. */
+  inspectDesktopTarget?: (params: Record<string, unknown>, operation: string) => Promise<DesktopFocusSnapshot | null> | DesktopFocusSnapshot | null;
+}
+
+const KNOWN_PROTECTED_BUNDLE_IDS = new Set([
+  "cn.nexorai.nexbot.mac",
+  "cn.nexorai.nexbot",
+  "com.nexbot.client",
+  "com.openmausbot.app",
+]);
+
+function normalizeExePath(value: string): string {
+  const trimmed = value.trim();
+  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" || process.platform === "darwin" ? normalized.toLowerCase() : normalized;
+}
+
+function isStaticProtectedBundleId(bundleId: string | undefined): boolean {
+  if (!bundleId) return false;
+  const lowered = bundleId.trim().toLowerCase();
+  if (!lowered) return false;
+  if (KNOWN_PROTECTED_BUNDLE_IDS.has(lowered)) return true;
+  if (lowered.startsWith("cn.nexorai.nexbot.") || lowered.startsWith("com.nexbot.client.")) return true;
+  const envBundle = process.env.CUA_DRIVER_HOST_BUNDLE_ID?.trim().toLowerCase();
+  return Boolean(envBundle && lowered === envBundle);
+}
+
+function isStaticProtectedExecutable(executablePath: string | undefined): boolean {
+  if (!executablePath) return false;
+  const normalized = normalizeExePath(executablePath);
+  if (!normalized) return false;
+  if (normalized.includes("/nexbot.app/") || normalized.endsWith("/nexbot.app") || normalized === "nexbot.app") return true;
+  if (/(?:^|\/)(?:nexbot(?:\s+client)?(?:\.exe)?|openmausbot(?:\.exe)?|nexbot-win-helper\.exe|nexbot-mac-helper)$/.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
+function isProtectedAppName(name: string | undefined): boolean {
+  if (!name) return false;
+  const lowered = name.trim().toLowerCase().replace(/\.(app|exe)$/i, "");
+  return lowered === "nexbot" || lowered === "nexbot client" || lowered === "openmausbot" || lowered === "nexbot-win-helper" || lowered === "nexbot-mac-helper";
+}
+
+function isProtectedLaunchUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed);
+    const scheme = url.protocol.toLowerCase();
+    if (scheme === "nexbot:" || scheme === "openmausbot:") return true;
+    if (scheme === "file:" && isStaticProtectedExecutable(decodeURIComponent(url.pathname))) return true;
+  } catch {
+    if (isStaticProtectedExecutable(trimmed)) return true;
+  }
+  return false;
+}
+
+function hasDesktopScopeInObject(obj: Record<string, unknown>, depth = 0): boolean {
+  if (depth > 6) return false;
+  if (obj.scope === "desktop") return true;
+  const target = isPlainObject(obj.target) ? obj.target : undefined;
+  if (typeof target?.kind === "string" && target.kind === "desktop") return true;
+  for (const val of Object.values(obj)) {
+    if (isPlainObject(val) && hasDesktopScopeInObject(val, depth + 1)) return true;
+  }
+  return false;
+}
+
+function checkForbiddenKeysDeep(obj: Record<string, unknown>, depth = 0): void {
+  if (depth > 6) return;
+  checkForbiddenKeys(obj);
+  for (const val of Object.values(obj)) {
+    if (isPlainObject(val)) checkForbiddenKeysDeep(val, depth + 1);
+  }
+}
+
+function extractWindowInspection(obj: Record<string, unknown>): WindowInspection {
+  const pid = positiveInt(obj.pid);
+  const windowId = positiveInt(obj.window_id) ?? positiveInt(obj.windowId);
+  const bundleId = typeof obj.bundle_id === "string" ? obj.bundle_id : typeof obj.bundleId === "string" ? obj.bundleId : undefined;
+  const executablePath =
+    typeof obj.executable_path === "string"
+      ? obj.executable_path
+      : typeof obj.executablePath === "string"
+        ? obj.executablePath
+        : typeof obj.process_path === "string"
+          ? obj.process_path
+          : undefined;
+  const processCreateTime =
+    typeof obj.process_create_time === "string"
+      ? obj.process_create_time
+      : typeof obj.processCreateTime === "string"
+        ? obj.processCreateTime
+        : undefined;
+  return {
+    ...(pid ? { pid } : {}),
+    ...(windowId ? { windowId } : {}),
+    ...(bundleId ? { bundleId } : {}),
+    ...(executablePath ? { executablePath } : {}),
+    ...(processCreateTime ? { processCreateTime } : {}),
+  };
+}
+
 export class ComputerExecutor {
   private activeProvider?: ComputerTarget["provider"];
   private activeDriver?: Driver;
@@ -614,15 +770,19 @@ export class ComputerExecutor {
   private readonly closingDrivers = new Set<Driver>();
   private loading?: Promise<Driver>;
   private closed = false;
-  private readonly observed = new Map<string, number>();
-  private readonly listedWindows = new Map<string, number>();
-  private readonly snapshots = new Map<string, { pid: number; windowId: number; windowKey: string }>();
+  private readonly observed = new Map<string, ObservedEntry>();
+  private readonly listedWindows = new Map<string, ObservedEntry>();
+  private readonly snapshots = new Map<string, SnapshotEntry>();
   private readonly windowMeta = new Map<string, { app?: string; title?: string }>();
+  private readonly windowIdentities = new Map<string, WindowInspection>();
   private readonly windowFrameSizes = new Map<string, { width: number; height: number }>();
   private readonly windowScreenshots = new Map<string, string>();
   private readonly zoomScreenshots = new Map<string, string>();
-  private readonly foregroundAllowed = new Set<string>();
+  private readonly foregroundAllowed = new Map<string, string | undefined>();
   private desktopObservedAt = 0;
+  private desktopEpoch = 0;
+  private lockState: DesktopLockState;
+  private protectedIdentities: ProtectedProcessIdentity[];
   private currentPreviewTarget?: PreviewTarget;
   private currentPreviewGeneration = 0;
   private windowsPreview?: WindowsComputerPreviewDriver;
@@ -648,6 +808,8 @@ export class ComputerExecutor {
     this.platform = options.platform ?? process.platform;
     const root = options.executorRoot ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     this.resources = path.join(root, "computer-runtime");
+    this.lockState = options.initialLockState ?? "unlocked";
+    this.protectedIdentities = [...(options.protectedIdentities ?? [])];
   }
 
   private cuaLibrary() {
@@ -685,6 +847,70 @@ export class ComputerExecutor {
 
   get provider(): ComputerTarget["provider"] {
     return this.activeProvider ?? this.select().provider;
+  }
+
+  /** Replaces the locally registered protected NexBot process/window identities. */
+  setProtectedIdentities(identities: readonly ProtectedProcessIdentity[]): void {
+    this.protectedIdentities = [...identities];
+  }
+
+  /** Adds one protected local NexBot process/window identity (e.g. a newly opened window or helper). */
+  registerProtectedIdentity(identity: ProtectedProcessIdentity): void {
+    this.protectedIdentities.push(identity);
+  }
+
+  /** Current monotonic desktop state generation (incremented on lock, unlock, helper disconnect, or session switch). */
+  getDesktopEpoch(): number {
+    return this.desktopEpoch;
+  }
+
+  /** Current known desktop lock state. */
+  getLockState(): DesktopLockState {
+    return this.lockState;
+  }
+
+  /** Increments `desktopEpoch` and clears all cached observations, window lists, snapshots and foreground grants. */
+  invalidateDesktopState(_reason?: string): number {
+    this.desktopEpoch += 1;
+    this.observed.clear();
+    this.listedWindows.clear();
+    this.snapshots.clear();
+    this.windowIdentities.clear();
+    this.windowScreenshots.clear();
+    this.zoomScreenshots.clear();
+    this.foregroundAllowed.clear();
+    this.desktopObservedAt = 0;
+    this.clearPreviewTarget();
+    return this.desktopEpoch;
+  }
+
+  /** Updates desktop lock state and invalidates all caches on transition (and on locked/unknown updates). */
+  setLockState(next: DesktopLockState, reason?: string): void {
+    const changed = next !== this.lockState;
+    this.lockState = next;
+    if (changed || next === "locked" || next === "unknown") {
+      this.invalidateDesktopState(reason ?? `lock:${next}`);
+    }
+  }
+
+  /** Called when the OS lock/power helper disconnects: marks lock state unknown and invalidates caches. */
+  notifyHelperDisconnected(): void {
+    this.setLockState("unknown", "helper_disconnected");
+  }
+
+  /** Called when the desktop user session switches (fast user switching / RDP disconnect): invalidates caches. */
+  notifySessionSwitched(): void {
+    this.setLockState("unknown", "session_switched");
+  }
+
+  private screenLockedResult() {
+    return {
+      text: "当前屏幕已锁定，无法执行界面操作。请改用终端命令（device.exec）或 CLI Agent 继续任务。",
+      structured: { screen_locked: true },
+      images: [] as Array<{ type: string; data: string; mimeType: string }>,
+      isError: true,
+      errorCode: "screen_locked",
+    };
   }
 
   available() {
@@ -918,12 +1144,12 @@ export class ComputerExecutor {
     return this.activeProvider === "nex-computer:embedded" || this.activeProvider === "nex-computer:standalone";
   }
 
-  private rememberSnapshot(snapshotId: string, pid: number, windowId: number) {
+  private rememberSnapshot(snapshotId: string, pid: number, windowId: number, processCreateTime?: string) {
     const normalizedId = snapshotId.trim().toLowerCase();
     if (!normalizedId) return;
     const windowKey = `${pid}:${windowId}`;
     this.snapshots.delete(normalizedId);
-    this.snapshots.set(normalizedId, { pid, windowId, windowKey });
+    this.snapshots.set(normalizedId, { pid, windowId, windowKey, ...(processCreateTime ? { processCreateTime } : {}) });
     if (this.snapshots.size > MAX_TRACKED_SNAPSHOTS) {
       const oldest = this.snapshots.keys().next().value;
       if (oldest) this.snapshots.delete(oldest);
@@ -1019,7 +1245,7 @@ export class ComputerExecutor {
   }
 
   private setPreviewWindow(callId: string, pid: number, windowId: number, parameters?: Record<string, unknown>) {
-    if ([process.pid, process.ppid].includes(pid)) return;
+    if (this.isProtectedTarget(pid, this.windowIdentities.get(`${pid}:${windowId}`))) return;
     const paramMeta = parameters
       ? {
           ...extractWindowMeta(parameters),
@@ -1054,26 +1280,37 @@ export class ComputerExecutor {
     }
   }
 
-  private resolveTargetFromToken(token: unknown): { pid: number; windowId: number; windowKey: string } | undefined {
+  private invalidateWindowAuthorizations(windowKey: string): void {
+    this.observed.delete(windowKey);
+    this.foregroundAllowed.delete(windowKey);
+    this.clearWindowScreenshots(windowKey, true);
+    for (const [snapId, snap] of Array.from(this.snapshots.entries())) {
+      if (snap.windowKey === windowKey) this.snapshots.delete(snapId);
+    }
+  }
+
+  private resolveTargetFromToken(token: unknown): { snapshotId: string; pid: number; windowId: number; windowKey: string; processCreateTime?: string } | undefined {
     if (typeof token !== "string") return undefined;
     const match = /^(s[0-9a-f]{8}):[0-9]+$/i.exec(token.trim());
     if (!match) return undefined;
-    return this.snapshots.get(match[1].toLowerCase());
+    const snapId = match[1].toLowerCase();
+    const entry = this.snapshots.get(snapId);
+    return entry ? { snapshotId: snapId, ...entry } : undefined;
   }
 
   private resolveWindowById(windowId: number): { pid: number; windowId: number; windowKey: string } | undefined {
     const suffix = `:${windowId}`;
     let best: { pid: number; windowId: number; windowKey: string; at: number } | undefined;
-    for (const [key, at] of this.observed) {
+    for (const [key, entry] of this.observed) {
       if (!key.endsWith(suffix)) continue;
       const pid = Number(key.slice(0, -suffix.length));
-      if (Number.isSafeInteger(pid) && pid > 0 && (!best || at > best.at)) best = { pid, windowId, windowKey: key, at };
+      if (Number.isSafeInteger(pid) && pid > 0 && (!best || entry.at > best.at)) best = { pid, windowId, windowKey: key, at: entry.at };
     }
     if (best) return best;
-    for (const [key, at] of this.listedWindows) {
+    for (const [key, entry] of this.listedWindows) {
       if (!key.endsWith(suffix)) continue;
       const pid = Number(key.slice(0, -suffix.length));
-      if (Number.isSafeInteger(pid) && pid > 0 && (!best || at > best.at)) best = { pid, windowId, windowKey: key, at };
+      if (Number.isSafeInteger(pid) && pid > 0 && (!best || entry.at > best.at)) best = { pid, windowId, windowKey: key, at: entry.at };
     }
     return best;
   }
@@ -1113,7 +1350,7 @@ export class ComputerExecutor {
       throw new Error("目标格式无效，target.kind 须为 window 或 desktop");
     }
 
-    let fromToken: { pid: number; windowId: number; windowKey: string } | undefined;
+    let fromToken: { snapshotId: string; pid: number; windowId: number; windowKey: string; processCreateTime?: string } | undefined;
     if (hasElementToken) {
       fromToken = this.resolveTargetFromToken(params.element_token);
       if (!fromToken) {
@@ -1135,12 +1372,273 @@ export class ComputerExecutor {
     if (!pid || !windowId) {
       throw new Error("必须传入观察到的 pid 和 window_id（或先调用 get_desktop_state 后使用桌面坐标）");
     }
-    return { kind: "window", pid, windowId, windowKey: `${pid}:${windowId}` };
+    return { kind: "window", pid, windowId, windowKey: `${pid}:${windowId}`, ...(fromToken ? { snapshotId: fromToken.snapshotId } : {}) };
   }
 
-  private assertNotSelfProcess(pid: number | undefined) {
-    if (pid !== undefined && [process.pid, process.ppid].includes(pid)) {
+  private allProtectedIdentities(): ProtectedProcessIdentity[] {
+    const live = this.options.getProtectedIdentities?.() ?? [];
+    const base: ProtectedProcessIdentity[] = [{ pid: process.pid }];
+    if (process.ppid > 1) base.push({ pid: process.ppid });
+    return [...base, ...this.protectedIdentities, ...live];
+  }
+
+  private isProtectedTarget(pid: number | undefined, info?: WindowInspection | null): boolean {
+    if (isStaticProtectedBundleId(info?.bundleId) || isStaticProtectedExecutable(info?.executablePath)) {
+      return true;
+    }
+    const targetExe = info?.executablePath ? normalizeExePath(info.executablePath) : undefined;
+    const targetBundle = info?.bundleId?.trim().toLowerCase();
+    for (const entry of this.allProtectedIdentities()) {
+      if (entry.bundleId && targetBundle && entry.bundleId.trim().toLowerCase() === targetBundle) {
+        return true;
+      }
+      if (entry.executablePath && targetExe && normalizeExePath(entry.executablePath) === targetExe) {
+        return true;
+      }
+      if (entry.pid !== undefined && pid !== undefined && entry.pid === pid) {
+        if (entry.processCreateTime && info?.processCreateTime) {
+          if (sameProcessStart(entry.processCreateTime, info.processCreateTime) === "mismatch") {
+            continue;
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private assertNotSelfProcess(pid: number | undefined, info?: WindowInspection | null) {
+    if (this.isProtectedTarget(pid, info)) {
       throw new Error("不能操作 NexBot 自己的窗口来修改权限或批准操作");
+    }
+  }
+
+  private assertLaunchSpecNotProtected(parameters: Record<string, unknown>): void {
+    const dynamic = this.allProtectedIdentities();
+    const checkBundle = (val: unknown) => {
+      if (typeof val !== "string" || !val.trim()) return;
+      if (isStaticProtectedBundleId(val) || this.isProtectedTarget(undefined, { bundleId: val })) {
+        throw new Error("不能操作 NexBot 自己的窗口来修改权限或批准操作");
+      }
+    };
+    const checkExe = (val: unknown) => {
+      if (typeof val !== "string" || !val.trim()) return;
+      if (isStaticProtectedExecutable(val) || this.isProtectedTarget(undefined, { executablePath: val })) {
+        throw new Error("不能操作 NexBot 自己的窗口来修改权限或批准操作");
+      }
+    };
+    checkBundle(parameters.bundle_id);
+    checkBundle(parameters.aumid);
+    checkExe(parameters.path);
+    checkExe(parameters.launch_path);
+    if (typeof parameters.name === "string" && parameters.name.trim()) {
+      const lowered = parameters.name.trim().toLowerCase();
+      if (
+        isProtectedAppName(lowered) ||
+        dynamic.some((entry) => {
+          if (!entry.executablePath) return false;
+          const base = path.basename(normalizeExePath(entry.executablePath)).replace(/\.exe$/i, "");
+          return base === lowered || base === lowered.replace(/\.(app|exe)$/i, "");
+        })
+      ) {
+        throw new Error("不能操作 NexBot 自己的窗口来修改权限或批准操作");
+      }
+    }
+    if (Array.isArray(parameters.urls)) {
+      for (const rawUrl of parameters.urls) {
+        if (typeof rawUrl !== "string") continue;
+        if (isProtectedLaunchUrl(rawUrl)) {
+          throw new Error("不能操作 NexBot 自己的窗口来修改权限或批准操作");
+        }
+        // Parse URL strictly inside try/catch, then run protection check OUTSIDE so protection errors are never swallowed (P1.09).
+        let filePathToCheck: string | null = null;
+        let parsedAsUrl = false;
+        try {
+          const parsed = new URL(rawUrl.trim());
+          parsedAsUrl = true;
+          if (parsed.protocol.toLowerCase() === "file:") {
+            try {
+              filePathToCheck = fileURLToPath(parsed);
+            } catch {
+              filePathToCheck = decodeURIComponent(parsed.pathname);
+            }
+          }
+        } catch {
+          parsedAsUrl = false;
+        }
+        if (filePathToCheck) {
+          checkExe(filePathToCheck);
+        } else if (!parsedAsUrl) {
+          checkExe(rawUrl);
+        }
+      }
+    }
+  }
+
+  private withBudget<T>(work: Promise<T>, deadlineAt: number, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(new Error("用户已停止电脑操作，未启动输入"));
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) return Promise.reject(new Error("电脑操作预算已耗尽，未启动输入"));
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        fn();
+      };
+      const onAbort = () => done(() => reject(new Error("用户已停止电脑操作，未启动输入")));
+      const timer = setTimeout(() => done(() => reject(new Error("电脑操作预算已耗尽，未启动输入"))), remaining);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      work.then(
+        (value) => done(() => resolve(value)),
+        (err) => done(() => reject(err)),
+      );
+    });
+  }
+
+  private async verifyWindowTargetBeforeDispatch(
+    operation: string,
+    target: ResolvedTarget,
+    deadlineAt: number,
+    signal?: AbortSignal,
+    deliveryMode?: unknown,
+  ): Promise<void> {
+    if (target.kind !== "window" || !target.pid || !target.windowId || !target.windowKey) return;
+    const cached = this.windowIdentities.get(target.windowKey);
+    this.assertNotSelfProcess(target.pid, cached);
+
+    let winOwner: WindowInspection | null = null;
+    if (this.options.inspectWindowOwner) {
+      winOwner = await this.withBudget(
+        Promise.resolve(this.options.inspectWindowOwner(target.windowId)).catch(() => null),
+        deadlineAt,
+        signal,
+      );
+      if (!winOwner || winOwner.pid !== target.pid) {
+        throw new Error("无法实时核实目标窗口当前所属进程（窗口已关闭或归属已变更），请重新观察后再操作");
+      }
+      this.assertNotSelfProcess(winOwner.pid, winOwner);
+    }
+
+    if (!this.options.inspectProcess) return;
+    const live = await this.withBudget(
+      Promise.resolve(this.options.inspectProcess(target.pid)).catch(() => null),
+      deadlineAt,
+      signal,
+    );
+    if (live) this.assertNotSelfProcess(target.pid, live);
+    if (!live || !live.processCreateTime) {
+      throw new Error("无法实时核实目标窗口进程身份与创建时间，已拒绝界面写入");
+    }
+    if (winOwner?.processCreateTime && sameProcessStart(winOwner.processCreateTime, live.processCreateTime) !== "match") {
+      throw new Error("目标窗口归属与进程创建身份不一致，请重新观察后再操作");
+    }
+
+    // Bind verification directly to the authoritative observation/listing/snapshot/foreground grant's own createTime (P0.02),
+    // so a subsequent list_windows can NEVER transfer A's stale screenshot or foreground grant to PID-reused B.
+    const isWindowFrameOp = operation === "bring_to_front" || operation === "set_window_frame";
+    const obsEntry = this.observed.get(target.windowKey);
+    const listEntry = this.listedWindows.get(target.windowKey);
+    const authEntry = isWindowFrameOp
+      ? (obsEntry && (!listEntry || obsEntry.at >= listEntry.at) ? obsEntry : listEntry)
+      : obsEntry;
+    const expectedCreateTime = authEntry?.processCreateTime;
+    if (!expectedCreateTime) {
+      throw new Error("缺少窗口观察时的进程创建身份，请重新观察后再操作");
+    }
+    if (sameProcessStart(expectedCreateTime, live.processCreateTime) !== "match") {
+      throw new Error("目标窗口进程已变更（PID 已复用或身份不可核验），请重新观察后再操作");
+    }
+    if (target.snapshotId) {
+      const snap = this.snapshots.get(target.snapshotId);
+      if (!snap?.processCreateTime || sameProcessStart(snap.processCreateTime, live.processCreateTime) !== "match") {
+        throw new Error("element_token 对应窗口进程已变更，请重新观察后再操作");
+      }
+    }
+    if (deliveryMode === "foreground") {
+      const fgCreateTime = this.foregroundAllowed.get(target.windowKey);
+      if (!fgCreateTime || sameProcessStart(fgCreateTime, live.processCreateTime) !== "match") {
+        throw new Error("前台输入许可对应的进程身份已变更，请重新观察并申请前台输入");
+      }
+    }
+  }
+
+  private async verifyDesktopTargetBeforeDispatch(
+    operation: string,
+    params: Record<string, unknown>,
+    deadlineAt: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.options.inspectDesktopTarget) {
+      throw new Error("无法实时核验桌面命中窗口与键盘焦点，已拒绝全局桌面写入，请改用指定窗口操作");
+    }
+    const isKeyboardOnly = operation === "type_text" || operation === "press_key" || operation === "hotkey";
+    const isDrag = operation === "drag";
+    const snap = await this.withBudget(
+      Promise.resolve(this.options.inspectDesktopTarget(params, operation)).catch(() => null),
+      deadlineAt,
+      signal,
+    );
+    const focused = snap?.focusedWindow;
+    const focusPid = positiveInt(focused?.pid);
+    const focusWinId = positiveInt(focused?.windowId);
+    if (!focusPid || !focusWinId) {
+      throw new Error("当前桌面键盘焦点归属不明（缺少 PID 或窗口号），已拒绝全局桌面写入");
+    }
+    let focusInfo: WindowInspection = { ...focused, pid: focusPid, windowId: focusWinId };
+
+    const inspectAndCrossCheck = async (win: WindowInspection, pid: number, winId: number): Promise<WindowInspection> => {
+      if (!this.options.inspectProcess) return win;
+      const live = await this.withBudget(
+        Promise.resolve(this.options.inspectProcess(pid)).catch(() => null),
+        deadlineAt,
+        signal,
+      );
+      if (live) this.assertNotSelfProcess(pid, live);
+      if (!live || !live.processCreateTime) {
+        throw new Error("无法实时核实桌面命中或焦点窗口进程身份，已拒绝全局桌面写入");
+      }
+      if (win.processCreateTime && sameProcessStart(win.processCreateTime, live.processCreateTime) !== "match") {
+        throw new Error("桌面目标窗口进程创建身份已变更，已拒绝全局桌面写入");
+      }
+      return { ...win, ...live, pid, windowId: winId };
+    };
+
+    focusInfo = await inspectAndCrossCheck(focusInfo, focusPid, focusWinId);
+    this.assertNotSelfProcess(focusPid, focusInfo);
+
+    if (isKeyboardOnly) return;
+
+    const hit = snap?.hitWindow;
+    const hitPid = positiveInt(hit?.pid);
+    const hitWinId = positiveInt(hit?.windowId);
+    if (!hitPid || !hitWinId) {
+      throw new Error("当前桌面命中窗口归属不明（缺少 PID 或窗口号），已拒绝全局桌面写入");
+    }
+    let hitInfo: WindowInspection = { ...hit, pid: hitPid, windowId: hitWinId };
+    hitInfo = await inspectAndCrossCheck(hitInfo, hitPid, hitWinId);
+    this.assertNotSelfProcess(hitPid, hitInfo);
+    if (hitPid !== focusPid || hitWinId !== focusWinId) {
+      throw new Error("当前桌面命中窗口与键盘焦点不一致，已拒绝全局桌面写入");
+    }
+
+    if (isDrag) {
+      const endHit = snap?.secondaryHitWindow;
+      const endPid = positiveInt(endHit?.pid);
+      const endWinId = positiveInt(endHit?.windowId);
+      if (!endPid || !endWinId) {
+        throw new Error("拖拽终点命中窗口归属不明（缺少 PID 或窗口号），已拒绝全局桌面写入");
+      }
+      let endInfo: WindowInspection = { ...endHit, pid: endPid, windowId: endWinId };
+      endInfo = await inspectAndCrossCheck(endInfo, endPid, endWinId);
+      this.assertNotSelfProcess(endPid, endInfo);
+      // Enforce the signed-off hit/focus agreement on drag destinations as well (P1.08).
+      if (endPid !== focusPid || endWinId !== focusWinId) {
+        throw new Error("拖拽终点命中窗口与当前键盘焦点不一致，已拒绝全局桌面写入");
+      }
     }
   }
 
@@ -1152,11 +1650,11 @@ export class ComputerExecutor {
       }
       return;
     }
-    this.assertNotSelfProcess(target.pid);
     const windowKey = target.windowKey!;
+    this.assertNotSelfProcess(target.pid, this.windowIdentities.get(windowKey));
     const seenAt = operation === "bring_to_front" || operation === "set_window_frame"
-      ? Math.max(this.observed.get(windowKey) ?? 0, this.listedWindows.get(windowKey) ?? 0)
-      : this.observed.get(windowKey) ?? 0;
+      ? Math.max(this.observed.get(windowKey)?.at ?? 0, this.listedWindows.get(windowKey)?.at ?? 0)
+      : this.observed.get(windowKey)?.at ?? 0;
     if (now - seenAt > OBSERVATION_TTL_MS) {
       throw new Error(
         operation === "bring_to_front" || operation === "set_window_frame"
@@ -1196,7 +1694,7 @@ export class ComputerExecutor {
         }
       }
       const stepArgs: Record<string, unknown> = { ...rawStep.args };
-      checkForbiddenKeys(stepArgs);
+      checkForbiddenKeysDeep(stepArgs);
       for (const key of RUN_STEPS_OUTER_TARGET_KEYS) {
         const outerVal = rawStep[key];
         if (outerVal === undefined) continue;
@@ -1216,7 +1714,7 @@ export class ComputerExecutor {
       throw new Error("run_steps 步骤必须指定 tool、wait_for 或 expect");
     }
     if (shortcutKeys.length > 1) {
-      throw new Error("run_steps 每个步骤只能指定一个操作、wait_for 或 expect");
+      throw new Error("run_steps 步骤不能同时包含多个子操作键、wait_for 或 expect");
     }
 
     const key = shortcutKeys[0];
@@ -1245,7 +1743,10 @@ export class ComputerExecutor {
       if (targetObj && targetKind !== "window") {
         throw new Error("请选定一个窗口，不能使用全局桌面检查");
       }
-      if (explicitPid !== undefined) this.assertNotSelfProcess(explicitPid);
+      if (explicitPid !== undefined) {
+        const wKey = explicitWindowId ? `${explicitPid}:${explicitWindowId}` : undefined;
+        this.assertNotSelfProcess(explicitPid, wKey ? this.windowIdentities.get(wKey) : undefined);
+      }
 
       let checkTokenTarget: { pid: number; windowId: number; windowKey: string } | undefined;
       if (rawStep.element_token !== undefined && rawStep.element_token !== null) {
@@ -1268,7 +1769,7 @@ export class ComputerExecutor {
         if (explicitWindowId !== undefined && explicitWindowId !== checkTokenTarget.windowId) {
           throw new Error("目标冲突：element_token 与 window_id 不一致");
         }
-        this.assertNotSelfProcess(checkTokenTarget.pid);
+        this.assertNotSelfProcess(checkTokenTarget.pid, this.windowIdentities.get(checkTokenTarget.windowKey));
       }
 
       const predicates = key === "wait_for"
@@ -1288,7 +1789,7 @@ export class ComputerExecutor {
           throw new Error("run_steps 的检查条件目标不完整，须同时提供 pid 和 window_id");
         }
         if (predIds.pid !== undefined && predIds.windowId !== undefined) {
-          this.assertNotSelfProcess(predIds.pid);
+          this.assertNotSelfProcess(predIds.pid, this.windowIdentities.get(`${predIds.pid}:${predIds.windowId}`));
           if (resolvedCheckPid !== undefined && predIds.pid !== resolvedCheckPid) {
             throw new Error("目标冲突：检查条件中的 pid 与步骤目标不一致");
           }
@@ -1312,7 +1813,10 @@ export class ComputerExecutor {
           checkTokenTarget = checkTokenTarget ?? predTarget;
         }
       }
-      if (resolvedCheckPid !== undefined) this.assertNotSelfProcess(resolvedCheckPid);
+      if (resolvedCheckPid !== undefined) {
+        const wKey = resolvedCheckWid ? `${resolvedCheckPid}:${resolvedCheckWid}` : undefined;
+        this.assertNotSelfProcess(resolvedCheckPid, wKey ? this.windowIdentities.get(wKey) : undefined);
+      }
       if (resolvedCheckPid !== undefined && resolvedCheckWid !== undefined && !checkTokenTarget) {
         checkTokenTarget = { pid: resolvedCheckPid, windowId: resolvedCheckWid, windowKey: `${resolvedCheckPid}:${resolvedCheckWid}` };
       }
@@ -1337,7 +1841,7 @@ export class ComputerExecutor {
         throw new Error(`run_steps 步骤不支持外层动作参数 ${outerKey}，请将其放入 ${key}`);
       }
     }
-    checkForbiddenKeys(nested);
+    checkForbiddenKeysDeep(nested);
     const stepArgs: Record<string, unknown> = { ...nested };
     for (const outerKey of RUN_STEPS_OUTER_TARGET_KEYS) {
       const outerVal = rawStep[outerKey];
@@ -1359,20 +1863,24 @@ export class ComputerExecutor {
     if (!Array.isArray(steps) || steps.length < 1 || steps.length > 64) {
       throw new Error("run_steps 的 steps 必须包含 1 到 64 个步骤");
     }
+    if (hasDesktopScopeInObject(parameters)) {
+      throw new Error("批量操作 run_steps 不支持全局桌面写入，请改用单步调用或指定非受保护窗口目标");
+    }
     const batchTop = extractWindowTargetIds(parameters);
     if (batchTop.targetObj && batchTop.targetKind !== "window") {
-      if (batchTop.targetKind === "desktop" && (batchTop.pid !== undefined || batchTop.windowId !== undefined)) {
-        throw new Error("目标冲突：桌面目标不能同时指定窗口 pid 或 window_id");
+      if (batchTop.targetKind === "desktop") {
+        throw new Error("批量操作 run_steps 不支持全局桌面写入，请改用单步调用或指定非受保护窗口目标");
       }
-      if (batchTop.targetKind !== "desktop") {
-        throw new Error("目标格式无效，target.kind 须为 window 或 desktop");
-      }
+      throw new Error("目标格式无效，target.kind 须为 window 或 desktop");
     }
     const batchFallback = {
       pid: batchTop.pid,
       windowId: batchTop.windowId,
     };
-    if (batchFallback.pid) this.assertNotSelfProcess(batchFallback.pid);
+    if (batchFallback.pid) {
+      const key = batchFallback.windowId ? `${batchFallback.pid}:${batchFallback.windowId}` : undefined;
+      this.assertNotSelfProcess(batchFallback.pid, key ? this.windowIdentities.get(key) : undefined);
+    }
     const batchWindow: ResolvedTarget | undefined =
       batchFallback.pid && batchFallback.windowId
         ? {
@@ -1394,11 +1902,22 @@ export class ComputerExecutor {
 
     for (const rawStep of steps) {
       if (!isPlainObject(rawStep)) throw new Error("run_steps 中的每个步骤必须是对象");
-      checkForbiddenKeys(rawStep);
+      checkForbiddenKeysDeep(rawStep);
+      if (hasDesktopScopeInObject(rawStep)) {
+        throw new Error("批量操作 run_steps 不支持全局桌面写入，请改用单步调用或指定非受保护窗口目标");
+      }
       const { toolName, stepArgs, checkTokenTarget, normalized } = this.normalizeRunStep(rawStep);
       if (toolName && stepArgs) {
         const target = this.resolveTarget(toolName, stepArgs, batchFallback);
-        this.assertWritePreconditions(toolName, target, stepArgs.delivery_mode ?? batchDelivery);
+        if (target.kind === "desktop" || !target.pid || !target.windowId) {
+          throw new Error("批量操作 run_steps 不支持全局桌面写入，请改用单步调用或指定非受保护窗口目标");
+        }
+        const effectiveDelivery = stepArgs.delivery_mode ?? batchDelivery;
+        this.assertWritePreconditions(toolName, target, effectiveDelivery);
+        // Bind the verified target and delivery_mode directly onto the dispatched args so nothing is lost or shifted (P2.01).
+        stepArgs.pid = target.pid;
+        stepArgs.window_id = target.windowId;
+        if (effectiveDelivery !== undefined) stepArgs.delivery_mode = effectiveDelivery;
         if (stepArgs.foreground_fallback === true) {
           const stepFallbackAllowed =
             target.kind === "window" && !!target.windowKey && this.foregroundAllowed.has(target.windowKey);
@@ -1440,7 +1959,7 @@ export class ComputerExecutor {
       if (!resolved) {
         throw new Error("run_steps 的检查步骤缺少唯一窗口目标，请显式传入 pid 和 window_id");
       }
-      this.assertNotSelfProcess(resolved.pid);
+      this.assertNotSelfProcess(resolved.pid, this.windowIdentities.get(resolved.windowKey));
       checkStepTargets.push(resolved);
     }
 
@@ -1448,7 +1967,10 @@ export class ComputerExecutor {
     let observeTarget: { pid: number; windowId: number; windowKey: string } | undefined;
     if (parameters.observe !== undefined && parameters.observe !== null) {
       if (!isPlainObject(parameters.observe)) throw new Error("run_steps 的 observe 必须是对象");
-      checkForbiddenKeys(parameters.observe);
+      checkForbiddenKeysDeep(parameters.observe);
+      if (hasDesktopScopeInObject(parameters.observe)) {
+        throw new Error("批量操作 run_steps 不支持全局桌面写入，请改用单步调用或指定非受保护窗口目标");
+      }
       const obsTop = extractWindowTargetIds(parameters.observe);
       if (obsTop.targetObj) checkForbiddenDeep(obsTop.targetObj);
       hasObserve = true;
@@ -1514,7 +2036,6 @@ export class ComputerExecutor {
       }
       if (observeTarget) this.assertNotSelfProcess(observeTarget.pid);
     }
-
     const allowedObservedWindowKeys = new Set<string>(stepWindowKeys);
     if (batchWindow?.windowKey) allowedObservedWindowKeys.add(batchWindow.windowKey);
 
@@ -1561,6 +2082,18 @@ export class ComputerExecutor {
       throw new Error(operation === "type_text" || operation === "set_value" ? "密钥引用未解析，无法执行输入" : "该电脑操作不支持密钥引用");
     }
 
+    // Track one absolute deadline across load, pre-dispatch probes, and native dispatch (R3.02).
+    const deadlineAt = Date.now() + Math.max(1, timeout);
+    const startEpoch = this.desktopEpoch;
+    const isWrite = !computerReads.includes(operation);
+    const requiresDesktopAccess = operation !== "tools" && operation !== "check_permissions";
+    if (requiresDesktopAccess && this.lockState === "locked") {
+      return this.screenLockedResult();
+    }
+    if (isWrite && this.lockState === "unknown") {
+      throw new Error("当前无法确认屏幕锁态，已拒绝界面写入操作");
+    }
+
     let resolvedTarget: ResolvedTarget | undefined;
     let runStepsInfo: RunStepsValidation | undefined;
 
@@ -1571,6 +2104,7 @@ export class ComputerExecutor {
         (key) => typeof parameters[key] === "string" && (parameters[key] as string).trim().length > 0,
       ) || (Array.isArray(parameters.urls) && parameters.urls.length > 0);
       if (!hasLaunchSpec) throw new Error("launch_app 需要指定 name、bundle_id、aumid、path、launch_path 或 urls");
+      this.assertLaunchSpecNotProtected(parameters);
     } else if (operation === "clipboard_write") {
       const hasClip = ["text", "image_path", "file_path"].some(
         (key) => typeof parameters[key] === "string" && (parameters[key] as string).length > 0,
@@ -1586,11 +2120,11 @@ export class ComputerExecutor {
       }
     }
 
-    const driver = await this.load();
+    const driver = await this.withBudget(this.load(), deadlineAt, signal);
     if (signal?.aborted) throw new Error("用户已停止电脑操作，未启动输入");
 
     if (operation === "tools") {
-      const listed = JSON.parse(await driver.listToolsJson());
+      const listed = JSON.parse(await this.withBudget(driver.listToolsJson(), deadlineAt, signal));
       const tools = Array.isArray(listed) ? listed : listed.tools;
       if (!Array.isArray(tools)) throw new Error("computer use 工具目录格式错误");
       return {
@@ -1603,7 +2137,7 @@ export class ComputerExecutor {
             inputSchema: tool.inputSchema,
           })),
         restrictions:
-          "Prefer window scope + background delivery. Start with list_apps/list_windows/launch_app, then targeted get_window_state(pid, window_id, query?) and act via element_token (<snapshot_id>:N) or run_steps(steps, observe:{}). Use since:'latest' on re-reads and verify_state at checkpoints. Desktop scope (scope:'desktop' / target:{kind:'desktop',display_id:'primary'}) requires a fresh get_desktop_state first. Self-window (NexBot) input, external sessions, screenshot_out_file, browser profile attachment, and run_script are disallowed.",
+          "Prefer window scope + background delivery. Start with list_apps/list_windows/launch_app, then targeted get_window_state(pid, window_id, query?) and act via element_token (<snapshot_id>:N) or window-scoped run_steps(steps, observe:{}). Use since:'latest' on re-reads and verify_state at checkpoints. Desktop scope (scope:'desktop' / target:{kind:'desktop',display_id:'primary'}) is allowed only for single-step calls after a fresh get_desktop_state with verified non-protected hit/focus window; desktop-scope run_steps, self-window (NexBot) input, external sessions, screenshot_out_file, browser profile attachment, and run_script are disallowed.",
       };
     }
 
@@ -1684,7 +2218,6 @@ export class ComputerExecutor {
     }
 
     const activeTargets = runStepsInfo ? runStepsInfo.targets : resolvedTarget ? [resolvedTarget] : [];
-    const isWrite = !computerReads.includes(operation);
     const previewCallId = callId ?? "";
     const dispatchedPreviewGen = this.currentPreviewGeneration;
     const revokeRunStepsPreviewIfUnchanged = () => {
@@ -1693,12 +2226,70 @@ export class ComputerExecutor {
       }
     };
 
+    // Pre-dispatch target verification: deduplicate identical targets in batches and bound concurrency & budget (R3.02).
+    if (isWrite) {
+      const uniqueTargets: ResolvedTarget[] = [];
+      const seenKeys = new Set<string>();
+      for (const target of activeTargets) {
+        const dedupeKey = target.kind === "desktop" ? "desktop" : `${target.windowKey ?? ""}:${target.snapshotId ?? ""}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        uniqueTargets.push(target);
+      }
+      const deliveryByWindowKey = new Map<string, unknown>();
+      if (operation === "run_steps" && runStepsInfo) {
+        for (const step of runStepsInfo.normalizedSteps) {
+          const stepArgs = isPlainObject(step.args) ? step.args : (Object.values(step).find(isPlainObject) ?? {});
+          const pid = positiveInt(stepArgs.pid);
+          const winId = positiveInt(stepArgs.window_id);
+          if (pid && winId && stepArgs.delivery_mode === "foreground") {
+            deliveryByWindowKey.set(`${pid}:${winId}`, "foreground");
+          }
+        }
+      } else if (resolvedTarget?.windowKey && parameters.delivery_mode === "foreground") {
+        deliveryByWindowKey.set(resolvedTarget.windowKey, "foreground");
+      }
+      const CONCURRENCY = 4;
+      for (let i = 0; i < uniqueTargets.length; i += CONCURRENCY) {
+        const slice = uniqueTargets.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          slice.map((target) =>
+            target.kind === "desktop"
+              ? this.verifyDesktopTargetBeforeDispatch(operation, bounded, deadlineAt, signal)
+              : this.verifyWindowTargetBeforeDispatch(
+                  operation,
+                  target,
+                  deadlineAt,
+                  signal,
+                  target.windowKey ? deliveryByWindowKey.get(target.windowKey) : undefined,
+                ),
+          ),
+        );
+      }
+    }
+
+    // Re-check abort, remaining budget, lock state, and desktopEpoch immediately before native dispatch (P1.10 / R3.02).
+    if (signal?.aborted) throw new Error("用户已停止电脑操作，未启动输入");
+    const remainingForDispatch = deadlineAt - Date.now();
+    if (remainingForDispatch <= 0) {
+      throw new Error("电脑操作预算已耗尽，未启动输入");
+    }
+    if (requiresDesktopAccess && this.lockState === "locked") {
+      return this.screenLockedResult();
+    }
+    if (isWrite && this.lockState === "unknown") {
+      throw new Error("当前无法确认屏幕锁态，已拒绝界面写入操作");
+    }
+    if (requiresDesktopAccess && this.desktopEpoch !== startEpoch) {
+      throw new Error("桌面状态已变化，未启动操作，请重新观察后再试");
+    }
+
     // Never expose an unconfirmed target to preview capture before the driver validates it.
     let result: NativeResult;
     try {
       const callSignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, timeout))])
-        : AbortSignal.timeout(Math.max(1, timeout));
+        ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, remainingForDispatch))])
+        : AbortSignal.timeout(Math.max(1, remainingForDispatch));
       result = await driver.callTool(operation, JSON.stringify(bounded), { signal: callSignal });
     } catch (error) {
       if (operation === "run_steps") {
@@ -1707,8 +2298,10 @@ export class ComputerExecutor {
         this.revokePreviewTargetFor(activeTargets, previewCallId);
       }
       if (!isWrite) throw error;
-      this.consumeTargets(activeTargets);
-      for (const t of activeTargets) if (t.windowKey) this.foregroundAllowed.delete(t.windowKey);
+      if (this.desktopEpoch === startEpoch) {
+        this.consumeTargets(activeTargets);
+        for (const t of activeTargets) if (t.windowKey) this.foregroundAllowed.delete(t.windowKey);
+      }
       return { unknown: true, error: "电脑输入中断，结果未知；请在目标设备核实，不会自动重放", images: [] };
     }
 
@@ -1718,110 +2311,183 @@ export class ComputerExecutor {
       } else {
         this.revokePreviewTargetFor(activeTargets, previewCallId);
       }
-      this.consumeTargets(activeTargets);
-      for (const t of activeTargets) if (t.windowKey) this.foregroundAllowed.delete(t.windowKey);
+      if (this.desktopEpoch === startEpoch) {
+        this.consumeTargets(activeTargets);
+        for (const t of activeTargets) if (t.windowKey) this.foregroundAllowed.delete(t.windowKey);
+      }
       return { unknown: true, error: "电脑输入结果未知；请核实，不会自动重放", images: [] };
     }
 
     const structured = result.structuredJson ? JSON.parse(result.structuredJson) : undefined;
     let normalizedRunStepsObs: NormalizedRunStepsObservation | undefined;
 
-    if (operation === "list_windows") {
-      this.listedWindows.clear();
-      if (!result.isError && Array.isArray(structured?.windows)) {
-        for (const win of structured.windows) {
-          if (Number.isSafeInteger(win.pid) && Number.isSafeInteger(win.window_id) && win.pid > 0 && win.window_id > 0) {
-            this.listedWindows.set(`${win.pid}:${win.window_id}`, Date.now());
+    // Cross-epoch late responses settle the original call only and NEVER repopulate caches (R01).
+    if (this.desktopEpoch === startEpoch) {
+      const enrichListedWindows = async (windows: unknown[]) => {
+        const valid: Array<{ pid: number; windowId: number; key: string; meta: WindowInspection }> = [];
+        for (const win of windows) {
+          if (isPlainObject(win) && Number.isSafeInteger(win.pid) && Number.isSafeInteger(win.window_id) && (win.pid as number) > 0 && (win.window_id as number) > 0) {
+            const pid = win.pid as number;
+            const windowId = win.window_id as number;
+            valid.push({ pid, windowId, key: `${pid}:${windowId}`, meta: extractWindowInspection(win) });
           }
         }
-        this.rememberListedWindowsMeta(structured.windows);
-      }
-    } else if (operation === "launch_app" && !result.isError && Array.isArray(structured?.windows)) {
-      for (const win of structured.windows) {
-        if (Number.isSafeInteger(win.pid) && Number.isSafeInteger(win.window_id) && win.pid > 0 && win.window_id > 0) {
-          this.listedWindows.set(`${win.pid}:${win.window_id}`, Date.now());
-        }
-      }
-      this.rememberListedWindowsMeta(structured.windows);
-    } else if (operation === "get_window_state" && resolvedTarget?.windowKey) {
-      if (!result.isError) {
-        this.updateWindowFrameSizeAndClearOnResize(resolvedTarget.windowKey, structured);
-        if (hasObservationContent(result, structured)) {
-          this.observed.set(resolvedTarget.windowKey, Date.now());
-          const snapshotId = extractSnapshotId(structured);
-          if (snapshotId && resolvedTarget.pid && resolvedTarget.windowId) {
-            this.rememberSnapshot(snapshotId, resolvedTarget.pid, resolvedTarget.windowId);
+        const byPid = new Map<number, WindowInspection | null>();
+        if (this.options.inspectProcess) {
+          const uniquePids = [...new Set(valid.map((v) => v.pid))];
+          // Bound concurrency and respect remaining execution budget when inspecting enumerated PIDs (R3.02).
+          const CONCURRENCY = 4;
+          for (let i = 0; i < uniquePids.length && Date.now() < deadlineAt; i += CONCURRENCY) {
+            const batch = uniquePids.slice(i, i + CONCURRENCY);
+            await Promise.all(
+              batch.map(async (pid) => {
+                const inspected = await this.withBudget(
+                  Promise.resolve(this.options.inspectProcess!(pid)).catch(() => null),
+                  deadlineAt,
+                  signal,
+                ).catch(() => null);
+                byPid.set(pid, inspected);
+              }),
+            );
           }
-          const screenshotId = extractScreenshotId(structured);
-          if (screenshotId) {
-            this.rememberScreenshot(this.windowScreenshots, resolvedTarget.windowKey, screenshotId);
+        }
+        if (this.desktopEpoch !== startEpoch) return;
+        const ts = Date.now();
+        for (const item of valid) {
+          const live = byPid.get(item.pid) ?? null;
+          const resolvedCreateTime = live?.processCreateTime ?? item.meta.processCreateTime ?? undefined;
+          // If an existing observation/snapshot/foreground grant had a different processCreateTime (or cannot be verified),
+          // invalidate it immediately so list_windows NEVER transfers A's screenshot authorization to PID-reused B (P0.02)!
+          const prevObs = this.observed.get(item.key);
+          if (prevObs && (!resolvedCreateTime || !prevObs.processCreateTime || sameProcessStart(prevObs.processCreateTime, resolvedCreateTime) !== "match")) {
+            this.invalidateWindowAuthorizations(item.key);
+          }
+          this.listedWindows.set(item.key, { at: ts, ...(resolvedCreateTime ? { processCreateTime: resolvedCreateTime } : {}) });
+          this.windowIdentities.set(item.key, {
+            ...item.meta,
+            ...live,
+            pid: item.pid,
+            windowId: item.windowId,
+          });
+        }
+        this.rememberListedWindowsMeta(windows);
+      };
+
+      if (operation === "list_windows") {
+        this.listedWindows.clear();
+        if (!result.isError && Array.isArray(structured?.windows)) {
+          await enrichListedWindows(structured.windows);
+        }
+      } else if (operation === "launch_app" && !result.isError && Array.isArray(structured?.windows)) {
+        await enrichListedWindows(structured.windows);
+      } else if (operation === "get_window_state" && resolvedTarget?.windowKey) {
+        if (!result.isError) {
+          this.updateWindowFrameSizeAndClearOnResize(resolvedTarget.windowKey, structured);
+          if (hasObservationContent(result, structured)) {
+            const metaFromStructured = isPlainObject(structured) ? extractWindowInspection(structured) : {};
+            const inspected = resolvedTarget.pid && this.options.inspectProcess
+              ? await this.withBudget(
+                  Promise.resolve(this.options.inspectProcess(resolvedTarget.pid)).catch(() => null),
+                  deadlineAt,
+                  signal,
+                ).catch(() => null)
+              : null;
+            if (this.desktopEpoch === startEpoch) {
+              const resolvedCreateTime = inspected?.processCreateTime ?? metaFromStructured.processCreateTime ?? undefined;
+              const prevObs = this.observed.get(resolvedTarget.windowKey);
+              if (prevObs && prevObs.processCreateTime && resolvedCreateTime && sameProcessStart(prevObs.processCreateTime, resolvedCreateTime) !== "match") {
+                this.invalidateWindowAuthorizations(resolvedTarget.windowKey);
+              }
+              this.observed.set(resolvedTarget.windowKey, { at: Date.now(), ...(resolvedCreateTime ? { processCreateTime: resolvedCreateTime } : {}) });
+              const snapshotId = extractSnapshotId(structured);
+              if (snapshotId && resolvedTarget.pid && resolvedTarget.windowId) {
+                this.rememberSnapshot(snapshotId, resolvedTarget.pid, resolvedTarget.windowId, resolvedCreateTime);
+              }
+              const screenshotId = extractScreenshotId(structured);
+              if (screenshotId) {
+                this.rememberScreenshot(this.windowScreenshots, resolvedTarget.windowKey, screenshotId);
+              } else {
+                // Degraded / tree-only observation without a new screenshot: clear stale cached TS screenshot IDs.
+                this.clearWindowScreenshots(resolvedTarget.windowKey, true);
+              }
+              const existing = this.windowIdentities.get(resolvedTarget.windowKey);
+              this.windowIdentities.set(resolvedTarget.windowKey, {
+                ...existing,
+                ...metaFromStructured,
+                ...inspected,
+                pid: resolvedTarget.pid,
+                windowId: resolvedTarget.windowId,
+              });
+            }
           } else {
-            // Degraded / tree-only observation without a new screenshot: clear stale cached TS screenshot IDs.
+            this.observed.delete(resolvedTarget.windowKey);
             this.clearWindowScreenshots(resolvedTarget.windowKey, true);
+          }
+          if (this.desktopEpoch === startEpoch && resolvedTarget.pid && resolvedTarget.windowId) {
+            this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
           }
         } else {
           this.observed.delete(resolvedTarget.windowKey);
           this.clearWindowScreenshots(resolvedTarget.windowKey, true);
         }
-        if (resolvedTarget.pid && resolvedTarget.windowId) {
-          this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
-        }
-      } else {
-        this.observed.delete(resolvedTarget.windowKey);
-        this.clearWindowScreenshots(resolvedTarget.windowKey, true);
-      }
-    } else if (operation === "zoom" && resolvedTarget?.windowKey) {
-      if (!result.isError) {
-        const screenshotId = extractScreenshotId(structured);
-        if (screenshotId) {
-          this.rememberScreenshot(this.zoomScreenshots, resolvedTarget.windowKey, screenshotId);
+      } else if (operation === "zoom" && resolvedTarget?.windowKey) {
+        if (!result.isError) {
+          const screenshotId = extractScreenshotId(structured);
+          if (screenshotId) {
+            this.rememberScreenshot(this.zoomScreenshots, resolvedTarget.windowKey, screenshotId);
+          } else {
+            this.zoomScreenshots.delete(resolvedTarget.windowKey);
+          }
+          if (resolvedTarget.pid && resolvedTarget.windowId) {
+            this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
+          }
         } else {
           this.zoomScreenshots.delete(resolvedTarget.windowKey);
         }
-        if (resolvedTarget.pid && resolvedTarget.windowId) {
-          this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
+      } else if (operation === "get_desktop_state") {
+        this.desktopObservedAt = result.isError ? 0 : Date.now();
+        if (!result.isError) this.rememberListedWindowsMeta(structured?.windows);
+      } else if (operation === "run_steps" && runStepsInfo) {
+        this.consumeTargets(runStepsInfo.targets);
+        normalizedRunStepsObs = normalizeRunStepsObservation(this.activeProvider, result, structured, runStepsInfo);
+        if (normalizedRunStepsObs && !this.isProtectedTarget(normalizedRunStepsObs.pid, this.windowIdentities.get(`${normalizedRunStepsObs.pid}:${normalizedRunStepsObs.windowId}`))) {
+          const obsKey = `${normalizedRunStepsObs.pid}:${normalizedRunStepsObs.windowId}`;
+          const obsCreateTime = this.windowIdentities.get(obsKey)?.processCreateTime ?? undefined;
+          this.updateWindowFrameSizeAndClearOnResize(obsKey, structured);
+          this.observed.set(obsKey, { at: Date.now(), ...(obsCreateTime ? { processCreateTime: obsCreateTime } : {}) });
+          if (normalizedRunStepsObs.snapshotId) {
+            this.rememberSnapshot(normalizedRunStepsObs.snapshotId, normalizedRunStepsObs.pid, normalizedRunStepsObs.windowId, obsCreateTime);
+          }
+          if (normalizedRunStepsObs.screenshotId && this.isNativeProvider()) {
+            this.rememberScreenshot(this.windowScreenshots, obsKey, normalizedRunStepsObs.screenshotId);
+          } else {
+            this.clearWindowScreenshots(obsKey, true);
+          }
+          this.rememberWindowMeta(normalizedRunStepsObs.pid, normalizedRunStepsObs.windowId, normalizedRunStepsObs.meta);
+        } else if (runStepsInfo.hasObserve && runStepsInfo.observeTarget) {
+          this.clearWindowScreenshots(runStepsInfo.observeTarget.windowKey, true);
         }
-      } else {
-        this.zoomScreenshots.delete(resolvedTarget.windowKey);
-      }
-    } else if (operation === "get_desktop_state") {
-      this.desktopObservedAt = result.isError ? 0 : Date.now();
-      if (!result.isError) this.rememberListedWindowsMeta(structured?.windows);
-    } else if (operation === "run_steps" && runStepsInfo) {
-      this.consumeTargets(runStepsInfo.targets);
-      normalizedRunStepsObs = normalizeRunStepsObservation(this.activeProvider, result, structured, runStepsInfo);
-      if (normalizedRunStepsObs && ![process.pid, process.ppid].includes(normalizedRunStepsObs.pid)) {
-        const obsKey = `${normalizedRunStepsObs.pid}:${normalizedRunStepsObs.windowId}`;
-        this.updateWindowFrameSizeAndClearOnResize(obsKey, structured);
-        this.observed.set(obsKey, Date.now());
-        if (normalizedRunStepsObs.snapshotId) {
-          this.rememberSnapshot(normalizedRunStepsObs.snapshotId, normalizedRunStepsObs.pid, normalizedRunStepsObs.windowId);
+        const touchedWindowKeys = new Set<string>();
+        for (const target of runStepsInfo.targets) {
+          if (target.kind === "window" && target.windowKey) touchedWindowKeys.add(target.windowKey);
         }
-        if (normalizedRunStepsObs.screenshotId && this.isNativeProvider()) {
-          this.rememberScreenshot(this.windowScreenshots, obsKey, normalizedRunStepsObs.screenshotId);
-        } else {
-          this.clearWindowScreenshots(obsKey, true);
+        if (runStepsInfo.primaryWindow?.windowKey) touchedWindowKeys.add(runStepsInfo.primaryWindow.windowKey);
+        for (const key of touchedWindowKeys) this.foregroundAllowed.delete(key);
+        const fgKey = resolveRunStepsBackgroundUnavailableWindowKey(this.activeProvider, result, structured, runStepsInfo);
+        if (fgKey) {
+          const fgCreateTime = this.windowIdentities.get(fgKey)?.processCreateTime ?? undefined;
+          this.foregroundAllowed.set(fgKey, fgCreateTime);
         }
-        this.rememberWindowMeta(normalizedRunStepsObs.pid, normalizedRunStepsObs.windowId, normalizedRunStepsObs.meta);
-      } else if (runStepsInfo.hasObserve && runStepsInfo.observeTarget) {
-        this.clearWindowScreenshots(runStepsInfo.observeTarget.windowKey, true);
+      } else if (isWrite && (DUAL_SCOPE_WRITES.has(operation) || WINDOW_ONLY_OPERATIONS.has(operation)) && resolvedTarget) {
+        this.consumeTargets([resolvedTarget]);
+        if (resolvedTarget.windowKey) {
+          const targetCreateTime = this.windowIdentities.get(resolvedTarget.windowKey)?.processCreateTime ?? undefined;
+          if (hasBackgroundUnavailable(result, structured)) this.foregroundAllowed.set(resolvedTarget.windowKey, targetCreateTime);
+          else this.foregroundAllowed.delete(resolvedTarget.windowKey);
+        }
+      } else if (!result.isError && resolvedTarget?.pid && resolvedTarget.windowId) {
+        this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
       }
-      const touchedWindowKeys = new Set<string>();
-      for (const target of runStepsInfo.targets) {
-        if (target.kind === "window" && target.windowKey) touchedWindowKeys.add(target.windowKey);
-      }
-      if (runStepsInfo.primaryWindow?.windowKey) touchedWindowKeys.add(runStepsInfo.primaryWindow.windowKey);
-      for (const key of touchedWindowKeys) this.foregroundAllowed.delete(key);
-      const fgKey = resolveRunStepsBackgroundUnavailableWindowKey(this.activeProvider, result, structured, runStepsInfo);
-      if (fgKey) this.foregroundAllowed.add(fgKey);
-    } else if (isWrite && (DUAL_SCOPE_WRITES.has(operation) || WINDOW_ONLY_OPERATIONS.has(operation)) && resolvedTarget) {
-      this.consumeTargets([resolvedTarget]);
-      if (resolvedTarget.windowKey) {
-        if (hasBackgroundUnavailable(result, structured)) this.foregroundAllowed.add(resolvedTarget.windowKey);
-        else this.foregroundAllowed.delete(resolvedTarget.windowKey);
-      }
-    } else if (!result.isError && resolvedTarget?.pid && resolvedTarget.windowId) {
-      this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
     }
 
     const effectiveError = result.isError || (operation === "run_steps" && isRunStepsFailure(this.activeProvider, result, structured));

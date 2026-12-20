@@ -420,7 +420,7 @@ struct AgentNewSessionPage: View {
         // Antigravity starts each new session form with full access, including after an old default was saved.
         for engine in CliEngine.allCases where engine != .agy {
             if let value = raw[engine.rawValue],
-               let mode = CliPermissionMode(rawValue: value),
+               let mode = CliPermissionMode(rawValue: engine == .claude && value == "auto" ? "ask" : value),
                CliPermissions.modes(engine: engine, features: ["permissions", "permissionModes"]).contains(mode) {
                 out[engine] = mode
             }

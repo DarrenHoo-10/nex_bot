@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CliLocalStore, OPS_RETENTION_MS } from "./local-store.ts";
 
@@ -120,6 +121,195 @@ describe("CliLocalStore persistence", () => {
     const first = open(file);
     first.upsertTerminal({ address: "t-1", engine: "claude", nativeId: "x", cwd: "/w" });
     first.close();
-    expect(open(file).terminal("t-1")).toMatchObject({ engine: "claude" });
+    expect(open(file).terminal("t-1")).toMatchObject({ engine: "claude", originSource: null, launchId: null });
+  });
+
+  it("tracks launch provenance before spawn and never upgrades scanned rows to launched", () => {
+    const store = open();
+    store.recordLaunchIntent({
+      launchId: "launch-1",
+      scopeKey: "scope-a",
+      engine: "codex",
+      nativeId: "pending",
+      configDir: "/cfg/codex",
+      createdAt: 100,
+    });
+    expect(store.provenanceByLaunchId("launch-1")).toMatchObject({
+      launchId: "launch-1",
+      scopeKey: "scope-a",
+      originSource: "launched",
+      address: null,
+      endedAt: null,
+    });
+    store.completeLaunchIntent({
+      launchId: "launch-1",
+      address: "t-10",
+      pid: 555,
+      processCreateTime: "133800000000000000",
+    });
+    store.upsertTerminal({
+      address: "t-10",
+      engine: "codex",
+      nativeId: "pending",
+      cwd: "/work",
+      launchId: "launch-1",
+      scopeKey: "scope-a",
+      originSource: "launched",
+      pid: 555,
+      processCreateTime: "133800000000000000",
+      configDir: "/cfg/codex",
+    });
+    // Subsequent scan upsert must never downgrade a launched row
+    store.upsertScannedTerminal({ address: "t-10", engine: "codex", nativeId: "pending", cwd: "/work" });
+    expect(store.terminal("t-10")).toMatchObject({ originSource: "launched", launchId: "launch-1", scopeKey: "scope-a" });
+
+    // A scanned-only terminal has no provenance and stays scanned even if a later upsertTerminal collides on address (P1.02)
+    store.upsertScannedTerminal({ address: "t-scan", engine: "claude", nativeId: "ext-1", cwd: "/work" });
+    expect(store.terminal("t-scan")).toMatchObject({ originSource: "scanned", launchId: null, scopeKey: null });
+    expect(store.provenanceByAddress("t-scan", "scope-a")).toBeNull();
+    store.upsertTerminal({ address: "t-scan", engine: "claude", nativeId: "ext-1", cwd: "/work", originSource: "launched", launchId: "forged", scopeKey: "scope-a" });
+    expect(store.terminal("t-scan")).toMatchObject({ originSource: "scanned", launchId: null, scopeKey: null });
+
+    // Provisional ref lookup & cross-scope isolation on shared address (P1.02 / P1.05)
+    store.setProvisionalRef("launch-1", "codex:pending-a1b2c3d4");
+    expect(store.provenanceByProvisionalRef("codex:pending-a1b2c3d4", "scope-a")?.launchId).toBe("launch-1");
+    expect(store.provenanceByProvisionalRef("codex:pending-a1b2c3d4", "scope-b")).toBeNull();
+
+    // Same-address collision from scope-b MUST NOT overwrite scope-a's open row metadata in `terminals` (P1.02)
+    store.recordLaunchIntent({
+      launchId: "launch-b-1",
+      scopeKey: "scope-b",
+      engine: "claude",
+      nativeId: "b-native",
+      accountId: "acc-b",
+      cwd: "/work-b",
+      createdAt: 200,
+    });
+    store.completeLaunchIntent({ launchId: "launch-b-1", address: "t-10", pid: 666, processCreateTime: "133800000000000999" });
+    store.upsertTerminal({
+      address: "t-10",
+      engine: "claude",
+      nativeId: "b-native",
+      cwd: "/work-b",
+      accountId: "acc-b",
+      launchId: "launch-b-1",
+      scopeKey: "scope-b",
+      originSource: "launched",
+    });
+    expect(store.terminal("t-10")).toMatchObject({ engine: "codex", nativeId: "pending", cwd: "/work", launchId: "launch-1", scopeKey: "scope-a" });
+    // Scoped setNativeId/endTerminal for scope-b MUST NOT mutate scope-a's row
+    store.setNativeId("t-10", "b-updated", { launchId: "launch-b-1", scopeKey: "scope-b" });
+    expect(store.terminal("t-10")?.nativeId).toBe("pending");
+    expect(store.provenanceByLaunchId("launch-b-1")?.nativeId).toBe("b-updated");
+    store.endTerminal("t-10", 0, { launchId: "launch-b-1", scopeKey: "scope-b" });
+    expect(store.openProvenanceForScope("scope-a")).toHaveLength(1);
+    expect(store.openProvenanceForScope("scope-b")).toHaveLength(0);
+
+    // Updating nativeId and ending terminal is strictly scoped by launchId / scopeKey
+    store.setNativeId("t-10", "019a-real", { launchId: "launch-1", scopeKey: "scope-a" });
+    expect(store.provenanceByAddress("t-10", "scope-a")?.nativeId).toBe("019a-real");
+    expect(store.openProvenanceForScope("scope-a")).toHaveLength(1);
+    store.endTerminal("t-10", 0, { launchId: "launch-1", scopeKey: "scope-a" });
+    expect(store.openProvenanceForScope("scope-a")).toHaveLength(0);
+  });
+
+  it("migrates Round-1 database missing provisional_ref and generation columns without failing on index creation (R2.02)", () => {
+    const legacyFile = path.join(dir, "r1-legacy.db");
+    const raw = new DatabaseSync(legacyFile);
+    raw.exec(`
+      CREATE TABLE launch_provenance (
+        launch_id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        native_id TEXT NOT NULL,
+        config_dir TEXT NOT NULL DEFAULT '',
+        origin_source TEXT NOT NULL CHECK (origin_source IN ('launched','scanned')),
+        address TEXT,
+        pid INTEGER,
+        process_create_time TEXT,
+        created_at INTEGER NOT NULL,
+        ended_at INTEGER
+      ) STRICT;
+      INSERT INTO launch_provenance(launch_id, scope_key, engine, native_id, config_dir, origin_source, address, pid, process_create_time, created_at, ended_at)
+        VALUES ('r1-launch', 'scope-r1', 'claude', 'nat-1', '/cfg', 'launched', 't-r1', 1234, 'Sun Nov 15 09:00:00 2026', 100, NULL);
+      CREATE TABLE hc_endpoints (
+        socket TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        session TEXT NOT NULL,
+        registered_at INTEGER NOT NULL,
+        retired_at INTEGER
+      ) STRICT;
+      INSERT INTO hc_endpoints(socket, scope_key, session, registered_at, retired_at)
+        VALUES ('/tmp/r1.sock', 'scope-r1', 'nexbot-0123456789abcdef', 100, NULL);
+    `);
+    raw.close();
+
+    const migrated = open(legacyFile);
+    expect(migrated.provenanceByLaunchId("r1-launch")).toMatchObject({
+      launchId: "r1-launch",
+      scopeKey: "scope-r1",
+      address: "t-r1",
+      provisionalRef: null,
+    });
+    migrated.setProvisionalRef("r1-launch", "codex:pending-11223344");
+    expect(migrated.provenanceByProvisionalRef("codex:pending-11223344", "scope-r1")?.launchId).toBe("r1-launch");
+    expect(migrated.registeredHcEndpoints("scope-r1")).toMatchObject([{ socket: "/tmp/r1.sock", generation: 1 }]);
+  });
+
+  it("registers and retires scoped herdr-core endpoints by scopeKey and generation (P1.04 / P2.02)", () => {
+    const store = open();
+    const gen1 = store.registerHcEndpoint("\\\\.\\pipe\\nexbot-hc-0123456789abcdef", "scope-a", "nexbot-0123456789abcdef");
+    store.registerHcEndpoint("\\\\.\\pipe\\nexbot-hc-fedcba9876543210", "scope-b", "nexbot-fedcba9876543210");
+    expect(store.registeredHcEndpoints("scope-a").map((r) => r.session)).toEqual(["nexbot-0123456789abcdef"]);
+    expect(store.registeredHcEndpoints("scope-b").map((r) => r.session)).toEqual(["nexbot-fedcba9876543210"]);
+    // Re-register increments generation so stale retirement does not drop active endpoint
+    const gen2 = store.registerHcEndpoint("\\\\.\\pipe\\nexbot-hc-0123456789abcdef", "scope-a", "nexbot-0123456789abcdef");
+    expect(gen2).toBe(gen1 + 1);
+    store.retireHcEndpoint("\\\\.\\pipe\\nexbot-hc-0123456789abcdef", gen1);
+    expect(store.registeredHcEndpoints("scope-a")).toHaveLength(1);
+    store.retireHcEndpoint("\\\\.\\pipe\\nexbot-hc-0123456789abcdef", gen2);
+    expect(store.registeredHcEndpoints("scope-a")).toHaveLength(0);
+  });
+
+  it("never closes launch_provenance rows when endTerminal omits launchId, and guards endpoint lock release by token (R7.02 / R7.04)", () => {
+    const store = open();
+    store.recordLaunchIntent({
+      launchId: "launch-open-1",
+      scopeKey: "scope-a",
+      engine: "claude",
+      nativeId: "nat-1",
+      createdAt: 100,
+    });
+    store.completeLaunchIntent({ launchId: "launch-open-1", address: "t-same", pid: 4001, processCreateTime: "ct-1" });
+    store.recordLaunchIntent({
+      launchId: "launch-open-2",
+      scopeKey: "scope-a",
+      engine: "claude",
+      nativeId: "nat-2",
+      createdAt: 200,
+    });
+    store.completeLaunchIntent({ launchId: "launch-open-2", address: "t-same", pid: 4002, processCreateTime: "ct-2" });
+
+    // Calling endTerminal without launchId (with or without scopeKey) MUST leave BOTH launch_provenance rows open!
+    store.endTerminal("t-same", 0);
+    store.endTerminal("t-same", 0, { scopeKey: "scope-a" });
+    expect(store.provenanceByLaunchId("launch-open-1")?.endedAt).toBeNull();
+    expect(store.provenanceByLaunchId("launch-open-2")?.endedAt).toBeNull();
+
+    // Closing with an explicit launchId closes ONLY that launchId
+    store.endTerminal("t-same", 0, { launchId: "launch-open-2", scopeKey: "scope-a" });
+    expect(store.provenanceByLaunchId("launch-open-1")?.endedAt).toBeNull();
+    expect(store.provenanceByLaunchId("launch-open-2")?.endedAt).not.toBeNull();
+
+    // Endpoint lock: old token cannot release a newer lock; dead PID takeover succeeds atomically
+    expect(store.tryAcquireEndpointLock("/tmp/s1.sock", 5001, "tok-old", () => true)).toBe(true);
+    expect(store.tryAcquireEndpointLock("/tmp/s1.sock", 5002, "tok-new", () => true)).toBe(false);
+    expect(store.tryAcquireEndpointLock("/tmp/s1.sock", 5002, "tok-new", () => false)).toBe(true);
+    // Releasing with old token MUST NOT remove the new holder's lock
+    expect(store.releaseEndpointLock("/tmp/s1.sock", 5001, "tok-old")).toBe(true);
+    expect(store.tryAcquireEndpointLock("/tmp/s1.sock", 5003, "tok-third", () => true)).toBe(false);
+    // Releasing with the current token succeeds and allows the next holder to acquire
+    expect(store.releaseEndpointLock("/tmp/s1.sock", 5002, "tok-new")).toBe(true);
+    expect(store.tryAcquireEndpointLock("/tmp/s1.sock", 5003, "tok-third", () => true)).toBe(true);
   });
 });

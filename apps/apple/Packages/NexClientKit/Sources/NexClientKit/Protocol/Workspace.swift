@@ -107,6 +107,7 @@ public struct Approval: RowBacked {
     }
     public var expiresAt: Date? { dateFromMilliseconds(row.double("expires_at")) }
     public var title: String { ToolLabels.approvalTitle(toolName) }
+    public var reviewReason: String? { row.string("review_reason") }
     /// Core supplies the scope only when it supports remembered approvals.
     public var rememberLabel: String? { row.string("remember_label").flatMap { $0.isEmpty ? nil : $0 } }
     /// True when Core disables "始终允许" (e.g. plan proposals or cross-origin secret usage).

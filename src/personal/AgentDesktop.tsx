@@ -31,7 +31,7 @@ import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
 import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
-import { agentModeAvailable, api, desktop, modelName, modelStatusBanner, openJob, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
+import { agentModeAvailable, api, desktop, getSessionAuthVersion, modelName, modelStatusBanner, openJob, reportSuspectedAuthFailure, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope } from "./local-content-cache";
@@ -1716,7 +1716,19 @@ export function AgentDesktop() {
       query.set("bot", botId);
       if (conversation) query.set("conversationId", conversation);
     }
-    const events = new EventSource(`/api/events?${query}`);
+    const openEvents = () => {
+      const next = new EventSource(`/api/events?${query}`);
+      const capturedVersion = getSessionAuthVersion();
+      next.addEventListener("change", change as EventListener);
+      next.addEventListener("delta", delta as EventListener);
+      // Treat SSE `revoked` as a suspected auth signal bound to the stream's opening version; NEVER
+      // tear down the workspace until Daemon confirms invalidation (S2.34).
+      next.addEventListener("revoked", () => reportSuspectedAuthFailure(capturedVersion, "nex-session-expired"));
+      next.onopen = () => { lastFrame = Date.now(); catchUpAfterOpen = opened; opened = true; };
+      next.onerror = () => { if (document.visibilityState !== "hidden") refresh(true); };
+      return next;
+    };
+    let events!: EventSource;
     const scope = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let foregroundProbe: ReturnType<typeof setTimeout> | undefined;
@@ -1793,6 +1805,14 @@ export function AgentDesktop() {
       if (chatInViewRef.current) scheduleDeltaFlush(draftKey);
     };
     const expired = () => { scope.abort(); offline(); events.close(); setComputerPreview(null); setError("此设备的登录已过期或被撤销，请重新连接。"); };
+    const rotated = () => {
+      if (scope.signal.aborted) return;
+      try { events.close(); } catch { /* ignore */ }
+      opened = false;
+      catchUpAfterOpen = false;
+      events = openEvents();
+      refresh(true);
+    };
     const focused = () => {
       if (document.visibilityState === "hidden") return;
       if (chatInViewRef.current && botId && loaded.current?.key === draftKey) markRead(botId, draftKey, conversation, loaded.current.messages);
@@ -1811,12 +1831,9 @@ export function AgentDesktop() {
       if (stale || hasUnfinishedReply.current || isStreamDirty(draftKey)) refresh(true);
       focused();
     };
-    events.addEventListener("change", change as EventListener);
-    events.addEventListener("delta", delta as EventListener);
-    events.addEventListener("revoked", () => window.dispatchEvent(new Event("nex-session-expired")));
-    events.onopen = () => { lastFrame = Date.now(); catchUpAfterOpen = opened; opened = true; };
-    events.onerror = () => { if (document.visibilityState !== "hidden") refresh(true); };
+    events = openEvents();
     window.addEventListener("nex-session-expired", expired);
+    window.addEventListener("nex-session-rotated", rotated);
     window.addEventListener("focus", focused);
     document.addEventListener("visibilitychange", visibilityChanged);
     const interval = setInterval(focused, 25_000);
@@ -1842,6 +1859,7 @@ export function AgentDesktop() {
       scope.abort(); clearTimeout(timer); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
       window.removeEventListener("focus", focused);
       window.removeEventListener("nex-session-expired", expired);
+      window.removeEventListener("nex-session-rotated", rotated);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [reload, offline, chatVisible, botId, conversation, draftKey, markRead, clearStreaming, changeGeneration, isStreamDirty, markStreamDirty, scheduleDeltaFlush]);
@@ -2942,7 +2960,7 @@ export function AgentDesktop() {
             setMessages(rows => rows.filter(row => !ids.includes(str(row.id))));
           }} updated={reload}/> : <div className="composer-area">
           {activeComputerTask ? <ComputerPreviewEntry deviceName={activeComputerTask.deviceName} subtitle={activeComputerTask.taskSummary} onOpen={() => setComputerPreview(activeComputerTask)}/> : null}
-          {visibleApprovals.map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); const approvalBotName = state.bots.find((entry) => entry.id === a.bot_id)?.name ?? (a.bot_id === botId ? (bot?.name ?? "Agent") : "Agent"); const approvalJob = state.jobs?.find((item) => item.taskId === a.task_id); return <section className="approval" key={str(a.id)}><strong>{approvalBotName} 需要你的批准{approvalJob ? ` · 后台任务「${approvalJob.title}」` : ""}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small><details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
+          {visibleApprovals.map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); const approvalBotName = state.bots.find((entry) => entry.id === a.bot_id)?.name ?? (a.bot_id === botId ? (bot?.name ?? "Agent") : "Agent"); const approvalJob = state.jobs?.find((item) => item.taskId === a.task_id); return <section className="approval" key={str(a.id)}><strong>{approvalBotName} 需要你的批准{approvalJob ? ` · 后台任务「${approvalJob.title}」` : ""}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small>{a.review_reason ? <small>转人工：{a.review_reason}</small> : null}<details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
             <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(async () => {
               await api("approvals", { id: a.id, hash: a.argument_hash, allow: false, action: "discuss" });
               if (destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });

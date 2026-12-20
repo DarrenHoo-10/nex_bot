@@ -3,7 +3,7 @@ import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { LogOut, UserX } from "lucide-react";
 import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { api, desktop } from "./api";
+import { api, desktop, getSessionAuthVersion, isSessionVersionNewer, resetSessionAuthVersion, updateSessionAuthVersion, type SessionAuthVersion } from "./api";
 import { clearLocalCache, purgeLocalCache } from "./local-content-cache";
 import { HomePage } from "./HomePage";
 import { LoginMethods, SignupLink, type LoginSession } from "./LoginMethods";
@@ -92,6 +92,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
     if (loggingOut.current || returningToLogin.current || checkInFlight.current !== undefined) return;
     if (background && Date.now() - lastCheckedAt.current < FOREGROUND_CHECK_MIN_INTERVAL) return;
     const current = ++generation.current;
+    const reqVersion = getSessionAuthVersion();
     checkInFlight.current = current;
     checkingDenial.current = denied;
     setVerifying(denied);
@@ -100,6 +101,87 @@ export function LoginGate({ children }: { children: ReactNode }) {
         ? await api<IdentityStatus>("auth/status", undefined, AbortSignal.timeout(8_000))
         : await api<IdentityStatus>("auth/status");
       if (current !== generation.current || loggingOut.current) return;
+      if (!result.authenticated && desktop?.checkSessionAuth) {
+        // Consult Daemon authority BEFORE ever clearing login on HTTP 200 `{ authenticated: false }` (S2.09 / R05).
+        const authority = await desktop.checkSessionAuth(reqVersion).catch(() => ({
+          action: "network_error" as const,
+          session: undefined,
+        }));
+        if (current !== generation.current || loggingOut.current) return;
+        const rotatedWhileWaiting = isSessionVersionNewer(getSessionAuthVersion(), reqVersion);
+        if (authority.action === "use_newer_token" || authority.action === "valid" || rotatedWhileWaiting) {
+          if ("session" in authority && authority.session) {
+            updateSessionAuthVersion({
+              loginGeneration: authority.session.loginGeneration,
+              tokenVersion: authority.session.tokenVersion,
+            });
+          }
+          // Main process already awaited setSessionCookie before resolving checkSessionAuth; reopen SSE/CLI streams.
+          window.dispatchEvent(new Event("nex-session-rotated"));
+          // Retry idempotent GET auth/status ONLY — NEVER replay writes and NEVER fall through to forgetLogin!
+          const retried = await api<IdentityStatus>("auth/status").catch(() => null);
+          if (current !== generation.current || loggingOut.current) return;
+          if (retried?.authenticated) {
+            checkingDenial.current = false;
+            setVerifying(false);
+            checkedStatus.current = retried;
+            lastCheckedAt.current = Date.now();
+            setFailedChecks(0);
+            setError("");
+            setStatus(retried);
+            return;
+          }
+          // Daemon confirmed session is still valid/newer: treat stale unauthenticated response as transient (S2.09).
+          checkingDenial.current = false;
+          setVerifying(false);
+          setFailedChecks(failures => failures + 1);
+          setError("登录状态同步中，请稍后重试");
+          return;
+        }
+        if (authority.action !== "invalidated") {
+          setFailedChecks(failures => failures + 1);
+          setError("网络暂不可用，请重试");
+          return;
+        }
+        // Final main-process confirmation BEFORE wiping UI or dispatching `nex-session-expired` (S2.09 / S2.34):
+        // if main process keeps the session (rotated / valid / network error), keep workspace UI intact!
+        if (desktop?.forgetLogin) {
+          returningToLogin.current = true;
+          let forgetRes: { kept?: boolean; reason?: string } | void;
+          try {
+            forgetRes = await desktop.forgetLogin();
+          } catch {
+            returningToLogin.current = false;
+            setFailedChecks(failures => failures + 1);
+            setError("无法核实登录状态，请重试");
+            return;
+          }
+          if (forgetRes && typeof forgetRes === "object" && forgetRes.kept === true) {
+            returningToLogin.current = false;
+            checkingDenial.current = false;
+            setVerifying(false);
+            if (forgetRes.reason === "valid" || forgetRes.reason === "use_newer_token") {
+              window.dispatchEvent(new Event("nex-session-rotated"));
+              setError("");
+            } else {
+              setFailedChecks(failures => failures + 1);
+              setError("网络暂不可用，请重试");
+            }
+            return;
+          }
+          checkingDenial.current = false;
+          setVerifying(false);
+          window.dispatchEvent(new Event("nex-session-expired"));
+          clearLocalCache();
+          checkedStatus.current = result;
+          setStatus(undefined);
+          setLoading(true);
+          return;
+        }
+        checkingDenial.current = false;
+        setVerifying(false);
+        window.dispatchEvent(new Event("nex-session-expired"));
+      }
       checkingDenial.current = false;
       setVerifying(false);
       const saved = checkedStatus.current;
@@ -109,8 +191,21 @@ export function LoginGate({ children }: { children: ReactNode }) {
       setFailedChecks(0);
       if (result.authenticated) setError("");
       if (!result.authenticated && desktop?.forgetLogin) {
-        returningToLogin.current = true; setStatus(undefined); setLoading(true);
-        try { await desktop.forgetLogin(); } catch { returningToLogin.current = false; setError("无法返回登录页，请重启应用"); }
+        returningToLogin.current = true;
+        try {
+          const forgetRes = await desktop.forgetLogin();
+          if (forgetRes && typeof forgetRes === "object" && forgetRes.kept === true) {
+            returningToLogin.current = false;
+            setFailedChecks(failures => failures + 1);
+            setError("登录状态核验中，请稍后重试");
+            return;
+          }
+          setStatus(undefined);
+          setLoading(true);
+        } catch {
+          returningToLogin.current = false;
+          setError("无法返回登录页，请重启应用");
+        }
         return;
       }
       setStatus(result);
@@ -137,18 +232,79 @@ export function LoginGate({ children }: { children: ReactNode }) {
     }
   }, []);
   useEffect(() => {
+    const offSession = desktop?.onSessionChanged?.((snap) => {
+      if (typeof snap.loginGeneration === "number" && typeof snap.tokenVersion === "number") {
+        const advanced = updateSessionAuthVersion({
+          loginGeneration: snap.loginGeneration,
+          tokenVersion: snap.tokenVersion,
+        });
+        if (advanced && snap.state === "active") {
+          window.dispatchEvent(new Event("nex-session-rotated"));
+        }
+      }
+    });
     void refresh();
-    const expired = () => {
+    const teardownConfirmedInvalidation = () => {
       if (loggingOut.current || returningToLogin.current) return;
-      if (!checkedStatus.current?.authenticated && checkInFlight.current !== undefined) return;
       ++generation.current;
       checkInFlight.current = undefined;
+      checkingDenial.current = false;
+      setVerifying(false);
       checkedStatus.current = undefined;
       clearLocalCache();
       setStatus(undefined);
       setLoading(true);
       setError("登录已失效，请重新登录");
       void refresh();
+    };
+    const authCheckNeeded = (event: Event) => {
+      if (loggingOut.current || returningToLogin.current) return;
+      if (!checkedStatus.current?.authenticated && checkInFlight.current !== undefined) return;
+      const detail = (event as CustomEvent<SessionAuthVersion | undefined>).detail;
+      const reqVersion = detail && typeof detail.loginGeneration === "number" && typeof detail.tokenVersion === "number"
+        ? detail
+        : getSessionAuthVersion();
+      if (desktop?.checkSessionAuth) {
+        // Consult Daemon authoritative `(loginGeneration, tokenVersion, refreshing)` BEFORE tearing down workspace/login (S2.09 / S2.34).
+        void desktop.checkSessionAuth(reqVersion).then(async (authority) => {
+          if (loggingOut.current || returningToLogin.current) return;
+          const rotatedWhileWaiting = isSessionVersionNewer(getSessionAuthVersion(), reqVersion);
+          if (authority.action === "use_newer_token" || authority.action === "valid" || rotatedWhileWaiting) {
+            if (authority.session) {
+              updateSessionAuthVersion({
+                loginGeneration: authority.session.loginGeneration,
+                tokenVersion: authority.session.tokenVersion,
+              });
+            }
+            window.dispatchEvent(new Event("nex-session-rotated"));
+            lastCheckedAt.current = -Infinity;
+            void refresh(false);
+            return;
+          }
+          if (authority.action !== "invalidated") return;
+          if (desktop?.forgetLogin) {
+            returningToLogin.current = true;
+            const forgetRes = await desktop.forgetLogin().catch(() => ({ kept: true, reason: "ipc_error" }));
+            if (forgetRes && typeof forgetRes === "object" && forgetRes.kept === true) {
+              returningToLogin.current = false;
+              if (forgetRes.reason === "valid" || forgetRes.reason === "use_newer_token") {
+                window.dispatchEvent(new Event("nex-session-rotated"));
+              }
+              return;
+            }
+            returningToLogin.current = false;
+          }
+          // Confirmed invalidated: notify workspace streams to abort/close and proceed to login screen.
+          window.dispatchEvent(new Event("nex-session-expired"));
+        }).catch(() => {});
+        return;
+      }
+      teardownConfirmedInvalidation();
+    };
+    const expired = () => {
+      if (loggingOut.current || returningToLogin.current) return;
+      if (!checkedStatus.current?.authenticated && checkInFlight.current !== undefined) return;
+      teardownConfirmedInvalidation();
     };
     const denied = () => {
       if (!checkedStatus.current?.authenticated || checkingDenial.current || loggingOut.current || returningToLogin.current) return;
@@ -157,13 +313,16 @@ export function LoginGate({ children }: { children: ReactNode }) {
       void refresh(false, true);
     };
     const visible = () => { if (document.visibilityState === "visible") void refresh(true); };
+    window.addEventListener("nex-auth-check-needed", authCheckNeeded);
     window.addEventListener("nex-session-check", denied);
     window.addEventListener("nex-session-expired", expired);
     window.addEventListener("online", visible);
     document.addEventListener("visibilitychange", visible);
     return () => {
+      offSession?.();
       ++generation.current;
       checkInFlight.current = undefined;
+      window.removeEventListener("nex-auth-check-needed", authCheckNeeded);
       window.removeEventListener("nex-session-check", denied);
       window.removeEventListener("nex-session-expired", expired);
       window.removeEventListener("online", visible);
@@ -179,16 +338,31 @@ export function LoginGate({ children }: { children: ReactNode }) {
     return () => clearInterval(timer);
   }, [refresh, status?.authenticated, failedChecks]);
   /** Logout and account deletion leave the same way: Core first, then this device's cache, then the login screen. */
-  async function leave(revoke: () => Promise<unknown>) {
+  async function leave(revoke: () => Promise<boolean | void>) {
     loggingOut.current = true;
     checkingDenial.current = false;
     setVerifying(false);
     try {
       ++generation.current;
       checkInFlight.current = undefined;
-      await revoke();
+      const proceeded = await revoke();
+      if (proceeded === false) {
+        // Authoritative Daemon/main skipped logout because a newer session/account took over:
+        // ABORT immediately — NEVER call Core `/api/auth/logout`, NEVER purge cache, NEVER forgetLogin (S2.19)!
+        setConfirmExit(undefined);
+        window.dispatchEvent(new Event("nex-session-rotated"));
+        return;
+      }
       await purgeLocalCache();
-      if (desktop?.forgetLogin) { await desktop.forgetLogin(); return; }
+      resetSessionAuthVersion();
+      if (desktop?.forgetLogin) {
+        const forgetRes = await desktop.forgetLogin();
+        if (forgetRes && typeof forgetRes === "object" && forgetRes.kept === true) {
+          setConfirmExit(undefined);
+          window.dispatchEvent(new Event("nex-session-rotated"));
+        }
+        return;
+      }
       checkedStatus.current = undefined;
       setConfirmExit(undefined); setStatus(undefined); setError("");
       loggingOut.current = false; await refresh();
@@ -196,7 +370,11 @@ export function LoginGate({ children }: { children: ReactNode }) {
     finally { loggingOut.current = false; }
   }
   // Local access is revoked first by Core, even if upstream logout is down.
-  const logout = () => leave(async () => { await desktop?.stopDevice?.(); await api("auth/logout", {}); });
+  const logout = () => leave(async () => {
+    const stopRes = await desktop?.stopDevice?.();
+    if (stopRes && typeof stopRes === "object" && stopRes.skipped === true) return false;
+    await api("auth/logout", {});
+  });
   // Core has already revoked every session of the deleted account; logout only clears this browser's cookie.
   const deleteAccount = () => leave(async () => { await api("account/delete", { confirm: "DELETE" }); await api("auth/logout", {}).catch(() => {}); });
   /** Every sign-in method ends here with Core's login result, exactly as the password path always has. */

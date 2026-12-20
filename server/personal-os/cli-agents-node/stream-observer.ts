@@ -78,6 +78,7 @@ interface SessionRoute {
  * same address again instead of a fresh random one that no running session knows. */
 interface RelayState {
   version: 1;
+  scopeKey?: string;
   port?: number;
   routes: Record<string, SessionRoute>;
 }
@@ -130,10 +131,16 @@ export interface StreamObserverOptions {
   /** Saves the port and the session routes here so a restart serves the same address. Without it both
    * live only as long as this object. */
   stateFile?: string;
+  /** Authenticated scopeKey binding this relay state; mismatched/unowned relay.json files are ignored (P1.07). */
+  scopeKey?: string;
   /** Pauses before each try of the saved port (tests shorten them). */
   rebindDelaysMs?: readonly number[];
   /** The system's dynamic and reserved port ranges, which a new port avoids (tests pass their own). */
   portRanges?: () => Promise<SystemPortRanges>;
+  /** Override Windows system-proxy lookup (tests inject deterministic proxy changes, R09). */
+  resolveSystemProxy?: () => Promise<Record<string, string>>;
+  /** Upstream connect / initial response header timeout in ms before invalidating proxy cache (default 15s). */
+  upstreamTimeoutMs?: number;
   disabled?: boolean;
   onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   log?: (level: "debug" | "warn", message: string) => void;
@@ -144,6 +151,17 @@ export interface StreamObserverLaunch {
   argv: string[];
   /** The relay port the CLI is pointed at; absent when it talks to its upstream directly. */
   port?: number;
+}
+
+export interface StreamObserverEndpointStatus {
+  enabled: boolean;
+  listening: boolean;
+  expectedPort: number | null;
+  actualPort: number | null;
+  expectedAddress: string | null;
+  actualAddress: string | null;
+  reclaimed: boolean;
+  hasPersistedRoutes: boolean;
 }
 
 function estimateChunkTokens(text: string): number {
@@ -577,8 +595,11 @@ export class StreamObserver {
   private readonly metricsDir: string;
   private readonly settingsDir: string;
   private readonly stateFile?: string;
+  private readonly scopeKey?: string;
   private readonly rebindDelaysMs: readonly number[];
   private readonly portRanges: () => Promise<SystemPortRanges>;
+  private readonly resolveSystemProxy: () => Promise<Record<string, string>>;
+  private readonly upstreamTimeoutMs: number;
   private readonly disabled: boolean;
   private readonly onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   private readonly log?: (level: "debug" | "warn", message: string) => void;
@@ -587,9 +608,12 @@ export class StreamObserver {
   private port: number | null = null;
   /** The port saved by an earlier run, tried first so running sessions keep reaching this relay. */
   private savedPort: number | null = null;
+  /** Original port loaded from `relay.json` at startup (never overwritten by fallback bind, R09). */
+  private initialSavedPort: number | null = null;
   private starting: Promise<number | null> | null = null;
   private closed = false;
   private proxyEnvPromise: Promise<Record<string, string>> | null = null;
+  private proxyCacheEpoch = 0;
   private saving: Promise<void> = Promise.resolve();
 
   private readonly routesByToken = new Map<string, SessionRoute>();
@@ -605,8 +629,11 @@ export class StreamObserver {
     this.metricsDir = options.metricsDir ?? path.join(this.homedir, ".nexbot", "stream-metrics");
     this.settingsDir = options.settingsDir ?? path.join(this.metricsDir, ".claude-settings");
     this.stateFile = options.stateFile;
+    this.scopeKey = options.scopeKey;
     this.rebindDelaysMs = options.rebindDelaysMs ?? REBIND_DELAYS_MS;
     this.portRanges = options.portRanges ?? (() => systemPortRanges(this.platform));
+    this.resolveSystemProxy = options.resolveSystemProxy ?? (() => agyProxyEnvironment(this.platform, this.env));
+    this.upstreamTimeoutMs = options.upstreamTimeoutMs ?? 15_000;
     this.disabled = options.disabled === true || envLookup(this.env, "NEX_DISABLE_STREAM_OBSERVER", this.platform) === "1";
     this.onTelemetry = options.onTelemetry;
     this.log = options.log;
@@ -618,10 +645,52 @@ export class StreamObserver {
     return !this.disabled;
   }
 
+  /** Effective directory where finalized timing metrics are appended. */
+  getMetricsDir(): string {
+    return this.metricsDir;
+  }
+
+  /** Invalidates cached Windows system proxy settings so subsequent NEW requests re-read the OS proxy (R09).
+   * Never disturbs already-connected in-flight upstream requests or SSE streams. */
+  invalidateProxyCache(): void {
+    this.proxyCacheEpoch += 1;
+    this.proxyEnvPromise = null;
+  }
+
   /** Starts serving now (on the saved port when it can) instead of at the first launch: sessions that
    * outlived the previous client are already calling it. Resolves to the port, or null without a relay. */
   listen(): Promise<number | null> {
     return this.ensurePort();
+  }
+
+  /** Reports whether this observer reclaimed its persisted `relay.json` endpoint for surviving terminals (R09). */
+  endpointStatus(): StreamObserverEndpointStatus {
+    if (this.disabled) {
+      return {
+        enabled: false,
+        listening: false,
+        expectedPort: null,
+        actualPort: null,
+        expectedAddress: null,
+        actualAddress: null,
+        reclaimed: true,
+        hasPersistedRoutes: false,
+      };
+    }
+    const listening = this.server !== null && this.port !== null && !this.closed;
+    const expectedPort = this.initialSavedPort;
+    const actualPort = listening ? this.port : null;
+    const reclaimed = expectedPort !== null ? listening && actualPort === expectedPort : listening;
+    return {
+      enabled: true,
+      listening,
+      expectedPort,
+      actualPort,
+      expectedAddress: expectedPort !== null ? `http://127.0.0.1:${expectedPort}` : null,
+      actualAddress: actualPort !== null ? `http://127.0.0.1:${actualPort}` : null,
+      reclaimed,
+      hasPersistedRoutes: this.routesByToken.size > 0,
+    };
   }
 
   /** Whether a CLI launched for `ref` against `port` still reaches its upstream through this relay. */
@@ -719,7 +788,14 @@ export class StreamObserver {
       return; // first run, or unreadable: start empty
     }
     if (!state || typeof state !== "object" || state.version !== 1) return;
-    if (Number.isInteger(state.port) && (state.port as number) > 0 && (state.port as number) < 65536) this.savedPort = state.port as number;
+    if (this.scopeKey && state.scopeKey !== this.scopeKey) {
+      this.log?.("warn", "ignored stream observer relay state belonging to a different or unverified scope");
+      return;
+    }
+    if (Number.isInteger(state.port) && (state.port as number) > 0 && (state.port as number) < 65536) {
+      this.savedPort = state.port as number;
+      this.initialSavedPort = state.port as number;
+    }
     const cutoff = Date.now() - ROUTE_TTL_MS;
     const routes = Object.entries(state.routes && typeof state.routes === "object" ? state.routes : {})
       .filter(([token, route]) => /^[a-f0-9]+$/.test(token) && isSessionRoute(route))
@@ -745,6 +821,7 @@ export class StreamObserver {
     if (!file || this.disabled) return;
     const state: RelayState = {
       version: 1,
+      ...(this.scopeKey ? { scopeKey: this.scopeKey } : {}),
       ...(this.savedPort !== null ? { port: this.savedPort } : {}),
       routes: Object.fromEntries(this.routesByToken),
     };
@@ -1055,8 +1132,20 @@ export class StreamObserver {
       envLookup(this.env, "all_proxy", this.platform);
     let raw = direct?.trim();
     if (!raw && this.platform === "win32") {
-      this.proxyEnvPromise ??= agyProxyEnvironment(this.platform, this.env).catch(() => ({}));
-      const winProxy = await this.proxyEnvPromise;
+      const epoch = this.proxyCacheEpoch;
+      let pending = this.proxyEnvPromise;
+      if (!pending) {
+        pending = Promise.resolve()
+          .then(() => this.resolveSystemProxy())
+          .catch(() => ({}));
+        if (this.proxyCacheEpoch === epoch) {
+          this.proxyEnvPromise = pending;
+        }
+      }
+      const winProxy = await pending;
+      if (this.proxyCacheEpoch !== epoch && this.proxyEnvPromise === pending) {
+        this.proxyEnvPromise = null;
+      }
       raw = (isHttps ? winProxy.HTTPS_PROXY : winProxy.HTTP_PROXY) ?? winProxy.HTTPS_PROXY ?? winProxy.HTTP_PROXY;
     }
     if (!raw) return null;
@@ -1106,7 +1195,7 @@ export class StreamObserver {
       const targetPort = Number(targetUrl.port) || (isHttps ? 443 : 80);
 
       if (isHttps && proxyUrl) {
-        const tlsSocket = await openConnectTunnel(proxyUrl, targetUrl.hostname, targetPort);
+        const tlsSocket = await openConnectTunnel(proxyUrl, targetUrl.hostname, targetPort, this.upstreamTimeoutMs);
         upstreamReq = https.request({
           hostname: targetUrl.hostname,
           port: targetPort,
@@ -1141,13 +1230,17 @@ export class StreamObserver {
         });
       }
     } catch (err) {
+      if (this.platform === "win32") this.invalidateProxyCache();
       this.log?.("debug", `stream observer upstream connect error: ${String(err)}`);
       if (!clientRes.headersSent) clientRes.writeHead(502);
       clientRes.end();
       return;
     }
 
+    let gotResponse = false;
     const onResponse = (upstreamRes: IncomingMessage) => {
+      gotResponse = true;
+      upstreamReq.setTimeout(0);
       if (clientRes.destroyed) {
         upstreamRes.destroy();
         return;
@@ -1171,9 +1264,17 @@ export class StreamObserver {
 
       const streamId = Symbol();
       const tap = createSseTap(
-        (liveTps, ttftMs) => this.updateLive(route.ref, streamId, liveTps, ttftMs),
-        () => this.clearStreaming(route.ref, streamId),
+        (liveTps, ttftMs) => {
+          if (this.closed) return;
+          this.updateLive(route.ref, streamId, liveTps, ttftMs);
+        },
+        () => {
+          if (this.closed) return;
+          this.clearStreaming(route.ref, streamId);
+        },
         (sample) => {
+          // Guard in-flight SSE responses against emitting telemetry or appending metrics after close/scope switch (P1.11).
+          if (this.closed) return;
           const tps = sample.outputTokens / (sample.decodeDurationMs / 1000);
           if (tps >= MIN_TPS && tps <= MAX_TPS) {
             this.recordFinalSample(route.ref, tps, sample.ttftMs);
@@ -1227,8 +1328,15 @@ export class StreamObserver {
       upstreamRes.on("aborted", abort);
     };
 
+    upstreamReq.setTimeout(this.upstreamTimeoutMs, () => {
+      if (!gotResponse) {
+        if (this.platform === "win32") this.invalidateProxyCache();
+        upstreamReq.destroy(new Error("upstream request timed out"));
+      }
+    });
     upstreamReq.on("response", onResponse);
     upstreamReq.on("error", (err) => {
+      if (!gotResponse && this.platform === "win32") this.invalidateProxyCache();
       this.log?.("debug", `stream observer upstream request error: ${String(err)}`);
       if (!clientRes.headersSent) clientRes.writeHead(502);
       if (!clientRes.writableEnded) clientRes.end();
@@ -1250,8 +1358,10 @@ export class StreamObserver {
     ttftMs?: number;
     accuracy: "exact" | "derived";
   }): Promise<void> {
+    if (this.closed) return;
     const fileName = harnessFileFor(entry.engine);
     if (!fileName) return;
+    const targetMetricsDir = this.metricsDir;
     const record = {
       id: randomUUID(),
       ts: Date.now(),
@@ -1263,11 +1373,14 @@ export class StreamObserver {
       duration_ms: Math.round(entry.durationMs),
       ...(entry.ttftMs !== undefined ? { ttft_ms: Math.round(entry.ttftMs) } : {}),
       accuracy: entry.accuracy,
+      ...(this.scopeKey ? { scope_key: this.scopeKey } : {}),
     };
     try {
-      await mkdir(this.metricsDir, { recursive: true });
-      const file = path.join(this.metricsDir, fileName);
+      if (this.closed) return;
+      await mkdir(targetMetricsDir, { recursive: true });
+      const file = path.join(targetMetricsDir, fileName);
       await rotateMetricsFile(file);
+      if (this.closed) return;
       await appendFile(file, `${JSON.stringify(record)}\n`, "utf8");
     } catch {
       // Never disrupt active sessions if local metrics disk write fails.

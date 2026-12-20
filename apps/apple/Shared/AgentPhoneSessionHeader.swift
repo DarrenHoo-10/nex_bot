@@ -7,6 +7,12 @@ import UIKit
 @MainActor enum AgentSessionLayout {
     #if os(iOS)
     static let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+    static var initialBottomSafeInset: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.first(where: { $0.activationState == .foregroundActive })?.keyWindow
+            ?? scenes.compactMap(\.keyWindow).first
+        return (window?.safeAreaInsets.bottom ?? 0).rounded()
+    }
     #else
     static let isPhone = false
     #endif

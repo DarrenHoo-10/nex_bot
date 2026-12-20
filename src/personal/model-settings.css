@@ -141,15 +141,30 @@
   display: none;
 }
 
-.ms-approval-editor {
-  display: grid;
-  gap: 10px;
-  padding: 2px 14px 14px;
-}
-.ms-approval-editor input {
+.ms-approval-editor textarea {
   width: 100%;
-  min-width: 0;
+  min-height: 216px;
+  line-height: 1.65;
+  resize: vertical;
 }
+.ms-approval-log details {
+  border-top: 1px solid var(--border);
+  padding: 12px 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ms-approval-log summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+.ms-approval-log small { color: var(--muted-foreground); }
+.ms-approval-log p { white-space: pre-wrap; margin: 8px 0; }
+.ms-approval-log strong { flex-shrink: 0; font-weight: 500; }
+.ms-approval-log [data-decision="allow"] { color: var(--brand-ink); }
+.ms-approval-log [data-decision="deny"] { color: var(--destructive); }
 .ms-row-left {
   display: flex;
   align-items: center;

@@ -1,4 +1,5 @@
 import { httpErrorText, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
+import { getSessionAuthVersion, reportSuspectedAuthFailure } from "./api";
 import { desktop } from "./api";
 import type { SecretCardView, SecretEventView, SecretForm, SecretItemSummary } from "../../shared/secrets";
 
@@ -48,6 +49,7 @@ async function secretFetch<T>(
 ): Promise<T> {
   const method = init.method ?? "GET";
   const hasBody = init.body !== undefined;
+  const reqVersion = getSessionAuthVersion();
   const response = await safeFetch(`/api/${path}`, {
     method,
     ...(hasBody ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(init.body) } : {}),
@@ -56,7 +58,7 @@ async function secretFetch<T>(
   const result = await readJson<T & { error?: string; code?: string }>(response);
   if (!response.ok) {
     if (response.status === 401 && typeof window !== "undefined") {
-      window.dispatchEvent(new Event("nex-session-expired"));
+      reportSuspectedAuthFailure(reqVersion);
     }
     const message = result?.error || responseErrorText(response.status, result);
     throw new SecretApiError(response.status, message, result?.code);

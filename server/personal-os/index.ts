@@ -46,6 +46,7 @@ import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
+import { AutoApproval } from "./auto-approval.ts";
 import { CliNextStepService } from "./cli-agents/next-step.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
 import { ComputerPreviewHub } from "./computer-preview.ts";
@@ -202,7 +203,6 @@ export async function createPersonalApp(options: AppOptions) {
     runtime.allowPrivateWebFetch = baseAllowPrivateWebFetch || isInternal;
   };
   applyAccountFlags(initialIsInternal, false);
-  if (push) runtime.onApproval = callId => push.approval(callId);
   runtime.vault = vault;
   runtime.piExtensionPaths = options.piExtensions;
   runtime.onStreamDelta = ({ botId, conversationId, ...delta }) => {
@@ -408,6 +408,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
   const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
   const cliNextStep = new CliNextStepService(cliHub, store);
+  const autoApproval = new AutoApproval(store, cliHub, runtime, vault, callId => push?.approval(callId));
   cliHub.setAutoContextProvider((cwd, prompt, signal) =>
     nexagentMemory.autoContext(cwd, prompt, prompt.trim() ? "recall" : "index", signal),
   );
@@ -535,7 +536,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!ownerIdentity) return null;
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId, attention: cliAttention, inputGuard: cliInputGuard, nextStep: cliNextStep });
+  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId, attention: cliAttention, inputGuard: cliInputGuard, nextStep: cliNextStep, autoApproval });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;
@@ -694,6 +695,7 @@ export async function createPersonalApp(options: AppOptions) {
         const mismatch = snapshot.secretOriginMismatch === true;
         return {
           ...approval,
+          review_reason: store.approvalHint("NexBot", String(approval.id)),
           remember_disabled: snapshot.rememberDisabled === true || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
           remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
@@ -1545,6 +1547,12 @@ export async function createPersonalApp(options: AppOptions) {
         return;
       }
       if(url.pathname === "/api/feishu/accounts" && request.method === "GET") {json(response,200,await feishuAccounts?.("list",{}) ?? []);return;}
+      if (url.pathname === "/api/devices/binding" && request.method === "GET") {
+        const deviceId = text(url.searchParams.get("id"), 100);
+        const binding = gateway.bindingStatus(deviceId);
+        json(response, 200, binding ?? { deviceId, status: "not_found", credentialId: null, sessionId: null });
+        return;
+      }
       if (url.pathname === "/api/state") {
         const requested = url.searchParams.get("view");
         const view = requested === "summary" || requested === "workspace" ? requested : "full";
@@ -2063,7 +2071,30 @@ export async function createPersonalApp(options: AppOptions) {
         response.setHeader("Cache-Control", "no-store");
         json(response, 200, gateway.phoneTicket(String(session.id))); return;
       }
-      if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/devices/binding") {
+        const deviceId = text(data.id, 100);
+        const hasToken = Object.prototype.hasOwnProperty.call(data, "deviceToken") && typeof data.deviceToken === "string";
+        const binding = gateway.bindingStatus(deviceId, hasToken ? { deviceToken: String(data.deviceToken) } : undefined);
+        json(
+          response,
+          200,
+          binding ?? { deviceId, status: "not_found", credentialId: null, sessionId: null, ...(hasToken ? { tokenMatchesActive: false } : {}) },
+        );
+        return;
+      }
+      if (url.pathname === "/api/devices/revoke") {
+        const deviceId = text(data.id, 100);
+        const hasExpectedCred = Object.prototype.hasOwnProperty.call(data, "expectedCredentialId") && data.expectedCredentialId !== undefined;
+        const hasDeviceToken = Object.prototype.hasOwnProperty.call(data, "deviceToken") && data.deviceToken !== undefined;
+        const selfRevoke = data.selfRevoke === true;
+        const revokeResult = gateway.revoke(deviceId, {
+          ...(hasExpectedCred ? { expectedCredentialId: typeof data.expectedCredentialId === "string" ? data.expectedCredentialId : "" } : {}),
+          ...(hasDeviceToken ? { expectedDeviceToken: typeof data.deviceToken === "string" ? data.deviceToken : "" } : {}),
+          ...(selfRevoke ? { selfRevoke: true } : {}),
+        });
+        json(response, 200, { ok: true, revoked: revokeResult.revoked, ...(revokeResult.reason ? { reason: revokeResult.reason } : {}) });
+        return;
+      }
       if (url.pathname === "/api/devices/rename") {
         const deviceId = optionalText(data.deviceId, 100);
         const sessionId = optionalText(data.sessionId, 100);
@@ -2149,7 +2180,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { push?.close(); clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliNextStep.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { autoApproval.close(); push?.close(); clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliNextStep.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -2209,7 +2240,7 @@ export async function createPersonalApp(options: AppOptions) {
   }
   return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    closing = true; autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

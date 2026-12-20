@@ -1,8 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import { copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { listInstallProfilesStrict } from "./nex-client-daemon.mjs";
+import { RUNTIME_MANIFEST_FILENAME, verifyRuntimeDirectoryTrusted } from "./runtime-manifest-verify.mjs";
 
 const setupPattern = /^NexBot-(\d+\.\d+\.\d+)-x64-Client-Setup\.exe$/;
 const DEFAULT_CHECK_TIMEOUT_MS = 15_000;
@@ -478,18 +480,18 @@ export class ClientUpdater {
  * client is seen running, and a second hidden watchdog starts the client if the updater
  * itself dies. The watchdog leaves as soon as this handoff's success line is logged.
  */
-export async function runInstallerAfterExit({
+/**
+ * Builds the standalone detached PowerShell updater & independent watchdog scripts without
+ * spawning any process, so callers and tests can inspect the exact encoded scripts and handoff plan (S3.06).
+ */
+export function buildInstallerAfterExitPlan({
   downloaded,
   currentExe,
   pid,
   args,
-  launch = spawn,
-  timeoutMs = 15_000,
   installerTimeoutMs = DEFAULT_INSTALLER_TIMEOUT_MS,
   logFile,
-  cwd = os.tmpdir(),
 }) {
-  if (!existsSync(downloaded)) throw new Error("更新文件已丢失，请重新下载");
   if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("无效的进程 ID");
   const quote = (value) => `'${String(value).replace(/'/g, "''")}'`;
   const launchArgs = args.map((arg) => {
@@ -498,10 +500,11 @@ export async function runInstallerAfterExit({
   }).join(" ");
   const argumentList = launchArgs ? ` -ArgumentList ${quote(launchArgs)}` : "";
   const resolvedLog = logFile ?? path.join(path.dirname(downloaded), "updater.log");
+  const doneMarker = `handoff ${randomUUID()}: client running`;
   const shared = [
     `$logFile = ${quote(resolvedLog)}`,
     // Unique per handoff so a success line left by an earlier update never satisfies this watchdog.
-    `$done = ${quote(`handoff ${randomUUID()}: client running`)}`,
+    `$done = ${quote(doneMarker)}`,
     `$clientExe = ${quote(currentExe)}`,
     `function Write-UpdateLog([string]$msg) { try { Add-Content -LiteralPath $logFile -Value ("[" + (Get-Date -Format 'o') + "] " + $msg) -ErrorAction SilentlyContinue } catch {} }`,
     `function Test-Running([string]$file) { [bool](Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($file)) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $file }) }`,
@@ -512,7 +515,7 @@ export async function runInstallerAfterExit({
     `  catch { Write-UpdateLog ("client start failed ($reason): " + $_.Exception.Message) }`,
     `}`,
   ];
-  const script = [
+  const scriptLines = [
     ...shared,
     `try { Set-Location -LiteralPath $env:TEMP -ErrorAction SilentlyContinue } catch {}`,
     `Write-UpdateLog ("handoff started pid=${pid} installer=" + ${quote(downloaded)})`,
@@ -559,7 +562,7 @@ export async function runInstallerAfterExit({
     `}`,
   ];
   // Independent of the updater: once Setup has had time to finish, bring the client back if nothing else did.
-  const watchdog = [
+  const watchdogLines = [
     ...shared,
     `$until = (Get-Date).AddSeconds(180)`,
     `while ((Get-Date) -lt $until) {`,
@@ -571,7 +574,36 @@ export async function runInstallerAfterExit({
     `Start-Client "watchdog"`,
   ];
   const hidden = (lines) => `Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -WorkingDirectory $env:TEMP -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','${Buffer.from(lines.join("\n"), "utf16le").toString("base64")}') -ErrorAction Stop`;
-  const launcher = `${hidden(script)}; ${hidden(watchdog)}`;
+  const launcherCommand = `${hidden(scriptLines)}; ${hidden(watchdogLines)}`;
+  return {
+    launcherCommand,
+    scriptLines,
+    watchdogLines,
+    resolvedLog,
+    doneMarker,
+  };
+}
+
+export async function runInstallerAfterExit({
+  downloaded,
+  currentExe,
+  pid,
+  args,
+  launch = spawn,
+  timeoutMs = 15_000,
+  installerTimeoutMs = DEFAULT_INSTALLER_TIMEOUT_MS,
+  logFile,
+  cwd = os.tmpdir(),
+}) {
+  if (!existsSync(downloaded)) throw new Error("更新文件已丢失，请重新下载");
+  const { launcherCommand: launcher } = buildInstallerAfterExitPlan({
+    downloaded,
+    currentExe,
+    pid,
+    args,
+    installerTimeoutMs,
+    logFile,
+  });
   const child = launch(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", launcher],
@@ -595,5 +627,601 @@ export async function runInstallerAfterExit({
       if (code === 0) finish();
       else finish(new Error(signal ? `更新启动器异常终止 (${signal})` : `无法启动更新程序 (退出码 ${code ?? "未知"})`));
     });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Standalone Windows Update Handoff Coordinator Integration (P0-04 / R08 / F03)
+
+/**
+ * Builds deterministic relaunch arguments for post-update GUI reopen:
+ * strictly preserves `--profile=...` and `--origin=...`, appends `--auto-relaunch`,
+ * and strips transient control flags (`--quit`, `--uninstall-stop`, duplicates).
+ */
+export function buildUpdateRelaunchArgs(argv = process.argv) {
+  const preserved = [];
+  const seenPrefixes = new Set();
+  for (const raw of argv) {
+    if (typeof raw !== "string") continue;
+    if (raw.startsWith("--profile=") && !seenPrefixes.has("--profile=")) {
+      seenPrefixes.add("--profile=");
+      preserved.push(raw);
+    } else if (raw.startsWith("--origin=") && !seenPrefixes.has("--origin=")) {
+      seenPrefixes.add("--origin=");
+      preserved.push(raw);
+    }
+  }
+  preserved.push("--auto-relaunch");
+  return preserved;
+}
+
+/** Deterministic per-install path for persistent `handoff-journal.json` outside `$INSTDIR`. */
+export function resolveHandoffJournalPath({
+  installDir,
+  localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+}) {
+  const hash = createHash("sha256").update(path.resolve(installDir).toLowerCase()).digest("hex").slice(0, 16);
+  return path.join(localAppData, "NexBotClient", "handoff", `handoff-journal-${hash}.json`);
+}
+
+/**
+ * Preserves BOTH the verified previous runtime directory AND a separate trusted copy of its
+ * `runtime-manifest.json` outside `$INSTDIR` before NSIS replaces `$INSTDIR` (F03).
+ */
+export function preservePreviousRuntimeSnapshot({
+  sourceRuntimeDir,
+  manifestPath,
+  rootDigest,
+  backupBaseDir,
+  version = "0.0.0",
+  platform = process.platform,
+  arch = process.arch,
+}) {
+  const src = path.resolve(sourceRuntimeDir);
+  const srcManifest = manifestPath ? path.resolve(manifestPath) : path.join(src, RUNTIME_MANIFEST_FILENAME);
+  const verified = verifyRuntimeDirectoryTrusted(src, {
+    ...(rootDigest ? { expectedRootDigest: rootDigest } : {}),
+    expectedPlatform: platform,
+    expectedArch: arch,
+  });
+  if (!verified.ok || !verified.manifest) {
+    throw new Error(`无法保留旧版运行时备份：${verified.error ?? "manifest verification failed"}`);
+  }
+  const digest = verified.manifest.rootDigest;
+  const safeVer = String(version || verified.manifest.appVersion || "0.0.0").replace(/[^0-9A-Za-z._-]/g, "_").slice(0, 32);
+  const targetDir = path.join(path.resolve(backupBaseDir), `prev-${safeVer}-${digest.slice(0, 12)}`);
+  const trustedManifestCopy = path.join(path.resolve(backupBaseDir), `prev-${safeVer}-${digest.slice(0, 12)}.manifest.json`);
+
+  mkdirSync(path.resolve(backupBaseDir), { recursive: true, mode: 0o700 });
+  if (existsSync(targetDir)) {
+    const existingOk = verifyRuntimeDirectoryTrusted(targetDir, {
+      expectedRootDigest: digest,
+      expectedPlatform: platform,
+      expectedArch: arch,
+    });
+    if (existingOk.ok && existsSync(trustedManifestCopy) && !lstatSync(trustedManifestCopy).isSymbolicLink()) {
+      return {
+        previousVersionPath: targetDir,
+        previousManifestPath: trustedManifestCopy,
+        previousAnchorRootDigest: digest,
+      };
+    }
+    rmSync(targetDir, { recursive: true, force: true });
+  }
+  const nonce = randomBytes(4).toString("hex");
+  const tempDir = `${targetDir}.tmp-${process.pid}-${nonce}`;
+  try {
+    cpSync(src, tempDir, { recursive: true, dereference: false, preserveTimestamps: true });
+    const tempCheck = verifyRuntimeDirectoryTrusted(tempDir, {
+      expectedRootDigest: digest,
+      expectedPlatform: platform,
+      expectedArch: arch,
+    });
+    if (!tempCheck.ok) {
+      throw new Error(`旧版运行时备份复核失败：${tempCheck.error ?? "unknown"}`);
+    }
+    renameSync(tempDir, targetDir);
+    const tempManifest = `${trustedManifestCopy}.tmp-${process.pid}-${nonce}`;
+    copyFileSync(srcManifest, tempManifest);
+    renameSync(tempManifest, trustedManifestCopy);
+  } catch (error) {
+    try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+  return {
+    previousVersionPath: targetDir,
+    previousManifestPath: trustedManifestCopy,
+    previousAnchorRootDigest: digest,
+  };
+}
+
+function defaultConnectProfileIpc({ daemonModule, profileDir, runtime, fixtureMode, requireCodeSignature, platform = process.platform }) {
+  let expectedSid;
+  if (platform === "win32" && runtime?.winIpcHelper && existsSync(runtime.winIpcHelper)) {
+    expectedSid = execFileSync(runtime.winIpcHelper, ["--current-user-sid"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5_000,
+    }).trim();
+  }
+  const endpoint =
+    platform === "win32"
+      ? daemonModule.resolveWindowsPipeName({
+          userIdentity: expectedSid || os.userInfo().username,
+          profileId: profileDir,
+          fixtureMode: Boolean(fixtureMode),
+        })
+      : daemonModule.resolveSafeUnixSocketPath({
+          primaryDir: path.join(profileDir, "daemon"),
+          profileId: profileDir,
+          profileRoot: profileDir,
+        });
+  return daemonModule.connectUpdateCoordinatorIpc({
+    endpoint,
+    platform,
+    winIpcHelperPath: platform === "win32" ? runtime?.winIpcHelper : undefined,
+    verifyServerPeer: (peer) => {
+      if (!peer || !Number.isInteger(peer.pid) || peer.pid <= 1) return false;
+      if (platform === "win32") {
+        if (expectedSid && (!peer.sid || peer.sid.toLowerCase() !== expectedSid.toLowerCase())) return false;
+        if (requireCodeSignature && peer.authenticodeVerified !== true) return false;
+      }
+      return true;
+    },
+  });
+}
+
+/**
+ * Coordinates the pre-installer Stage 3 Windows handoff across ALL profiles registered for `installDir` (F03):
+ * 1. Strictly enumerates ALL profiles via `listInstallProfilesStrict` (never skips because GUI is closed).
+ * 2. Preserves the verified previous runtime & trusted manifest copy outside `$INSTDIR`.
+ * 3. Drains every active profile to safepoint (`enter_draining` -> `handoff_status` -> `prepare_handoff`,
+ *    keeping `herdr-core` terminals alive!) and verifies `runtime.lock` release before launching NSIS.
+ * 4. On drain timeout, cancels draining (`cancel_draining`) so old Daemons continue running and defers update.
+ * 5. On stop intent (`stopAll`/`logout`/`revoked`), aborts immediately without reviving or swapping.
+ * 6. Writes persistent `handoff-journal.json` (`phase: "swapping"`) and launches NSIS with preserved `--profile`/`--origin` + `--auto-relaunch`.
+ */
+export async function prepareWindowsUpdateHandoff({
+  daemonModule,
+  installDir,
+  fallbackProfileDir,
+  localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+  targetVersion,
+  currentVersion = "0.0.0",
+  runtime,
+  downloadedInstaller,
+  currentExe,
+  pid,
+  argv = process.argv,
+  fixtureMode = false,
+  requireCodeSignature = false,
+  platform = process.platform,
+  arch = process.arch,
+  drainTimeoutMs = 30_000,
+  lockReleaseTimeoutMs = 10_000,
+  pollIntervalMs = 150,
+  connectIpc,
+  launchInstaller = runInstallerAfterExit,
+  listProfilesStrict = () => listInstallProfilesStrict({ installDir, localAppData, fallbackProfileDir }),
+  preservePrevious = preservePreviousRuntimeSnapshot,
+}) {
+  const journalPath = resolveHandoffJournalPath({ installDir, localAppData });
+  const nowFn = Date.now;
+  const inspection = await daemonModule.inspectInstallProfilesForHandoff({
+    listProfilesStrict,
+    platform,
+  });
+
+  const journal = {
+    version: 1,
+    handoffId: randomUUID(),
+    targetVersion: String(targetVersion || "0.0.0"),
+    authorizedCandidatePath: path.resolve(installDir),
+    candidateManifestPath: path.join(path.resolve(installDir), "resources", "client-executor", RUNTIME_MANIFEST_FILENAME),
+    candidateAnchorRootDigest: "0".repeat(64),
+    previousVersionPath: runtime?.runtimeDir ? path.resolve(runtime.runtimeDir) : path.resolve(installDir),
+    previousManifestPath: runtime?.runtimeDir
+      ? path.join(path.resolve(runtime.runtimeDir), RUNTIME_MANIFEST_FILENAME)
+      : path.join(path.resolve(installDir), "resources", "client-executor", RUNTIME_MANIFEST_FILENAME),
+    previousAnchorRootDigest: runtime?.rootDigest || "0".repeat(64),
+    installDir: path.resolve(installDir),
+    profiles: inspection.profiles.map((p) => ({
+      profileDir: p.profileDir,
+      phase: p.active ? "pending" : "idle_skip",
+      initialCommandSeq: p.initialCommandSeq,
+      wasActiveBeforeHandoff: p.active,
+      previousDaemonPid: p.ownerPid,
+      previousDaemonCreateTime: p.ownerCreateTime,
+      candidateDaemonPid: null,
+      candidateDaemonCreateTime: null,
+      endpointsVerified: false,
+      error: null,
+    })),
+    stopIntent: false,
+    phase: "inspecting",
+    startedAt: nowFn(),
+    updatedAt: nowFn(),
+    error: null,
+  };
+
+  const persist = () => {
+    journal.updatedAt = nowFn();
+    daemonModule.writeHandoffJournalAtomic(journalPath, journal);
+  };
+
+  if (!inspection.canProceed) {
+    journal.phase = "deferred";
+    journal.error = inspection.error ?? "无法核实全部后台配置，已延后更新";
+    persist();
+    return { ok: false, status: "deferred", reason: inspection.reason, error: journal.error, journalPath, journal };
+  }
+
+  const relaunchArgs = buildUpdateRelaunchArgs(argv);
+
+  if (inspection.allIdle) {
+    journal.phase = "swapping";
+    persist();
+    await launchInstaller({ downloaded: downloadedInstaller, currentExe, pid, args: relaunchArgs });
+    return { ok: true, status: "swapping", directSwap: true, relaunchArgs, journalPath, journal };
+  }
+
+  // Preserve verified previous runtime & separate trusted manifest BEFORE draining/swapping (F03).
+  if (runtime?.runtimeDir && runtime?.rootDigest) {
+    const backupBaseDir = path.join(localAppData, "NexBotClient", "runtime-backup");
+    const preserved = preservePrevious({
+      sourceRuntimeDir: runtime.runtimeDir,
+      manifestPath: path.join(runtime.runtimeDir, RUNTIME_MANIFEST_FILENAME),
+      rootDigest: runtime.rootDigest,
+      backupBaseDir,
+      version: currentVersion,
+      platform,
+      arch,
+    });
+    journal.previousVersionPath = preserved.previousVersionPath;
+    journal.previousManifestPath = preserved.previousManifestPath;
+    journal.previousAnchorRootDigest = preserved.previousAnchorRootDigest;
+  }
+
+  const activeRecords = journal.profiles.filter((p) => p.wasActiveBeforeHandoff);
+  const ipcByProfile = new Map();
+  const closeAllIpc = () => {
+    for (const handle of ipcByProfile.values()) {
+      try { handle.close(); } catch { /* ignore */ }
+    }
+    ipcByProfile.clear();
+  };
+  const cancelAllDraining = async () => {
+    for (const rec of activeRecords) {
+      if (rec.phase !== "draining") continue;
+      const handle = ipcByProfile.get(rec.profileDir);
+      if (handle) {
+        try { await handle.cancelDraining(); } catch { /* ignore */ }
+      }
+      rec.phase = "deferred";
+    }
+  };
+  const connectFor = (profileDir) =>
+    connectIpc
+      ? connectIpc(profileDir, { role: "update_coordinator" })
+      : defaultConnectProfileIpc({ daemonModule, profileDir, runtime, fixtureMode, requireCodeSignature, platform });
+
+  journal.phase = "draining";
+  persist();
+  try {
+    for (const rec of activeRecords) {
+      const locks = new daemonModule.ProfileLockManager(rec.profileDir, { platform });
+      const ledgerRes = locks.tryReadDesiredState();
+      if (!ledgerRes.ok) {
+        await cancelAllDraining();
+        closeAllIpc();
+        journal.phase = "deferred";
+        journal.error = `配置目录状态账本损坏，已延后更新`;
+        persist();
+        return { ok: false, status: "deferred", reason: "profile_ledger_corrupt", error: journal.error, journalPath, journal };
+      }
+      if (daemonModule.isStopDesired(ledgerRes.ledger)) {
+        rec.phase = "stop_preempted";
+        journal.stopIntent = true;
+        await cancelAllDraining();
+        closeAllIpc();
+        journal.phase = "stop_preempted";
+        journal.error = "检测到停止后台或退出登录指令，已取消更新";
+        persist();
+        return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journalPath, journal };
+      }
+      let handle;
+      try {
+        handle = await connectFor(rec.profileDir);
+      } catch (error) {
+        await cancelAllDraining();
+        closeAllIpc();
+        journal.phase = "deferred";
+        journal.error = `无法连接后台服务进行安全排空，已延后更新（${error instanceof Error ? error.message : String(error)}）`;
+        persist();
+        return { ok: false, status: "deferred", reason: "ipc_connect_failed", error: journal.error, journalPath, journal };
+      }
+      ipcByProfile.set(rec.profileDir, handle);
+      const drainRes = await handle.enterDraining().catch((err) => ({ ok: false, reason: err instanceof Error ? err.message : String(err) }));
+      if (!drainRes?.ok) {
+        if (drainRes?.reason === "stop_preempted") {
+          rec.phase = "stop_preempted";
+          journal.stopIntent = true;
+          await cancelAllDraining();
+          closeAllIpc();
+          journal.phase = "stop_preempted";
+          journal.error = "检测到停止后台或退出登录指令，已取消更新";
+          persist();
+          return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journalPath, journal };
+        }
+        await cancelAllDraining();
+        closeAllIpc();
+        journal.phase = "deferred";
+        journal.error = "后台暂无法进入排空状态，更新已延后";
+        persist();
+        return { ok: false, status: "deferred", reason: drainRes?.reason || "enter_draining_failed", error: journal.error, journalPath, journal };
+      }
+      if (typeof drainRes.daemonPid === "number") rec.previousDaemonPid = drainRes.daemonPid;
+      if (typeof drainRes.daemonCreateTime === "string") rec.previousDaemonCreateTime = drainRes.daemonCreateTime;
+      rec.phase = "draining";
+      persist();
+    }
+
+    const drainDeadline = nowFn() + drainTimeoutMs;
+    for (;;) {
+      let allDrained = true;
+      for (const rec of activeRecords) {
+        const locks = new daemonModule.ProfileLockManager(rec.profileDir, { platform });
+        const ledgerRes = locks.tryReadDesiredState();
+        if (ledgerRes.ok && daemonModule.isStopDesired(ledgerRes.ledger)) {
+          rec.phase = "stop_preempted";
+          journal.stopIntent = true;
+          await cancelAllDraining();
+          closeAllIpc();
+          journal.phase = "stop_preempted";
+          journal.error = "检测到停止后台或退出登录指令，已取消更新";
+          persist();
+          return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journalPath, journal };
+        }
+        const status = await ipcByProfile.get(rec.profileDir)?.handoffStatus().catch(() => null);
+        if (!status || (status.workload?.activeTotal ?? 0) > 0) {
+          allDrained = false;
+        }
+      }
+      if (allDrained) break;
+      if (nowFn() >= drainDeadline) {
+        await cancelAllDraining();
+        closeAllIpc();
+        journal.phase = "deferred";
+        journal.error = "后台任务正在执行，更新已延后";
+        persist();
+        return { ok: false, status: "deferred", reason: "drain_timeout", error: journal.error, journalPath, journal };
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs).unref?.());
+    }
+
+    for (const rec of activeRecords) {
+      const prep = await ipcByProfile.get(rec.profileDir).prepareHandoff().catch((err) => ({ ok: false, reason: err instanceof Error ? err.message : String(err) }));
+      if (!prep?.ok) {
+        if (prep?.reason === "stop_preempted") {
+          rec.phase = "stop_preempted";
+          journal.stopIntent = true;
+          continue;
+        }
+        const anyPrepared = activeRecords.some((r) => r.phase === "prepared");
+        if (!anyPrepared) {
+          await cancelAllDraining();
+          closeAllIpc();
+          journal.phase = "deferred";
+          journal.error = "旧后台未能完成安全交接准备，更新已延后";
+          persist();
+          return { ok: false, status: "deferred", reason: prep?.reason || "prepare_handoff_failed", error: journal.error, journalPath, journal };
+        }
+        closeAllIpc();
+        journal.phase = "blocked_unverified";
+        journal.error = "部分后台未能安全释放运行锁，已阻塞更新";
+        persist();
+        return { ok: false, status: "blocked_unverified", reason: prep?.reason || "prepare_handoff_failed", error: journal.error, journalPath, journal };
+      }
+      if (typeof prep.daemonPid === "number") rec.previousDaemonPid = prep.daemonPid;
+      if (typeof prep.daemonCreateTime === "string") rec.previousDaemonCreateTime = prep.daemonCreateTime;
+      rec.phase = "prepared";
+      persist();
+    }
+    closeAllIpc();
+
+    const preparedRecords = activeRecords.filter((r) => r.phase === "prepared");
+    if (preparedRecords.length === 0 && journal.stopIntent) {
+      journal.phase = "stop_preempted";
+      journal.error = "检测到停止后台或退出登录指令，已取消更新";
+      persist();
+      return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journalPath, journal };
+    }
+
+    const releaseDeadline = nowFn() + lockReleaseTimeoutMs;
+    for (;;) {
+      let allReleased = true;
+      for (const rec of preparedRecords) {
+        const locks = new daemonModule.ProfileLockManager(rec.profileDir, { platform });
+        const lockProbe = await locks.inspectRuntimeLock().catch(() => ({ active: true, owner: null }));
+        if (lockProbe.active) {
+          allReleased = false;
+          break;
+        }
+      }
+      if (allReleased) break;
+      if (nowFn() >= releaseDeadline) {
+        journal.phase = "blocked_unverified";
+        journal.error = "旧后台未在期限内释放运行锁，已阻塞更新以防止双写";
+        persist();
+        return { ok: false, status: "blocked_unverified", reason: "previous_runtime_lock_not_released", error: journal.error, journalPath, journal };
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs).unref?.());
+    }
+
+    journal.phase = "swapping";
+    persist();
+    await launchInstaller({ downloaded: downloadedInstaller, currentExe, pid, args: relaunchArgs });
+    return { ok: true, status: "swapping", directSwap: false, relaunchArgs, journalPath, journal };
+  } catch (error) {
+    closeAllIpc();
+    journal.phase = "failed";
+    journal.error = error instanceof Error ? error.message : String(error);
+    persist();
+    throw error;
+  }
+}
+
+async function defaultLaunchHandoffDaemon({
+  daemonModule,
+  request,
+  appVersion,
+  guiExecutable,
+  uninstallerExecutable,
+  requireCodeSignature,
+  fixtureMode,
+  platform = process.platform,
+}) {
+  const runtimeDir = path.resolve(request.runtimePath);
+  const daemonScript = path.join(runtimeDir, "daemon", "desktop-daemon.js");
+  const nodeExe = path.join(runtimeDir, "node", platform === "win32" ? "node.exe" : "node");
+  const winIpcHelper = path.join(runtimeDir, "win-helper", "nexbot-win-ipc.exe");
+  let expectedSid;
+  if (platform === "win32" && existsSync(winIpcHelper)) {
+    expectedSid = execFileSync(winIpcHelper, ["--current-user-sid"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5_000,
+    }).trim();
+  }
+  const args = [
+    daemonScript,
+    `--profile-dir=${request.profileDir}`,
+    "--auto-relaunch",
+    ...(appVersion ? [`--app-version=${appVersion}`] : []),
+    ...(guiExecutable ? [`--gui-exe=${guiExecutable}`, `--updater-exe=${guiExecutable}`] : []),
+    ...(uninstallerExecutable ? [`--uninstaller-exe=${uninstallerExecutable}`] : []),
+    ...(platform === "win32" && existsSync(winIpcHelper) ? [`--win-ipc-helper=${winIpcHelper}`] : []),
+    ...(expectedSid ? [`--expected-sid=${expectedSid}`] : []),
+    ...(requireCodeSignature ? ["--require-code-signature"] : []),
+    ...(fixtureMode ? ["--fixture"] : []),
+  ];
+  const command = existsSync(nodeExe) ? nodeExe : process.execPath;
+  const child = spawn(command, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      ...(command === process.execPath ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+    },
+  });
+  child.unref();
+  if (!child.pid) {
+    throw new Error("无法启动后台更新候选进程");
+  }
+  let processCreateTime = null;
+  if (typeof daemonModule?.readProcessCreateTime === "function") {
+    try {
+      processCreateTime = (await daemonModule.readProcessCreateTime(child.pid, { platform })) ?? null;
+    } catch {
+      processCreateTime = null;
+    }
+  }
+  return { pid: child.pid, processCreateTime };
+}
+
+/**
+ * Post-installer startup finalizer: when `handoff-journal.json` is in `"swapping"`, verifies candidate
+ * local readiness for all handed-off profiles (offline-decoupled!) and commits, OR rolls back to the
+ * preserved verified previous staged runtime if candidate crashes or times out holding `runtime.lock` (F03).
+ */
+export async function finalizeWindowsUpdateHandoffAfterBoot({
+  daemonModule,
+  installDir,
+  localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+  candidateRuntime,
+  candidateManifestPath,
+  candidateAnchorRootDigest,
+  appVersion,
+  guiExecutable,
+  uninstallerExecutable,
+  requireCodeSignature = false,
+  fixtureMode = false,
+  launchDaemon,
+  connectIpc,
+  terminateProcessVerified,
+  verifyProcessExited,
+  verifyRuntime,
+  platform = process.platform,
+  candidateReadyTimeoutMs = 30_000,
+  rollbackExitTimeoutMs = 10_000,
+  rollbackReadyTimeoutMs = 20_000,
+  pollIntervalMs = 150,
+}) {
+  const journalPath = resolveHandoffJournalPath({ installDir, localAppData });
+  let journal;
+  try {
+    journal = daemonModule.readHandoffJournalStrict(journalPath);
+  } catch (error) {
+    return { ok: false, status: "failed", reason: "corrupt_handoff_journal", error: error instanceof Error ? error.message : String(error) };
+  }
+  if (!journal || journal.phase !== "swapping") {
+    return { ok: true, status: "none" };
+  }
+  const effectiveConnectIpc =
+    connectIpc ??
+    ((profileDir) =>
+      defaultConnectProfileIpc({
+        daemonModule,
+        profileDir,
+        runtime: candidateRuntime,
+        fixtureMode,
+        requireCodeSignature,
+        platform,
+      }));
+  const effectiveLaunchDaemon =
+    launchDaemon ??
+    ((request) =>
+      defaultLaunchHandoffDaemon({
+        daemonModule,
+        request,
+        appVersion,
+        guiExecutable,
+        uninstallerExecutable,
+        requireCodeSignature,
+        fixtureMode,
+        platform,
+      }));
+
+  // Resume `"swapping"` journal directly at Phase 4 & 5 (`completeSwappedUpdateHandoff`) so already-prepared
+  // profiles actually launch candidates, enforce local readiness deadline, and run strict F03 rollback on failure!
+  return await daemonModule.completeSwappedUpdateHandoff({
+    journalPath,
+    journal,
+    authorizedCandidatePath: candidateRuntime.runtimeDir,
+    candidateManifestPath: candidateManifestPath ?? path.join(candidateRuntime.runtimeDir, RUNTIME_MANIFEST_FILENAME),
+    candidateAnchorRootDigest: candidateAnchorRootDigest ?? candidateRuntime.rootDigest,
+    connectIpc: effectiveConnectIpc,
+    launchDaemon: effectiveLaunchDaemon,
+    terminateProcessVerified,
+    verifyProcessExited,
+    verifyRuntime,
+    platform,
+    candidateReadyTimeoutMs,
+    rollbackExitTimeoutMs,
+    rollbackReadyTimeoutMs,
+    pollIntervalMs,
+    onCommitCleanupPrevious: (committed) => {
+      if (
+        committed.previousVersionPath &&
+        committed.previousVersionPath !== candidateRuntime.runtimeDir &&
+        committed.previousVersionPath.includes("runtime-backup")
+      ) {
+        try { rmSync(committed.previousVersionPath, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      if (committed.previousManifestPath && committed.previousManifestPath.includes("runtime-backup")) {
+        try { rmSync(committed.previousManifestPath, { force: true }); } catch { /* ignore */ }
+      }
+    },
   });
 }

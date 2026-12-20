@@ -26,7 +26,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobArchiveSchema, jobSchema } from "./job-schema.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
@@ -1138,6 +1138,47 @@ CREATE TABLE personal_connector_deliveries (
       applyCliAdditions(activityBotSchema);
       this.insert("schema_migrations", { version: 113, checksum: hash(activityBotSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=114")) this.transaction(() => {
+      const schema = `
+        CREATE TABLE auto_approval_settings (
+          id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+          connection_id TEXT, model TEXT, script TEXT NOT NULL, version INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE auto_approval_log (
+          id INTEGER PRIMARY KEY, source TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+          body TEXT NOT NULL, UNIQUE(source,request_id)
+        ) STRICT;
+        CREATE TABLE auto_approval_usage (
+          id TEXT PRIMARY KEY, purpose TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+          reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+          cache_read INTEGER, cache_write INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER
+        ) STRICT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 114, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=115")) this.transaction(() => {
+      // Allow reconciled-unknown device calls to coexist with conflict-free reads (S1.07)
+      // and multi-page unknown call reconciliation (S1.16) while enforcing at most one
+      // active delivered/running call per device.
+      const schema = `
+        DROP INDEX IF EXISTS device_calls_one_inflight;
+        CREATE UNIQUE INDEX device_calls_one_inflight ON device_calls(device_id) WHERE status IN ('delivered','running');
+      `;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 115, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=116")) this.transaction(() => {
+      this.db.exec(cliTeamCallReceiptsSchema);
+      this.insert("schema_migrations", { version: 116, checksum: hash(cliTeamCallReceiptsSchema), applied_at: now() });
+    });
+  }
+  // In-flight reviews must become visible to the owner again after a Core restart.
+  readonly reviewingApprovals = new Set<string>();
+  approvalHint(source: string, requestId: string): string | undefined {
+    const row = this.get("SELECT body FROM auto_approval_log WHERE source=? AND request_id=?", source, requestId);
+    if (!row) return;
+    const review = JSON.parse(this.decrypt(String(row.body)));
+    return review.decision === "ask" ? review.reason : undefined;
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -1666,10 +1707,10 @@ CREATE TABLE personal_connector_deliveries (
       imageModelSelection: this.imageModelSelection(),
       bots,
       conversations: this.all("SELECT c.id,c.bot_id,c.title,c.created_at,t.id task_id,t.status task_status FROM conversations c LEFT JOIN tasks t ON t.conversation_id=c.id AND t.ended_at IS NULL WHERE c.status='open' AND c.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM tasks g JOIN group_task_origins o ON o.task_id=g.id WHERE g.conversation_id=c.id AND o.execution=1) ORDER BY c.created_at DESC"),
-      approvals: this.all(`SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,COALESCE((SELECT p.bot_id FROM agent_topics p WHERE p.conversation_id=COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id)),t.bot_id) root_bot_id,t.task_id,t.id call_id,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at`),
+      approvals: this.all(`SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,COALESCE((SELECT p.bot_id FROM agent_topics p WHERE p.conversation_id=COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id)),t.bot_id) root_bot_id,t.task_id,t.id call_id,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at`).filter(row => !this.reviewingApprovals.has(String(row.id))),
       delegations: this.all("SELECT * FROM a2a_messages WHERE sender_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND receiver_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100"),
       memories: this.all(`SELECT d.id,d.scope,d.bot_id,d.title,d.version,d.updated_at${includeMemoryBodies ? ",c.content" : ""} FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.status='active' AND (d.scope='workspace' OR d.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')) ORDER BY d.updated_at DESC`),
-      devices: this.all("SELECT id,name,status,capabilities_json FROM devices"),
+      devices: this.all("SELECT d.id,d.name,d.status,d.capabilities_json,(SELECT dc.id FROM device_credentials dc WHERE dc.device_id=d.id AND dc.status='active' LIMIT 1) AS credential_id FROM devices d"),
       tasks: this.all(`SELECT t.id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,t.bot_id,t.objective,t.status,t.result_summary,t.created_at,t.ended_at,(SELECT origin FROM agent_task_links WHERE task_id=t.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=t.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool,t.computer_device_id,d.name computer_device_name,d.platform computer_device_platform,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM (SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,workspace_id,owner_user_id,(SELECT target_id FROM tool_calls WHERE task_id=tasks.id AND tool_name='device.computer' AND status!='rejected' ORDER BY created_at DESC,rowid DESC LIMIT 1) computer_device_id FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1) ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200) t LEFT JOIN devices d ON d.id=t.computer_device_id AND d.workspace_id=t.workspace_id AND d.owner_user_id=t.owner_user_id ORDER BY t.ended_at IS NULL DESC,t.created_at DESC`),
       usage: this.all("SELECT r.bot_id,COUNT(m.id) calls,COALESCE(SUM(m.input_tokens),0) input_tokens,COALESCE(SUM(m.output_tokens),0) output_tokens FROM model_invocations m JOIN task_runs r ON r.id=m.run_id WHERE m.status='succeeded' GROUP BY r.bot_id"),
     };

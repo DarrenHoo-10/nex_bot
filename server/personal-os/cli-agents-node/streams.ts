@@ -19,8 +19,17 @@ export const MAX_STREAMS = 8;
 
 /** The part of an herdr-core attach stream the relay uses (HcAttachStream fits). */
 export interface TermStream {
-  readonly terminal: { cols: number; rows: number };
+  readonly terminal: {
+    cols: number;
+    rows: number;
+    address?: string;
+    pid?: number | null;
+    state?: string;
+    labels?: Record<string, string>;
+  };
   readonly observe: boolean;
+  /** True once the underlying attach stream has closed (R7.03). */
+  readonly closed?: boolean;
   on(event: "data", listener: (data: Buffer) => void): unknown;
   on(event: "resize", listener: (size: { cols: number; rows: number }) => void): unknown;
   on(event: "close", listener: (reason: { reason: string; exitCode?: number | null }) => void): unknown;
@@ -45,8 +54,8 @@ export interface TermStreamsOptions {
   sendBinary: (frame: Uint8Array) => void;
   /** Maps an attach or write failure to the code Core shows. */
   errorCode?: (error: unknown) => CliErrorCode;
-  /** The program behind a stream exited. */
-  onExited?: (address: string, exitCode: number | undefined) => void;
+  /** The program behind a stream exited. Passes the exact stream instance so callers bind immutable launch context (P1.02). */
+  onExited?: (address: string, exitCode: number | undefined, stream?: TermStream) => void;
   coalesceMs?: number;
   maxStreams?: number;
   log?: (message: string) => void;
@@ -100,10 +109,12 @@ export function hcErrorCode(error: unknown): CliErrorCode {
 
 export class TermStreams {
   private readonly entries = new Map<number, Entry>();
-  private readonly opening = new Map<number, string | null>();
+  /** Maps each opening `sid` to an immutable per-request token (P1.02) and optional writer address. */
+  private readonly opening = new Map<number, { token: symbol; writerAddress: string | null }>();
+  private resetGeneration = 0;
 
   hasWriter(address: string): boolean {
-    return [...this.opening.values()].includes(address) || [...this.entries.values()].some(entry => entry.address === address && !entry.observe);
+    return [...this.opening.values()].some((o) => o.writerAddress === address) || [...this.entries.values()].some((entry) => entry.address === address && !entry.observe);
   }
   private blocked: "paused" | "disabled" | null = null;
 
@@ -134,16 +145,26 @@ export class TermStreams {
     if (this.entries.has(sid) || this.opening.has(sid)) return fail("invalid");
     if (!request.address) return fail("not_in_terminal");
     if (this.entries.size + this.opening.size >= (this.options.maxStreams ?? MAX_STREAMS)) return fail("busy");
-    this.opening.set(sid, request.observe ? null : request.address);
+    const openToken = Symbol("stream-open");
+    const openGen = this.resetGeneration;
+    this.opening.set(sid, { token: openToken, writerAddress: request.observe ? null : request.address });
     let stream: TermStream;
     try {
       const size = clampTermSize(request.cols, request.rows);
       stream = await this.options.attach({ terminal: request.address, cols: size.cols, rows: size.rows, history: TERM_HISTORY, observe: request.observe });
     } catch (error) {
-      this.opening.delete(sid);
+      const stillPending = this.resetGeneration === openGen && this.opening.get(sid)?.token === openToken;
+      if (this.opening.get(sid)?.token === openToken) this.opening.delete(sid);
+      // Do not emit stale open errors onto a new connection or reused sid after closeAll/close (P1.02).
+      if (!stillPending) return;
       return fail((this.options.errorCode ?? defaultErrorCode)(error));
     }
-    this.opening.delete(sid);
+    const stillPending = this.resetGeneration === openGen && this.opening.get(sid)?.token === openToken;
+    if (this.opening.get(sid)?.token === openToken) this.opening.delete(sid);
+    if (!stillPending || this.entries.has(sid)) {
+      silentClose(stream);
+      return;
+    }
     if (this.blocked) {
       // paused while the attach was under way
       silentClose(stream);
@@ -156,6 +177,11 @@ export class TermStreams {
       if (entry.observe && this.entries.get(sid) === entry) this.options.send({ type: "cli.term.size", sid, cols: size.cols, rows: size.rows });
     });
     stream.on("close", (reason) => this.onClosed(entry, reason));
+    // Guard against a stream that closed during async verification before listeners were attached (R7.03).
+    if (stream.closed) {
+      this.drop(entry);
+      return fail("hc_unavailable");
+    }
     const terminal = stream.terminal;
     this.options.send({
       type: "cli.term.opened",
@@ -207,6 +233,7 @@ export class TermStreams {
 
   /** Core closed the stream: nothing is sent back. */
   close(sid: number): void {
+    this.opening.delete(sid);
     const entry = this.entries.get(sid);
     if (!entry) return;
     entry.silent = true;
@@ -218,6 +245,7 @@ export class TermStreams {
   /** Ends every stream; Core is told why unless the link is gone (`link_lost`).
    * The terminals themselves are never touched. */
   closeAll(reason: StreamEnd): void {
+    this.resetGeneration += 1;
     for (const entry of Array.from(this.entries.values())) {
       entry.silent = true;
       this.flush(entry);
@@ -276,7 +304,7 @@ export class TermStreams {
     this.flush(entry);
     this.drop(entry);
     const exitCode = typeof reason.exitCode === "number" ? reason.exitCode : undefined;
-    if (reason.reason === "exited" || reason.reason === "killed") this.options.onExited?.(entry.address, exitCode);
+    if (reason.reason === "exited" || reason.reason === "killed") this.options.onExited?.(entry.address, exitCode, entry.stream);
     if (entry.silent || reason.reason === "detached") return;
     this.options.send({
       type: "cli.term.closed",

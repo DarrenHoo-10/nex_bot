@@ -76,6 +76,7 @@ type CompletionArgs = {
   timeoutMs?: number;
 } & (
   | { purpose: 'cli-next-step'; botId?: string }
+  | { purpose: 'auto-approval'; botId?: never }
   | { purpose: string; botId: string }
 );
 const MAX_PARAM_CACHE_PER_STORE = 200;
@@ -284,7 +285,7 @@ function sameModel(store: CoreStore, botId: string | undefined, a: { connectionI
 }
 async function completeWith(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }, use: { connectionId?: string; model?: string }): Promise<string | { text: string; truncated: boolean }> {
   // Memory and tidy-up name their provider and model; without them the assistant's chat model (or workspace default) is used.
-  const workspaceUsage = args.purpose === 'cli-next-step' && !args.botId;
+  const usageTable = args.botId ? 'assistant_usage' : args.purpose === 'auto-approval' ? 'auto_approval_usage' : 'cli_next_step_usage';
   const model = store.modelConfig(args.botId, use);
   if (store.restrictPrivateNetwork) {
     assertPublicUrlSync(model.endpoint, { allowHttp: false });
@@ -299,20 +300,19 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     // Memory work (task_id IS NULL) is budgeted per assistant per day; background context maintenance has no task
     // either but has its own per-conversation cap, so it neither consumes nor is blocked by the memory budget.
     // Embedding and rerank calls (retrieval.ts) are tracked in the same table but have their own, separate cap.
-    if (!workspaceUsage && args.botId) {
+    if (args.botId) {
       const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${MEMORY_BUDGET_EXCLUDED_SQL}) AND created_at>=?`, args.botId, start.getTime())!.n);
       if (args.dailyBudget !== undefined && used + reserved > effectiveDailyBudget(args.dailyBudget)) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
     }
     if (args.maintainBudget !== undefined && maintainUsage(store, args.conversationId ?? '') + reserved > args.maintainBudget) throw new BudgetSpent('今日后台整理预算已用完');
     if (args.purpose === 'cli-session-summary') checkSummaryBudget(store, reserved);
     if (args.purpose === 'cli-next-step') checkNextStepBudget(store, reserved);
-    if (workspaceUsage) {
-      store.insert('cli_next_step_usage', { id: invoice, purpose: args.purpose, model: model.model, status: 'running', reserved_tokens: reserved, created_at: now() });
+    if (!args.botId) {
+      store.insert(usageTable, { id: invoice, purpose: args.purpose, model: model.model, status: 'running', reserved_tokens: reserved, created_at: now() });
     } else {
       store.insert('assistant_usage', { id: invoice, bot_id: args.botId!, task_id: args.taskId ?? null, conversation_id: args.conversationId ?? null, purpose: args.purpose, model: model.model, status: 'running', reserved_tokens: reserved, created_at: now() });
     }
   });
-  const usageTable = workspaceUsage ? 'cli_next_step_usage' : 'assistant_usage';
   try {
     const requestSignal = AbortSignal.any([AbortSignal.timeout(args.timeoutMs ?? 90000), ...(args.signal ? [args.signal] : [])]);
     const url = (model.provider === 'anthropic' ? model.endpoint.replace(/\/$/, '') : openAiBase(model.endpoint)) +

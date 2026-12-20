@@ -1626,7 +1626,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     worker.timer = undefined;
     this.store.run("UPDATE task_runs SET status='active',wait_started_at=NULL,release_after_at=NULL WHERE id=?", worker.runId);
   }
-  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false, action?: "discuss") {
+  decide(approvalId: string, digest: string, allow: boolean, sessionId = this.store.session, remember = false, action?: "discuss", review?: { reason: string; version: number }) {
+    if (review && (remember || action)) throw new Error("自动审批只适用于本次操作");
     if (action && allow) throw new Error("先聊两句不能同时授权");
     if (remember && !allow) throw new Error("只有允许操作时才能记住授权");
     const approval = this.store.get("SELECT * FROM approvals WHERE id=?", approvalId);
@@ -1648,14 +1649,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (remember && (snapshot.secretOriginMismatch || evaluated?.secretOriginMismatch)) {
       throw new Error("目标域名与密钥不符的审批不能记住");
     }
-    const rejection = { error: action === "discuss" ? CARD_GUIDANCE.discuss : "用户拒绝" };
+    const rejection = { error: action === "discuss" ? CARD_GUIDANCE.discuss : review ? `自动审批拒绝：${review.reason}` : "用户拒绝" };
     const result = allow ? null : JSON.stringify(rejection);
     this.store.transaction(() => {
       if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion, { secretOriginMismatch: Boolean(snapshot.secretOriginMismatch || evaluated.secretOriginMismatch) });
       this.store.run("UPDATE approvals SET status=?,decided_by_session_id=?,decided_at=?,version=version+1 WHERE id=?", allow ? "approved" : "rejected", sessionId, now(), approvalId);
       this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", result, result === null ? null : hash(result), call.id);
       this.store.run("UPDATE tasks SET status=?,version=version+1 WHERE id=?", this.workers.get(String(task.id)) && !this.workers.get(String(task.id))!.child.killed ? "running" : "queued", task.id);
-      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest, ...(action ? { action, sessionId } : {}) });
+      this.store.audit("approval.decide", "approval", approvalId, { allow, remember, argumentHash: digest, ...(action ? { action, sessionId } : {}),
+        ...(review ? { actor: "auto-approval", rulesVersion: review.version } : {}) });
     });
     const pending = this.pendingReplies.get(String(call.id));
     if (pending && !pending.worker.child.killed) {

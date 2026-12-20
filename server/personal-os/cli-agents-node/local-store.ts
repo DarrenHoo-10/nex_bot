@@ -6,6 +6,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { LaunchProvenance, TerminalOriginSource } from "./ownership.ts";
 
 /** Operation rows older than this are deleted. */
 export const OPS_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -40,6 +41,44 @@ CREATE TABLE IF NOT EXISTS session_accounts (
   account_id TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS launch_provenance (
+  launch_id TEXT PRIMARY KEY,
+  scope_key TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  native_id TEXT NOT NULL,
+  provisional_ref TEXT,
+  account_id TEXT,
+  cwd TEXT NOT NULL DEFAULT '',
+  config_dir TEXT NOT NULL DEFAULT '',
+  origin_source TEXT NOT NULL CHECK (origin_source IN ('launched','scanned')),
+  address TEXT,
+  pid INTEGER,
+  process_create_time TEXT,
+  created_at INTEGER NOT NULL,
+  ended_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS launch_provenance_address ON launch_provenance(scope_key, address);
+CREATE INDEX IF NOT EXISTS launch_provenance_scope ON launch_provenance(scope_key, ended_at);
+CREATE TABLE IF NOT EXISTS hc_endpoints (
+  socket TEXT PRIMARY KEY,
+  scope_key TEXT NOT NULL,
+  session TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  registered_at INTEGER NOT NULL,
+  retired_at INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS hc_endpoint_locks (
+  socket TEXT PRIMARY KEY,
+  owner_pid INTEGER NOT NULL,
+  owner_token TEXT NOT NULL,
+  acquired_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS pending_gone_requests (
+  scope_key TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_key, request_id)
+) STRICT;
 `;
 
 export interface ScanFileRow {
@@ -60,9 +99,24 @@ export interface TerminalRow {
   accountId: string | null;
   instance?: string;
   effort?: string;
+  launchId: string | null;
+  scopeKey: string | null;
+  originSource: TerminalOriginSource | null;
+  pid: number | null;
+  processCreateTime: string | null;
+  configDir: string | null;
   createdAt: number;
   endedAt: number | null;
   exitCode: number | null;
+}
+
+export interface HcEndpointRow {
+  socket: string;
+  scopeKey: string;
+  session: string;
+  generation: number;
+  registeredAt: number;
+  retiredAt: number | null;
 }
 
 export interface StoredAccountRow {
@@ -104,9 +158,38 @@ export class CliLocalStore {
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;");
     this.db.exec(SCHEMA);
-    const termCols = this.db.prepare("PRAGMA table_info(terminals)").all() as Row[];
-    for (const column of ["account_id", "instance", "effort"]) {
-      if (!termCols.some(c => c.name === column)) this.db.exec(`ALTER TABLE terminals ADD COLUMN ${column} TEXT`);
+    const termCols = new Set((this.db.prepare("PRAGMA table_info(terminals)").all() as Row[]).map((c) => String(c.name)));
+    const extraTermCols: Array<[string, string]> = [
+      ["account_id", "TEXT"],
+      ["instance", "TEXT"],
+      ["effort", "TEXT"],
+      ["launch_id", "TEXT"],
+      ["scope_key", "TEXT"],
+      ["origin_source", "TEXT"],
+      ["pid", "INTEGER"],
+      ["process_create_time", "TEXT"],
+      ["config_dir", "TEXT"],
+    ];
+    for (const [name, sqlType] of extraTermCols) {
+      if (!termCols.has(name)) {
+        this.db.exec(`ALTER TABLE terminals ADD COLUMN ${name} ${sqlType}`);
+      }
+    }
+    const provCols = new Set((this.db.prepare("PRAGMA table_info(launch_provenance)").all() as Row[]).map((c) => String(c.name)));
+    if (!provCols.has("provisional_ref")) {
+      this.db.exec("ALTER TABLE launch_provenance ADD COLUMN provisional_ref TEXT");
+    }
+    if (!provCols.has("account_id")) {
+      this.db.exec("ALTER TABLE launch_provenance ADD COLUMN account_id TEXT");
+    }
+    if (!provCols.has("cwd")) {
+      this.db.exec("ALTER TABLE launch_provenance ADD COLUMN cwd TEXT NOT NULL DEFAULT ''");
+    }
+    // Create indexes on migrated columns strictly AFTER ALTER TABLE completes (R2.02).
+    this.db.exec("CREATE INDEX IF NOT EXISTS launch_provenance_provisional ON launch_provenance(scope_key, provisional_ref);");
+    const hcCols = new Set((this.db.prepare("PRAGMA table_info(hc_endpoints)").all() as Row[]).map((c) => String(c.name)));
+    if (!hcCols.has("generation")) {
+      this.db.exec("ALTER TABLE hc_endpoints ADD COLUMN generation INTEGER NOT NULL DEFAULT 1");
     }
     // A row still `running` at open belongs to a process that no longer exists.
     const fail = JSON.stringify({ ok: false, error: { code: "unknown", message: "the device restarted during the operation" } });
@@ -121,6 +204,63 @@ export class CliLocalStore {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  /** Durably records unconfirmed `gone` approval closure IDs in SQLite as fallback/mirror to `gone-requests.json` (S2.35). */
+  recordPendingGoneRequests(scopeKey: string, ids: readonly string[]): boolean {
+    if (this.closed || !scopeKey) return false;
+    if (ids.length === 0) return true;
+    try {
+      const stmt = this.db.prepare(
+        "INSERT OR IGNORE INTO pending_gone_requests (scope_key, request_id, recorded_at) VALUES (?, ?, ?)",
+      );
+      const now = this.clock();
+      for (const id of ids) {
+        if (typeof id === "string" && id) stmt.run(scopeKey, id, now);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Lists all unconfirmed `gone` approval closure IDs stored in SQLite for `scopeKey` (S2.35). */
+  listPendingGoneRequests(scopeKey: string): string[] {
+    if (this.closed || !scopeKey) return [];
+    try {
+      const rows = this.db
+        .prepare("SELECT request_id FROM pending_gone_requests WHERE scope_key = ? ORDER BY recorded_at ASC, request_id ASC")
+        .all(scopeKey) as Row[];
+      return rows.map((r) => String(r.request_id)).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Prunes confirmed `gone` approval closure IDs from SQLite after Core confirms `synced` (S2.35). */
+  deletePendingGoneRequests(scopeKey: string, confirmedIds: ReadonlySet<string>): void {
+    if (this.closed || !scopeKey || confirmedIds.size === 0) return;
+    try {
+      const stmt = this.db.prepare("DELETE FROM pending_gone_requests WHERE scope_key = ? AND request_id = ?");
+      for (const id of confirmedIds) {
+        stmt.run(scopeKey, id);
+      }
+    } catch { /* ignore */ }
+  }
+
+  /** True if any open (`ended_at IS NULL`) launched provenance row exists for `(scopeKey, address)` (S2.03). */
+  hasOpenProvenanceForAddress(scopeKey: string, address: string): boolean {
+    if (this.closed || !scopeKey || !address) return true;
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT 1 AS hit FROM launch_provenance WHERE scope_key = ? AND address = ? AND origin_source = 'launched' AND ended_at IS NULL LIMIT 1",
+        )
+        .get(scopeKey, address) as Row | undefined;
+      return Boolean(row);
+    } catch {
+      return true;
+    }
   }
 
   close(): void {
@@ -192,20 +332,278 @@ export class CliLocalStore {
     return Number((this.db.prepare("SELECT COUNT(*) n FROM ops").get() as Row).n);
   }
 
-  // -- terminals ------------------------------------------------------------
+  // -- terminals & launch provenance ----------------------------------------
 
-  upsertTerminal(row: { address: string; engine: string; nativeId: string; cwd: string; accountId?: string | null; createdAt?: number; instance?: string; effort?: string }): void {
+  /** Persists launch intent BEFORE `herdr-core` spawns a terminal so even pending terminals have ownership provenance. */
+  recordLaunchIntent(intent: {
+    launchId: string;
+    scopeKey: string;
+    engine: string;
+    nativeId: string;
+    accountId?: string | null;
+    cwd?: string;
+    configDir?: string;
+    createdAt?: number;
+  }): void {
     this.db
       .prepare(
-        `INSERT INTO terminals(address, engine, native_id, cwd, account_id, created_at, instance, effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(address) DO UPDATE SET engine=excluded.engine, native_id=excluded.native_id, cwd=excluded.cwd,
-           instance=excluded.instance, effort=excluded.effort, account_id=COALESCE(excluded.account_id, terminals.account_id), ended_at=NULL, exit_code=NULL`,
+        `INSERT INTO launch_provenance(launch_id, scope_key, engine, native_id, provisional_ref, account_id, cwd, config_dir, origin_source, created_at)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'launched', ?)
+         ON CONFLICT(launch_id) DO NOTHING`,
       )
-      .run(row.address, row.engine, row.nativeId, row.cwd, row.accountId ?? null, row.createdAt ?? this.clock(), row.instance ?? null, row.effort ?? null);
+      .run(
+        intent.launchId,
+        intent.scopeKey,
+        intent.engine,
+        intent.nativeId,
+        intent.accountId ?? null,
+        intent.cwd ?? "",
+        intent.configDir ?? "",
+        intent.createdAt ?? this.clock(),
+      );
+  }
+
+  /** Backfills live terminal details after `herdr-core` returns the spawned terminal. Immutable once address is bound. */
+  completeLaunchIntent(update: {
+    launchId: string;
+    address: string;
+    pid?: number | null;
+    processCreateTime?: string | null;
+    nativeId?: string;
+  }): void {
+    this.db
+      .prepare(
+        `UPDATE launch_provenance
+         SET address=COALESCE(address, ?),
+             pid=COALESCE(pid, ?),
+             process_create_time=COALESCE(process_create_time, ?),
+             native_id=COALESCE(?, native_id)
+         WHERE launch_id=? AND origin_source='launched' AND ended_at IS NULL`,
+      )
+      .run(update.address, update.pid ?? null, update.processCreateTime ?? null, update.nativeId ?? null, update.launchId);
+  }
+
+  setProvisionalRef(launchId: string, provisionalRef: string): void {
+    this.db
+      .prepare("UPDATE launch_provenance SET provisional_ref=? WHERE launch_id=? AND origin_source='launched'")
+      .run(provisionalRef, launchId);
+  }
+
+  setProvenanceNativeId(launchId: string, nativeId: string): void {
+    this.db
+      .prepare("UPDATE launch_provenance SET native_id=? WHERE launch_id=? AND origin_source='launched'")
+      .run(nativeId, launchId);
+  }
+
+  markLaunchEnded(launchId: string, endedAt = this.clock()): void {
+    this.db.prepare("UPDATE launch_provenance SET ended_at=COALESCE(ended_at, ?) WHERE launch_id=?").run(endedAt, launchId);
+  }
+
+  provenanceByLaunchId(launchId: string): LaunchProvenance | null {
+    const row = this.db.prepare("SELECT * FROM launch_provenance WHERE launch_id=?").get(launchId) as Row | undefined;
+    return row ? toProvenance(row) : null;
+  }
+
+  /** Looks up the latest OPEN launched provenance for `address` strictly within `scopeKey`. */
+  provenanceByAddress(address: string, scopeKey?: string): LaunchProvenance | null {
+    const row = scopeKey
+      ? (this.db
+          .prepare(
+            "SELECT * FROM launch_provenance WHERE scope_key=? AND address=? AND origin_source='launched' AND ended_at IS NULL ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(scopeKey, address) as Row | undefined)
+      : (this.db
+          .prepare(
+            "SELECT * FROM launch_provenance WHERE address=? AND origin_source='launched' AND ended_at IS NULL ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(address) as Row | undefined);
+    return row ? toProvenance(row) : null;
+  }
+
+  provenanceByProvisionalRef(provisionalRef: string, scopeKey: string): LaunchProvenance | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM launch_provenance WHERE scope_key=? AND provisional_ref=? AND origin_source='launched' ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(scopeKey, provisionalRef) as Row | undefined;
+    return row ? toProvenance(row) : null;
+  }
+
+  openProvenanceForScope(scopeKey: string): LaunchProvenance[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM launch_provenance WHERE scope_key=? AND origin_source='launched' AND ended_at IS NULL ORDER BY created_at")
+        .all(scopeKey) as Row[]
+    ).map(toProvenance);
+  }
+
+  /** Records a scanned/observed terminal without ever creating or modifying `launched` ownership metadata. */
+  upsertScannedTerminal(row: {
+    address: string;
+    engine: string;
+    nativeId: string;
+    cwd: string;
+    pid?: number | null;
+    createdAt?: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO terminals(address, engine, native_id, cwd, account_id, launch_id, scope_key, origin_source, pid, process_create_time, config_dir, created_at)
+         VALUES (?, ?, ?, ?, NULL, NULL, NULL, 'scanned', ?, NULL, NULL, ?)
+         ON CONFLICT(address) DO UPDATE SET
+           engine=CASE WHEN terminals.origin_source='launched' THEN terminals.engine ELSE excluded.engine END,
+           native_id=CASE WHEN terminals.origin_source='launched' THEN terminals.native_id ELSE excluded.native_id END,
+           cwd=CASE WHEN terminals.origin_source='launched' THEN terminals.cwd ELSE excluded.cwd END,
+           ended_at=CASE WHEN terminals.origin_source='launched' THEN terminals.ended_at ELSE NULL END`,
+      )
+      .run(row.address, row.engine, row.nativeId, row.cwd, row.pid ?? null, row.createdAt ?? this.clock());
+  }
+
+  /**
+   * Records a terminal row. Never upgrades an existing `scanned` or legacy row into `launched`,
+   * and NEVER overwrites another launch/scope's open row when `address` collides (P1.02).
+   * Authoritative launch provenance lives immutably in `launch_provenance` keyed by `launch_id`.
+   */
+  upsertTerminal(row: {
+    address: string;
+    engine: string;
+    nativeId: string;
+    cwd: string;
+    accountId?: string | null;
+    instance?: string | null;
+    effort?: string | null;
+    launchId?: string | null;
+    scopeKey?: string | null;
+    originSource?: TerminalOriginSource | null;
+    pid?: number | null;
+    processCreateTime?: string | null;
+    configDir?: string | null;
+    createdAt?: number;
+  }): void {
+    const isLaunched = row.originSource === "launched" && Boolean(row.launchId) && Boolean(row.scopeKey);
+    const originSource = isLaunched ? "launched" : (row.originSource === "scanned" ? "scanned" : null);
+    this.db
+      .prepare(
+        `INSERT INTO terminals(address, engine, native_id, cwd, account_id, instance, effort, launch_id, scope_key, origin_source, pid, process_create_time, config_dir, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(address) DO UPDATE SET
+           engine=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.engine
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.engine
+             ELSE excluded.engine
+           END,
+           native_id=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.native_id
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.native_id
+             ELSE excluded.native_id
+           END,
+           cwd=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.cwd
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.cwd
+             ELSE excluded.cwd
+           END,
+           account_id=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.account_id
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.account_id
+             ELSE COALESCE(excluded.account_id, terminals.account_id)
+           END,
+           instance=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.instance
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.instance
+             ELSE excluded.instance
+           END,
+           effort=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.effort
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.effort
+             ELSE excluded.effort
+           END,
+           ended_at=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.ended_at
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.ended_at
+             ELSE NULL
+           END,
+           exit_code=CASE
+             WHEN terminals.origin_source='launched' AND (excluded.origin_source!='launched' OR terminals.launch_id!=excluded.launch_id OR terminals.scope_key!=excluded.scope_key)
+               THEN terminals.exit_code
+             WHEN (terminals.origin_source IS NULL OR terminals.origin_source='scanned') AND excluded.origin_source='launched'
+               THEN terminals.exit_code
+             ELSE NULL
+           END`,
+      )
+      .run(
+        row.address,
+        row.engine,
+        row.nativeId,
+        row.cwd,
+        row.accountId ?? null,
+        row.instance ?? null,
+        row.effort ?? null,
+        isLaunched ? row.launchId! : null,
+        isLaunched ? row.scopeKey! : null,
+        originSource,
+        row.pid ?? null,
+        row.processCreateTime ?? null,
+        row.configDir ?? null,
+        row.createdAt ?? this.clock(),
+      );
   }
 
   setTerminalEffort(address: string, instance: string, effort: string | undefined): void {
     this.db.prepare("UPDATE terminals SET effort=? WHERE address=? AND instance=? AND ended_at IS NULL").run(effort ?? null, address, instance);
+  }
+
+  // -- herdr-core endpoint registry (scoped cleanup, no global pipe sweep) --
+
+  registerHcEndpoint(socket: string, scopeKey: string, session: string): number {
+    const row = this.db
+      .prepare(
+        `INSERT INTO hc_endpoints(socket, scope_key, session, generation, registered_at, retired_at)
+         VALUES (?, ?, ?, 1, ?, NULL)
+         ON CONFLICT(socket) DO UPDATE SET
+           scope_key=excluded.scope_key,
+           session=excluded.session,
+           generation=hc_endpoints.generation + 1,
+           registered_at=excluded.registered_at,
+           retired_at=NULL
+         RETURNING generation`,
+      )
+      .get(socket, scopeKey, session, this.clock()) as Row;
+    return Number(row.generation);
+  }
+
+  registeredHcEndpoints(scopeKey?: string): HcEndpointRow[] {
+    const rows = scopeKey
+      ? (this.db
+          .prepare("SELECT * FROM hc_endpoints WHERE scope_key=? AND retired_at IS NULL ORDER BY registered_at")
+          .all(scopeKey) as Row[])
+      : (this.db
+          .prepare("SELECT * FROM hc_endpoints WHERE retired_at IS NULL ORDER BY registered_at")
+          .all() as Row[]);
+    return rows.map(toHcEndpoint);
+  }
+
+  retireHcEndpoint(socket: string, expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined) {
+      this.db
+        .prepare("UPDATE hc_endpoints SET retired_at=COALESCE(retired_at, ?) WHERE socket=? AND generation=?")
+        .run(this.clock(), socket, expectedGeneration);
+      return;
+    }
+    this.db.prepare("UPDATE hc_endpoints SET retired_at=COALESCE(retired_at, ?) WHERE socket=?").run(this.clock(), socket);
   }
 
   // -- session_accounts -----------------------------------------------------
@@ -343,15 +741,133 @@ export class CliLocalStore {
     }
   }
 
-  /** A Codex terminal learns its session id once the rollout shows up. */
-  setNativeId(address: string, nativeId: string): void {
+  /** A Codex terminal learns its session id once the rollout shows up. Strictly scoped by `launchId` / `scopeKey` when provided (P1.02). */
+  setNativeId(address: string, nativeId: string, scope?: { launchId?: string | null; scopeKey?: string }): void {
+    if (scope?.launchId) {
+      if (scope.scopeKey) {
+        this.db
+          .prepare("UPDATE terminals SET native_id=? WHERE address=? AND launch_id=? AND scope_key=?")
+          .run(nativeId, address, scope.launchId, scope.scopeKey);
+        this.db
+          .prepare("UPDATE launch_provenance SET native_id=? WHERE launch_id=? AND scope_key=? AND ended_at IS NULL")
+          .run(nativeId, scope.launchId, scope.scopeKey);
+      } else {
+        this.db.prepare("UPDATE terminals SET native_id=? WHERE address=? AND launch_id=?").run(nativeId, address, scope.launchId);
+        this.db.prepare("UPDATE launch_provenance SET native_id=? WHERE launch_id=? AND ended_at IS NULL").run(nativeId, scope.launchId);
+      }
+      return;
+    }
+    if (scope?.scopeKey) {
+      this.db.prepare("UPDATE terminals SET native_id=? WHERE address=? AND scope_key=?").run(nativeId, address, scope.scopeKey);
+      this.db
+        .prepare("UPDATE launch_provenance SET native_id=? WHERE scope_key=? AND address=? AND ended_at IS NULL")
+        .run(nativeId, scope.scopeKey, address);
+      return;
+    }
     this.db.prepare("UPDATE terminals SET native_id=? WHERE address=?").run(nativeId, address);
   }
 
-  endTerminal(address: string, exitCode?: number | null): void {
+  endTerminal(address: string, exitCode?: number | null, scope?: { launchId?: string | null; scopeKey?: string }): void {
+    const at = this.clock();
+    if (scope?.launchId) {
+      if (scope.scopeKey) {
+        this.db
+          .prepare("UPDATE terminals SET ended_at=COALESCE(ended_at, ?), exit_code=COALESCE(?, exit_code) WHERE address=? AND launch_id=? AND scope_key=?")
+          .run(at, exitCode ?? null, address, scope.launchId, scope.scopeKey);
+        this.db
+          .prepare("UPDATE launch_provenance SET ended_at=COALESCE(ended_at, ?) WHERE launch_id=? AND scope_key=? AND ended_at IS NULL")
+          .run(at, scope.launchId, scope.scopeKey);
+      } else {
+        this.db
+          .prepare("UPDATE terminals SET ended_at=COALESCE(ended_at, ?), exit_code=COALESCE(?, exit_code) WHERE address=? AND launch_id=?")
+          .run(at, exitCode ?? null, address, scope.launchId);
+        this.db
+          .prepare("UPDATE launch_provenance SET ended_at=COALESCE(ended_at, ?) WHERE launch_id=? AND ended_at IS NULL")
+          .run(at, scope.launchId);
+      }
+      return;
+    }
+    // NEVER batch-close `launch_provenance` rows by address without a verified `launchId` (P1.01):
+    // doing so could close an older open launch whose descendants are still alive when a scanned row disappears.
+    if (scope?.scopeKey) {
+      this.db
+        .prepare("UPDATE terminals SET ended_at=COALESCE(ended_at, ?), exit_code=COALESCE(?, exit_code) WHERE address=? AND scope_key=? AND launch_id IS NULL")
+        .run(at, exitCode ?? null, address, scope.scopeKey);
+      return;
+    }
     this.db
-      .prepare("UPDATE terminals SET ended_at=COALESCE(ended_at, ?), exit_code=COALESCE(?, exit_code) WHERE address=?")
-      .run(this.clock(), exitCode ?? null, address);
+      .prepare("UPDATE terminals SET ended_at=COALESCE(ended_at, ?), exit_code=COALESCE(?, exit_code) WHERE address=? AND launch_id IS NULL")
+      .run(at, exitCode ?? null, address);
+  }
+
+  /**
+   * Acquires a kernel-serialized cross-process endpoint lock via SQLite `BEGIN IMMEDIATE` (P1.04 / R6.01).
+   * If a holder or reclaimer crashes mid-transaction, SQLite rolls back automatically on OS handle close;
+   * if a holder dies while owning the lock, the next caller atomically replaces the row inside `BEGIN IMMEDIATE`.
+   */
+  tryAcquireEndpointLock(
+    socket: string,
+    ownerPid: number,
+    ownerToken: string,
+    isOwnerAlive: (pid: number) => boolean,
+  ): boolean {
+    if (this.closed) return false;
+    const key = socket.toLowerCase();
+    const at = this.clock();
+    let inTx = false;
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      inTx = true;
+      const existing = this.db
+        .prepare("SELECT owner_pid, owner_token FROM hc_endpoint_locks WHERE socket=?")
+        .get(key) as Row | undefined;
+      if (!existing) {
+        this.db
+          .prepare("INSERT INTO hc_endpoint_locks (socket, owner_pid, owner_token, acquired_at) VALUES (?,?,?,?)")
+          .run(key, ownerPid, ownerToken, at);
+        this.db.exec("COMMIT");
+        inTx = false;
+        return true;
+      }
+      const heldPid = Number(existing.owner_pid);
+      const heldToken = String(existing.owner_token ?? "");
+      // Same-process distinct bridge instance (`heldPid === ownerPid`) OR live external PID keeps lock held.
+      const alive = heldPid === ownerPid || (Number.isInteger(heldPid) && heldPid > 1 && isOwnerAlive(heldPid));
+      if (alive) {
+        this.db.exec("ROLLBACK");
+        inTx = false;
+        return false;
+      }
+      // Confirmed dead owner PID: atomically take over inside the serialized write transaction.
+      const updated = this.db
+        .prepare("UPDATE hc_endpoint_locks SET owner_pid=?, owner_token=?, acquired_at=? WHERE socket=? AND owner_pid=? AND owner_token=?")
+        .run(ownerPid, ownerToken, at, key, heldPid, heldToken);
+      this.db.exec("COMMIT");
+      inTx = false;
+      return Number(updated.changes) === 1;
+    } catch {
+      if (inTx) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // ignore
+        }
+      }
+      return false;
+    }
+  }
+
+  releaseEndpointLock(socket: string, ownerPid: number, ownerToken: string): boolean {
+    if (this.closed) return true;
+    const key = socket.toLowerCase();
+    try {
+      this.db
+        .prepare("DELETE FROM hc_endpoint_locks WHERE socket=? AND owner_pid=? AND owner_token=?")
+        .run(key, ownerPid, ownerToken);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   terminal(address: string): TerminalRow | null {
@@ -359,7 +875,14 @@ export class CliLocalStore {
     return row ? toTerminal(row) : null;
   }
 
-  openTerminals(): TerminalRow[] {
+  openTerminals(scopeKey?: string): TerminalRow[] {
+    if (scopeKey) {
+      return (
+        this.db
+          .prepare("SELECT * FROM terminals WHERE ended_at IS NULL AND scope_key=? ORDER BY created_at")
+          .all(scopeKey) as Row[]
+      ).map(toTerminal);
+    }
     return (this.db.prepare("SELECT * FROM terminals WHERE ended_at IS NULL ORDER BY created_at").all() as Row[]).map(toTerminal);
   }
 
@@ -411,6 +934,7 @@ export class CliLocalStore {
 }
 
 function toTerminal(row: Row): TerminalRow {
+  const origin = row.origin_source === "launched" || row.origin_source === "scanned" ? row.origin_source : null;
   return {
     address: String(row.address),
     engine: String(row.engine),
@@ -419,9 +943,45 @@ function toTerminal(row: Row): TerminalRow {
     accountId: row.account_id === null || row.account_id === undefined ? null : String(row.account_id),
     ...(typeof row.instance === "string" ? { instance: row.instance } : {}),
     ...(typeof row.effort === "string" ? { effort: row.effort } : {}),
+    launchId: row.launch_id === null || row.launch_id === undefined ? null : String(row.launch_id),
+    scopeKey: row.scope_key === null || row.scope_key === undefined ? null : String(row.scope_key),
+    originSource: origin,
+    pid: row.pid === null || row.pid === undefined ? null : Number(row.pid),
+    processCreateTime: row.process_create_time === null || row.process_create_time === undefined ? null : String(row.process_create_time),
+    configDir: row.config_dir === null || row.config_dir === undefined ? null : String(row.config_dir),
     createdAt: Number(row.created_at),
     endedAt: row.ended_at === null || row.ended_at === undefined ? null : Number(row.ended_at),
     exitCode: row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
+  };
+}
+
+function toProvenance(row: Row): LaunchProvenance {
+  return {
+    launchId: String(row.launch_id),
+    scopeKey: String(row.scope_key),
+    engine: String(row.engine),
+    nativeId: String(row.native_id),
+    provisionalRef: row.provisional_ref === null || row.provisional_ref === undefined ? null : String(row.provisional_ref),
+    accountId: row.account_id === null || row.account_id === undefined ? null : String(row.account_id),
+    cwd: typeof row.cwd === "string" ? row.cwd : "",
+    configDir: String(row.config_dir ?? ""),
+    originSource: row.origin_source === "launched" ? "launched" : "scanned",
+    address: row.address === null || row.address === undefined ? null : String(row.address),
+    pid: row.pid === null || row.pid === undefined ? null : Number(row.pid),
+    processCreateTime: row.process_create_time === null || row.process_create_time === undefined ? null : String(row.process_create_time),
+    createdAt: Number(row.created_at),
+    endedAt: row.ended_at === null || row.ended_at === undefined ? null : Number(row.ended_at),
+  };
+}
+
+function toHcEndpoint(row: Row): HcEndpointRow {
+  return {
+    socket: String(row.socket),
+    scopeKey: String(row.scope_key),
+    session: String(row.session),
+    generation: Number(row.generation ?? 1),
+    registeredAt: Number(row.registered_at),
+    retiredAt: row.retired_at === null || row.retired_at === undefined ? null : Number(row.retired_at),
   };
 }
 

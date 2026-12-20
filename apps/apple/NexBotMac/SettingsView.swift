@@ -61,7 +61,20 @@ struct SettingsView: View {
             if loggedOut { dismissWindow(id: "settings") }
         }
         .onDisappear { model.workspace?.setResourceVisible("settings", false) }
-        .logoutConfirmation(isPresented: $confirmingLogout) { AppUpdater.shared.stop(); await device.stop(revoke: true); ui.openTopics.removeAll(); await model.logout(); return model.workspace == nil }
+        .logoutConfirmation(isPresented: $confirmingLogout) {
+            AppUpdater.shared.stop()
+            let stopResult = await device.stop(revoke: true)
+            guard stopResult.verified else {
+                return stopResult.error ?? "部分后台任务未能确认停止，请重试退出登录"
+            }
+            guard stopResult.revoked != false else {
+                return stopResult.error ?? "本机后台已停止，但远端设备撤销尚未确认，请联网后重试或手动撤销"
+            }
+            FloatingPanelController.shared.close()
+            ui.openTopics.removeAll()
+            await model.logout()
+            return model.workspace == nil ? nil : "退出未完成，请重试"
+        }
     }
 
     private func scroll<C: View>(@ViewBuilder _ content: () -> C) -> some View {
